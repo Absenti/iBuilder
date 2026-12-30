@@ -1,16 +1,10 @@
-//! Discovery of HyperForge peers.
+//! Discovery of HyperForge peers. [`advertise`] publishes through both mechanisms when available,
+//! [`browse`] merges the results and marks every peer with its [`Source`]:
 //!
-//! Two mechanisms, deliberately separated and labelled:
-//!
-//! * [`mdns`] — real multicast DNS / DNS-SD on `_hyperforge._tcp.local.` (PTR + SRV + TXT + A).
-//!   This is what a Bonjour browser can see, subject to the subset documented in that module and
-//!   in the crate README.
-//! * [`rendezvous`] — a local TSV file, **not Bonjour**, same machine only. It exists because
-//!   multicast is often unavailable (sandboxed CI, an iOS build without the multicast
-//!   entitlement); it is never presented as device discovery.
-//!
-//! [`advertise`] publishes through both when available, [`browse`] merges the results and marks
-//! every peer with [`Source`] so a caller can say where it came from.
+//! * [`mdns`] — real multicast DNS / DNS-SD on `_hyperforge._tcp.local.`: what a Bonjour browser
+//!   can see;
+//! * [`rendezvous`] — a local TSV file, **not Bonjour**, same machine only, because multicast is
+//!   often unavailable (sandboxed CI, an iOS build without the multicast entitlement).
 
 pub mod mdns;
 pub mod rendezvous;

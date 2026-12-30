@@ -1,36 +1,31 @@
-//! Does a game's memory fit THIS device? The game page's memory advisory (informational: it never stops a game from being played).
+//! Does a game's memory fit THIS device? The game page's memory advisory (it never stops a game from being played). Every threshold is the engine's or this
+//! pipeline's, so the verdict says what the next boot will actually do.
 //!
-//! Nothing here is a constant of our own: every threshold is the engine's or this pipeline's, so the verdict says what the next boot will actually do.
+//! **Memory (the jetsam limit).** iOS ends an app whose `phys_footprint` reaches its limit; `os_proc_available_memory()` is the room left (0 without a limit:
+//! the simulator, a Mac; no verdict there). At start the engine decides where the guest's memory lives (`hle_svc.c` `guest_file_wanted`, `guest_host_margin`;
+//! engine docs/reference/memory.md):
 //!
-//! **Memory (the jetsam limit).** iOS ends an app whose `phys_footprint` reaches its limit; `os_proc_available_memory()` is the room left to it (0 where there is no
-//! limit: the simulator, a Mac, so no verdict there). At start the engine decides where the guest's memory lives (`hle_svc.c` `guest_file_init` / `guest_file_wanted` /
-//! `guest_host_margin`, engine docs/reference/memory.md « iOS ends the app once the guest's touched pages reach its memory limit » and « The guest stayed anonymous when its
-//! pool fitted the room but the host's memory did not »):
+//! * `margin = app_pool × GUEST_HOST_PCT / 100` (or `DM_GUEST_FILE_HOST`): the host's own memory beside the guest's pages (measured at 0.13 to 1.33 times the
+//!   pool).
+//! * `pool + margin <= room`: the guest stays anonymous memory and fits → **fits**.
+//! * otherwise the guest goes in sparse files, out of the footprint, and only the margin counts: `margin <= room` → **tight**; `margin > room` → **will not
+//!   fit**.
+//! * the files need `DM_GUEST_FILE_MIN_FREE` (2 GB) free on the disk at start, or the guest stays anonymous; under `pool + 2 GB` the engine warns that the game
+//!   may be stopped when the disk fills (exit 87) → tight.
+//! * `DM_GUEST_FILE=1/0` in env.txt, else the game sheet's `guest_file` row, forces the files on or off.
 //!
-//! * `margin = app_pool × GUEST_HOST_PCT / 100` (half the pool, or `DM_GUEST_FILE_HOST`): the host's own memory (Metal's copies of the textures, render targets, staging)
-//!   beside the guest's pages. The engine measured it at 0.13 to 1.33 times the pool and sized the margin so that pool + margin covers every game it measured.
-//! * `pool + margin <= room`: the guest stays anonymous memory, it all counts against the limit and fits → **fits**.
-//! * otherwise the guest goes in sparse files (out of the footprint, the kernel writes them out when it needs the room): what still counts is the host's own memory, the
-//!   margin. `margin <= room` → **tight** (it plays with its memory on the storage; Mario Kart World, a 9 GB pool, held 14 minutes at 5,663 MB under a 6,143 MiB limit);
-//!   `margin > room` → **will not fit** (the host's memory alone is expected to reach the limit).
-//! * the files need `DM_GUEST_FILE_MIN_FREE` (2 GB) free on the disk at start (or what the system can purge, which is not read here: under half of it they are refused
-//!   whatever it is), or the guest stays anonymous; under `pool + 2 GB` the engine warns that the game may be stopped when the disk fills (exit 87) → tight.
-//! * `DM_GUEST_FILE=1/0` in env.txt forces the files on or off, as in the engine.
-//!
-//! `room` is `os_proc_available_memory()` NOW, in the app's library: the boot reads it a little later with less of the app's interface in memory, so this is on the safe
-//! side. The figure shown as "what the app gets" is the ceiling, room + footprint now.
+//! `room` is read NOW, in the app's library: the boot reads it a little later with less of the app's interface in memory, so this is on the safe side.
 //!
 //! **Address space.** The engine takes the guest's block in ONE reservation (`hle_svc.c` `mem_init_once`): `mem_reserve - mem_alias + alias in use`, plus
-//! `mem_alias_align - page` of alignment padding ([`guest_block`]). The alias in use is what this pipeline gives the next boot: `DM_ALIAS_SIZE` from env.txt, else the profile's when the
-//! block is taken at launch (`sys::vm::reserve_decision`: ceiling under 5 GiB, `DM_AS_AT`, `set_alias_size` does nothing) or the game has no virtual address memory, else
-//! [`crate::profile::alias_for_hole`] of the largest free hole (up to 48 GB on a 64 GB extended address space). Then, as `profile::check_address_space` judges it: block <= largest hole → fits; larger with
-//! Extended Virtual Addressing → tight (« may stop »); larger without it → will not fit (« will most likely stop at startup », iOS grants one reservation of about 6 GiB
-//! there); a block taken at launch shrinks in 128 MB steps (`sys::vm::reserve_block`) → tight, unless even its floor (`plan_reserve`: the part that is not alias region and
-//! 256 MB) is over the 6 GiB iOS grants one reservation without the entitlements, or its alias region has an alignment and must be whole (Spelunky 2) → will not fit. A 32-bit game takes
-//! no block: the engine maps 4 GB of its own ([`crate::sys::vm::ARM32_BLOCK`]), which nothing shrinks.
+//! `mem_alias_align - page` ([`guest_block`]). The alias in use is `DM_ALIAS_SIZE` from env.txt, else the profile's when the block is taken at launch
+//! (`sys::vm::reserve_decision`) or the game has no virtual address memory, else [`crate::profile::alias_for_hole`] of the largest free hole. Block <= largest
+//! hole → fits; larger with Extended Virtual Addressing → tight; larger without it (iOS grants one reservation of about 6 GiB there) → will not fit. A block
+//! taken at launch shrinks in 128 MB steps → tight, unless even its floor (`plan_reserve`) is over those 6 GiB, or its alias region has an alignment and must
+//! be whole (Spelunky 2) → will not fit. A 32-bit game takes no block: the engine maps 4 GB of its own ([`crate::sys::vm::ARM32_BLOCK`]), which nothing
+//! shrinks.
 //!
-//! **Documented titles** ([`TITLE_NOTES`]): numbers the engine's game notes (dm/games/<id>/README.md) give, as conditions: the address the game reaches in its alias region
-//! (the region in use must hold it), a measured footprint (more than the room → will not fit), the ceiling at which the note says the game comes close to the limit.
+//! **Documented titles** ([`TITLE_NOTES`]): numbers the engine's game notes (dm/games/<id>/README.md) give, as conditions: the address the game reaches in its
+//! alias region, a measured footprint, the ceiling at which the game comes close to the limit.
 
 use crate::layout::Docs;
 use crate::memory::{AddressSpace, MemSource};
@@ -647,6 +642,13 @@ pub fn assess_game(docs: &Docs, bundle: &Path, tid: &str, mem: &dyn MemSource) -
         docs,
         (!tid.is_empty()).then_some(tid.as_str()),
     ));
+    if ov.guest_file.is_none() && !tid.is_empty() {
+        ov.guest_file = match crate::settings::game_row(docs, &tid, "guest_file").as_deref() {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        };
+    }
     // set_alias_size keeps these games at a smaller alias region: predict that one
     if ov.alias_size.is_none()
         && let Some(a) = game
@@ -1227,6 +1229,18 @@ mod tests {
             tsv.contains("\npool\t9663676416\n") && tsv.contains("\nreason\ttight\tfiles\t"),
             "{tsv}"
         );
+        // the sheet's row turns the files off, « Auto » leaves the engine's rule, and env.txt wins over the row
+        let sheet = docs.game_dir(tid).join("settings.tsv");
+        write(&sheet, "fps\t30\nguest_file\t0\n");
+        let f = assess_game(&docs, &bundle, tid, &mem);
+        assert_eq!(f.level, Some(Level::NoFit));
+        assert!(f.to_tsv().contains("\tfiles_off\t"));
+        write(docs.game_dir(tid).join("env.txt"), "DM_GUEST_FILE=1\n");
+        assert_eq!(
+            assess_game(&docs, &bundle, tid, &mem).level,
+            Some(Level::Tight)
+        );
+        write(&sheet, "guest_file\tauto\n");
         // env.txt of this game turns the files off
         write(docs.game_dir(tid).join("env.txt"), "DM_GUEST_FILE=0\n");
         assert_eq!(

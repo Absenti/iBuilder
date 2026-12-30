@@ -84,21 +84,17 @@ impl ModPlan {
     }
 }
 
-/// `record_build_ids`: `Documents/games/<id>/build_ids.txt`: `<module>\t<build id hex>` of the NSOs in ExeFS, which the importer reads to keep only what
-/// matches this game (ExeFS is removed after a build, so the ids are kept here). When the game has mods or cheats, also saves the raw `main` NSO to
-/// `mods-ref/<bid16>.bin` (pruning older references to keep only the current and previous build) so cheat relocation across game updates can read both
-/// `main` images after ExeFS is dropped. A file name that is not ASCII is a `UnicodeEncodeError` in Python (`open(path, 'w', encoding='ascii')`), which propagates.
-pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
+/// `(name, build id)` of every NSO of an ExeFS folder, by name.
+fn module_ids(exe_dir: &Path) -> Vec<(String, Vec<u8>)> {
     let Ok(rd) = fs::read_dir(exe_dir) else {
-        return Ok(());
+        return Vec::new();
     };
     let mut names: Vec<String> = rd
         .filter_map(|e| e.ok())
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
     names.sort();
-    let mut rows = Vec::new();
-    let mut main_bid16: Option<String> = None;
+    let mut out = Vec::new();
     for n in names {
         let Ok(f) = fs::File::open(exe_dir.join(&n)) else {
             continue;
@@ -108,15 +104,54 @@ pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
             continue;
         }
         if let Some(bid) = nso_build_id(&head) {
-            if n == "main" && bid[..8].iter().any(|&b| b != 0) {
-                main_bid16 = Some(pyfmt::hex_upper(&bid[..8]));
-            }
-            rows.push(format!("{n}\t{}", pyfmt::hex_upper(bid)));
+            out.push((n, bid.to_vec()));
         }
     }
-    if rows.is_empty() {
+    out
+}
+
+/// The NSOs of a collection's other programs, extracted beside `exe_dir` (`program/<n>/ExeFS`), as `(program/<n>/<module>, build id)`.
+fn program_module_ids(exe_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let Some(rd) = exe_dir
+        .parent()
+        .and_then(|d| fs::read_dir(d.join("program")).ok())
+    else {
+        return Vec::new();
+    };
+    let mut programs: Vec<(u32, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter_map(|e| Some((e.file_name().to_str()?.parse().ok()?, e.path())))
+        .collect();
+    programs.sort();
+    programs
+        .into_iter()
+        .flat_map(|(i, dir)| {
+            module_ids(&dir.join("ExeFS"))
+                .into_iter()
+                .map(move |(n, bid)| (format!("program/{i}/{n}"), bid))
+        })
+        .collect()
+}
+
+/// `Documents/games/<id>/build_ids.txt`: `<module>\t<build id hex>` of the NSOs in ExeFS, then those of a collection's other programs (`program/<n>/<module>`),
+/// which the importer reads to keep only what matches this game (ExeFS is removed after a build). When the game has mods or cheats, also saves the raw `main`
+/// NSO to `mods-ref/<bid16>.bin` (the current and previous build only), so cheat relocation across game updates can read both `main` images. A file name that
+/// is not ASCII is a `UnicodeEncodeError` in Python, which propagates.
+pub fn record_build_ids(exe_dir: &Path, path: &Path, log: Log) -> Result<()> {
+    let own = module_ids(exe_dir);
+    if own.is_empty() {
         return Ok(());
     }
+    let main_bid16 = own
+        .iter()
+        .find(|(n, bid)| n == "main" && bid[..8].iter().any(|&b| b != 0))
+        .map(|(_, bid)| pyfmt::hex_upper(&bid[..8]));
+    // the program's own first: the first `main` row is the one read as the game's
+    let rows: Vec<String> = own
+        .into_iter()
+        .chain(program_module_ids(exe_dir))
+        .map(|(n, bid)| format!("{n}\t{}", pyfmt::hex_upper(&bid)))
+        .collect();
     let text = rows.join("\n") + "\n";
     if !text.is_ascii() {
         return Err(ModsError::unhandled(
@@ -218,13 +253,12 @@ fn prune_main_refs(ref_dir: &Path, keep_name: &str, max_keep: usize) {
     }
 }
 
-/// `plan`: what the enabled mods' exefs patches do to each module: `{module: (digest, [Patch])}` for the modules some patch names by build id. Only the NSO
-/// headers are read, so it is cheap: the rewrite cache's key needs it for every module, and the patched copy (`apply_module`) is written only when the key
-/// misses. A bad mod is logged (unless `quiet`) and the module is rewritten as dumped. Also records the build ids (`build_ids.txt`) for the importer.
+/// What the enabled mods' exefs patches do to each module: `{module: (digest, [Patch])}` for the modules some patch names by build id. Only the NSO headers
+/// are read: the rewrite cache's key needs it for every module, and the patched copy (`apply_module`) is written only when the key misses. A bad mod is
+/// logged (unless `quiet`) and the module is rewritten as dumped. Also records the build ids for the importer.
 ///
-/// Errors: only what the Python lets through: a `struct.error` from `Patch.digest` of a patch that writes below 0x100 (an IPS offset under the header size,
-/// a pchtxt address under 0x100 with no shift), a `ValueError` from a pchtxt address that is not a number after all, a `mods.tsv` that is not UTF-8, an
-/// unreadable exefs file.
+/// Errors: only what the Python lets through: a patch that writes below 0x100 (`struct.error`), a pchtxt address that is not a number after all, a
+/// `mods.tsv` that is not UTF-8, an unreadable exefs file.
 pub fn plan(
     docs: &Path,
     tid: &str,
@@ -240,7 +274,7 @@ pub fn plan(
     if !quiet {
         record_build_ids(exe_dir, &game_dir(docs, tid).join(BUILD_IDS_NAME), log)?;
     }
-    let (patches, skipped) = exefs_patches(docs, tid, None)?;
+    let (patches, skipped) = exefs_patches(docs, tid)?;
     if !quiet {
         for (m, rel, why) in &skipped {
             log(&format!("mods: {m}/exefs/{rel} not used: {why}"));
@@ -307,6 +341,14 @@ pub fn plan(
         } else {
             let _ = hc_core::util::write_atomic(&report, (rows.join("\n") + "\n").as_bytes());
         }
+        // the mods the sheet says are not applied
+        let unapplied = unapplied_mods(&patches, &module_ids(exe_dir), exe_dir);
+        let report = game_dir(docs, tid).join(crate::UNAPPLIED_NAME);
+        if unapplied.is_empty() {
+            let _ = fs::remove_file(&report);
+        } else {
+            let _ = hc_core::util::write_atomic(&report, (unapplied.join("\n") + "\n").as_bytes());
+        }
         for p in &patches {
             if p.on && !matched.contains(&(p.mod_name.clone(), p.source.clone(), p.name.clone())) {
                 log(&format!(
@@ -317,6 +359,33 @@ pub fn plan(
         }
     }
     Ok(out)
+}
+
+/// The rows of `mods-unapplied.tsv` (`<mod>\t<why>`), for the enabled mods whose code patches will not reach the game.  `other-program`: a patch is for
+/// another program of a collection, which the chain does not patch.  `other-build`: none of the mod's patches names a module of this game (a mod may
+/// carry one file a version: the one that matches is then enough).
+fn unapplied_mods(patches: &[Patch], own: &[(String, Vec<u8>)], exe_dir: &Path) -> Vec<String> {
+    if own.is_empty() {
+        return Vec::new();
+    }
+    let programs = program_module_ids(exe_dir);
+    let named =
+        |p: &Patch, ids: &[(String, Vec<u8>)]| ids.iter().any(|(_, bid)| bid_matches(&p.bid, bid));
+    let mods: BTreeSet<&str> = patches.iter().map(|p| p.mod_name.as_str()).collect();
+    let mut rows = Vec::new();
+    for m in mods {
+        let mine = || patches.iter().filter(|p| p.mod_name == m);
+        let here = mine().any(|p| named(p, own));
+        let why = if mine().any(|p| (p.on || !here) && !named(p, own) && named(p, &programs)) {
+            "other-program"
+        } else if !here {
+            "other-build"
+        } else {
+            continue;
+        };
+        rows.push(format!("{m}\t{why}"));
+    }
+    rows
 }
 
 /// `apply_module`: the patched copy of module `m` (`Documents/games/<id>/mods-exefs/<m>`), or `None` when it cannot be made (logged: the module is then

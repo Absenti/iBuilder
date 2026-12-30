@@ -1,0 +1,412 @@
+# 0964-chain-native-mesh-carries-per-vertex-attributes-before-apple10
+#
+# Ours (no upstream commit). A native mesh shader (NVN2) with an LDTRAM pixel shader had no pipeline before Apple10 (0963): Dragon's Dogma 2 has 14 such pairs, whose draws were missing.
+# - dmsh_pvm.py mesh_variant: the mesh shader's finished text (dmsh_meshstage.to_stage) whose primitives also write their three vertices' values of the locations LDTRAM pixel shaders read,
+#   as 0960's mesh form of a vertex shader does: <key>_bm, with pvm in its reflection. Its entries, stage memory and object function are its own. Triangles only, within Metal's 124 scalars
+#   and 32 KB; the game's locations when they fit, else its own pixel shaders'.
+# - mtk_desc (nvn_geometry.inc): where a pair would be refused, its pipeline takes that mesh function and <key>_bpv's pixel function; a draw, the prewarm and the capture alike. A library made
+#   without them: skipped with the [RED] line, as 0963 did.
+# Tests: test_dmsh_pvm.py NativeMesh (4; on the GPU: two triangles sharing vertices, stage memory in threadgroup and in device memory, a primitive's own output, locations nobody writes), t_pv_pair
+# (26 checks). The 14 pairs of the game build on an M1 Pro (they crashed Apple's compiler).
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -702,8 +702,8 @@ static id<MTLFunction> mtk_nop_fragment(void) {
+ // firmware-detected GPU lockups across M3 Pro, M4 Pro, M5 Max and M6 on macOS 26.6 and 27.2.x (Ocarina of Time #3274 / #3275). Whole Metal 4 mesh
+ // pipelines (both compiled directly and reloaded from the archive via arch_lookup) keep full mesh state and run without hangs. Its depth / stencil
+ // formats are not named (Metal 4 pipelines serve any). nil when a function has no Metal 4 descriptor (fn4_of: the diagnostic fragment overrides)
+-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off) {
+-    MTL4FunctionDescriptor *mf = fn4_of_b(ms->fn, off & FN_OFF_MASK), *of = ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
++static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> mfn, id<MTLFunction> ff, uint64_t off) {   // mfn: ms's function in it (mtk_build)
++    MTL4FunctionDescriptor *mf = fn4_of_b(mfn, off & FN_OFF_MASK), *of = ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : fn4_of(ms->mesh_obj), *f4 = fn4_of_b(ff, off);
+     if (!mf || !of || !f4) return nil;
+     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
+     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4; m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
+@@ -712,6 +712,19 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
+     for (int i = 0; i < 8; i++) pso_col4(m.colorAttachments[i], d.colorAttachments[i]);
+     return m;
+ }
++// The descriptor a native mesh pipeline of key k is made from, and its mesh and pixel functions. A pair this GPU cannot build (pv_mesh_refused) takes the mesh function that gives each primitive
++// its vertices' values and the pixel function that reads them there (nvn_pv_mesh.inc); without those *mfn or *ff is nil, and there is no such pipeline
++static MTLRenderPipelineDescriptor *mtk_desc(const pso_key *k, NvShader *ms, NvShader *fs, id<MTLFunction> __strong *mfn, id<MTLFunction> __strong *ff) {
++    if (!pv_mesh_refused(fs)) {
++        MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
++        *mfn = ms->fn; *ff = d.fragmentFunction ?: mtk_nop_fragment();
++        return d;
++    }
++    pso_key kd = *k; kd.atest = 0;   // as in pv_mesh_build
++    MTLRenderPipelineDescriptor *d = pso_desc(&kd, nil, fs, nil, 0);
++    *mfn = pv_ms_fn(ms, fs); *ff = *mfn ? pv_fs_fn(k, fs, d) : nil;
++    return d;
++}
+ // A native mesh pipeline for key k (mesh shader ms, optional task shader ts, optional pixel shader fs), on any thread, kept in the pipeline archive as compute pipelines are
+ // (cps_new). With the Metal 4 compiler it is looked up in the archive files (the app's bundle among them): a hit costs a lookup, where a build took 1.9-5 s on an iPad Pro (M5)
+ // and up to 40 s on an M1 with Metal's own cache cold (Ocarina of Time). On a miss the MTLDevice builds it, which the system's shader cache serves when it holds it, and the
+@@ -721,20 +734,20 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
+ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
+     if (archived) *archived = 0;
+     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
+-    if (pv_mesh_refused(fs)) {
+-        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:4 userInfo:@{NSLocalizedDescriptionKey: @"a mesh shader with a per-vertex (LDTRAM) pixel shader needs an Apple10 GPU"}];
++    id<MTLFunction> mfn = nil, ff = nil;
++    MTLRenderPipelineDescriptor *d = mtk_desc(k, ms, fs, &mfn, &ff);
++    if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
++    if (!mfn || !ff) {
++        if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:4 userInfo:@{NSLocalizedDescriptionKey: @"a mesh shader with a per-vertex (LDTRAM) pixel shader needs an Apple10 GPU, or its _bm and _bpv libraries (rebuild shaders)"}];
+         return nil;
+     }
+-    MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
+-    if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
+     if (pso_desc_has_src1_mrt(d)) {
+         if (error) *error = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3 userInfo:@{NSLocalizedDescriptionKey: @"dual-source blending with multiple render targets is unsupported on mesh pipelines"}];
+         return nil;
+     }
+-    id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
+     pso4_init();
+     uint64_t off = pso_off(k, fs, 0);
+-    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4(d, ts, ms, ff, off) : nil;
++    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? mtk_desc4(d, ts, ms, mfn, ff, off) : nil;
+     if (m4) {
+         id<MTLRenderPipelineState> ps = nil; int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
+         ps = arch_lookup_sparse_ex(m4, 0, &from_run, NULL, &fb_used);   // a period of mesh pipelines alone is a p file (no vertex layout)
+@@ -752,13 +765,13 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
+         }
+     }
+     MTL4FunctionDescriptor *tfd = (off & FN_OFF_SPARSE) && ts ? fn4_of_b(ts->fn, off & FN_OFF_MASK) : nil;
+-    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(ms->fn, off & FN_OFF_MASK) : nil;
++    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(mfn, off & FN_OFF_MASK) : nil;
+     MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b(ff, off) : nil;
+     int has_sp = fd_sparse_off_true(tfd) || fd_sparse_off_true(mfd) || fd_sparse_off_true(ffd);
+     MTL4MeshRenderPipelineDescriptor *m4_fb = m4 ? (MTL4MeshRenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m4) : nil;
+     id<MTLRenderPipelineState> (^build_dev_mesh)(uint64_t, NSError **) = ^id<MTLRenderPipelineState>(uint64_t o, NSError **err) {
+         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
+-        m.meshFunction = fn_dev_b(ms->fn, o & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, o); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
++        m.meshFunction = fn_dev_b(mfn, o & FN_OFF_MASK); m.fragmentFunction = fn_dev_b(ff, o); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;
+         m.objectFunction = ts ? fn_dev_b(ts->fn, o & FN_OFF_MASK) : fn_dev(ms->mesh_obj); m.payloadMemoryLength = mtk_payload_len(ts); m.maxTotalThreadsPerObjectThreadgroup = ts ? ts->mesh_threads : 1;
+         m.rasterSampleCount = d.rasterSampleCount; m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
+         for (int i = 0; i < 8; i++) m.colorAttachments[i] = d.colorAttachments[i];
+@@ -801,9 +814,9 @@ static void mtk_claim(pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, id<M
+ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
+     if (!raster || !g_mtk.ms || !g_mtk.ms->fn) return nil;
+     NvShader *ts = g_mtk.ts, *ms = g_mtk.ms, *fs = raster->sh[1];
+-    if (pv_mesh_refused(fs)) {   // such a pair must not reach Metal's compiler
++    if (pv_mesh_refused(fs) && !pv_ms_fn(ms, fs)) {   // such a pair must not reach Metal's compiler
+         static int pv_mtk_red;
+-        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+): its draws are skipped", ms->key, fs->key);
++        if (pv_mtk_red++ < 4) MLOG("[RED] native mesh shader %s paired with LDTRAM pixel shader %s on pre-Apple10 GPU (vertex_value<T> requires Apple10+), without the libraries that do without it (rebuild shaders): its draws are skipped", ms->key, fs->key);
+         return nil;
+     }
+     pso_key k; pso_key_fill(&k, ms, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15841,7 +15841,8 @@ static inline uint64_t fn_off_canon(uint64_t off) {
+ }
+ static inline uint32_t fn_off_bz(uint64_t off) { return (off & FN_SPEC_BZ) ? (uint32_t)((off >> 8) & 0xffffu) : DMSH_BLEND_FC_DYNAMIC; }
+ static inline uint32_t fn_off_rop(uint64_t off) { return (off & FN_SPEC_ROP) ? (uint32_t)((off >> 24) & 0xffffffu) : DMSH_BLEND_FC_DYNAMIC; }
+-static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, uint64_t off);
++static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> mfn, id<MTLFunction> ff, uint64_t off);
++static MTLRenderPipelineDescriptor *mtk_desc(const pso_key *k, NvShader *ms, NvShader *fs, id<MTLFunction> __strong *mfn, id<MTLFunction> __strong *ff);
+ static _Atomic uint64_t g_mtk_arch, g_mtk_built, g_mtk_dev;   // native mesh pipelines (mtk_build, all threads): taken from the pipeline archive, built and captured for it (arch_harvest), built with no Metal 4 descriptor (not kept)
+ static uint64_t g_warm_claim_shaders, g_warm_claim_rps, g_warm_claim_cps;
+ static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap);
+@@ -16531,7 +16532,7 @@ static int cs_fn_lazy(NvShader *cs) {
+     return 1;
+ }
+ // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
+-static void pv_note(void); static int pv_on(void); static int pv_mesh_refused(const NvShader *fs);   // nvn_pv_mesh.inc
++static void pv_note(void); static int pv_on(void); static int pv_mesh_refused(const NvShader *fs); static id<MTLFunction> pv_ms_fn(NvShader *ms, NvShader *fs); static id<MTLFunction> pv_fs_fn(const pso_key *k, NvShader *fs, MTLRenderPipelineDescriptor *d);   // nvn_pv_mesh.inc
+ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
+     NSError *e = nil;
+     uint8_t lib_idx = msl_lib_index(pc);
+@@ -25956,7 +25957,7 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+         if (t->kind == 3) {
+             NvShader *ts = t->tkey ? warm_shader_z(t->tkey, 3, zero, gen) : nil;
+             if (warm_task_abort_mid(st)) return;
+-            if (pv_mesh_refused(fs)) { g_warm_done++; return; }   // no pipeline this GPU can have, and none the prewarm failed to make (mtk_pso says it at the draw)
++            if (pv_mesh_refused(fs) && !pv_ms_fn(vs, fs)) { g_warm_done++; return; }   // no pipeline this GPU can have, and none the prewarm failed to make (mtk_pso says it at the draw)
+             if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
+                 (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
+                 (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
+@@ -25964,10 +25965,10 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+                 if (!sw_on(sb_fits_mode()) && sb_fits_elig3(ts, vs, fs)) sk.k.sb_checked = 1;
+                 if (pso_key_keeps_src1_mrt(&sk.k, fs)) pso_key_drop_mrt_for_dual(&sk.k);   // native mesh pipelines build whole (validateWithDevice forbids SRC1 + MRT; live draws split to color 0)
+                 if (compile_only) {
+-                    MTLRenderPipelineDescriptor *d = pso_desc(&sk.k, nil, fs, nil, 0);
+-                    if (pso_desc_formats_valid(d, NULL, NULL)) {
+-                        id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
+-                        MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, ff, pso_off(&sk.k, fs, 0));
++                    id<MTLFunction> mfn = nil, ff = nil;
++                    MTLRenderPipelineDescriptor *d = mtk_desc(&sk.k, vs, fs, &mfn, &ff);
++                    if (pso_desc_formats_valid(d, NULL, NULL) && mfn && ff) {
++                        MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, mfn, ff, pso_off(&sk.k, fs, 0));
+                         if (m4) {
+                             int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
+                             int hit = arch_index_has_sparse_ex(m4, 0, &need_compact, &ak, &ak3, &fb_used);
+@@ -26955,7 +26956,7 @@ static int mtl4_export_add(Mtl4Export *ex, MTL4PipelineDescriptor *d) {
+                 MTLRenderPipelineDescriptor *d = pso_desc(&sk.k, nil, fs, nil, 0);
+                 if (pso_desc_formats_valid(d, NULL, NULL)) {
+                     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
+-                    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, ff, pso_off(&sk.k, fs, 0));
++                    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, vs->fn, ff, pso_off(&sk.k, fs, 0));
+                     if (m4) [out addObject:m4];
+                 }
+             }
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -111,7 +111,7 @@ static id<MTLFunction> pv_fs_fn(const pso_key *k, NvShader *fs, MTLRenderPipelin
+     return f;
+ }
+ 
+-// Lazily load <key>_bm.metallib (`dm_pvm` / `dm_pvm_z`) for a vertex shader paired with an LDTRAM pixel shader.
++// Lazily load <key>_bm.metallib (`dm_pvm` / `dm_pvm_z`) for a vertex shader paired with an LDTRAM pixel shader, or a native mesh shader's (dmsh_pvm.py mesh_variant).
+ static id<MTLFunction> pv_vs_fn(NvShader *vs) {
+     @synchronized(vs) {
+         if (!vs->pvm_state) {
+@@ -120,8 +120,9 @@ static id<MTLFunction> pv_vs_fn(NvShader *vs) {
+             size_t kl = strlen(vs->key);
+             NSString *path = [NSString stringWithFormat:@"%@/%.*s_bm.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
+             id<MTLLibrary> lib = lib_from_file(path, &e);
+-            id<MTLFunction> f = lib ? fn_load(lib, [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_pvm_z" : @"dm_pvm", &e) : nil;   // the depth convention of the vertex entry (shader_load_z)
+-            const char *why = !lib ? "no _bm.metallib" : !f ? "no dm_pvm entry" : NULL;
++            NSString *entry = vs->stage == 4 ? vs->fn.name : [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_pvm_z" : @"dm_pvm";   // the depth convention of the vertex entry (shader_load_z); a native mesh shader's keep their names
++            id<MTLFunction> f = lib ? fn_load(lib, entry, &e) : nil;
++            const char *why = !lib ? "no _bm.metallib" : !f ? "no such entry" : NULL;
+             if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) {
+                 why = "argument buffer differs from base library"; f = nil;
+             }
+@@ -132,6 +133,13 @@ static id<MTLFunction> pv_vs_fn(NvShader *vs) {
+     }
+ }
+ 
++// The mesh function that native mesh shader ms has in a pipeline with pixel shader fs, one this GPU cannot build with ms itself (pv_mesh_refused): it writes what <fs>_bpv reads. nil: there is none
++// (a library made before it, more locations than fit, lines or points), and the pair has no pipeline here
++static id<MTLFunction> pv_ms_fn(NvShader *ms, NvShader *fs) {
++    if (!ms || !fs || ms->stage != 4 || !fs->rf.pv_lib || (fs->rf.pv_mask & ~ms->rf.pvm_mask) || !pv_fs_lib(fs)) return nil;
++    return pv_vs_fn(ms);
++}
++
+ // Whole Metal 4 mesh descriptor (never specialized from an unspecialized base: #3274 / #3275).
+ static MTL4MeshRenderPipelineDescriptor *pv_mesh_desc4(MTLRenderPipelineDescriptor *d, id<MTLFunction> mfn, uint32_t prims, id<MTLFunction> ffn, uint64_t off) {
+     MTL4FunctionDescriptor *mf = fn4_of_b(mfn, off & FN_OFF_MASK), *f4 = fn4_of_b(ffn, off);
+diff --git a/dm/gfx/tests/t_pv_pair.m b/dm/gfx/tests/t_pv_pair.m
+--- a/dm/gfx/tests/t_pv_pair.m
++++ b/dm/gfx/tests/t_pv_pair.m
+@@ -18,8 +18,9 @@ void svc_thread_dump(void) {}
+ uint64_t now_ns(void) { return bp_now(); }
+ static int checks, failed; static _Atomic int g_calls;
+ #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+-static id no_build(id self, SEL s, id d, MTLPipelineOption o, void *r, NSError **e) {
+-    (void)self; (void)s; (void)d; (void)o; (void)r; atomic_fetch_add(&g_calls, 1);
++static id<MTLFunction> g_mesh, g_frag;   // the last pipeline's functions
++static id no_build(id self, SEL s, MTLMeshRenderPipelineDescriptor *d, MTLPipelineOption o, void *r, NSError **e) {
++    (void)self; (void)s; (void)o; (void)r; g_mesh = d.meshFunction; g_frag = d.fragmentFunction; atomic_fetch_add(&g_calls, 1);
+     if (e) *e = [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey: @"counted, not built"}];
+     return nil;
+ }
+@@ -60,6 +61,17 @@ int main(void) { @autoreleasepool {
+     pr->sh[1] = plain; CHECK("a draw with the plain pixel shader", !mtk_pso(pr)); CHECK("... asks for one", calls() >= 1);
+     g_mtk.on = 0; g_mtk.ms = nil;
+ 
++    // the same pair with the libraries that do without vertex_value (dmsh_pvm.py): <ms>_bm's mesh function, <ps>_bpv's pixel function, and never the pair's own
++    id<MTLLibrary> bm = [g_dev newLibraryWithSource:@(SRC) options:nil error:&e], bpv = [g_dev newLibraryWithSource:@"fragment float4 main0() { return float4(0); }" options:nil error:&e]; CHECK("the side libraries", bm && bpv);
++    ms->pvm_lib = bm; ms->pvm_fn = fn_load(bm, @"main0", NULL); ms->pvm_state = 1; pv->pv_lib = bpv; pv->pv_lib_state = 1; pv->rf.pv_lib = 1; pr->sh[1] = pv; g_mtk.on = 1; g_mtk.ms = ms; calls();
++    k = key_of(ms, pv);
++    if (!apple10) CHECK("a mesh library without the attribute the pixel shader reads is of no use", !pv_ms_fn(ms, pv) && !mtk_build(&k, nil, ms, pv, &err, NULL) && !calls());
++    ms->rf.pvm_mask = 1u << 3; nvn_hm_clear(&g_pso_mtk, hm_rel);
++    (void)mtk_build(&k, nil, ms, pv, &err, NULL); n = calls(); CHECK("with it the pair goes to the device", n >= 1);
++    if (!apple10) { CHECK("... as the mesh library's function", g_mesh == ms->pvm_fn); CHECK("... and the pixel library's", [g_frag.name isEqualToString:@"main0"]); }
++    CHECK("... from a draw too", !mtk_pso(pr) && calls() >= 1);
++    ms->rf.pvm_mask = 0; ms->pvm_fn = nil; ms->pvm_state = 0; pv->rf.pv_lib = 0; pv->pv_lib = nil; pv->pv_lib_state = 0; g_mtk.on = 0; g_mtk.ms = nil;
++
+     // passthrough geometry drawn as a mesh (geo_mesh_pso_for builds in the background)
+     NvShader *vs = sh_of(0, "4e00000000000004_b", fn_load(lib, @"vs", NULL)), *lean = sh_of(2, "4e00000000000005_bl3", nil); g_geo_mesh.lean = lean; vs->geo_mesh = [NSMutableDictionary dictionary];
+     pr->sh[0] = vs; pr->sh[1] = plain; CHECK("geometry as mesh: built in the background", !geo_mesh_pso_for(pr, ms->fn, 0));
+diff --git a/dm/gfx/tests/test_dmsh_pvm.py b/dm/gfx/tests/test_dmsh_pvm.py
+--- a/dm/gfx/tests/test_dmsh_pvm.py
++++ b/dm/gfx/tests/test_dmsh_pvm.py
+@@ -232,6 +232,111 @@ vertex main0_out main0()
+                     self.assertEqual(r.returncode, 0, f'{name} ({metal}): {r.stderr}')
+ 
+ 
++# A native mesh shader (dmsh_meshstage.py) whose primitives carry their vertices' values (dmsh_pvm.mesh_variant), read on the GPU by a pixel shader's _bpv form. The body writes two triangles of
++# four vertices, the second (0, 2, 3 in the order 3, 0, 2) over the right half; attribute 1 has two components (10 v + 1, 10 v + 2), attribute 4 is a primitive's
++MESH_KERNEL = """
++kernel void main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint3 gl_LocalInvocationID [[thread_position_in_threadgroup]])
++{
++    threadgroup spvUnsafeArray<uint, %(words)d> _23;
++    if (gl_LocalInvocationID.x != 0u) return;
++    float2 pos[4] = { float2(-1.0, -1.0), float2(-1.0, 1.0), float2(1.0, 1.0), float2(1.0, -1.0) };
++    for (uint v = 0u; v < 4u; v++)
++    {
++        _23[%(out)du + v] = as_type<uint>(pos[v].x); _23[%(out)du + 32u + v] = as_type<uint>(pos[v].y); _23[%(out)du + 64u + v] = as_type<uint>(0.5f); _23[%(out)du + 96u + v] = as_type<uint>(1.0f);
++        _23[%(out)du + 128u + v] = as_type<uint>(float(10u * v + 1u)); _23[%(out)du + 160u + v] = as_type<uint>(float(10u * v + 2u));
++    }
++    %(prim)s
++    _23[%(count)du] = 2u << 24;
++    _23[%(count)du + 1u] = 0x03020100u; _23[%(count)du + 2u] = 0x00000200u;
++}
++"""
++MESH_FS = """
++struct dm_test_in { float4 p [[position]]; %s };
++fragment float4 dm_fs(dm_test_in in [[stage_in]]) { return %s; }
++"""
++MESH_HOST = r"""
++#import <Metal/Metal.h>
++#include <stdio.h>
++int main(int argc, char **argv) { @autoreleasepool {
++    id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
++    id<MTLLibrary> lib = [d newLibraryWithURL:[NSURL fileURLWithPath:@(argv[1])] error:&e]; if (!lib) { printf("library: %s\n", e.description.UTF8String); return 1; }
++    MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new]; m.meshFunction = [lib newFunctionWithName:@(argv[2])]; m.fragmentFunction = [lib newFunctionWithName:@"dm_fs"];
++    m.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
++    id<MTLRenderPipelineState> ps = [d newRenderPipelineStateWithMeshDescriptor:m options:0 reflection:nil error:&e]; if (!ps) { printf("pipeline: %s\n", e.description.UTF8String); return 1; }
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:8 height:8 mipmapped:NO];
++    td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLStorageModeShared; id<MTLTexture> t = [d newTextureWithDescriptor:td];
++    id<MTLBuffer> b = [d newBufferWithLength:1 << 20 options:MTLResourceStorageModeShared]; uint32_t *w = b.contents; w[TAG] = 1;
++    id<MTLCommandBuffer> cb = [[d newCommandQueue] commandBuffer]; MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
++    rp.colorAttachments[0].texture = t; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++    id<MTLRenderCommandEncoder> en = [cb renderCommandEncoderWithDescriptor:rp]; [en setRenderPipelineState:ps];
++    for (int k = 0; k < 31; k++) [en setMeshBuffer:b offset:0 atIndex:k];
++    [en drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(32, 1, 1)];
++    [en endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    float px[2][4]; [t getBytes:px[0] bytesPerRow:128 fromRegion:MTLRegionMake2D(1, 0, 1, 1) mipmapLevel:0]; [t getBytes:px[1] bytesPerRow:128 fromRegion:MTLRegionMake2D(6, 7, 1, 1) mipmapLevel:0];
++    for (int i = 0; i < 8; i++) printf("%g ", px[i / 4][i % 4]); printf("\n"); return 0; } }
++"""
++
++
++def mesh_stage(prim=False, max_v=64, reads=None, threads=32, verts=0):
++    """A mesh shader's finished text, as dmsh_build.py makes it: position, attribute 1 (x, y), and with prim a primitive's attribute 4 (x)."""
++    import dmsh_meshstage as ms, test_dmsh_meshstage as t
++    i = ms.info(t.control(7, threads, payload=128, max_v=max_v, max_p=32, prim_at=0x80 if prim else 0, verts=verts), t.sph(0xf0, b'\x30') + (t.sph(0x00, b'\x00\x00\x01') if prim else b''))
++    lay, size = ms.memory(i); out = lay[2] // 4
++    at = out + (max_v + 31) // 32 * 6 * 32
++    kernel = t.HEAD + MESH_KERNEL % {'words': size // 4, 'out': out, 'count': lay[3] // 4, 'prim': f'_23[{at}] = as_type<uint>(7.0f); _23[{at + 1}] = as_type<uint>(9.0f);' if prim else ''}
++    return ms.to_stage(kernel, i, reads), i
++
++
++class NativeMesh(unittest.TestCase):
++    def test_every_primitive_carries_its_vertices_values(self):
++        src, i = mesh_stage()
++        out, info = dmsh_pvm.mesh_variant(src, [1])
++        self.assertIsNotNone(out, info); self.assertEqual((info['locs'], info['mesh'], info['entry'], info['entry_z']), ([1], True, 'main0', 'main0_z'))
++        self.assertIn('metal::mesh<dm_vertex_t, void, 64, 32,', src); self.assertIn('metal::mesh<dm_vertex_t, dm_prim_t, 64, 32,', out)
++        self.assertEqual(out.count('dm_out.set_primitive(n, p);'), 2)
++        for v in range(3): self.assertIn(f'float4 dm_pv1_{v} [[user(locn{67 + v})]];', out); self.assertEqual(out.count(f'p.dm_pv1_{v} = '), 2)
++        self.assertEqual(out[:out.index('\nstruct dm_vertex_t')], src[:src.index('\nstruct dm_vertex_t')])   # the body is as it was
++        self.assertEqual(out[out.index('[[object]]'):], src[src.index('[[object]]'):])
++
++    def test_a_text_without_its_indentation(self):
++        flat = lambda t: '\n'.join(' '.join(l.split()) for l in t.split('\n') if l.strip()) + '\n'
++        for how in (dict(), dict(prim=True), dict(max_v=256)):
++            src, _ = mesh_stage(**how); out, info = dmsh_pvm.mesh_variant(src, [1, 4]); small, sinfo = dmsh_pvm.mesh_variant(flat(src), [1, 4])
++            self.assertIsNotNone(small, sinfo); self.assertEqual(info, sinfo); self.assertEqual(flat(small), flat(out))
++
++    def test_the_locations_that_fit(self):
++        src, _ = mesh_stage()
++        self.assertEqual(dmsh_pvm.mesh_variant(src, [1, 2, 3], [1])[1]['locs'], [1, 2, 3])
++        self.assertEqual(dmsh_pvm.mesh_variant(src, range(12), [1])[1]['locs'], [1])   # 12 x 12 scalars pass Metal's 124
++        self.assertIsNone(dmsh_pvm.mesh_variant(src, range(12))[0])
++        self.assertIsNone(dmsh_pvm.mesh_variant(mesh_stage(verts=2)[0], [1])[0])   # lines have no three vertices
++        self.assertIsNone(dmsh_pvm.mesh_variant('kernel void main0() {}', [1])[0])
++
++    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 (draws on the GPU)')
++    def test_on_the_gpu(self):
++        import dmsh_abi as abi
++        PV = ' '.join(f'float4 v{k} [[user(locn{67 + k}), flat]];' for k in range(3))
++        first, second = ['1', '11', '21'], ['31', '1', '21']   # each vertex's x, in the primitive's own order
++        # with a stage array in threadgroup memory and in a device slice (128 vertices), beside a primitive's own output, and with locations the mesh shader writes once a primitive or never
++        cases = [(dict(), [1], PV, 'float4(in.v0.x, in.v1.x, in.v2.x, in.v0.y * 100.0 + in.v2.w)', [*first, '201', *second, '3201']),
++                 (dict(max_v=256), [1], PV, 'float4(in.v0.x, in.v1.x, in.v2.x, in.v1.z)', [*first, '0', *second, '0']),
++                 (dict(prim=True), [1], PV + ' float q [[user(locn4), flat]];', 'float4(in.v0.x, in.v1.x, in.v2.x, in.q)', [*first, '7', *second, '9']),
++                 (dict(prim=True), [1, 4, 5], ' '.join(f'float4 v{k} [[user(locn{64 + 3 * l + 1}), flat]];' for k, l in enumerate((1, 4, 5))), 'float4(in.v0.x, in.v1.x, in.v2.x, in.v1.w + in.v2.w)',
++                  ['11', '7', '0', '2', '1', '9', '0', '2'])]
++        with tempfile.TemporaryDirectory() as d:
++            host, exe = Path(d, 'h.m'), Path(d, 'h'); host.write_text(MESH_HOST)
++            r = subprocess.run(['clang', '-fobjc-arc', f'-DTAG={abi.MESH_SCRATCH_TAG}', '-framework', 'Metal', '-framework', 'Foundation', str(host), '-o', str(exe)], capture_output=True, text=True)
++            self.assertEqual(r.returncode, 0, r.stderr[-1500:])
++            for n, (how, locs, fields, value, want) in enumerate(cases):
++                src, i = mesh_stage(**how); self.assertEqual(bool(i.get('spill')), n == 1)
++                out, info = dmsh_pvm.mesh_variant(src, locs); self.assertIsNotNone(out, info)
++                f, lib = Path(d, f'{n}.metal'), Path(d, f'{n}.metallib'); f.write_text(out + MESH_FS % (fields, value))
++                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', str(f), '-o', str(lib)], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stderr[-1500:])
++                for entry in ('main0', 'main0_z'):
++                    r = subprocess.run([str(exe), str(lib), entry], capture_output=True, text=True); self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
++                    self.assertEqual(r.stdout.split(), want, f'case {n} {entry}')
++
++
+ # t_pv_draw.m's shaders, as dmsh_build.py makes them (ps_libraries, pvm_finish): a pixel shader that weighs attribute 1 of the triangle's three vertices itself, as Resident Evil 4's do,
+ # and a vertex shader passing it. <ps>_b and <ps>_bx read it through MSL 4.0's vertex_value, <ps>_bpv from the mesh shader's per-primitive outputs, <vs>_bm is that mesh shader
+ DRAW_PS = """#include <metal_stdlib>
+diff --git a/dm/gfx/tools/dmsh_pvm.py b/dm/gfx/tools/dmsh_pvm.py
+--- a/dm/gfx/tools/dmsh_pvm.py
++++ b/dm/gfx/tools/dmsh_pvm.py
+@@ -390,3 +390,67 @@ def variant(vs_src, pv_locs) -> 'tuple[str, dict] | tuple[None, str]':
+         'pull': has_pull,
+         'slot': DRAW_SLOT,
+     }
++
++
++# ---------- A native mesh shader (dmsh_meshstage.py) ----------
++# Its primitives and their vertices are in the stage memory once the body has run: each primitive writes its three vertices' values of the locations LDTRAM pixel shaders read.
++# The patterns take a text without its indentation too (iBuilderNX's builder may hold only that one: minify.rs).
++_MESH_T = re.compile(r'\nusing dm_mesh_t = metal::mesh<dm_vertex_t, (dm_prim_t|void), (\d+), (\d+), metal::topology::(\w+)>;\n')
++_VLOOP = re.compile(r'\n *for \(uint n = ([\w.]+); n < \d+u; n \+= (\d+)u\)\n *\{\n *uint b = ([^;\n]+);\n *dm_vertex_t v;\n(.*?)\n *dm_out\.set_vertex\(n, v\);\n', re.S)
++_ILOOP = re.compile(r'\n *for \(uint n = [\w.]+; n < np \* 3u; n \+= \d+u\)\n *\{\n *uint at = (\d+)u \+ n;\n *dm_out\.set_index\(n, \((\w+)\[at >> 2\] >> \(\(at & 3u\) \* 8u\)\) & 0xffu\);\n')
++_FIELD = re.compile(r' *(float|uint)([234]?) (\w+) \[\[([^\]]+)\]\];\n')
++_SETP = re.compile(r'\n *dm_out\.set_primitive\(n, p\);\n')
++_WIDE4 = {1: 'float4({}, 0.0, 0.0, 1.0)', 2: 'float4({}, 0.0, 1.0)', 3: 'float4({}, 1.0)', 4: '{}'}
++
++
++def _fields(msl, name):
++    """[(field, width, location or None)] of dmsh_meshstage.py's struct name."""
++    m = re.search(r'\nstruct %s \{\n(.*?)\};\n' % name, msl, re.S)
++    if not m: raise ValueError(f'pvm: no {name}')
++    got = []
++    for f in _FIELD.finditer(m[1]):
++        loc = re.search(r'user\(locn(\d+)\)', f[4])
++        got.append((f[3], int(f[2] or 1), int(loc[1]) if loc else None))
++    if len(got) != m[1].count('\n'): raise ValueError(f'pvm: {name} not understood')
++    return got
++
++
++def mesh_variant(msl, game_locs, pair_locs=None) -> 'tuple[str, dict] | tuple[None, str]':
++    """A mesh shader's finished text (dmsh_meshstage.to_stage) whose primitives also carry their vertices' values, for the pixel shaders' <key>_bpv; the entries keep their names.
++    The locations are the game's when Metal's limits leave room for them all, else its own pixel shaders' (pair_locs). → (msl, info) or (None, reason)."""
++    t = _MESH_T.search(msl)
++    if not t: return None, 'no mesh stage'
++    if t[4] != 'triangle': return None, f'its primitives are {t[4]}s'
++    max_v, max_p = int(t[2]), int(t[3])
++    try: vert, prim = _fields(msl, 'dm_vertex_t'), _fields(msl, 'dm_prim_t') if t[1] == 'dm_prim_t' else []
++    except ValueError as e: return None, str(e)
++    vs, ps = sum(w for _, w, _ in vert), sum(w for _, w, _ in prim)
++    fits = lambda n: vs + ps + 12 * n <= MESH_SCALARS and max_v * vs * 4 + max_p * (ps + 12 * n) * 4 <= MESH_BYTES
++    locs = next((l for l in (sorted(set(game_locs)), sorted(set(pair_locs or ()))) if l and fits(len(l))), None)
++    if not locs: return None, 'no room for them in a Metal mesh\'s outputs'
++    if locs[0] < 0 or locs[-1] >= 32: return None, 'per-vertex location out of 0..31 range'
++    fields = ''.join(f'    float4 dm_pv{l}_{k} [[user(locn{dmsh_rewrite.PER_VERTEX_BASE + 3 * l + k})]];\n' for l in locs for k in range(3))
++    vof, pof = {l: (n, w) for n, w, l in vert if l is not None}, {l: (n, w) for n, w, l in prim if l is not None}
++    if prim:
++        at = msl.index('};\n', msl.index('\nstruct dm_prim_t {\n'))
++        if at > t.start(): return None, 'mesh stage not recognized'
++        out = [msl[:at], fields, msl[at:t.start()]]
++    else: out = [msl[:t.start()], '\nstruct dm_prim_t {\n', fields, '};']
++    out.append(f'\nusing dm_mesh_t = metal::mesh<dm_vertex_t, dm_prim_t, {max_v}, {max_p}, metal::topology::triangle>;\n')
++    # the parts from one entry to the next: each mesh entry has one loop over its vertices, one over its indices, and one over its primitives when they have outputs of their own
++    parts, done = re.split(r'(?=\[\[(?:mesh|object)\]\] void )', msl[t.end():]), 0
++    for n, body in enumerate(parts):
++        if not body.startswith('[[mesh]]'): continue
++        v, ix, sp = _VLOOP.search(body), _ILOOP.search(body), _SETP.search(body)
++        if not v or not ix or bool(prim) != bool(sp) or sp and sp.start() > ix.start(): return None, 'mesh entry not recognized'
++        sets = {m[1]: m[2] for m in re.finditer(r'(?:^|\n) *v\.(\w+) = ([^\n]+);(?=\n|$)', v[4])}
++        lines = ''.join(f'        p.dm_pv{l}_{k} = {_WIDE4[pof[l][1]].format("p." + pof[l][0])};\n' for l in locs if l in pof for k in range(3))
++        for k in range(3):
++            lines += (f'        {{\n            uint at = {ix[1]}u + n * 3u + {k}u, i = min(({ix[2]}[at >> 2] >> ((at & 3u) * 8u)) & 0xffu, {max_v - 1}u), b = ' + re.sub(r'\bn\b', 'i', v[3]) + ';\n' +
++                      ''.join(f'            p.dm_pv{l}_{k} = ' + (_WIDE4[vof[l][1]].format(sets[vof[l][0]]) if l in vof and vof[l][0] in sets else 'float4(0.0, 0.0, 0.0, 1.0)') + ';\n' for l in locs if l not in pof) +
++                      '        }\n')
++        if sp: parts[n] = body[:sp.start() + 1] + lines + body[sp.start() + 1:]
++        else: parts[n] = body[:ix.start() + 1] + f'    for (uint n = {v[1]}; n < np; n += {v[2]}u)\n    {{\n        dm_prim_t p;\n{lines}        dm_out.set_primitive(n, p);\n    }}\n' + body[ix.start() + 1:]
++        done += 1
++    if done != 2: return None, f'{done} mesh entries'
++    return ''.join(out + parts), {'entry': 'main0', 'entry_z': 'main0_z', 'locs': locs, 'mesh': True}

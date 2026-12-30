@@ -451,6 +451,8 @@ pub fn read_dmromfs1_metal_entries(path: &Path) -> Result<Vec<(String, String)>,
         let mut buf = vec![0u8; sz as usize];
         f.read_exact_at(&mut buf, off)
             .map_err(|err| format!("{}: {err}", path.display()))?;
+        let buf =
+            ibuilder_libpack::plain(buf).map_err(|err| format!("{}: {err}", path.display()))?;
         out.push((name, String::from_utf8_lossy(&buf).into_owned()));
     }
     Ok(out)

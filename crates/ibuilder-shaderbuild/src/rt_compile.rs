@@ -85,17 +85,6 @@ pub fn library_key(fingerprint: &[u8; 16]) -> String {
     format!("{KEY}_{}", &sha256_hex(fingerprint)[..10])
 }
 
-/// Whether `key` is `rt_library` or `rt_library_<10 hex>`.
-pub fn is_rt_key(key: &str) -> bool {
-    if key == KEY {
-        return true;
-    }
-    matches!(
-        key.strip_prefix("rt_library_"),
-        Some(rest) if rest.len() == 10 && is_lower_hex(rest)
-    )
-}
-
 /// Map each built RT module key to the library name holding its RTCore build.
 pub fn index_document(plans: &[(String, BuiltJob)], chain: &str) -> Value {
     let mut sorted: Vec<&(String, BuiltJob)> = plans.iter().collect();
@@ -648,8 +637,13 @@ pub fn build_library(
 
     let spirv_path = root.join(format!("{key}.spv"));
     let metal_path = root.join(format!("{key}.metal"));
+    let spirv = std::fs::read(&spirv_path)
+        .map_err(|e| format!("{key}: read {}: {e}", spirv_path.display()))?;
+    // signed arithmetic made to wrap, as for every module that becomes MSL text
+    let cross_input = ibuilder_shader::finish::spv::wrapped_file(&spirv_path, &spirv)
+        .map_err(|e| format!("{key}: {e}"))?;
     let mut cross_argv: Vec<String> = CROSS_ARGS.iter().map(|s| (*s).to_string()).collect();
-    cross_argv.push(spirv_path.to_string_lossy().into_owned());
+    cross_argv.push(cross_input.to_string_lossy().into_owned());
     cross_argv.push("--output".to_string());
     cross_argv.push(metal_path.to_string_lossy().into_owned());
     let cross_res = tools.spirv_cross(&cross_argv);
@@ -720,15 +714,11 @@ mod tests {
     }
 
     #[test]
-    fn library_key_and_is_rt_key() {
+    fn library_key_shape() {
         let fp = [0x42u8; 16];
         let lk = library_key(&fp);
         assert!(lk.starts_with("rt_library_"));
         assert_eq!(lk.len(), "rt_library_".len() + 10);
-        assert!(is_rt_key(KEY));
-        assert!(is_rt_key(&lk));
-        assert!(!is_rt_key("rt_library_short"));
-        assert!(!is_rt_key("0123456789abcdef"));
     }
 
     #[test]

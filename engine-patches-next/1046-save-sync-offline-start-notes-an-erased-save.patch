@@ -1,0 +1,69 @@
+# 1046-save-sync-offline-start-notes-an-erased-save
+#
+# Point: V2-1.
+#
+# A start with DM_SAVE_SYNC_CHOICE=offline returned before <save>.sync was touched. When the save had been erased since the last sync (base set, no local file),
+# the save made during that offline start looked, at the next start, like an ordinary change: it went over the cloud's save with no copy in <save>-backups and,
+# with a front end that asks, with no question. A start that cannot read the cloud already notes `erased` in that case; the offline start now does the same.
+# Nothing is written when the save has files, was never synced, or was synced with another cloud folder; nothing is read from or written to the cloud.
+#
+# Effect at the next online start, only after an erase followed by an offline start and a new save: no choice (Auto): the newer save wins (the new one) and the
+# cloud's is kept in <save>-backups/<date> cloud; a front end that asks: the player is asked before either replaces the other.
+# Limit, same as after an erase seen online: if the new save carries an older date than the cloud's (a restored backup), Auto takes the cloud's and keeps the
+# restored one in <save>-backups/<date> local.
+#
+# Tests BEFORE -> AFTER: t_save_sync (section 27 added) 404 checks, 2 failed -> 404 checks, 0 failed; t_save_sync_metadata 656/0; t_save_sync_apple 11/0;
+# t_fs 355/0; t_fs_case 79/0; t_fs_mutation 481/0; t_fs_commit_list 98/0; t_account_save OK; t_exit_save 4/0.
+
+diff --git a/dm/host/save_sync.c b/dm/host/save_sync.c
+--- a/dm/host/save_sync.c
++++ b/dm/host/save_sync.c
+@@ -1360,6 +1360,9 @@
+     if (!allow_choice && choice != CH_OFFLINE && choice != CH_NONE) { choice = CH_ASK; chosen[0] = 0; }
+     if (choice == CH_OFFLINE) {
+         SLOG("the player chose to play with this device's save without the cloud's; it is not sent until it has been compared with the cloud's");
++        // As a start that cannot read the cloud (below): a save erased since the last sync is noted, or the next one made here would go over the cloud's as a mere
++        // change, with no question and no copy
++        if (!ss_scan_n(save, nfolders, &mine) && !mine.files && !read_sync(save, cloud, base, NULL, NULL) && *base) write_sync(save, cloud, base, base, 0);
+         keep_start_copy_n(save, nfolders, NULL);
+         atomic_store(&sl->offline, 1);
+         return 0;
+diff --git a/dm/host/tests/t_save_sync.c b/dm/host/tests/t_save_sync.c
+--- a/dm/host/tests/t_save_sync.c
++++ b/dm/host/tests/t_save_sync.c
+@@ -2118,6 +2118,35 @@
+         }
+         CHECK(rc == 0, "multi-prog: Switch 2 child 0400965017338001 resolves dm_save_title() to 0100965017338000 (rc=%d)", rc);
+     }
++    printf("(27) a save erased, then a start played offline\n");
++    {   // the cloud keeps h1; the player erased it here; a start with "offline" plays a new save h2. The next start must treat it as after an erase seen online
++        static const char *const who[2] = {"auto", "ask"};
++        for (int k = 0; k < 2; k++) {
++            char V[1200], vc[1200], vf[1400], vp[1400], vb[1400], vq[1500];
++            snprintf(V, sizeof V, "%s/off_%s/save", root, who[k]); snprintf(vc, sizeof vc, "%s/iCloud Drive/Offline %s", root, who[k]); mkd(V); mkd(vc);
++            snprintf(vf, sizeof vf, "%s/%s/save.dmsync", vc, id); snprintf(vp, sizeof vp, "%s/game.dat", V);
++            CHECK(session(V, vc, "game.dat", "h1") == 0 && session(V, vc, "game.dat", NULL) == 0 && cloud_has(vf, root, "game.dat", "h1"), "%s: h1 synced, then erased in the game", who[k]);
++            CHECK(run(V, vc, "game.dat", "h2", "offline", NULL, READABLE) == NOT_SENT && same(vp, "h2") && cloud_has(vf, root, "game.dat", "h1"), "%s: h2 made offline, not sent", who[k]);
++            int r = run(V, vc, NULL, NULL, k ? "ask" : NULL, NULL, READABLE);
++            if (!k) {
++                backup_of(V, "cloud", vb, sizeof vb); snprintf(vq, sizeof vq, "%s/save/game.dat", vb);
++                CHECK(r == 0 && cloud_has(vf, root, "game.dat", "h2") && *vb && same(vq, "h1"), "auto: h2 goes out and the cloud's h1 is kept in the backups first");
++            } else
++                CHECK(r == NOT_SENT && cloud_has(vf, root, "game.dat", "h1") && same(vp, "h2"), "ask: neither replaces the other until the player chooses");
++        }
++        // the offline start alone changes nothing: with the save still empty the next start neither brings h1 back nor removes it
++        char V[1200], vc[1200], vf[1400], vp[1400], vs[1400];
++        snprintf(V, sizeof V, "%s/off_empty/save", root); snprintf(vc, sizeof vc, "%s/iCloud Drive/Offline empty", root); mkd(V); mkd(vc);
++        snprintf(vf, sizeof vf, "%s/%s/save.dmsync", vc, id); snprintf(vp, sizeof vp, "%s/game.dat", V); snprintf(vs, sizeof vs, "%s.sync", V);
++        CHECK(session(V, vc, "game.dat", "h1") == 0 && session(V, vc, "game.dat", NULL) == 0 && run(V, vc, NULL, NULL, "offline", NULL, READABLE) == NOT_SENT && session(V, vc, NULL, NULL) == 0 &&
++              !exists(vp) && cloud_has(vf, root, "game.dat", "h1"), "empty offline, then online: the erased save stays erased, the cloud's stays");
++        // a save that was not erased: the offline start writes nothing, the next one sends the progress over the unchanged cloud without a backup, as before
++        snprintf(V, sizeof V, "%s/off_kept/save", root); snprintf(vc, sizeof vc, "%s/iCloud Drive/Offline kept", root); mkd(V); mkd(vc);
++        snprintf(vf, sizeof vf, "%s/%s/save.dmsync", vc, id);
++        CHECK(session(V, vc, "game.dat", "h1") == 0 && run(V, vc, "game.dat", "h2", "offline", NULL, READABLE) == NOT_SENT && run(V, vc, NULL, NULL, "ask", NULL, READABLE) == 0 &&
++              cloud_has(vf, root, "game.dat", "h2") && !backups(V, "cloud"), "not erased: offline progress goes out at the next start, nothing is asked");
++    }
++
+     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
+     if (!fails) rm_tree(root);
+     return fails != 0;

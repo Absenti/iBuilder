@@ -1,0 +1,27 @@
+# Vulkan shaders (dm/gfx/tools/vk_shaders.py): key = sha256(SPIR-V)[:16], Metal function vk_<key>; stage vert/frag/comp:x,y,z/geomvp:location; resource kinds u/b/t/s/c/p and argument-buffer U/B/T/S/o/q
+# spirv-cross Git commit: 41c2648 Timestamp: 2026-12-04T12:24:42
+1accebd551d22a92	vert	u:0.0=0*21	/scratch.vert
+2a2b35215137b9ee	frag		/old.fsl@0x24
+32d4c107652647a5	frag		/v8.material.bin@0x40
+3a27548bec1218de	vert:32,c0a922c99897c1fe	u:0.0=0	/t.vert
+3b929affdc41f166	tese:3,32,c0a922c99897c1fe,16,3a66c8c1c127250a	c:0.1=0	/tri.tese
+586c5c89bb2ff265	vert		/pos.vert
+6321e315773d066b	comp:8,1,1	b:0.2=0	/vulkan1.0.spv	3b8b91c75627bee5	6321e315773d066b_5_3b8b91c75627bee5
+6321e315773d066b	frag	u:0.0=0 c:0.1=0	/vulkan1.0.spv	71d60ea4102fe324	6321e315773d066b_4_71d60ea4102fe324
+6321e315773d066b	frag	p:0.0=0	/vulkan1.0.spv	d9298a10d1b07358	6321e315773d066b_4_d9298a10d1b07358
+6321e315773d066b	vert	u:0.0=0	/vulkan1.0.spv	18014bf73b40a63c	6321e315773d066b_0_18014bf73b40a63c
+6f51d750b4fd8746	frag		/level.lvl@0x19c
+776d42561053704a	frag		/v6.material.bin@0x3e
+7a5962dd38669970	comp:8,1,1	b:0.2=0	/vulkan1.2.spv	3b8b91c75627bee5	7a5962dd38669970_5_3b8b91c75627bee5
+7a5962dd38669970	frag	u:0.0=0 c:0.1=0	/vulkan1.2.spv	71d60ea4102fe324	7a5962dd38669970_4_71d60ea4102fe324
+7a5962dd38669970	frag	p:0.0=0	/vulkan1.2.spv	d9298a10d1b07358	7a5962dd38669970_4_d9298a10d1b07358
+7a5962dd38669970	vert	u:0.0=0	/vulkan1.2.spv	18014bf73b40a63c	7a5962dd38669970_0_18014bf73b40a63c
+7c410d8ee2f05a7b	tese:4,16,48585b3255fbedab,0,0000000000000000		/quad.tese
+8993a277ee1b104b	frag		/title.DTZ@0x1dd
+9460850939102d30	vert	u:0.0=0 p:0.0=1	/push.vert
+ac50d7913150ab88	frag		/level.lvl@0x40
+d4112de950d4ac0c	frag		/same-name.spv	0d6e4079e36703eb	d4112de950d4ac0c_4_0d6e4079e36703eb
+d4112de950d4ac0c	vert		/same-name.spv	0d6e4079e36703eb	d4112de950d4ac0c_0_0d6e4079e36703eb
+d5e815ada2e6cdbf	tesc:3,3,2,1,32,c0a922c99897c1fe,32,c0a922c99897c1fe,16,3a66c8c1c127250a	u:0.0=0	/tri.tesc
+e0ac420cd843d2b8	tesc:4,4,1,2,32,c0a922c99897c1fe,16,48585b3255fbedab,0,0000000000000000		/quad.tesc
+f8f292c092122ef7	frag		/new.fsl@0x54

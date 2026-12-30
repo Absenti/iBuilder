@@ -18,7 +18,7 @@ struct PadShell: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .inspector(isPresented: Binding(get: { shelf.sheet != nil }, set: { if !$0 { shelf.sheet = nil } })) {
                     if let item = shelf.sheet {
-                        GameSheet(item: item)
+                        GameSheet(item: shelf.current(item, in: shelf.items(library: library, sources: sources, chain: chain, queue: queue)))
                             .id(item.id)
                             .environmentObject(library).environmentObject(chain).environmentObject(sources)
                             .environmentObject(queue).environmentObject(shelf)
@@ -166,8 +166,7 @@ struct PadSidebar: View {
             ProgressBar(value: used, height: 6)
         }
         .padding(12)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface)
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Theme.line)))
+        .cardSurface(radius: 14)
         .accessibilityElement(children: .combine)
     }
 

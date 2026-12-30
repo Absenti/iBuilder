@@ -846,7 +846,7 @@ tier 2, nv2msl, et l'ICB.
 
 | Fichier | Rôle |
 |---|---|
-| `crates/hc-flags/src/lib.rs` | `ENGINE_ENV` : la table `(bit, DM_*, valeur)` + `Flags::engine_env()` / `has_engine_env()`. Chaque entrée cite le code moteur qui lit le commutateur. |
+| `crates/hc-flags/src/lib.rs` | `ENGINE_ENV` : la table `(bit, DM_*, valeur)` + `Flags::engine_env()`. Chaque entrée cite le code moteur qui lit le commutateur. |
 | `crates/hc-flags/tests/engine_env.rs` | 5 tests : MetalFX → present scaler ; ICB → **rien** (régression explicite sur `DM_PSO_HYBRID`) ; les 8 autres → rien ; pas de doublon ; **et** chaque nom `DM_*` doit exister dans `$IBUILDER_ENGINE_DM/docs/env_switches.tsv` avec le genre `switch`/`player`. |
 | `crates/ibuilder-ffi/src/lib.rs` | `ibuilder_flags_engine_env(flags, buf, cap)` → `"DM_NAME=valeur\n"` par commutateur. |
 | `crates/ibuilder-ffi/include/ibuilder.h` | déclaration + contrat (protocole buf/cap habituel). |

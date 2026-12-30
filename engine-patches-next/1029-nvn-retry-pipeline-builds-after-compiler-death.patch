@@ -1,0 +1,270 @@
+# 1029-nvn-retry-pipeline-builds-after-compiler-death
+#
+# Points G2-08-2 and C2-01-1 (iBuilderNX night hunt; no upstream diff taken).
+#
+# Defect. When iOS stops its compiler service under a pipeline build, dva_cps / dva_rps / dva_mps and plain_rps / plain_cps / plain_spec returned the failure at once: the callers mark
+# the pipeline failed for the whole session and its draws are gone. dev_fn already tries again for functions.
+#
+# Change. The six builds try again like dev_fn (FN_DIED_RETRY_MAX = 3 retries after 50, 100, 200 ms), only on err_compiler_died; the death is reported to the archive once; the archive
+# lookup is on the first try only; the write gate is not held while sleeping. Callers that fall back to a build without sparse textures (cps_new_b_a, pso_build_dev, pso_build,
+# pv_mesh_build, the mesh build of nvn_geometry.inc) set t_pso_no_retry around their first try, so a sparse crash kills the compiler once, as before.
+#
+# Tests. t_fn_spec_lost: 12 failures of 35 without the change. t_pso_archive: two stand-ins assumed one try (one held every call, one failed the plain build only once); adjusted.
+# Not tested: that the five callers set the flag (read only).
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+index 8b81d68..85bd23e 100644
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -788,7 +788,7 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
+         return ps;
+     }
+     NSError *e1 = nil;
+-    id<MTLRenderPipelineState> ps = build_dev_mesh(off, &e1);
++    t_pso_no_retry = has_sp; id<MTLRenderPipelineState> ps = build_dev_mesh(off, &e1); t_pso_no_retry = 0;
+     if (!ps && has_sp && err_compiler_died(e1)) {
+         NSError *e2 = nil;
+         ps = build_dev_mesh(off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index b5691a4..442ef18 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -174,6 +174,12 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ // AGCLLVMUserMeshShaderSW::getBasePointer; the system also ends it when memory is short), the specializations under way fail with it, though nothing is wrong with them: tried again
+ #define FN_DIED_RETRY_MAX 3
+ static int err_compiler_died(NSError *e);
++// The pipeline builds are tried again like dev_fn. A caller with a fallback without sparse textures sets t_pso_no_retry around its first try: there the death is the shader's own
++static _Thread_local int t_pso_no_retry;
++static int pso_retry(id ps, NSError *e, int n) {
++    if (ps || n == FN_DIED_RETRY_MAX || t_pso_no_retry || !err_compiler_died(e)) return 0;
++    usleep(50000u << n); return 1;
++}
+ static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
+     for (int n = 0;; n++) {
+         plain_compile_begin(); NSError *e = nil; id f = [lib newFunctionWithName:name constantValues:cv error:&e]; compile_done(f, n ? nil : e, NULL);   // one death of the service, however often this is tried again
+@@ -775,28 +781,37 @@ static void dva_save(int wait_ms, int ending) {
+ static id<MTLComputePipelineState> dva_cps(id<MTLFunction> f, NSError **out) {
+     if (fn_unspecialized(f)) return missing_pipeline_function(@"specialized compute", out);
+     if (!f) return missing_pipeline_function(@"compute", out);   // upstream v1.5.3 (dev_cps's guard): this archive path replaces dev_cps and must keep it
+-    plain_compile_begin(); NSError *e = nil;
+     MTLComputePipelineDescriptor *cd = nil; id ps = nil;
+-    if (f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
+-    if (!ps) { ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; if (ps && cd) dva_offer(1, cd); }
+-    return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil;
++        if (!n && f && dva_on()) { cd = [MTLComputePipelineDescriptor new]; cd.computeFunction = f; ps = dva_lookup(1, cd); }
++        if (!ps) { ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; if (ps && cd) dva_offer(1, cd); }
++        compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ static id<MTLRenderPipelineState> dva_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
+     if (fn_unspecialized(d.vertexFunction) || fn_unspecialized(d.fragmentFunction)) return missing_pipeline_function(@"specialized vertex or fragment", out);
+     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);   // upstream d0824312 (dev_rps's guard): this archive path replaces dev_rps and must keep it
+-    plain_compile_begin(); NSError *e = nil; id ps = dva_on() ? dva_lookup(0, d) : nil;
+-    if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && DVA_ST() == 1) dva_offer(0, d); }
+-    return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id ps = !n && dva_on() ? dva_lookup(0, d) : nil;
++        if (!ps) { ps = [g_dev newRenderPipelineStateWithDescriptor:d error:&e]; if (ps && DVA_ST() == 1) dva_offer(0, d); }
++        compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ static id<MTLRenderPipelineState> dva_mps(MTLMeshRenderPipelineDescriptor *d, NSError **out) {
+     if (fn_unspecialized(d.objectFunction) || fn_unspecialized(d.meshFunction) || fn_unspecialized(d.fragmentFunction)) return missing_pipeline_function(@"specialized object, mesh or fragment", out);
+     if (!d.meshFunction) return missing_pipeline_function(@"mesh", out);   // upstream d0824312 (dev_mps's guards), as in dva_rps
+     if (!d.fragmentFunction) return missing_pipeline_function(@"mesh fragment", out);
+-    plain_compile_begin(); NSError *e = nil; id ps = nil; int arch = 0;
++    int arch = 0;
+     if (@available(iOS 18.0, macOS 15.0, *)) arch = dva_on();
+-    if (arch) ps = dva_lookup(2, d);
+-    if (!ps) { ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; if (ps && arch) dva_offer(2, d); }
+-    return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id ps = !n && arch ? dva_lookup(2, d) : nil;
++        if (!ps) { ps = [g_dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&e]; if (ps && arch) dva_offer(2, d); }
++        compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ #define dev_cps(f, out) dva_cps(f, out)
+ #define dev_rps(d, out) dva_rps(d, out)
+@@ -23015,13 +23030,22 @@ static void arch_died(NSError *e) {
+     arch_flush_from(ep);
+ }
+ static id<MTLRenderPipelineState> plain_rps(MTL4PipelineDescriptor *d, NSError **out) {
+-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ static id<MTLComputePipelineState> plain_cps(MTL4ComputePipelineDescriptor *d, NSError **out) {
+-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newComputePipelineStateWithDescriptor:d compilerTaskOptions:nil error:&e]; compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ static id<MTLRenderPipelineState> plain_spec(MTL4RenderPipelineDescriptor *d, id<MTLRenderPipelineState> base, NSError **out) {
+-    plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:base error:&e]; return compile_done(ps, e, out);
++    for (int n = 0;; n++) {
++        plain_compile_begin(); NSError *e = nil; id ps = [g_comp4 newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:base error:&e]; compile_done(ps, n ? nil : e, NULL);
++        if (!pso_retry(ps, e, n)) { if (!ps && out) *out = e; return ps; }
++    }
+ }
+ // Captures that share a vertex-stage function (a render pipeline's vertex function, a mesh pipeline's object and mesh functions, a compute pipeline's kernel) never compile at the
+ // same time. A capturing compile looks its program up in its period's archive (MultiLevelAirntBinaryCache::
+@@ -23672,7 +23696,8 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
+         return ps;
+     }
+     NSError *e1 = nil;
+-    ps = dev_cps(fn_dev_b(f, off), &e1);
++    id<MTLFunction> f1 = fn_dev_b(f, off);
++    t_pso_no_retry = has_sp; ps = dev_cps(f1, &e1); t_pso_no_retry = 0;
+     if (!ps && has_sp && err_compiler_died(e1)) {
+         NSError *e2 = nil;
+         ps = dev_cps(fn_dev_b(f, off & ~FN_OFF_SPARSE), &e2);
+@@ -24059,7 +24084,7 @@ static void pbase_key_of(MTLRenderPipelineDescriptor *d, uint64_t off, pbase_key
+     if (has_sp && sparse_stage_known_bad(vfd, ffd, nil))
+         return pso_build_dev_once(d, off & ~(uint64_t)FN_OFF_SPARSE, e);
+     NSError *e1 = nil;
+-    id<MTLRenderPipelineState> ps = pso_build_dev_once(d, off, &e1);
++    t_pso_no_retry = has_sp; id<MTLRenderPipelineState> ps = pso_build_dev_once(d, off, &e1); t_pso_no_retry = 0;
+     if (!ps && has_sp && err_compiler_died(e1)) {
+         NSError *e2 = nil;
+         ps = pso_build_dev_once(d, off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+@@ -24137,7 +24162,7 @@ static int pso_desc_formats_valid(MTLRenderPipelineDescriptor *d, int *bad_slot,
+         MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(whole);
+         if (fb && sparse_desc_known_bad(whole)) return plain_rps(fb, e);
+         NSError *e1 = nil;
+-        id<MTLRenderPipelineState> ps = plain_rps(whole, &e1);
++        t_pso_no_retry = fb != nil; id<MTLRenderPipelineState> ps = plain_rps(whole, &e1); t_pso_no_retry = 0;
+         if (!ps && fb && err_compiler_died(e1)) {
+             NSError *e2 = nil; ps = plain_rps(fb, &e2);
+             if (ps) { sparse_desc_mark_bad(whole); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
+@@ -24158,7 +24183,7 @@ static int pso_desc_formats_valid(MTLRenderPipelineDescriptor *d, int *bad_slot,
+             MTL4RenderPipelineDescriptor *fb = (MTL4RenderPipelineDescriptor *)mtl4_desc_sparse_off_false(whole);
+             if (fb && sparse_desc_known_bad(whole)) return plain_rps(fb, e);
+             NSError *e1 = nil;
+-            id<MTLRenderPipelineState> ps = plain_rps(whole, &e1);
++            t_pso_no_retry = fb != nil; id<MTLRenderPipelineState> ps = plain_rps(whole, &e1); t_pso_no_retry = 0;
+             if (!ps && fb && err_compiler_died(e1)) {
+                 NSError *e2 = nil; ps = plain_rps(fb, &e2);
+                 if (ps) { sparse_desc_mark_bad(whole); MLOG("pipeline compiled with dm_sparse_off=false after compiler crash"); return ps; }
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+index e077daf..f96fdc6 100644
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -231,7 +231,7 @@ static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs,
+         return ps;
+     }
+     NSError *e1 = nil;
+-    id<MTLRenderPipelineState> ps = build_dev(off, &e1);
++    t_pso_no_retry = has_sp; id<MTLRenderPipelineState> ps = build_dev(off, &e1); t_pso_no_retry = 0;
+     if (!ps && has_sp && err_compiler_died(e1)) {
+         NSError *e2 = nil;
+         ps = build_dev(off & ~(uint64_t)FN_OFF_SPARSE, &e2);
+diff --git a/dm/gfx/tests/t_fn_spec_lost.m b/dm/gfx/tests/t_fn_spec_lost.m
+index 9e86a8e..a17206b 100644
+--- a/dm/gfx/tests/t_fn_spec_lost.m
++++ b/dm/gfx/tests/t_fn_spec_lost.m
+@@ -20,6 +20,19 @@ @implementation LostLibrary
+ }
+ @end
+ 
++// The pipeline builds, lost the same way: the MTLDevice's (dva_*) and the Metal 4 compiler's (plain_*)
++@interface LostCompiler : NSObject { @public int losses, calls; NSString *text; } @end
++@implementation LostCompiler
++- (id)answer:(NSError **)e { calls++; if (losses-- > 0) { if (e) *e = [NSError errorWithDomain:@"AGXMetalG13X" code:2 userInfo:@{NSLocalizedDescriptionKey: text}]; return nil; } return @"built"; }
++- (id)newComputePipelineStateWithFunction:(id)f error:(NSError **)e { return [self answer:e]; }
++- (id)newRenderPipelineStateWithDescriptor:(id)d error:(NSError **)e { return [self answer:e]; }
++- (id)newRenderPipelineStateWithMeshDescriptor:(id)d options:(MTLPipelineOption)o reflection:(id *)r error:(NSError **)e { return [self answer:e]; }
++- (id)newRenderPipelineStateWithDescriptor:(id)d compilerTaskOptions:(id)o error:(NSError **)e { return [self answer:e]; }
++- (id)newComputePipelineStateWithDescriptor:(id)d compilerTaskOptions:(id)o error:(NSError **)e { return [self answer:e]; }
++- (id)newRenderPipelineStateBySpecializationWithDescriptor:(id)d pipeline:(id)b error:(NSError **)e { return [self answer:e]; }
++@end
++
++#define T_NO_RETRY(x) (t_pso_no_retry = (x))
+ int main(void) { @autoreleasepool {
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
+     setenv("DM_PSO_MTL4", "0", 1);
+@@ -45,6 +58,25 @@ int main(void) { @autoreleasepool {
+     l = [LostLibrary new]; l->real = lib; l->text = lost; l->losses = 1000; e = nil;
+     CHECK(!dev_fn((id<MTLLibrary>)l, @"k", cv, &e) && e && l->calls == 1 + FN_DIED_RETRY_MAX, "a service lost every time ends the tries, with the error");
+ 
++    // The pipeline builds: a lost service is asked again a bounded number of times, another error once
++    {
++        id<MTLDevice> real = g_dev; id comp = (id)g_comp4; LostCompiler *c = [LostCompiler new];
++        id<MTLFunction> kf = [lib newFunctionWithName:@"k"]; kf = dev_fn(lib, @"k", cv, &e);
++        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new]; rd.vertexFunction = dev_fn(lib, @"v", cv, &e);
++        MTLMeshRenderPipelineDescriptor *msd = [MTLMeshRenderPipelineDescriptor new]; msd.meshFunction = dev_fn(lib, @"m", cv, &e); msd.fragmentFunction = [lib newFunctionWithName:@"plain"];
++        const char *what[6] = { "dva_cps", "dva_rps", "dva_mps", "plain_rps", "plain_cps", "plain_spec" };
++        for (int i = 0; i < 6; i++) for (int m = 0; m < 4; m++) {   // m: lost twice, lost every time, refused, lost under a caller that has its own fallback
++            c->calls = 0; c->losses = m == 0 ? 2 : 1000; c->text = m == 2 ? @"Unsupported i64 atomic operation." : lost;
++            g_dev = (id)c; g_comp4 = (id)c; NSError *pe = nil; id ps = nil;
++            T_NO_RETRY(m == 3);
++            ps = i == 0 ? dva_cps(kf, &pe) : i == 1 ? dva_rps(rd, &pe) : i == 2 ? dva_mps(msd, &pe) : i == 3 ? plain_rps((id)rd, &pe) : i == 4 ? plain_cps((id)rd, &pe) : plain_spec((id)rd, (id)c, &pe);
++            T_NO_RETRY(0);
++            g_dev = real; g_comp4 = (id)comp;
++            char label[96]; snprintf(label, sizeof label, "%s: %s", what[i], m == 0 ? "lost twice, built at the third try" : m == 1 ? "lost every time, bounded, with the error" : m == 2 ? "refused, asked once" : "one try when the caller has a fallback");
++            CHECK(m == 0 ? ps && !pe && c->calls == 3 : !ps && pe && c->calls == (m == 1 ? 1 + FN_DIED_RETRY_MAX : 1), label);
++        }
++    }
++
+     // 4. A function that still waits for its constants: an error, not the end of the process
+     e = nil; CHECK(!dev_cps([lib newFunctionWithName:@"k"], &e) && e, "a compute function without its constants makes no pipeline, with an error");
+     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new]; d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+diff --git a/dm/gfx/tests/t_pso_archive.m b/dm/gfx/tests/t_pso_archive.m
+index 940328e..91045e5 100644
+--- a/dm/gfx/tests/t_pso_archive.m
++++ b/dm/gfx/tests/t_pso_archive.m
+@@ -152,7 +152,7 @@ - (BOOL)refuses:(NSError **)error {
+     return [compiler newComputePipelineStateWithDescriptor:d compilerTaskOptions:opts error:error];
+ }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateBySpecializationWithDescriptor:(MTL4RenderPipelineDescriptor *)d pipeline:(id<MTLRenderPipelineState>)base error:(NSError **)error {
+-    if (entered) { dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); }
++    if (entered && !atomic_fetch_add(&calls, 1)) { dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); }   // a lost compile is asked again: only the first try is held
+     if (fail_spec) { if (error) *error = compile_error(fail_spec); return nil; }
+     return [compiler newRenderPipelineStateBySpecializationWithDescriptor:d pipeline:base error:error];
+ }
+@@ -1065,7 +1065,7 @@ static void bundle_recovery_repeated_failure(void) {
+     StrideFaultDevice *fdev = [StrideFaultDevice new]; fdev->device = saved_dev; fdev->proto = proto;
+     StrideFaultCompiler *fplain = [StrideFaultCompiler new];
+     fplain->compiler = saved_comp4; fplain->transient_stride = proto->transient_stride; fplain->permanent_stride = proto->permanent_stride;
+-    atomic_store(&fplain->transient_left, 1);
++    atomic_store(&fplain->transient_left, 1 + FN_DIED_RETRY_MAX);   // the plain build asks a lost compiler again: every try has to fail
+ 
+     g_dev = (id<MTLDevice>)fdev;
+     g_comp4 = (id<MTL4Compiler>)fplain;
+
+diff --git a/dm/gfx/tests/t_dispatch_pipeline.m b/dm/gfx/tests/t_dispatch_pipeline.m
+--- a/dm/gfx/tests/t_dispatch_pipeline.m
++++ b/dm/gfx/tests/t_dispatch_pipeline.m
+@@ -74,7 +74,7 @@
+     IMP original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+     dispatch(&one);
+     method_setImplementation(method, original);
+-    CHECK(compile_attempts == 1 && !retry->cps_failed, "a compiler-service interruption leaves the shader retryable");
++    CHECK(compile_attempts == FN_DIED_RETRY_MAX + 1 && !retry->cps_failed, "a compiler-service interruption leaves the shader retryable");
+     dispatch(&one);
+     uint64_t fence = mtl_sub_commit();
+     CHECK(mtl_wait(fence, 5000000000ull), "retry submission completes");
+@@ -100,13 +100,13 @@
+     compile_error = @"Compilation failed: XPC_ERROR_CONNECTION_INTERRUPTED";
+     original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+     for (int i = 0; i < CPS_DIED_RETRY_MAX - 1; i++) dispatch(&one);
+-    int still_retryable = !crasher->cps_failed && compile_attempts == CPS_DIED_RETRY_MAX - 1;
++    int still_retryable = !crasher->cps_failed && compile_attempts == (CPS_DIED_RETRY_MAX - 1) * (FN_DIED_RETRY_MAX + 1);   // 1029: each dispatch asks 1 + FN_DIED_RETRY_MAX times
+     dispatch(&one);
+     dispatch(&one);
+     dispatch(&one);
+     method_setImplementation(method, original);
+     CHECK(still_retryable, "compiler-service deaths stay retryable below the cap");
+-    CHECK(compile_attempts == CPS_DIED_RETRY_MAX && crasher->cps_failed, "repeated compiler-service deaths cap retries and skip later dispatches");
++    CHECK(compile_attempts == CPS_DIED_RETRY_MAX * (FN_DIED_RETRY_MAX + 1) && crasher->cps_failed, "repeated compiler-service deaths cap retries and skip later dispatches");
+ 
+     if ([(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) {
+         NSString *fcSrc =

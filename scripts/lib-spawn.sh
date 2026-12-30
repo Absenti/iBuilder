@@ -40,10 +40,8 @@ spawn_scan() {
   local f=$1 syms out
   SCAN_N=0; SCAN_NR=0; SCAN_NALL=0; SCAN_HITS=""; SCAN_ERR=""
   # nm -u prints bare names on Apple's nm (`_fork`); other nm builds print `U _fork`. Both are reduced to the bare name.
-  # `-arch all` (review r5 P4): a universal file is read slice by slice (plain `nm -u` reads the host's slice only, so an import present only in an arm64e slice was not seen); each slice is
-  # announced by a `<file> (for architecture <arch>):` line, which is not a symbol. A thin file prints as before.
-  # A Darwin variant suffix (review r5 P6: `_popen$DARWIN_EXTSN`, `_fork$NOCANCEL`...) is the same call: the name is compared without what follows its first `$`. (Objective-C names such as
-  # `_OBJC_CLASS_$_X` reduce to a prefix that is never in the list.)
+  # `-arch all`: plain `nm -u` reads the host's slice only; each slice is announced by a `<file> (for architecture <arch>):` line, which is not a symbol.
+  # A Darwin variant suffix (`_popen$DARWIN_EXTSN`, `_fork$NOCANCEL`...) is the same call: the name is compared without what follows its first `$`.
   if ! syms=$(nm -arch all -u "$f" 2>&1); then SCAN_ERR="nm -arch all -u failed on $f: $syms"; return 2; fi
   out=$(printf '%s\n' "$syms" | awk -v list="$SPAWN_SYMBOLS" '
     BEGIN { n = split(list, a, " "); for (i = 1; i <= n; i++) spawn[a[i]] = 1 }

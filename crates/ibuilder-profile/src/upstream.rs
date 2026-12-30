@@ -1,28 +1,20 @@
-//! Upstream game profiles: the profile of a game this app does not bundle, asked of the engine's own repository
-//! (`seedds/nxnative`, MIT, `dm/games/<title ID>/`), cached in `Documents/profiles-cache/<title ID>/` and then rendered
-//! exactly like a registered game (docs/UPSTREAM-PROFILES.md).
+//! Upstream game profiles: the profile of a game this app does not bundle, asked of the engine's own repository (`seedds/nxnative`,
+//! MIT, `dm/games/<title ID>/`), cached in `Documents/profiles-cache/<title ID>/` and then rendered exactly like a registered game
+//! (docs/UPSTREAM-PROFILES.md).
 //!
-//! No network code lives here: every request goes through a [`Fetcher`] the caller supplies (on iOS `URLSession`
-//! through the FFI's `fetch` callback, on the Mac `curl` in the `ibuilder` binary, in tests a folder or a closure).
-//! The only thing a request names is the repository path of the title ID's folder; no token, no header but `Accept`.
+//! Every request goes through a [`Fetcher`] the caller supplies. The only thing a request names is the repository path of the title
+//! ID's folder; no token, no header but `Accept`.
 //!
-//! What is taken from a folder is what the app bundles for a registered game (`scripts/bundle-data.sh`): `game.tsv`
-//! and the small input tables stage 3 and the host read beside it ([`CONSUMED`]). The shader split's
-//! evidence (`shader_map.tsv`, `shader_facts.tsv`, `shader_pairs.tsv`, ...), the code patches (`patches.py`, compiled
-//! into the rewriter at build time) and the Mac's test records are not taken.
+//! What is taken from a folder is what the app bundles for a registered game: `game.tsv` and the small input tables stage 3 and the
+//! host read beside it ([`CONSUMED`]); not the shader split's evidence, the code patches or the Mac's test records.
 //!
-//! A fetch is all or nothing: the files are written into a temporary folder beside the cache, each one checked
-//! against the size and git blob SHA-1 of the listing, the table parsed and rendered with the same code as a
-//! registered one and its keys checked against the schema this app's host reads; only then is the folder renamed
-//! into place with a `provenance.txt` naming the commit. Anything else leaves no trace but a log line, and the
-//! caller derives the provisional profile as before.
+//! A fetch is all or nothing: the files are written into a temporary folder, each checked against the size and git blob SHA-1 of the
+//! listing, the table rendered and its keys checked against this app's schema; only then is the folder renamed into place with a
+//! `provenance.txt` naming the commit. Anything else leaves no trace but a log line, and the caller derives the provisional profile.
 //!
-//! A folder with no `game.tsv` but a pipeline list (`pso_manifest.tsv[.gz]`: about half of upstream's folders, a game recorded on
-//! upstream's Mac and never profiled) is not a profile: the caller still derives the provisional one ([`Miss::PipelinesOnly`]). Its
-//! list is cached all the same (the same checks: sizes, blob SHA-1, the rows' key layouts counted), and the shader pack's top-up
-//! (`ibuilder_pipeline::shaderpack::top_up_pack`, which looks in `Documents/profiles-cache/<id>/` after the derived and the bundled
-//! folders) puts it beside the provisional game's shader map, so the first Play prewarms what upstream recorded. Such a cached folder
-//! is asked again after [`UNKNOWN_TTL_SECS`], in case upstream has written the game's profile since; it is used meanwhile.
+//! A folder with no `game.tsv` but a pipeline list (`pso_manifest.tsv[.gz]`: about half of upstream's folders) is not a profile
+//! ([`Miss::PipelinesOnly`]): its list is cached all the same, and the shader pack's top-up puts it beside the provisional game's
+//! shader map. Such a folder is asked again after [`UNKNOWN_TTL_SECS`].
 use crate::game::{Game, render_profile};
 use crate::pyutil::{py_lstrip, py_splitlines, py_strip};
 use std::collections::BTreeSet;
@@ -70,14 +62,13 @@ pub const CONSUMED: [&str; 18] = [
 ];
 /// The pipeline prewarm lists of a folder (`ibuilder_pipeline::seedlist`): what a folder without `game.tsv` is still taken for.
 pub const SEED_LISTS: [&str; 2] = ["pso_manifest.tsv.gz", "pso_manifest.tsv"];
-/// One file at most. The largest upstream `pso_manifest.tsv` was 12 MiB on 2026-11-28 and Ocarina of Time's seed list (25,163 lines) is
-/// the biggest the app has seen at about 25 MB of text with its pipeline rows; upstream only adds rows, so the cap is 64 MiB (2.5x that), the
-/// same as the shader pack top-up's (`ibuilder_pipeline::shaderpack::TOP_UP_MAX_BYTES`): a table the refresh takes is a table the pack can take.
+/// One file at most: 2.5 times the biggest seed list seen (Ocarina of Time's, about 25 MB of text), as upstream only adds rows. The same as the
+/// shader pack top-up's (`ibuilder_pipeline::shaderpack::TOP_UP_MAX_BYTES`): a table the refresh takes is a table the pack can take.
 pub const MAX_FILE_BYTES: u64 = 64 << 20;
 /// One folder at most.
 pub const MAX_TOTAL_BYTES: u64 = 96 << 20;
-const MAX_LISTING_BYTES: u64 = 1 << 20;
-const MAX_SHA_BYTES: u64 = 4096;
+pub(crate) const MAX_LISTING_BYTES: u64 = 1 << 20;
+pub(crate) const MAX_SHA_BYTES: u64 = 4096;
 /// A title ID upstream did not know is asked again after this long (a day: a new profile lands upstream every few hours).
 pub const UNKNOWN_TTL_SECS: u64 = 24 * 3600;
 
@@ -1193,6 +1184,21 @@ mod tests {
             );
             if crate::bundled::is_imported(&path) {
                 continue; // an upstream profile imported as it is: checked by bundled.rs's test
+            }
+            let extra = path.join(ibuilder_pipeline::shaderpack::SEED_EXTRA);
+            if extra.is_file() {
+                // this app's own start-list rows, alone or beside a table: pipelines and shaders, never a mesh pair (`G`), which the shader build reads
+                let text = fs::read_to_string(&extra).unwrap();
+                let bad = text.lines().find(|l| {
+                    !l.starts_with('#')
+                        && !["S\t", "R\t", "C\t", "M\t"]
+                            .iter()
+                            .any(|k| l.starts_with(k))
+                });
+                assert_eq!(bad, None, "app/game-tables/{id}/pso_extra.tsv");
+                if !path.join("game.tsv").is_file() {
+                    continue;
+                }
             }
             let notes = validate_dir(&path, &id, &known)
                 .unwrap_or_else(|e| panic!("app/game-tables/{id} failed schema validation: {e}"));

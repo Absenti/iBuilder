@@ -1,0 +1,94 @@
+# 1048-nvn-copycommands-moves-the-texture-snapshots-with-the-records
+#
+# Ours (Gemini audit 2).
+# CopyCommands copied records whose texture fields still named the snapshots inside the SOURCE records, which the game may record over at once.
+# Test: t_copy_tex
+#
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index cdc774d..56798f8 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -2050,6 +2050,15 @@ NVN(nvnCommandBufferCallCommands, void, NVNcommandBuffer *c, int n, const NVNcom
+         while (ctl_next(&it, &v)) if (ctl_len(v)) { ctl_push(o, v); ctl_flush(o); }
+     }
+ }
++// A copied record's texture fields that name a snapshot inside the source record (tex_snap) move to the copy's own snapshot; any other pointer stays
++typedef struct { uint64_t from, size; const uint8_t *to; } rec_moved;
++static int rec_moved_obj(void *ctx, int kind, uint64_t *field, uint8_t *payload, uint32_t size) {
++    (void)payload; (void)size; const rec_moved *m = ctx;
++    if (kind == CAP_K_TEX && *field - m->from < m->size) *field = (uint64_t)(uintptr_t)m->to + (*field - m->from);
++    return 1;
++}
++static int rec_moved_addr(void *ctx, uint64_t *field, uint64_t len, int writable) { (void)ctx; (void)field; (void)len; (void)writable; return 1; }
++static const cap_ops rec_moved_ops = {rec_moved_addr, rec_moved_obj};
+ // CopyCommands: the called recording's records are copied into the caller's command memory, as the driver copies the GPU commands; the source may be recorded over at once
+ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcommandHandle *h) {
+     cmd_t *o = CB(c);
+@@ -2060,6 +2069,10 @@ NVN(nvnCommandBufferCopyCommands, void, NVNcommandBuffer *c, int n, const NVNcom
+         while (ctl_next(&it, &v))
+             for (const uint8_t *p = ctl_addr(v), *pe = p + ctl_chunk_bytes(v); nvn_piece_record((const void *)(uintptr_t)h[i], v, p, pe, &r); p += r.size) {
+                 uint8_t *d = cmd_alloc(o, r.size); memcpy(d, p, r.size); cs_op(r.op, r.size);
++                if (r.op == OP_SET_RT || r.op == OP_COPY_B2T || r.op == OP_COPY_T2B || r.op == OP_CLEAR_TEX || r.op == OP_COPY_T2T || r.op == OP_DLSS) {   // the records that hold snapshots
++                    rec_moved m = {(uint64_t)(uintptr_t)p, r.size, d};
++                    cap_rec_fields(r.op, d + 8, r.size, &rec_moved_ops, &m);
++                }
+             }
+     }
+ }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 375e7bb..6689c34 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1909,3 +1909,10 @@ t_vk_free_conv: t_vk_free_conv.m ../vk/hle_vk.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(
+ .PHONY: check_t_vk_free_conv
+ check_t_vk_free_conv: t_vk_free_conv
+ 	./t_vk_free_conv
++
++# Gemini audit 2 (1048, 1049)
++t_copy_tex: t_copy_tex.c t_nvn.c ../nvn/hle_nvn.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(GFX_H)
++	clang $(CFLAGS) -DDM_TEST_NVN_SDK -fobjc-arc -o $@ t_copy_tex.c ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(GFX) $(FW)
++.PHONY: check_t_copy_tex
++check_t_copy_tex: t_copy_tex
++	./t_copy_tex
+diff --git a/dm/gfx/tests/t_copy_tex.c b/dm/gfx/tests/t_copy_tex.c
+new file mode 100644
+index 0000000..afb733e
+--- /dev/null
++++ b/dm/gfx/tests/t_copy_tex.c
+@@ -0,0 +1,36 @@
++// 1048: CopyCommands copies records that hold texture snapshots; the copy's pointers must name its own snapshots, not the source's
++#define main t_nvn_main
++#include "t_nvn.c"
++#undef main
++int main(void) {
++    crash_install();
++    PFNNVNBOOTSTRAPLOADERPROC boot = (PFNNVNBOOTSTRAPLOADERPROC)h_nvnBootstrapLoader;
++    gpa = (PFNNVNDEVICEGETPROCADDRESSPROC)boot("nvnDeviceGetProcAddress");
++    NVNdeviceBuilder db; P(nvnDeviceBuilderSetDefaults)(&db); P(nvnDeviceInitialize)(&dev, &db);
++    static uint8_t cm[8192] __attribute__((aligned(4096))), ca_ctl[256] __attribute__((aligned(8))), cc_ctl[256] __attribute__((aligned(8)));
++    NVNmemoryPoolBuilder mb; NVNmemoryPool mp; P(nvnMemoryPoolBuilderSetDefaults)(&mb); P(nvnMemoryPoolBuilderSetStorage)(&mb, cm, sizeof cm); P(nvnMemoryPoolInitialize)(&mp, &mb);
++    static tex_t A, B; A.magic = B.magic = MAGIC('T', 'E', 'X', 0); A.serial = 1001; B.serial = 2002;
++    const NVNtexture *pa = (const NVNtexture *)&A, *pb = (const NVNtexture *)&B;
++    NVNcommandBuffer ca, cc; P(nvnCommandBufferInitialize)(&ca, &dev); P(nvnCommandBufferInitialize)(&cc, &dev);
++#define RECORD(cb, off, ctl, body) do { P(nvnCommandBufferAddCommandMemory)(&cb, &mp, off, 4096); P(nvnCommandBufferAddControlMemory)(&cb, ctl, sizeof ctl); P(nvnCommandBufferBeginRecording)(&cb); body; } while (0)
++    RECORD(ca, 0, ca_ctl, (P(nvnCommandBufferSetRenderTargets)(&ca, 1, &pa, NULL, pa, NULL), P(nvnCommandBufferCopyTextureToTexture)(&ca, pa, NULL, &(NVNcopyRegion){0, 0, 0, 1, 1, 1}, pa, NULL, &(NVNcopyRegion){0, 0, 0, 1, 1, 1}, 0)));
++    NVNcommandHandle ha = P(nvnCommandBufferEndRecording)(&ca);
++    RECORD(cc, 4096, cc_ctl, P(nvnCommandBufferCopyCommands)(&cc, 1, &ha)); NVNcommandHandle hc = P(nvnCommandBufferEndRecording)(&cc);
++    uint8_t *lin = nvn_rec_linear(hc, NULL);
++    const p_set_rt *rt = NULL; const p_copy_t2t *cp = NULL;
++    for (const uint8_t *p = lin; ; ) { op_hdr h; memcpy(&h, p, 8); if (h.op == OP_END) break; if (h.op == OP_SET_RT) rt = (const void *)(p + 8); if (h.op == OP_COPY_T2T) cp = (const void *)(p + 8); p += h.size; }
++    EXPECT("both records copied", 1, rt && cp);
++    RECORD(ca, 0, ca_ctl, (P(nvnCommandBufferSetRenderTargets)(&ca, 1, &pb, NULL, pb, NULL), P(nvnCommandBufferCopyTextureToTexture)(&ca, pb, NULL, &(NVNcopyRegion){0, 0, 0, 1, 1, 1}, pb, NULL, &(NVNcopyRegion){0, 0, 0, 1, 1, 1}, 0)));
++    P(nvnCommandBufferEndRecording)(&ca);
++    EXPECT("color target after the source is recorded over", 1001, rt->color[0]->serial);
++    EXPECT("depth target", 1001, rt->depth->serial);
++    EXPECT("copy source", 1001, cp->src->serial);
++    EXPECT("copy destination", 1001, cp->dst->serial);
++    // an object invalid at record time keeps its own pointer (tex_snap): the copy must not move it
++    static tex_t bad; const NVNtexture *px = (const NVNtexture *)&bad;
++    RECORD(ca, 0, ca_ctl, P(nvnCommandBufferSetRenderTargets)(&ca, 1, &px, NULL, NULL, NULL)); ha = P(nvnCommandBufferEndRecording)(&ca);
++    RECORD(cc, 4096, cc_ctl, P(nvnCommandBufferCopyCommands)(&cc, 1, &ha)); hc = P(nvnCommandBufferEndRecording)(&cc);
++    lin = nvn_rec_linear(hc, NULL); rt = (const void *)(lin + 8);
++    EXPECT("an outside object keeps its address", 1, rt->color[0] == &bad);
++    printf("t_copy_tex: %d checks, %d failed\n", g_n, g_fail); return g_fail != 0;
++}

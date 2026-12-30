@@ -1,0 +1,285 @@
+# 0965-nvn-ldtram-mesh-pipelines-ahead-of-their-draws
+#
+# Ours. The pipeline of 0960's mesh draws was made on the submit thread at its first draw, and in no list: Dragon's Dogma 2 stood still for up to 26 s in all while its first scene loaded on an M1 Pro.
+# - With DM_PSO_NOWAIT (the default on iOS) a worker builds it and its draws are left out meanwhile, with the same exceptions as any other pipeline's (pso_skip_safe).
+# - It is recorded as the line of the draw's own vertex pipeline; the next start's prewarm builds the mesh one for that line on a GPU before Apple10 (warm_task_c, pv_warm_fn), and the submit thread
+#   takes it under the game's own shader objects (pv_mesh_claim).
+# Tests: t_pv_draw (78 checks, and 10 with DM_PSO_NOWAIT).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -16533,6 +16533,8 @@ static int cs_fn_lazy(NvShader *cs) {
+ }
+ // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
+ static void pv_note(void); static int pv_on(void); static int pv_mesh_refused(const NvShader *fs); static id<MTLFunction> pv_ms_fn(NvShader *ms, NvShader *fs); static id<MTLFunction> pv_fs_fn(const pso_key *k, NvShader *fs, MTLRenderPipelineDescriptor *d);   // nvn_pv_mesh.inc
++static id<MTLFunction> pv_warm_fn(NvShader *vs, NvShader *fs); static void pv_key(pso_key *k, id<MTLFunction> mfn); static MTL4MeshRenderPipelineDescriptor *pv_mesh_m4(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn);
++static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn, NSError **error); static void pv_mesh_claim(pso_key *k, NvShader *vs, NvShader *fs, NvShader *from, id<MTLRenderPipelineState> ps);   // nvn_pv_mesh.inc
+ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
+     NSError *e = nil;
+     uint8_t lib_idx = msl_lib_index(pc);
+@@ -24876,16 +24878,16 @@ static dispatch_queue_t nw_queue(void) {
+         for (int i = 0; i < nq; i++) q[i] = dispatch_queue_create("dm.nvn.pso-nowait", a); });
+     return q[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % (unsigned)nq];
+ }
+-static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, int *fresh) {   // the submit thread
++static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn, int *fresh) {   // the submit thread. mfn: k is a pipeline of nvn_pv_mesh.inc with that mesh function
+     static dispatch_once_t once;
+     dispatch_once(&once, ^{ g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
+     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; *fresh = 0;
+     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
+     if (!v) {
+         g_nw[kd] = NSNull.null; *fresh = 1;
+-        MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); uint64_t off = pso_off(k, fs, 0);
++        MTLRenderPipelineDescriptor *d = mfn ? nil : pso_desc(k, vs, fs, nil, 0); uint64_t off = mfn ? 0 : pso_off(k, fs, 0); pso_key kc = *k;
+         bg_async(nw_queue(), ^{
+-            NSError *e = nil; id<MTLRenderPipelineState> built = pso_build(d, off, &e);
++            NSError *e = nil; id<MTLRenderPipelineState> built = mfn ? pv_mesh_build(&kc, vs, fs, mfn, &e) : pso_build(d, off, &e);
+             pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
+         });
+         v = NSNull.null;
+@@ -24924,8 +24926,8 @@ static int pso_skip_safe(NvProg *pr) {
+ }
+ // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
+ // (the draw builds it itself, for its message)
+-static id<MTLRenderPipelineState> pso_nw_draw(const pso_key *k, NvShader *vs, NvShader *fs, int why, int *skip) {
+-    int fresh = 0; id<MTLRenderPipelineState> got = pso_nw_get(k, vs, fs, &fresh); *skip = 0;
++static id<MTLRenderPipelineState> pso_nw_draw(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn, int why, int *skip) {
++    int fresh = 0; id<MTLRenderPipelineState> got = pso_nw_get(k, vs, fs, mfn, &fresh); *skip = 0;
+     if (got || fresh < 0) return got;
+     static uint64_t skips; static int lg = 24;
+     if (fresh && lg > 0) { lg--; MLOG("pipeline not built yet: vertex %s fragment %s is built in the background, its draws skipped meanwhile (%s)", vs->key, fs ? fs->key : "-", g_pw_why[why]); }
+@@ -24994,7 +24996,7 @@ static int pso_skip_safe(NvProg *pr) {
+                 // an iPhone 18 Pro in its serious thermal state compiled a base in 0.3-1.0 s, and frames of 361, 570, 982 and 472 ms were such waits
+                 if (pso_nowait_on()) {
+                     if (pso_skip_safe(pr)) {
+-                        int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, why, &skip);
++                        int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, nil, why, &skip);
+                         if (got) { ps = got; took = 1; }
+                         else if (skip) { g_hy_ns += bp_now() - bt; return nil; }
+                     } else {
+@@ -25010,7 +25012,7 @@ static int pso_skip_safe(NvProg *pr) {
+     if (!ps && !took && why == 0 && pso_nowait_on()) {
+         if (pso_pend_try_a(&k, &ps, &archived) == 2) took = 1;   // the prediction built it (nil: it failed, and is built again below for its message)
+         else if (pso_skip_safe(pr)) {
+-            int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, why, &skip);
++            int skip; id<MTLRenderPipelineState> got = pso_nw_draw(&k, vs, fs, nil, why, &skip);
+             if (got) { ps = got; took = 1; }
+             else if (skip) { g_bp_pso_ns += bp_now() - bt; return nil; }
+         } else {
+@@ -26014,6 +26016,27 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+                 }
+                 pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = (__bridge void *)fsfn;   // pso_skey_parse normalized rows written before the key was
+                 if (!sw_on(sb_fits_mode()) && sb_fits_elig3(NULL, vs, fs)) k.sb_checked = 1;
++                id<MTLFunction> pvf = sk.merged || sk.fz ? nil : pv_warm_fn(vs, fs);
++                if (pvf) {   // LDTRAM before Apple10: the pair is drawn through its mesh shader (pv_mesh_draw), never with the pipeline of this line
++                    pv_key(&k, pvf);
++                    MTL4MeshRenderPipelineDescriptor *m4 = compile_only ? pv_mesh_m4(&k, vs, fs, pvf) : nil;
++                    if (m4) {
++                        int need_compact = 0; uint64_t ak = 0, ak3 = 0; MTL4PipelineDescriptor *fb_used = nil;
++                        int hit = arch_index_has_sparse_ex(m4, 0, &need_compact, &ak, &ak3, &fb_used);
++                        warm_rec_note_key(ak, ak3);
++                        if (hit && !need_compact) { atomic_fetch_add(&g_warm_arch_hits, 1); g_warm_mps++; g_warm_done++; continue; }
++                        if (!warm_claim_key(ak ? ak : ak3)) { g_warm_mps++; g_warm_done++; continue; }   // lines that differ only in their vertex layout share it
++                        warm_compile_capture(3, fb_used ?: m4, 0, need_compact, [NSString stringWithFormat:@"vertex %s as mesh, fragment %s", vs->key, fs->key], allow_defer);
++                        continue;
++                    }
++                    if (compile_only && g_pre_tool) { g_warm_done++; continue; }
++                    NSError *e = nil; id<MTLRenderPipelineState> ps = pv_mesh_build(&k, vs, fs, pvf, &e);
++                    g_warm_done++;
++                    if (!ps) { g_pre_warm_failed++; MLOG("[RED] background mesh pipeline creation failed (vertex %s fragment %s): %s", vs->key, fs->key, e ? e.localizedDescription.UTF8String : "unknown"); continue; }
++                    if (!g_pre_tool && warm_task_abort_mid(st)) break;
++                    if (!g_pre_tool) { WarmItem *item = [WarmItem new]; item->kind = 4; item->vs_key = vs_ck; item->fs_key = t->fkey; item->vs = vs; item->fs = fs; item->pso = k; item->object = ps; warm_enqueue(item); }
++                    g_warm_mps++; continue;
++                }
+                 if (!sk.merged && !sk.fz && (!g_comp4 || (fs && fs->rf.reads_prim_id)) && pso_key_keeps_src1_mrt(&k, fs)) pso_key_drop_mrt_for_dual(&k);   // matches live draws' color-0-only pass split on MTLDevice / PSO_WHOLE
+                 int pull = !sk.merged && !sk.fz && pull_conversion(vs, &k);   // the layout's pipeline is its pulling one (pull_pso)
+                 MTLRenderPipelineDescriptor *desc = pull ? pso_desc_pull(&k, vs, fs) : nil;
+@@ -38631,7 +38654,7 @@ static void warm_claim(void) {
+         if (item->kind == 0) {
+             if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+             if (!g_shcache[item->key]) { g_shcache[item->key] = item->shader; g_warm_claim_shaders++; }
+-        } else if (item->kind == 1 || item->kind == 3) {
++        } else if (item->kind == 1 || item->kind == 3 || item->kind == 4) {
+             if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
+             NvShader *vs = g_shcache[item->vs_key], *fs = item->fs_key.length ? g_shcache[item->fs_key] : nil;
+             if (!vs) { vs = item->vs; g_shcache[item->vs_key] = vs; g_warm_claim_shaders++; }
+@@ -38642,6 +38665,8 @@ static void warm_claim(void) {
+                 // Claim under the live objects, but only for the same library and selected entry.
+                 if (warm_mesh_shader_equal(vs, item->vs) && warm_mesh_shader_equal(fs, item->fs) && warm_mesh_shader_equal(ts, item->ts)) mtk_claim(&item->pso, ts, vs, fs, item->object, item->archived);
+                 else MLOG("native mesh prewarm: live shader variant differs, recompile if required (%s)", vs->key);
++            } else if (item->kind == 4) {
++                if (warm_mesh_shader_equal(vs, item->vs) && warm_mesh_shader_equal(fs, item->fs)) pv_mesh_claim(&item->pso, vs, fs, item->vs, item->object);
+             } else {
+                 item->pso.vs = (__bridge void *)vs; item->pso.fs = (__bridge void *)fs;
+                 nvn_hmap *cache = item->pull ? &g_pso_hy : &g_pso;
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -13,7 +13,7 @@ typedef struct { uint64_t ib, ind; uint32_t itype, prim, first, count; int32_t b
+ _Static_assert(sizeof(pvm_block) == 48, "pvm_block: dmsh_pvm.py dm_pv_draw's layout");
+ 
+ typedef struct {
+-    int on, miss;
++    int on, miss, later;   // later: its pipeline is built in the background, and the draw left out meanwhile (DM_PSO_NOWAIT)
+     uint32_t prims, groups_x, instances;
+     uint64_t ind_grid, mdx_cnt, ib_guest, ib_len, ib_pgen, ib_vgen;   // ib_guest: the index buffer whose address tpl.ib is, as the pools were at ib_pgen and the buffers at ib_vgen (0: none, or a list assembled here)
+     int mdx_i;
+@@ -153,6 +153,24 @@ static MTL4MeshRenderPipelineDescriptor *pv_mesh_desc4(MTLRenderPipelineDescript
+     return m;
+ }
+ 
++// The mesh function that the draws of vertex shader vs with pixel shader fs take on this GPU (pv_mesh_draw), for the prewarm; nil: they are not drawn that way
++static id<MTLFunction> pv_warm_fn(NvShader *vs, NvShader *fs) {
++    if (!vs || vs->stage || !fs || !fs->rf.pv_mask || pv_hw() || !fs->rf.pv_lib || !vs->rf.pvm_prims || (fs->rf.pv_mask & ~vs->rf.pvm_mask)) return nil;
++    return pv_vs_fn(vs);
++}
++// The key such a pipeline has in g_pso_pvm, from the key of the draw's vertex pipeline: the mesh shader pulls its streams, no vertex layout is in it
++static void pv_key(pso_key *k, id<MTLFunction> mfn) {
++    memset(k->attr, 0, sizeof k->attr); memset(k->attr_hi, 0, sizeof k->attr_hi); memset(k->stream, 0, sizeof k->stream);
++    k->fsfn = (__bridge void *)mfn;
++}
++// The Metal 4 descriptor pv_mesh_build looks up in the pipeline archive; nil: none
++static MTL4MeshRenderPipelineDescriptor *pv_mesh_m4(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn) {
++    pso_key kd = *k; kd.atest = 0;
++    MTLRenderPipelineDescriptor *d = pso_desc(&kd, vs, fs, nil, 0);
++    if (!pso_desc_formats_valid(d, NULL, NULL) || pso_desc_has_src1_mrt(d)) return nil;
++    id<MTLFunction> ffn = pv_fs_fn(k, fs, d);
++    return ffn ? pv_mesh_desc4(d, mfn, vs->rf.pvm_prims, ffn, pso_off(k, fs, 0)) : nil;
++}
+ static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn, NSError **error) {
+     pso_key kd = *k; kd.atest = 0;   // the test is in the side library's own entry point (pv_fs_fn): pso_desc would load <key>_bx for its
+     MTLRenderPipelineDescriptor *d = pso_desc(&kd, vs, fs, nil, 0);
+@@ -214,19 +232,39 @@ static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs,
+     return ps;
+ }
+ 
++// A pipeline the prewarm built (submit thread, warm_claim). from: the shader object it was built with, whose mesh library the game's own object of that shader takes, or the draw would load it
++// again and its function, which is in the key, would be another
++static void pv_mesh_claim(pso_key *k, NvShader *vs, NvShader *fs, NvShader *from, id<MTLRenderPipelineState> ps) {
++    if (vs != from) {
++        id<MTLLibrary> lib = nil; id<MTLFunction> fn = nil;
++        @synchronized(from) { if (from->pvm_state == 1) { lib = from->pvm_lib; fn = from->pvm_fn; } }
++        @synchronized(vs) { if (!vs->pvm_state && fn) { vs->pvm_lib = lib; vs->pvm_fn = fn; vs->pvm_state = 1; } }
++    }
++    id<MTLFunction> mfn = pv_vs_fn(vs);
++    if (!mfn) return;
++    k->vs = (__bridge void *)vs; k->fs = (__bridge void *)fs; pv_key(k, mfn);
++    if (!hm_get_id(&g_pso_pvm, k)) hm_put_id(&g_pso_pvm, k, ps);
++}
+ static id<MTLRenderPipelineState> pv_mesh_pso(NvProg *pr) {
+     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+     id<MTLFunction> mfn = g_pvm.mfn;
+     if (!vs || !fs || !mfn) return nil;
+     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+-    memset(k.attr, 0, sizeof k.attr); memset(k.attr_hi, 0, sizeof k.attr_hi); memset(k.stream, 0, sizeof k.stream);   // the mesh shader pulls its streams: no vertex layout in it
+-    k.fsfn = (__bridge void *)mfn;
++    pso_key drawn = k; pv_key(&k, mfn);
+     if (g_pvm_last_ps && !memcmp(&k, &g_pvm_last_k, sizeof k)) return g_pvm_last_ps;   // NOLINT(bugprone-suspicious-memory-comparison): pso_key_fill zeroes the whole key first, padding included
+     id ps = hm_get_id(&g_pso_pvm, &k);
+     if (!ps) {
+-        NSError *e = nil; uint64_t t0 = bp_now();
+-        ps = pv_mesh_build(&k, vs, fs, mfn, &e);
++        NSError *e = nil; uint64_t t0 = bp_now(); int skip = 0;
++        if (pso_nowait_on() && pso_skip_safe(pr)) {   // as the draw's own pipeline would be (pso_get_): Metal takes 0.2-1 s for one of these
++            ps = pso_nw_draw(&k, vs, fs, mfn, 0, &skip);
++            if (skip) { g_bp_pso_ns += bp_now() - t0; g_pvm.later = 1; return nil; }
++        }
++        if (!ps) ps = pv_mesh_build(&k, vs, fs, mfn, &e);
+         g_bp_pso_n++; g_bp_pso_ns += bp_now() - t0;
++        if (ps) {   // the line of the draw's own pipeline: the next start's prewarm builds this one for it (pv_warm_fn), and a GPU with vertex_value that one
++            pso_skey sk; char hex[sizeof sk * 2 + 1]; pso_skey_from(&drawn, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
++            pso_record("R\t%s\n", hex); pso_user_record("R\t%s\n", hex);
++        }
+         if (!ps) MLOG("[RED] pre-Apple10 per-vertex mesh pipeline failed (vertex %s fragment %s): %s", vs->key, fs->key, e ? e.localizedDescription.UTF8String : "unknown");
+         hm_put_id(&g_pso_pvm, &k, ps ?: NSNull.null);
+     }
+@@ -410,8 +448,9 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+         .mdx_i = dw ? dw->mdi_i : di->mdi_i, .tpl = blk, .mfn = mfn,
+     };
+     draw(dw, di);
+-    int miss = g_pvm.miss;
++    int miss = g_pvm.miss, later = g_pvm.later;
+     memset(&g_pvm, 0, sizeof g_pvm);
++    if (later) return 1;
+     if (miss) PVM_NO("mesh pipeline unavailable");
+     g_pvm_draws++; if (ia) g_pvm_ind_draws++;
+     static int once;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1766,7 +1766,8 @@ t_pv_draw: $(OBJ_DIR)/t/t_pv_draw.m.o $(MTL_T_NOHLE_OBJ)
+ .PHONY: check_t_pv_draw
+ check_t_pv_draw: t_pv_draw
+ 	@set -e; work=$$(mktemp -d); trap 'rm -rf "$$work"' EXIT; python3 test_dmsh_pvm.py --fixture "$$work"; MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; \
+-	  for m in 1 0; do for t in 1 0; do DM_NVN_PV_MESH=1 DM_PSO_MTL4=$$m DM_NVN_ENC_THREAD=$$t MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; done; done; DM_NVN_PV_MESH=0 MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"
++	  for m in 1 0; do for t in 1 0; do DM_NVN_PV_MESH=1 DM_PSO_MTL4=$$m DM_NVN_ENC_THREAD=$$t MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; done; done; DM_NVN_PV_MESH=0 MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; \
++	  for m in 1 0; do DM_NVN_PV_MESH=1 DM_PSO_MTL4=$$m DM_PSO_NOWAIT=1 DM_PSO_NOWAIT_MS=0 DM_PSO_SKIP_SAFE=0 MTL_DEBUG_LAYER=1 ./t_pv_draw "$$work"; done
+ 
+ t_pv_pair: $(OBJ_DIR)/t/t_pv_pair.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_pso_bg_look.m b/dm/gfx/tests/t_pso_bg_look.m
+--- a/dm/gfx/tests/t_pso_bg_look.m
++++ b/dm/gfx/tests/t_pso_bg_look.m
+@@ -163,7 +163,7 @@ int main(void) { @autoreleasepool {
+     {   NvProg *p = program(library(.0625f), "nowait", 0); static prog_t pg = {.serial = 990110}; serial_put(pg.serial, p);   // kept: the bases are keyed by its functions' addresses
+         pso_key k; state_reset(); pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0);
+         id<MTLRenderPipelineState> ps = nil; int fresh = 0;
+-        for (int i = 0; i < 500 && !ps && fresh >= 0; i++) { ps = pso_nw_get(&k, p->sh[0], p->sh[1], &fresh); usleep(10000); }
++        for (int i = 0; i < 500 && !ps && fresh >= 0; i++) { ps = pso_nw_get(&k, p->sh[0], p->sh[1], nil, &fresh); usleep(10000); }
+         CHECK(ps != nil, "the draw's pipeline is built in the background");
+         pbase_key bk; pbase_key_of(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), pso_off(&k, p->sh[1], 0), &bk);
+         os_unfair_lock_lock(&g_pbase_lock); int own = hm_get_id(&g_pbase, &bk) != nil; os_unfair_lock_unlock(&g_pbase_lock);
+diff --git a/dm/gfx/tests/t_pv_draw.m b/dm/gfx/tests/t_pv_draw.m
+--- a/dm/gfx/tests/t_pv_draw.m
++++ b/dm/gfx/tests/t_pv_draw.m
+@@ -69,8 +69,33 @@ static void load(int zero) {
+     CHECK("the reflection", g_pr->sh[1]->rf.pv_mask == 2 && g_pr->sh[1]->rf.pv_lib && g_pr->sh[0]->rf.pvm_mask == 2 && g_pr->sh[0]->rf.pvm_prims == 32 && g_pr->sh[0]->rf.pvm_pull);
+     g_prog = (prog_t){.magic = MAGIC('P', 'R', 'O', 'G'), .serial = nvn_new_serial()}; prog_serial_put(g_prog.serial, g_pr);
+ }
++// DM_PSO_NOWAIT with no time to wait (as on an iPhone whose compiler is slow): the draw is left out, not drawn with vertex_value, and drawn once its pipeline is built
++static void nowait(void) {
++    uint64_t d0 = g_pvm_draws; begin(); arrays(4, 8, 6); result("a pipeline not built yet: nothing drawn", 0);
++    CHECK("the draw is left out", g_pvm_draws == d0 && !g_pvm.on && !g_pso_pvm.n);
++    for (int i = 0, more = 1; more && i < 2000; i++) {
++        usleep(10000); pthread_mutex_lock(&g_nw_mu); more = 0; for (id v in g_nw.allValues) more |= v == NSNull.null; pthread_mutex_unlock(&g_nw_mu); }
++    begin(); arrays(4, 8, 6); result("the pipeline built in the background", 1);
++    CHECK("drawn through the fallback, its pipeline taken once", g_pvm_draws == d0 + 1 && g_pso_pvm.n == 1 && !g_nw.count);
++}
++// The next start: the prewarm builds the pipeline of a recorded line, and the first draw finds it, under the game's own objects of the two shaders
++static void prewarm(const char *rows) {
++    pvm_teardown(); load(0);
++    if (!g_shcache) g_shcache = [NSMutableDictionary dictionary];
++    int zero = atomic_load(&g_depth_zero); g_shcache[shcache_key(@"6666666666666666_b", 0, zero)] = g_pr->sh[0]; g_shcache[@"5555555555555555_b"] = g_pr->sh[1];
++    WarmTask *t = [WarmTask new]; t->kind = 1; t->vkey = @"6666666666666666_b"; t->fkey = @"5555555555555555_b"; t->rs = [NSMutableArray array];   // as warm_parse makes it, which asks the shader map (none here)
++    for (NSString *l in [[NSString stringWithContentsOfFile:@(rows) encoding:NSUTF8StringEncoding error:nil] componentsSeparatedByString:@"\n"]) {
++        pso_skey sk; if ([l hasPrefix:@"R\t"] && !pso_skey_parse([l substringFromIndex:2].UTF8String, &sk) && !strncmp(sk.fs, "5555555555555555", 16)) [t->rs addObject:[NSData dataWithBytes:&sk length:sizeof sk]]; }
++    CHECK("the pipelines were recorded", t->rs.count >= 3);
++    warm_load_begin(); g_warm_items = [NSMutableArray array]; warm_task(t);
++    warm_claim();
++    CHECK("the prewarm's pipelines are the draws'", g_pso_pvm.n > 0);
++    uint64_t n = g_bp_pso_n; begin(); arrays(4, 8, 6); result("the pipeline of the prewarm", 1);
++    CHECK("the first draw builds nothing", g_bp_pso_n == n);
++}
+ int main(int argc, char **argv) { @autoreleasepool {
+     if (argc != 2) return 2;
++    char rows[1024]; snprintf(rows, sizeof rows, "%s/rows-%d.tsv", argv[1], getpid()); setenv("DM_PSO_RECORD", rows, 1);
+     mtl_init(); g_msl_dir = @(argv[1]);
+     pool_t pool; g_mem = mmap(NULL, POOL, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); g_base = (uint64_t)(uintptr_t)g_mem;
+     memset(&pool, 0, sizeof pool); pool_builder_t pb = {.mem = g_mem, .size = POOL, .flags = 0x18c};
+@@ -83,6 +108,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     v[0] = corner(-s, -s); v[1] = corner(s, -s); v[2] = corner(-s, s); v[3] = corner(s, s);
+     v[4] = v[0]; v[5] = v[1]; v[6] = v[3]; v[7] = v[2];
+     v[8] = v[0]; v[9] = v[1]; v[10] = v[3]; v[11] = v[0]; v[12] = v[3]; v[13] = v[2];
++    if (getenv("DM_PSO_NOWAIT")) { if (fallback) nowait(); printf("t_pv_draw, DM_PSO_NOWAIT: %d checks, %d failed\n", checks, failed); return failed != 0; }
+     uint64_t n0 = g_pvm_draws;
+     begin(); arrays(4, 8, 6); result("triangles", ALL);
+     CHECK("drawn through the fallback, or not at all", g_pvm_draws - n0 == (uint64_t)fallback);
+@@ -130,6 +156,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     CHECK("the teardown forgets the game", !pv_on() && !g_pso_pvm.n && !g_pvm_last_ps && !g_pvm_draws && !g_pvm_mdxc.next && !g_pvm.on);
+     load(0); CHECK("the next game's shaders are known again", pv_on() == fallback);
+     begin(); arrays(4, 8, 6); result("after a teardown", ALL);
++    if (fallback) prewarm(rows);
+     printf("t_pv_draw on %s, %s: %d checks, %d failed\n", g_dev.name.UTF8String, fallback ? "mesh fallback" : "vertex_value", checks, failed);
+     return failed != 0;
+ } }

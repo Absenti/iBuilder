@@ -100,6 +100,7 @@ const SC_PUSH_CONSTANT: u32 = 9;
 const SC_STORAGE_BUFFER: u32 = 12;
 
 // BuiltIns
+const BI_POSITION: i32 = 0;
 const BI_CLIP_DISTANCE: i32 = 3;
 const BI_PRIMITIVE_ID: i32 = 7;
 const BI_LAYER: i32 = 9;
@@ -356,31 +357,29 @@ fn image_msl_type(types: &HashMap<u32, SpvType>, img: &SpvType) -> Option<String
         }
         _ => return None,
     };
-    let stem = if img.image_depth == 1 {
-        match (img.image_dim, img.image_arrayed != 0, img.image_ms != 0) {
-            (1, false, false) => "depth2d",
-            (1, true, false) => "depth2d_array",
-            (1, false, true) => "depth2d_ms",
-            (1, true, true) => "depth2d_ms_array",
-            (3, false, false) => "depthcube",
-            (3, true, false) => "depthcube_array",
-            _ => return None,
-        }
-    } else {
-        match (img.image_dim, img.image_arrayed != 0, img.image_ms != 0) {
-            (0, false, false) => "texture1d",
-            (0, true, false) => "texture1d_array",
-            (1, false, false) => "texture2d",
-            (1, true, false) => "texture2d_array",
-            (1, false, true) => "texture2d_ms",
-            (1, true, true) => "texture2d_ms_array",
-            (2, false, false) => "texture3d",
-            (3, false, false) => "texturecube",
-            (3, true, false) => "texturecube_array",
-            _ => return None,
-        }
+    // a depth image too: SPIRV-Cross declares a texture and casts it at each comparison (spvDepthCast)
+    let stem = match (img.image_dim, img.image_arrayed != 0, img.image_ms != 0) {
+        (0, false, false) => "texture1d",
+        (0, true, false) => "texture1d_array",
+        (1, false, false) => "texture2d",
+        (1, true, false) => "texture2d_array",
+        (1, false, true) => "texture2d_ms",
+        (1, true, true) => "texture2d_ms_array",
+        (2, false, false) => "texture3d",
+        (3, false, false) => "texturecube",
+        (3, true, false) => "texturecube_array",
+        _ => return None,
     };
     Some(format!("{stem}<{elem_ty}>"))
+}
+
+/// reflect() gives these names other kinds than a plain texture (nxnative 22dd3354: a texture with a separate sampler ID in a uniform buffer; c01f2964: a whole handle read
+/// from c2's sampler table): the source path takes them
+fn reflected_otherwise(name: &str) -> bool {
+    decode_ubo_samp_id(name).is_some_and(|(t, _)| t.is_some())
+        || decode_tex(name).is_some_and(|(t, s, tyc)| {
+            tyc == 0 && t.is_none() && s.is_some_and(|s| s < abi::C2_SEP_SLOTS)
+        })
 }
 
 /// Returns `Some(DirectAirPlan)` when `key` can be emitted directly to AIR without `spirv-cross`,
@@ -438,6 +437,11 @@ pub fn try_direct_air_plan_with_partners(
     if ctx.bf_want.contains(key) {
         return None;
     }
+    if stage == "ps" && truthy(job.get("early_killer")) {
+        // upstream 1ac400bca: early_killer needs fragment_stores(msl) to either promote main0 to [[early_fragment_tests]]
+        // or emit main0_early marked early_read_only via finish_with_mem
+        return None;
+    }
     if stage == "vs" && ctx.opts.pulling {
         return None;
     }
@@ -479,6 +483,12 @@ pub fn try_direct_air_plan_with_partners(
                 || (jint(b, "flags").unwrap_or(0) & 2 != 0)
         })
     {
+        return None;
+    }
+
+    // The translator took these stores out of the shader: the host makes them from the reflection's `first_store`, which `finish` writes, and such a shader keeps
+    // its source (build.rs air_ineligible_reason)
+    if truthy(res.get("first_store")) {
         return None;
     }
 
@@ -538,6 +548,7 @@ pub fn try_direct_air_plan_with_partners(
     let mut cur_fn_id = 0u32;
     let mut cur_fn_start = 0usize;
     let mut has_control_flow = false;
+    let mut has_loop = false;
     let mut has_discard = false;
     let mut discard_count: usize = 0;
     let mut return_count: usize = 0;
@@ -570,6 +581,7 @@ pub fn try_direct_air_plan_with_partners(
                 if stage == "cs" {
                     return None;
                 }
+                has_loop = true;
                 has_control_flow = true;
             }
             OP_SELECTION_MERGE | OP_SWITCH => {
@@ -872,8 +884,9 @@ pub fn try_direct_air_plan_with_partners(
     if has_atomic_global {
         return None;
     }
-    // discard_unify (blend.rs): PS with discard and early returns must go through MSL (covers both #1723 multi-discard and #4115 deferred early return before implicit-LOD sample)
-    if stage == "ps" && discard_count >= 1 && return_count >= 2 {
+    // discard_unify (blend.rs): PS with discard + early returns (#1723/#4115) or discard + loop (#4513, including bare
+    // discard without early return) must go through MSL so discard_unify decides whether to emit dm_disc.
+    if stage == "ps" && discard_count >= 1 && (return_count >= 2 || has_loop) {
         return None;
     }
     // VS conservative guards: must have control flow so raster_facts doesn't emit pos_attr/uv/affine,
@@ -1147,10 +1160,26 @@ pub fn try_direct_air_plan_with_partners(
         }
     }
 
+    // discard_late (blend.rs, #4235): single-exit PS with discard and outputs must go through MSL so
+    // discard_late can defer post-discard output writes (if unchanged, try_emit_air_for_shader still emits AIR).
+    if stage == "ps" && has_discard && !outputs.is_empty() {
+        return None;
+    }
+
     // VS guards: bail on `[[stage_in]]` inputs (would emit `refl["pull"]`) and generic outputs alongside `gl_Position` (would emit `raster["screen"]`)
     let vertex_inputs_arr: Vec<J> = Vec::new();
     if stage == "vs" {
         if !sbuf_written.is_empty() {
+            return None;
+        }
+        // `finish` gives a vertex shader that writes a position its bias-clamp depth library (`<key>_bd`, the reflection's `bias_depth`), which is compiled
+        // from the Metal source this path never makes
+        if outputs.iter().any(|v| {
+            v.builtin == BI_POSITION
+                || decos
+                    .get(&v.pointee_type_id)
+                    .is_some_and(|d| d.member_builtins.values().any(|&b| b == BI_POSITION))
+        }) {
             return None;
         }
         if inputs.iter().any(|v| v.builtin < 0) {
@@ -1251,10 +1280,17 @@ pub fn try_direct_air_plan_with_partners(
 
     for rv in &resources {
         let pt = types.get(&rv.pointee_type_id)?;
+        // SPIRV-Cross names a buffer's type after its struct: `_<id>` when the struct has no name, as the translator leaves it (a named one would be
+        // written under a name of SPIRV-Cross's choosing)
+        if rv.storage_class != SC_UNIFORM_CONSTANT && names.contains_key(&rv.pointee_type_id) {
+            return None;
+        }
         if rv.storage_class == SC_UNIFORM_CONSTANT {
             match pt.kind {
                 TypeKind::Image => {
-                    if rv.name.contains("_i") && !rv.name.starts_with("fp_") {
+                    if (rv.name.contains("_i") && !rv.name.starts_with("fp_"))
+                        || reflected_otherwise(&rv.name)
+                    {
                         return None;
                     }
                     let msl_ty = image_msl_type(&types, pt)?;
@@ -1317,13 +1353,8 @@ pub fn try_direct_air_plan_with_partners(
                         .with("msl_type", "sampler")
                         .with("arg_id", i64::from(aid + 1));
 
-                    // reflect() gives these forms other kinds (nxnative 22dd3354: a texture with a separate sampler ID in a uniform buffer; c01f2964: a whole handle
-                    // read from c2's sampler table): the source path takes them
-                    if decode_ubo_samp_id(&rv.name).is_some_and(|(t, _)| t.is_some())
-                        || decode_tex(&rv.name).is_some_and(|(t, s, tyc)| {
-                            tyc == 0 && t.is_none() && s.is_some_and(|s| s < abi::C2_SEP_SLOTS)
-                        })
-                    {
+                    // the sampler half of a combined one is also read otherwise when only the sampler ID is in a uniform buffer
+                    if reflected_otherwise(&rv.name) || decode_ubo_samp_id(&rv.name).is_some() {
                         return None;
                     }
                     if let Some((ut, us)) = decode_ubo_tex(&rv.name) {
@@ -1362,14 +1393,15 @@ pub fn try_direct_air_plan_with_partners(
             if stage == "vs" && rw {
                 return None;
             }
-            let ty_prefix = if rv.non_writable {
+            // every buffer is `const` when the module writes none, whatever its NonWritable decoration says
+            let ty_prefix = if sbuf_written.is_empty() {
                 "const device"
             } else {
                 "device"
             };
             let mut e = J::obj()
                 .with("msl_name", rv.name.as_str())
-                .with("msl_type", format!("{ty_prefix} {}*", rv.name))
+                .with("msl_type", format!("{ty_prefix} _{}*", rv.pointee_type_id))
                 .with("arg_id", i64::from(aid))
                 .with("index", s_idx);
             let off = if cb_slot == Some(0) {
@@ -1419,7 +1451,7 @@ pub fn try_direct_air_plan_with_partners(
             // UBO / cbuf / c1 / fp_c0 / fp_c2
             let mut e = J::obj()
                 .with("msl_name", rv.name.as_str())
-                .with("msl_type", format!("constant {}*", rv.name))
+                .with("msl_type", format!("constant _{}*", rv.pointee_type_id))
                 .with("arg_id", i64::from(aid));
             if let Some(bank) = is_c_bank_name(&rv.name) {
                 if (3..=16).contains(&bank) {
@@ -2452,7 +2484,7 @@ struct spvDescriptorSetBuffer0 {\n\
         assert_eq!(binds_rw.len(), 1);
         assert_eq!(binds_rw[0]["kind"], abi::KIND_SBUF);
         assert_eq!(binds_rw[0]["msl_name"], "fp_s0");
-        assert_eq!(binds_rw[0]["msl_type"], "device fp_s0*");
+        assert_eq!(binds_rw[0]["msl_type"], "device _11*");
         assert_eq!(binds_rw[0]["reg"], 0);
         assert_eq!(binds_rw[0]["rw"], true);
         assert_eq!(plan_rw.cb_tokens, None);
@@ -2472,10 +2504,354 @@ struct spvDescriptorSetBuffer0 {\n\
             .expect("PS with read-only SSBO + EarlyFragmentTests should take direct AIR path");
         let binds_ro = plan_ro.refl["bindings"].as_array().unwrap();
         assert_eq!(binds_ro.len(), 1);
-        assert_eq!(binds_ro[0]["msl_type"], "const device fp_s0*");
+        assert_eq!(binds_ro[0]["msl_type"], "const device _11*");
         assert_eq!(binds_ro[0]["rw"], false);
         assert_eq!(plan_ro.cb_tokens.as_deref(), Some("s0"));
         assert_eq!(plan_ro.refl["raster"]["early_z"], 1);
         assert!(plan_ro.flags.early_fragment_tests);
+    }
+
+    #[test]
+    fn a_shader_whose_first_stores_the_translator_took_out_keeps_its_source() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "cs" });
+        // one store to storage buffer 0; the constant ones are no longer in the shader, `first_store` carries them
+        let mut b = Vec::new();
+        b.extend(insn(OP_ENTRY_POINT, &[5, 1, 0x6E69_616D, 0]));
+        b.extend(insn(OP_EXECUTION_MODE, &[1, 17, 1, 1, 1]));
+        b.extend(op_name_words(13, "cs_s0"));
+        b.extend(insn(OP_DECORATE, &[11, DEC_BLOCK]));
+        b.extend(insn(OP_DECORATE, &[13, DEC_DESCRIPTOR_SET, 0]));
+        b.extend(insn(OP_DECORATE, &[13, DEC_BINDING, 0]));
+        b.extend(insn(OP_TYPE_VOID, &[2]));
+        b.extend(insn(OP_TYPE_INT, &[9, 32, 0]));
+        b.extend(insn(OP_TYPE_RUNTIME_ARRAY, &[10, 9]));
+        b.extend(insn(OP_TYPE_STRUCT, &[11, 10]));
+        b.extend(insn(OP_TYPE_POINTER, &[12, SC_STORAGE_BUFFER, 11]));
+        b.extend(insn(OP_TYPE_POINTER, &[14, SC_STORAGE_BUFFER, 9]));
+        b.extend(insn(33, &[3, 2]));
+        b.extend(insn(OP_VARIABLE, &[12, 13, SC_STORAGE_BUFFER]));
+        b.extend(insn(OP_CONSTANT, &[9, 15, 0]));
+        b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+        b.extend(insn(248, &[16]));
+        b.extend(insn(OP_ACCESS_CHAIN, &[14, 17, 13, 15, 15]));
+        b.extend(insn(OP_STORE, &[17, 15]));
+        b.extend(insn(253, &[]));
+        b.extend(insn(OP_FUNCTION_END, &[]));
+        let spv = spv_bytes(20, &b);
+        let plan = |first_store: serde_json::Value| {
+            let res = serde_json::to_vec(&serde_json::json!({
+                "sbufs": [{"binding": 0, "cb_slot": 0, "cb_offset": abi::C0_SSBO_PS / 4, "flags": 1}],
+                "first_store": first_store,
+                "notes": []
+            }))
+            .unwrap();
+            try_direct_air_plan(&ctx, key, &job, &[], &spv, &res, &[], true)
+        };
+        assert!(plan(serde_json::json!([])).is_some());
+        // the direct path's reflection has no `first_store`: the host would never write those words
+        assert!(plan(serde_json::json!([{"reg": 0, "word": 1, "value": 7}])).is_none());
+    }
+
+    #[test]
+    fn a_separate_image_that_reflect_reads_otherwise_leaves_the_direct_path() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "ps" });
+        let res = br#"{"notes":[]}"#;
+        // a 3D texture loaded alone, without a sampler in the same variable
+        let spv = |name: &str| {
+            let mut b = Vec::new();
+            b.extend(insn(OP_ENTRY_POINT, &[4, 1, 0x6E69_616D, 0]));
+            b.extend(op_name_words(13, name));
+            b.extend(insn(OP_DECORATE, &[13, DEC_DESCRIPTOR_SET, 0]));
+            b.extend(insn(OP_DECORATE, &[13, DEC_BINDING, 0]));
+            b.extend(insn(OP_TYPE_VOID, &[2]));
+            b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+            b.extend(insn(OP_TYPE_IMAGE, &[11, 4, 2, 0, 0, 0, 1, 0]));
+            b.extend(insn(OP_TYPE_POINTER, &[12, SC_UNIFORM_CONSTANT, 11]));
+            b.extend(insn(33, &[3, 2]));
+            b.extend(insn(OP_VARIABLE, &[12, 13, SC_UNIFORM_CONSTANT]));
+            b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+            b.extend(insn(248, &[14]));
+            b.extend(insn(OP_LOAD, &[11, 15, 13]));
+            b.extend(insn(253, &[]));
+            b.extend(insn(OP_FUNCTION_END, &[]));
+            spv_bytes(16, &b)
+        };
+        let reflected = |name: &str| {
+            let msl = format!(
+                "struct spvDescriptorSetBuffer0 {{\n    texture3d<float> {name} [[id(0)]];\n}};\n"
+            );
+            crate::finish::reflect::reflect(key, "ps", &msl, &serde_json::json!({}))
+                .unwrap()
+                .remove(0)
+                .to_value()
+        };
+        let plan =
+            |name: &str| try_direct_air_plan(&ctx, key, &job, &[], &spv(name), res, &[], true);
+        // an ordinary bound texture: the same binding on both paths
+        let ordinary = plan("fp_t_tcb_8").expect("direct");
+        assert_eq!(ordinary.refl["bindings"][0], reflected("fp_t_tcb_8"));
+        // a texture word and a sampler ID in a uniform buffer; a whole handle in c2's sampler table
+        for name in ["fp_t_cb262147_20010008", "fp_t_cb2_164"] {
+            assert_ne!(reflected(name)["kind"], "tex", "{name}");
+            assert!(plan(name).is_none(), "{name}");
+        }
+        // the combined form of a texture in c2 with its sampler ID in a uniform buffer: reflect() reads the sampler half from the ID
+        let name = "fp_t_cb262146_20010008";
+        let mut combined = spv(name);
+        // the same module with the variable's image type made a sampled image
+        let words: Vec<u32> = combined
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let ptr = insn(OP_TYPE_POINTER, &[12, SC_UNIFORM_CONSTANT, 11]);
+        let at = words.windows(ptr.len()).position(|w| w == ptr).unwrap();
+        let mut body = words[5..at].to_vec();
+        body.extend(insn(OP_TYPE_SAMPLED_IMAGE, &[16, 11]));
+        body.extend(insn(OP_TYPE_POINTER, &[12, SC_UNIFORM_CONSTANT, 16]));
+        body.extend_from_slice(&words[at + ptr.len()..]);
+        combined = spv_bytes(17, &body);
+        assert!(
+            try_direct_air_plan(&ctx, key, &job, &[], &combined, res, &[], true).is_none(),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn a_vertex_shader_that_writes_a_position_leaves_the_direct_path() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "vs" });
+        let res = br#"{"notes":[]}"#;
+        // gl_Position from a gl_PerVertex block, as the translator writes it: `finish` gives it `bias_depth` and `_bd.metal`
+        let mut b = Vec::new();
+        b.extend(insn(OP_ENTRY_POINT, &[0, 1, 0x6E69_616D, 0]));
+        b.extend(insn(OP_MEMBER_DECORATE, &[6, 0, DEC_BUILTIN, 0]));
+        b.extend(insn(OP_DECORATE, &[6, DEC_BLOCK]));
+        b.extend(insn(OP_TYPE_VOID, &[2]));
+        b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+        b.extend(insn(OP_TYPE_VECTOR, &[5, 4, 4]));
+        b.extend(insn(OP_TYPE_STRUCT, &[6, 5]));
+        b.extend(insn(OP_TYPE_POINTER, &[9, SC_OUTPUT, 6]));
+        b.extend(insn(33, &[3, 2]));
+        b.extend(insn(OP_VARIABLE, &[9, 7, SC_OUTPUT]));
+        b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+        b.extend(insn(248, &[8]));
+        b.extend(insn(OP_SELECTION_MERGE, &[10, 0]));
+        b.extend(insn(249, &[10]));
+        b.extend(insn(248, &[10]));
+        b.extend(insn(253, &[]));
+        b.extend(insn(OP_FUNCTION_END, &[]));
+        assert!(
+            try_direct_air_plan(&ctx, key, &job, &[], &spv_bytes(11, &b), res, &[], true).is_none()
+        );
+    }
+
+    #[test]
+    fn msl_types_are_the_ones_spirv_cross_writes() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "cs" });
+        // two storage buffers of one struct, a uniform buffer and a depth cube image, the structs unnamed as the translator leaves them
+        let spv = |write: bool, named: bool| {
+            let mut b = Vec::new();
+            b.extend(insn(OP_ENTRY_POINT, &[5, 1, 0x6E69_616D, 0]));
+            b.extend(insn(OP_EXECUTION_MODE, &[1, 17, 1, 1, 1]));
+            b.extend(op_name_words(13, "cp_s0"));
+            b.extend(op_name_words(14, "cp_s1"));
+            b.extend(op_name_words(18, "cp_c3"));
+            b.extend(op_name_words(23, "cp_t_tcb_8"));
+            if named {
+                b.extend(op_name_words(16, "block"));
+            }
+            b.extend(insn(OP_DECORATE, &[11, DEC_BUFFER_BLOCK]));
+            b.extend(insn(OP_DECORATE, &[16, DEC_BLOCK]));
+            for (binding, var) in [13, 14, 18, 23].into_iter().enumerate() {
+                b.extend(insn(OP_DECORATE, &[var, DEC_DESCRIPTOR_SET, 0]));
+                b.extend(insn(OP_DECORATE, &[var, DEC_BINDING, binding as u32]));
+            }
+            b.extend(insn(OP_TYPE_VOID, &[2]));
+            b.extend(insn(OP_TYPE_INT, &[9, 32, 0]));
+            b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+            b.extend(insn(OP_TYPE_VECTOR, &[5, 4, 4]));
+            b.extend(insn(OP_TYPE_RUNTIME_ARRAY, &[10, 9]));
+            b.extend(insn(OP_TYPE_STRUCT, &[11, 10]));
+            b.extend(insn(OP_TYPE_POINTER, &[12, SC_UNIFORM, 11]));
+            b.extend(insn(OP_TYPE_POINTER, &[15, SC_UNIFORM, 9]));
+            b.extend(insn(OP_CONSTANT, &[9, 24, 4]));
+            b.extend(insn(OP_TYPE_ARRAY, &[19, 5, 24]));
+            b.extend(insn(OP_TYPE_STRUCT, &[16, 19]));
+            b.extend(insn(OP_TYPE_POINTER, &[17, SC_UNIFORM, 16]));
+            b.extend(insn(OP_TYPE_IMAGE, &[20, 4, 3, 1, 0, 0, 1, 0]));
+            b.extend(insn(OP_TYPE_SAMPLED_IMAGE, &[21, 20]));
+            b.extend(insn(OP_TYPE_POINTER, &[22, SC_UNIFORM_CONSTANT, 21]));
+            b.extend(insn(33, &[3, 2]));
+            b.extend(insn(OP_VARIABLE, &[12, 13, SC_UNIFORM]));
+            b.extend(insn(OP_VARIABLE, &[12, 14, SC_UNIFORM]));
+            b.extend(insn(OP_VARIABLE, &[17, 18, SC_UNIFORM]));
+            b.extend(insn(OP_VARIABLE, &[22, 23, SC_UNIFORM_CONSTANT]));
+            b.extend(insn(OP_CONSTANT, &[9, 25, 0]));
+            b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+            b.extend(insn(248, &[26]));
+            b.extend(insn(OP_ACCESS_CHAIN, &[15, 27, 13, 25, 25]));
+            b.extend(insn(OP_LOAD, &[9, 28, 27]));
+            b.extend(insn(OP_ACCESS_CHAIN, &[15, 29, 14, 25, 25]));
+            b.extend(insn(OP_LOAD, &[9, 30, 29]));
+            if write {
+                b.extend(insn(OP_STORE, &[29, 28]));
+            }
+            b.extend(insn(OP_ACCESS_CHAIN, &[17, 31, 18, 25, 25]));
+            b.extend(insn(OP_LOAD, &[21, 32, 23]));
+            b.extend(insn(253, &[]));
+            b.extend(insn(OP_FUNCTION_END, &[]));
+            spv_bytes(40, &b)
+        };
+        let res = br#"{"notes":[]}"#;
+        let plan = |write, named| {
+            try_direct_air_plan(&ctx, key, &job, &[], &spv(write, named), res, &[], true)
+        };
+        let types = |p: DirectAirPlan| -> Vec<String> {
+            p.refl["bindings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| b["msl_type"].as_str().unwrap().to_string())
+                .collect()
+        };
+        // a buffer is `const` when the module writes none
+        assert_eq!(
+            types(plan(false, false).expect("direct")),
+            [
+                "constant _16*",
+                "const device _11*",
+                "const device _11*",
+                "texturecube<float>",
+                "sampler"
+            ]
+        );
+        assert_eq!(
+            types(plan(true, false).expect("direct"))[1..3],
+            ["device _11*", "device _11*"]
+        );
+        // a named struct is written under a name of SPIRV-Cross's choosing: the source path takes it
+        assert!(plan(false, true).is_none());
+    }
+
+    #[test]
+    fn pixel_shader_with_discard_and_output_or_loop_leaves_the_direct_path() {
+        let key = "0123456789abcdef";
+        let ctx = test_ctx(key);
+        let job = serde_json::json!({ "stage": "ps" });
+        let res = br#"{"notes":[]}"#;
+
+        let spv = |with_kill: bool, with_output: bool, with_loop: bool| {
+            let mut b = Vec::new();
+            if with_output {
+                b.extend(insn(OP_ENTRY_POINT, &[4, 1, 0x6E69_616D, 0, 7]));
+                b.extend(insn(OP_DECORATE, &[7, DEC_LOCATION, 0]));
+            } else {
+                b.extend(insn(OP_ENTRY_POINT, &[4, 1, 0x6E69_616D, 0]));
+            }
+            b.extend(insn(OP_TYPE_VOID, &[2]));
+            b.extend(insn(OP_TYPE_FLOAT, &[4, 32]));
+            b.extend(insn(OP_TYPE_VECTOR, &[5, 4, 4]));
+            b.extend(insn(OP_TYPE_POINTER, &[6, SC_OUTPUT, 5]));
+            b.extend(insn(33, &[3, 2]));
+            if with_output {
+                b.extend(insn(OP_VARIABLE, &[6, 7, SC_OUTPUT]));
+            }
+            b.extend(insn(OP_FUNCTION, &[2, 1, 0, 3]));
+            b.extend(insn(248, &[8]));
+            if with_loop {
+                b.extend(insn(OP_LOOP_MERGE, &[10, 9, 0]));
+                b.extend(insn(249, &[9]));
+                b.extend(insn(248, &[9]));
+                b.extend(insn(249, &[10]));
+                b.extend(insn(248, &[10]));
+            }
+            if with_kill {
+                b.extend(insn(OP_KILL, &[]));
+                b.extend(insn(248, &[11]));
+            }
+            b.extend(insn(253, &[]));
+            b.extend(insn(OP_FUNCTION_END, &[]));
+            spv_bytes(12, &b)
+        };
+
+        // Control: discard alone without outputs or loops, and output without discard, stay on direct path.
+        assert!(
+            try_direct_air_plan(
+                &ctx,
+                key,
+                &job,
+                &[],
+                &spv(true, false, false),
+                res,
+                &[],
+                true
+            )
+            .is_some()
+        );
+        assert!(
+            try_direct_air_plan(
+                &ctx,
+                key,
+                &job,
+                &[],
+                &spv(false, true, false),
+                res,
+                &[],
+                true
+            )
+            .is_some()
+        );
+        // discard_late (#4235): PS with discard + output must take the MSL rewrite path.
+        assert!(
+            try_direct_air_plan(
+                &ctx,
+                key,
+                &job,
+                &[],
+                &spv(true, true, false),
+                res,
+                &[],
+                true
+            )
+            .is_none()
+        );
+        // discard_unify simd_all (#4513): PS with discard + loop must take the MSL rewrite path.
+        assert!(
+            try_direct_air_plan(
+                &ctx,
+                key,
+                &job,
+                &[],
+                &spv(true, false, true),
+                res,
+                &[],
+                true
+            )
+            .is_none()
+        );
+        // early_killer (upstream 1ac400bca): PS with early_killer must take finish_with_mem for fragment_stores / main0_early.
+        let killer_job = serde_json::json!({ "stage": "ps", "early_killer": true });
+        assert!(
+            try_direct_air_plan(
+                &ctx,
+                key,
+                &killer_job,
+                &[],
+                &spv(false, true, false),
+                res,
+                &[],
+                true
+            )
+            .is_none()
+        );
     }
 }

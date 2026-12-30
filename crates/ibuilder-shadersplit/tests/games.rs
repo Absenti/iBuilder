@@ -2,18 +2,11 @@
 //! split (`shader_device.split`), whose sha256 per file is in `expected.json` (`tools/gen_games.py` writes both). Every game exercises one family of container readers end to end:
 //! the job planning, the reader, the merge order, the tables.
 
-use ibuilder_shadersplit::{Carve, NoGate, Ruzstd, SplitOptions, split};
+use crate::common::sha;
+use ibuilder_shadersplit::{BuiltinOodle, Carve, NoGate, Ruzstd, SplitOptions, split};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-
-fn sha(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
-}
 
 fn games() -> Vec<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games");
@@ -92,6 +85,11 @@ fn run_game(
         m
     });
     o.glslc_play = play.as_deref();
+    // `DM_OODLE_HOST` (tools/gen_eight.py): the game's files hold Oodle streams
+    let oodle = BuiltinOodle::new();
+    if exp["oodle"].as_bool() == Some(true) {
+        o.oodle = Some(&oodle);
+    }
     let log = Mutex::new(Vec::new());
     let r = split(&o, &Ruzstd, &NoGate, &|l| {
         log.lock().unwrap().push(l.to_string())

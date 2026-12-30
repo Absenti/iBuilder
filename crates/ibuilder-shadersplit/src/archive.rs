@@ -8,6 +8,7 @@ use crate::error::{Failure, Res};
 use crate::inflate::{self, Wrap};
 use crate::nvn::hcps_shaders;
 use crate::scan_types::{Ctx, Shader};
+use crate::snowdrop::snowdrop_objects;
 use crate::zlibx;
 use crate::zstd::{self, ZSTD_MAGIC};
 use crate::{red, unsupported};
@@ -1982,7 +1983,13 @@ pub fn ipk_shaders(
             }
             let s2 = latin1(&t[p + 4..p + 4 + l2]);
             p += 4 + l2 + 8;
-            let (d, fname) = if ver == 5 { (s2, s1) } else { (s1, s2) };
+            // Version 5 archives can store either (name, directory) or (directory, name).
+            // Only .fxb entries are read, so check the suffix (works even for empty or slashless directories).
+            let (d, fname) = if ver == 5 && !s2.ends_with(".fxb") {
+                (s2, s1)
+            } else {
+                (s1, s2)
+            };
             let name = if !d.is_empty() && !d.ends_with('/') {
                 format!("{d}/{fname}")
             } else {
@@ -2191,11 +2198,6 @@ fn snowdrop_wrapped(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<(usize, usiz
     Ok(out)
 }
 
-/// `snowdrop_objects(raw, where)`: delegates to [`crate::snowdrop::snowdrop_objects`] (both GLSLC and NVN2).
-fn snowdrop_objects(raw: &[u8], wh: &str) -> Res<Vec<Shader>> {
-    crate::snowdrop::snowdrop_objects(raw, wh)
-}
-
 /// `SNOWDROP_CACHE`: 0xabcd00d4, the decoded head of a bare cache record (`.mcache`)
 const SNOWDROP_CACHE: [u8; 4] = [0xd4, 0x00, 0xcd, 0xab];
 
@@ -2208,11 +2210,10 @@ fn snowdrop_zlib(d: &[u8], label: &str) -> Res<Vec<Shader>> {
     snowdrop_zlib_capped(d, label, SNOWDROP_ZLIB_MAX_RAW)
 }
 
-/// The most ONE bare cache file may decode to: [`inflate::MAX_DECODED`], 1 GiB (review r2, 4.1). `nraw` is the file's own word (a `u32`: up to 4 GiB) and one zlib stream of at most 0x10500 input
-/// bytes can carry ~68 MB (zlib's best ratio is ~1032:1), so a few MB of well-formed input made `raw` grow to GBs before `raw.len() != nraw` was ever looked at (measured: 0.5 MB in -> 937 MB RSS for
-/// 512 MiB; the engine's Python, which has the same loop with no cap, 0.5 MB in -> 950 MB). A truthful bomb costs about twice its size in memory, and no real `.mcache` comes near 1 GiB; past the cap
-/// the file is refused with a `[RED]` line that names it, instead of the process being killed for memory. Nothing under the cap behaves differently: `decompress(seg, Some(room + 1))` is
-/// `decompress(seg, None)` whenever the turn's output fits in `room`, so the text of a damaged stream or of a wrong `nraw` is the one the engine's Python gives.
+/// The most ONE bare cache file may decode to: [`inflate::MAX_DECODED`], 1 GiB. `nraw` is the file's own word (up to 4 GiB) and zlib's best ratio is ~1032:1,
+/// so a few MB of well-formed input would make `raw` grow to GBs before `raw.len() != nraw` is looked at. No real `.mcache` comes near 1 GiB; past the cap the
+/// file is refused with a `[RED]` line that names it. Nothing under the cap behaves differently: `decompress(seg, Some(room + 1))` is `decompress(seg, None)`
+/// whenever the turn's output fits in `room`.
 pub const SNOWDROP_ZLIB_MAX_RAW: usize = inflate::MAX_DECODED;
 
 /// `snowdrop_zlib` with the decoded-size cap as a parameter (the tests use a small one)
@@ -2815,7 +2816,6 @@ pub fn ue3_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
 
 pub const UE3_COMPACT_CTL_LEN: usize = 0x880;
 pub const UE3_COMPACT_HDR_LEN: usize = 0x30;
-pub const UE3_COMPACT_META_MAX: usize = 0x40;
 
 fn put32(b: &mut [u8], at: usize, vs: &[u32]) {
     for (i, v) in vs.iter().enumerate() {
@@ -2973,11 +2973,6 @@ pub fn ue3_package_ext(head: &[u8], ext: &str) -> bool {
         let v = u16::from_le_bytes([head[4], head[5]]);
         0 < v && v < 0x8000
     }
-}
-
-/// `ue3_package(head)` without extension
-pub fn ue3_package(head: &[u8]) -> bool {
-    ue3_package_ext(head, "")
 }
 
 /// `ue3_shared_buffers(d, label)` (ba15f55d, XCOM 2): the UniShaderBuffer export: after its UObject fields and one word, three length-prefixed byte arrays (control, code, reflection)
@@ -3344,5 +3339,141 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains(&inflate::cap_error(48)), "{err}");
+    }
+
+    #[test]
+    fn ipk_v5_reads_both_name_first_and_directory_first_fxb_entries() {
+        use crate::ctl::{GLSLC_MAGIC, KeyRules};
+        use crate::source::MemSource;
+        use crate::split::FileIndex;
+        use crate::unity::Trees;
+        use crate::zstd::Ruzstd;
+        use flate2::{Compression, write::ZlibEncoder};
+        use std::io::Write;
+
+        let deflate_zlib = |plain: &[u8]| {
+            let mut e = ZlibEncoder::new(Vec::new(), Compression::fast());
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        };
+
+        // Minimal synthetic GLSLC output (VS + PS) recognized by `glslc_shaders` (`glslc_layout`:
+        // +0x44 total size, +0x4c section count, first section header at +0x90, stride 0x90;
+        // GPU code section header: +0x00 ssz, +0x04 soff, +0x08 typ=0, +0x30 co, +0x34 ko, +0x38 kn, +0x3c cn).
+        let (vs_ctl, vs_code) = crate::bethesda::testkit::shader(10, crate::ctl::St::Vs, 0x100);
+        let (ps_ctl, ps_code) = crate::bethesda::testkit::shader(20, crate::ctl::St::Ps, 0x100);
+        let first = 0x90usize;
+        let stride = 0x90usize;
+        let sec0_off = first + 2 * stride;
+        let sec0_len = vs_ctl.len() + vs_code.len();
+        let sec1_off = sec0_off + sec0_len;
+        let sec1_len = ps_ctl.len() + ps_code.len();
+        let total_len = sec1_off + sec1_len;
+        let mut glslc = vec![0u8; total_len];
+        glslc[0..4].copy_from_slice(&GLSLC_MAGIC);
+        glslc[0x44..0x48].copy_from_slice(&(total_len as u32).to_le_bytes());
+        glslc[0x4c..0x50].copy_from_slice(&2u32.to_le_bytes());
+        for (idx, (off, ctl, code)) in
+            [(sec0_off, &vs_ctl, &vs_code), (sec1_off, &ps_ctl, &ps_code)]
+                .into_iter()
+                .enumerate()
+        {
+            let sh = first + idx * stride;
+            let ssz = (ctl.len() + code.len()) as u32;
+            glslc[sh..sh + 4].copy_from_slice(&ssz.to_le_bytes());
+            glslc[sh + 4..sh + 8].copy_from_slice(&(off as u32).to_le_bytes());
+            glslc[sh + 8..sh + 12].copy_from_slice(&0u32.to_le_bytes()); // GPU code
+            glslc[sh + 0x30..sh + 0x34].copy_from_slice(&0u32.to_le_bytes()); // co
+            glslc[sh + 0x34..sh + 0x38].copy_from_slice(&(ctl.len() as u32).to_le_bytes()); // ko
+            glslc[sh + 0x38..sh + 0x3c].copy_from_slice(&(code.len() as u32).to_le_bytes()); // kn
+            glslc[sh + 0x3c..sh + 0x40].copy_from_slice(&(ctl.len() as u32).to_le_bytes()); // cn
+            glslc[off..off + ctl.len()].copy_from_slice(ctl);
+            glslc[off + ctl.len()..off + ctl.len() + code.len()].copy_from_slice(code);
+        }
+
+        let make_ipk_v5 = |entries: &[(&str, &str, &[u8])], dir_first: bool| -> Vec<u8> {
+            let mut table = Vec::new();
+            let mut data = Vec::new();
+            for &(dir, fname, body) in entries {
+                let packed = deflate_zlib(body);
+                table.extend_from_slice(&1u32.to_be_bytes());
+                table.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                table.extend_from_slice(&(packed.len() as u32).to_be_bytes());
+                table.extend_from_slice(&0u64.to_be_bytes());
+                table.extend_from_slice(&(data.len() as u64).to_be_bytes());
+                let (s1, s2) = if dir_first {
+                    (dir, fname)
+                } else {
+                    (fname, dir)
+                };
+                table.extend_from_slice(&(s1.len() as u32).to_be_bytes());
+                table.extend_from_slice(s1.as_bytes());
+                table.extend_from_slice(&(s2.len() as u32).to_be_bytes());
+                table.extend_from_slice(s2.as_bytes());
+                table.extend_from_slice(&0u64.to_be_bytes());
+                data.extend_from_slice(&packed);
+            }
+            let base = 0x30u32 + table.len() as u32;
+            let mut out = Vec::new();
+            out.extend_from_slice(&[0x50, 0xec, 0x12, 0xba]); // magic
+            out.extend_from_slice(&5u32.to_be_bytes()); // version 5
+            out.extend_from_slice(&9u32.to_be_bytes()); // platform
+            out.extend_from_slice(&base.to_be_bytes());
+            out.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+            out.resize(0x30, 0);
+            out.extend_from_slice(&table);
+            out.extend_from_slice(&data);
+            out
+        };
+
+        let rules = KeyRules::default();
+        let zstd = Ruzstd;
+        let trees = Trees::new();
+        let dicts = HashMap::new();
+        let files = FileIndex::empty();
+        let log = |_: &str| {};
+        let cx = Ctx {
+            rules: &rules,
+            zstd: &zstd,
+            common: None,
+            borrowed: &trees,
+            zdicts: &dicts,
+            log: &log,
+            files: &files,
+            oodle: None,
+            bahs_var: std::cell::RefCell::new(HashMap::new()),
+            target_nvn2: None,
+        };
+        for dir_first in [false, true] {
+            for (dir, fname, want_path) in [
+                (
+                    "enginedata/shaders/compiled/nx/",
+                    "renderpct.fx.fxb",
+                    "enginedata/shaders/compiled/nx/renderpct.fx.fxb",
+                ),
+                ("nx", "font.fxb", "nx/font.fxb"),
+                ("", "nx/font.fxb", "nx/font.fxb"),
+            ] {
+                let ipk = make_ipk_v5(
+                    &[
+                        (dir, fname, &glslc),
+                        ("enginedata/shaders_dev/compiled/nx/", "dev.fx.fxb", &glslc),
+                    ],
+                    dir_first,
+                );
+                let mut found = Vec::new();
+                ipk_shaders(&cx, &MemSource(&ipk), "bundle_nn.ipk", &mut found).unwrap();
+                assert_eq!(
+                    found.len(),
+                    2,
+                    "dir_first={dir_first} dir={dir:?} fname={fname:?}"
+                );
+                assert!(
+                    found
+                        .iter()
+                        .all(|s| s.label.starts_with(&format!("/bundle_nn.ipk/{want_path}#")))
+                );
+            }
+        }
     }
 }

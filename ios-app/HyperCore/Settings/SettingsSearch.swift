@@ -46,9 +46,6 @@ struct SettingsSearchField: View {
             }
         }
         .padding(.horizontal, 12).frame(height: 40)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface(radius: 12)
     }
 }

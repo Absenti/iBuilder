@@ -4,7 +4,7 @@
 
 | Pièce | Où | Réseau |
 |---|---|---|
-| `apps.json` + `scripts/make-source.sh` | la source SideStore / AltStore et l'outil qui y ajoute une version à partir d'une IPA | aucun |
+| `apps.json` + `scripts/update-source.py` | la source SideStore / AltStore et l'outil qui y ajoute une version à partir d'une IPA | aucun |
 | `scripts/release-local.sh` | portes, IPA, entrée de source, sur ce Mac | aucun (sauf `--next` : clone de NX2Apple) |
 | `.github/workflows/engine-bump.yml` | la même chaîne, planifiée, sur un runner macOS qui a les entrées du moteur | GitHub |
 
@@ -27,36 +27,27 @@ Format : la spécification AltStore (<https://faq.altstore.io/developers/make-a-
 * App : `bundleIdentifier` `dev.ibuilder.app` (sensible à la casse), `name`, `developerName`, `localizedDescription` (français), `category` `utilities`, `iconURL`, `versions`, `appPermissions`.
 * Version : `version` = `CFBundleShortVersionString`, `buildVersion` = `CFBundleVersion` (l'entier monotone `YYYYMMDDHHMM` UTC que `package-ipa.sh` injecte : le plus récent d'abord, c'est le premier de la liste qui est « la dernière »), `date`, `downloadURL`, `size` (octets), `minOSVersion`, `localizedDescription` (notes), et `sha256`.
   La page AltStore ne documente **pas** `sha256` pour une version ; il est écrit quand même (les clients qui ne le connaissent pas l'ignorent) et sert aux vérifications du pipeline.
-* `appPermissions.entitlements` : AltStore compare cette liste à l'IPA et **refuse l'installation si elles diffèrent**. `make-source.sh` la relit donc dans la signature de l'exécutable (`codesign`, sinon `ldid`) ; aujourd'hui : `com.apple.developer.kernel.increased-memory-limit`. `appPermissions.privacy` : les clés `*UsageDescription` de l'Info.plist (aucune aujourd'hui).
+* `appPermissions.entitlements` : AltStore compare cette liste à l'IPA et **refuse l'installation si elles diffèrent**. `update-source.py --update-permissions` la relit donc dans la signature de l'exécutable ; aujourd'hui : `com.apple.developer.kernel.increased-memory-limit`. `appPermissions.privacy` : les clés `*UsageDescription` de l'Info.plist (aucune aujourd'hui).
 * `news` : une entrée (`identifier` unique).
 * La liste `versions` reprend celles d'iBuilder (0.1.0 à 0.1.8) ; chaque nouvelle entrée vient de `release-local.sh` ou du workflow `release.yml`, jamais d'une édition à la main.
 
 ### Le dépôt hébergeur : `Absenti/iBuilder`
 
-`sourceURL`, `iconURL`, `website` et `downloadURL` pointent vers `Absenti/iBuilder`. Les outils gardent `OWNER/REPO` comme valeur par défaut pour un fork : `make-source.sh --repo <owner>/<repo>` (ou la variable d'environnement `SOURCE_REPO`) le remplace dans tout le fichier, et le workflow passe le dépôt où il tourne. L'URL de téléchargement est :
+`sourceURL`, `iconURL`, `website` et `downloadURL` pointent vers `Absenti/iBuilder`. Les outils gardent `OWNER/REPO` comme valeur par défaut pour un fork : `update-source.py --repo <owner>/<repo>` (pour `release-local.sh`, aussi la variable d'environnement `SOURCE_REPO`) le remplace dans l'URL de téléchargement, et le workflow passe le dépôt où il tourne. L'URL de téléchargement est :
 
 ```
 https://github.com/<owner>/<repo>/releases/download/<tag>/<nom-de-l-ipa>
 ```
 
-avec le tag `v<version>-<build>` par défaut (par exemple `v0.1.0-202611290610`). L'IPA doit être jointe à la release de ce tag sous exactement ce nom (`--url` pour une autre adresse).
+avec le tag `v<version>-<build>` par défaut (par exemple `v0.1.0-202611290610`). L'IPA doit être jointe à la release de ce tag sous exactement ce nom.
 
-### `scripts/make-source.sh <ipa>`
+### `scripts/update-source.py`
 
-Lit l'IPA (jamais modifiée) : identifiant, version, build, iOS minimum, taille, sha256, entitlements, clés de confidentialité. Ajoute la version ou remplace celle qui a le même couple version + build, trie, garde les 10 dernières (`--keep`), valide tout le fichier **avant** d'écrire, écrit de façon atomique. `--out` écrit ailleurs sans toucher la source ; `--validate` ne fait que valider. Exemple sur l'IPA de test (copie de travail, la vraie source n'est pas modifiée) :
+Lit l'IPA (jamais modifiée) : identifiant, version, build, iOS minimum, taille, sha256, entitlements, clés de confidentialité. Ajoute la version ou remplace celle qui a le même couple version + build, trie par date, garde les 10 dernières (`--keep`), valide tout le fichier **avant** d'écrire, écrit de façon atomique. `--file` travaille sur une copie, `--dry-run` n'écrit rien, `--validate` ne fait que valider :
 
 ```
-scripts/make-source.sh ~/Downloads/iBuilderNX-test.ipa --repo example-owner/iBuilderNX --out /tmp/apps-test.json
-{
-  "version": "0.1.0",
-  "buildVersion": "202611290610",
-  "date": "2026-11-29T06:10:00Z",
-  "localizedDescription": "iBuilderNX 0.1.0 (build 202611290610).",
-  "downloadURL": "https://github.com/example-owner/iBuilderNX/releases/download/v0.1.0-202611290610/iBuilderNX-test.ipa",
-  "size": 20549376,
-  "sha256": "c49f46a42aa183defa2bb241334d2ad1b5f01046f8efaf7818f05f722beead56",
-  "minOSVersion": "17.0"
-}
+cp apps.json /tmp/apps-test.json
+python3 -I scripts/update-source.py --file /tmp/apps-test.json --tag v0.1.0-202611290610 --ipa ~/Downloads/iBuilderNX-test.ipa --repo example-owner/iBuilderNX --update-permissions
 ```
 
 ## 2. En local : `scripts/release-local.sh`
@@ -65,9 +56,37 @@ scripts/make-source.sh ~/Downloads/iBuilderNX-test.ipa --repo example-owner/iBui
 scripts/release-local.sh [--next] [--skip-tests] [--repo OWNER/REPO] [--notes TEXTE] [--dry-run]
 ```
 
-Dans l'ordre, chaque étape rouge arrête la course : `gate-all.sh --no-tests` ; `cargo test --release --workspace --exclude ibuilder-glvk` (`ibuilder-glvk` pilote des outils externes : la seule exclusion connue de `gate-all.sh`) ; `build-host.sh device` avec `HOST_TESTS=1` ; `package-ipa.sh device` ; `verify-ipa.sh` ; copie de l'IPA et de son `.sha256` dans `dist/release/` ; `make-source.sh`. Rien n'est commité ni poussé : `git diff apps.json` montre le résultat ; téléverser l'IPA sur la release est à faire à la main.
+Dans l'ordre, chaque étape rouge arrête la course : `gate-all.sh --no-tests` ; `cargo test --release --workspace --exclude ibuilder-glvk` (`ibuilder-glvk` pilote des outils externes : la seule exclusion connue de `gate-all.sh`) ; `build-host.sh device` avec `HOST_TESTS=1` ; `package-ipa.sh device` ; `verify-ipa.sh` ; copie de l'IPA et de son `.sha256` dans `dist/release/` ; `update-source.py`. Rien n'est commité ni poussé : `git diff apps.json` montre le résultat ; téléverser l'IPA sur la release est à faire à la main, après le fichier des listes de départ que le script nomme à la fin (ci-dessous).
 
 `--next` part de la base moteur suivante (`make-next-base.sh`, qui clone NX2Apple) et compare son **identifiant de chaîne de shaders** à `SHIPPED_CHAIN` (`sidestore/engine-pin.env`). S'il a bougé : arrêt (code 3) et le message que la CI mettrait dans une issue, sans rien construire. `--skip-tests` fait une version « rapide » qui n'est **pas** ce que la CI publierait.
+
+## Les listes de départ
+
+La liste de départ d'un jeu (`dm/games/<id>/pso_manifest.tsv.gz`) nomme les shaders et les pipelines à préparer avant sa première image. Il y en a 1 546, 71 Mo : elles ne sont plus dans l'IPA. `bundle-data.sh` appelle `scripts/seed-lists.py take`, qui
+
+* les met bout à bout dans **un seul fichier**, `dist/seed-lists/pso-lists-<empreinte>.bin` (et son `.sha256`), l'empreinte étant les 16 premiers caractères de son SHA-256 ;
+* laisse dans l'app un index, `dm/games/pso_lists.tsv` : pour chaque jeu la position, la taille, le SHA-256, le nombre de lignes, et l'adresse de téléchargement.
+
+L'app télécharge la partie utile (`Range`) quand un jeu en a besoin, depuis `https://github.com/Absenti/iBuilder/releases/download/pso-lists-<empreinte>/pso-lists-<empreinte>.bin` ([UPSTREAM-PROFILES.md](UPSTREAM-PROFILES.md), « The seed lists the app downloads »). Le même contenu donne toujours le même nom : tant que les listes ne changent pas, une nouvelle version de l'app n'a **rien** à publier ; quand elles changent, le nom change et l'ancien fichier reste pour les anciennes versions.
+
+Les lignes d'iBuilderNX pour un jeu sont à part, dans `app/game-tables/<id>/pso_extra.tsv` (même format, enregistré avec le moteur sur Mac) : celles d'une version du jeu que la liste du moteur ne couvre pas. Elles restent dans l'app et `shaderpack::merge_program_lists` les ajoute à la liste du paquet, même quand une liste plus récente du moteur la remplace.
+
+**À publier avant l'IPA**, une fois par empreinte :
+
+```
+F=$(ls dist/seed-lists/pso-lists-*.bin); T=$(basename "$F" .bin)
+gh release view "$T" --repo Absenti/iBuilder >/dev/null 2>&1 ||
+  gh release create "$T" "$F" "$F.sha256" --repo Absenti/iBuilder --prerelease --latest=false \
+    --title "Listes de départ $T" --notes "Données lues par iBuilderNX, une partie à la fois. Ne pas supprimer ni remplacer."
+python3 -I scripts/seed-lists.py online <App>/dm/games
+```
+
+La dernière commande lit l'index de l'app, demande au serveur une vraie partie du fichier publié et vérifie son SHA-256 : à lancer sur l'app de l'IPA qu'on publie. `build-ipa.yml`, `engine-bump.yml` et `release.yml` la lancent aussi et s'arrêtent si les listes manquent. `dist/seed-lists/` ne garde que le fichier de la dernière app faite.
+
+* **Ne jamais supprimer ni remplacer** une release `pso-lists-*` : chaque version installée de l'app lit la sienne. `--prerelease --latest=false` : ce n'est pas une version de l'app, et les workflows ne réagissent qu'aux tags `v*`.
+* Oubli ou panne : rien ne casse. Un build et un jeu continuent sans la liste, le journal le dit, l'app réessaie plus tard ; le jeu compile alors plus de shaders pendant la partie.
+* `SEED_LISTS_IN_IPA=1 scripts/package-ipa.sh device` garde les listes dans l'IPA (68 Mo de plus), sans index ni téléchargement. Hors CI, une IPA dont le fichier n'est pas en ligne les garde d'elle-même (`SEED_LISTS_IN_IPA=0` les retire quand même) : sans liste nulle part, chaque pipeline se compile pendant la partie.
+* `scripts/verify-ipa.sh` refuse une IPA qui a encore des listes à côté de l'index, ou des jeux sans l'un ni l'autre.
 
 ## 3. Le workflow `engine-bump.yml`
 
@@ -79,7 +98,7 @@ Désactivé tant que la variable de dépôt `ENGINE_BUMP_ENABLED` n'est pas `tru
 2. **engine** (macOS auto-hébergé) :
    * `scripts/make-next-base.sh` au nouveau commit NX2Apple (série de patchs de NX2Apple + `engine-patches-next/base`) ;
    * **chaîne de shaders changée** : rien n'est construit ni publié, une issue est ouverte (ou commentée) : il faut d'abord une mise à jour de l'app avec un nouveau portage Rust des shaders (`docs/ENGINE-UPSTREAM-SYNC.md`), puis `SHIPPED_CHAIN` est changé à la main ;
-   * **même chaîne** : `cargo test --release`, `gate-all.sh`, `build-host-next.sh device` avec `HOST_TESTS=1` (applique `engine-patches-next/`, `EXPECT_CHAIN=SHIPPED_CHAIN` : le script lui-même refuse une chaîne différente), `package-ipa.sh device`, `verify-ipa.sh` ;
+   * **même chaîne** : `cargo test --release`, `gate-all.sh`, `IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device` avec `HOST_TESTS=1` (applique `engine-patches-next/`, `EXPECT_CHAIN=SHIPPED_CHAIN` : le script lui-même refuse une chaîne différente), `package-ipa.sh device`, `verify-ipa.sh` ;
    * **tout vert** : release GitHub (IPA + `.sha256`), puis `apps.json` et `engine-pin.env` mis à jour sur la branche `release/engine-bump-<tag>` et une pull request (`main` est protégée : fusionner la PR est ce qui publie la mise à jour auprès des iPhone). Une étape rouge : une issue, pas de release.
 
 Une release créée avec le `GITHUB_TOKEN` du job ne déclenche pas `release.yml` (règle de GitHub contre les exécutions récursives) ; ce workflow liste donc lui-même la version dans `apps.json`. De même, la PR ouverte ainsi ne lance pas la CI toute seule (voir `release.yml`).

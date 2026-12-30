@@ -88,7 +88,7 @@ fn a_collection_builds_its_largest_application_with_its_own_update_by_default() 
         extract::default_application_id(&c, &keys, &Options::default()),
         Some(A)
     );
-    assert!(extract::has_embedded_update(&coll, &keys));
+    assert!(extract::has_embedded_update_for(&coll, &keys, None));
 
     let out = dir.join("merged");
     let r = extract::extract_with_update(&coll, &coll, &keys, &out).unwrap();
@@ -340,5 +340,141 @@ fn a_merge_in_one_file_writes_the_updates_control() {
     .unwrap();
     let r = extract::extract_with_update(&one, &one, &g::keys(), &dir.join("out")).unwrap();
     assert_eq!(r.control.as_deref(), Some(control2.0.as_str()));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A programme NCA of `title` with a plain (not CTR-Ex) RomFS holding `files`, and its ExeFS saying `tag`.
+fn programme(title: u64, tag: &[u8], files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    g::retitled(g::program_nca(g::exefs(tag), &g::romfs(files, &[])), title)
+}
+
+fn nca_name(n: u32) -> String {
+    format!("{n:032x}.nca")
+}
+
+fn meta(n: u32, kind: u8, id: u64, app: Option<u64>, contents: &[u32]) -> (String, Vec<u8>) {
+    let ids: Vec<[u8; 16]> = contents
+        .iter()
+        .map(|c| g::content_id_of(&nca_name(*c)))
+        .collect();
+    let version = if kind == 0x81 { 0x10000 } else { 0 };
+    (
+        format!("{n:032x}.cnmt.nca"),
+        g::meta_nca(kind, id, version, app, &ids),
+    )
+}
+
+fn write_nsp(path: &Path, entries: &[(String, Vec<u8>)]) {
+    std::fs::write(path, g::pfs0_owned(entries)).unwrap();
+}
+
+/// A container whose update is a whole programme (no CTR-Ex delta), listed by its patch CNMT: the update is found in it, as a delta one is.
+#[test]
+fn a_full_update_inside_the_container_is_found() {
+    let dir = tmp("full-update");
+    let coll = dir.join("Game.nsp");
+    let new = vec![("v.txt", b"new".to_vec())];
+    write_nsp(
+        &coll,
+        &[
+            // the base is the larger of the two: read alone, the container gives it
+            (
+                nca_name(1),
+                programme(A, b"OLD", &[("v.txt", vec![7u8; 200_000])]),
+            ),
+            (nca_name(2), programme(A, b"NEW", &new)),
+            meta(3, 0x80, A, None, &[1]),
+            meta(4, 0x81, A | 0x800, Some(A), &[2]),
+        ],
+    );
+    let keys = g::keys();
+    assert!(extract::has_embedded_update_for(&coll, &keys, None));
+    assert!(extract::has_embedded_update_for(&coll, &keys, Some(A)));
+    let out = dir.join("out");
+    let r = extract::extract_with_update(&coll, &coll, &keys, &out).unwrap();
+    assert_eq!(r.program, nca_name(2));
+    assert_eq!(r.version, Some(0x10000));
+
+    // without the patch CNMT nothing says it is an update
+    let plain = dir.join("Plain.nsp");
+    write_nsp(
+        &plain,
+        &[
+            (nca_name(1), programme(A, b"OLD", &new)),
+            meta(3, 0x80, A, None, &[1]),
+        ],
+    );
+    assert!(!extract::has_embedded_update_for(&plain, &keys, None));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An update given apart replaces the one the base container carries: a programme the embedded one touches and the given one does not is read from the base alone,
+/// and one only the embedded update added is not there (`nx_extract --list` reads the base by its Application meta).
+#[test]
+fn an_update_given_apart_is_the_only_one_the_other_programmes_are_read_with() {
+    let dir = tmp("apart");
+    let files = vec![("v.txt", b"x".to_vec())];
+    let base = dir.join("Base.nsp");
+    write_nsp(
+        &base,
+        &[
+            (nca_name(1), programme(A, b"MAIN", &files)),
+            (nca_name(2), programme(A + 1, b"SUB", &files)),
+            (nca_name(3), programme(A + 1, b"SUB-EMBEDDED", &files)),
+            (nca_name(4), programme(A + 2, b"ADDED-EMBEDDED", &files)),
+            meta(5, 0x80, A, None, &[1, 2]),
+            meta(6, 0x81, A | 0x800, Some(A), &[3, 4]),
+        ],
+    );
+    let update = dir.join("Update.nsp");
+    write_nsp(
+        &update,
+        &[
+            (nca_name(7), programme(A, b"MAIN-2", &files)),
+            meta(8, 0x81, A | 0x800, Some(A), &[7]),
+        ],
+    );
+    let keys = g::keys();
+    let open = |p: &Path| Opened::open(p, &keys, &Options::default()).unwrap();
+    let (base, update) = (open(&base), open(&update));
+    let flags = |update: Option<&Opened>| -> Vec<(u16, bool, bool)> {
+        extract::discover_sibling_programs(&base, update, A, &keys, &Options::default())
+            .iter()
+            .map(|s| (s.index, s.in_base, s.in_update))
+            .collect()
+    };
+    assert_eq!(flags(Some(&update)), [(1, true, false)]);
+    // its own embedded update still counts when no other is given
+    assert_eq!(flags(None), [(1, true, true), (2, false, true)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The integrity layer of a compressed RomFS lies under the compression: its hashes are of the stored bytes, and checking them is no damage.
+#[test]
+fn a_compressed_romfs_passes_the_integrity_check_it_was_written_with() {
+    let dir = tmp("ivfc-lz4");
+    let (files, empty) = g::sample_files();
+    let plain = g::romfs(&files, &empty);
+    let nsp = dir.join("lz4.nsp");
+    let nca = g::compressed_program_nca_hashed(g::exefs(b"MAIN"), &plain, 0x1000);
+    write_nsp(&nsp, &[(nca_name(1), nca.clone())]);
+    let keys = g::keys();
+    let out = dir.join("out");
+    let opts = Options::default()
+        .with_ivfc_verification()
+        .allowing_damaged();
+    let r = extract::extract_to_with(&nsp, &keys, &out, &opts).unwrap();
+    assert_eq!(r.damaged, Vec::<String>::new());
+    assert!(r.ivfc.expect("checked").master_ok);
+    assert_eq!(romfs(&out), plain);
+
+    // one stored byte changed (the RomFS section ends the NCA): the check says so
+    let mut bad = nca;
+    let at = bad.len() - 0x200;
+    bad[at] ^= 1;
+    write_nsp(&nsp, &[(nca_name(1), bad)]);
+    let opts = Options::default().with_ivfc_verification();
+    let e = extract::extract_to_with(&nsp, &keys, &dir.join("bad"), &opts);
+    assert!(e.is_err(), "{e:?}");
     std::fs::remove_dir_all(&dir).ok();
 }

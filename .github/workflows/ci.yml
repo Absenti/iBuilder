@@ -146,30 +146,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # The two inputs app/c/test/run.sh compiles against, at the versions the app is built with: zstd 1.5.7 (the decoder of app/c/stdzstd.c and the NSZ converter) and SPIRV-Cross
-      # vulkan-sdk-1.4.363.0 = f11ba9f (only its C header: the test links with -undefined dynamic_lookup). Public repositories, pinned by commit, no credentials.
-      - name: zstd 1.5.7 sources
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: facebook/zstd
-          ref: f8745da6ff1ad1e7bab384bd1f9d742439278e99 # v1.5.7
-          path: ext/zstd
-          persist-credentials: false
-          sparse-checkout: lib
-      - name: SPIRV-Cross header (vulkan-sdk-1.4.363.0)
+      # What app/c/test/run.sh compiles against, at the version the app is built with: SPIRV-Cross 41c2648c (scripts/build-spvc.sh; only its C header: the test links
+      # with -undefined dynamic_lookup). A public repository, pinned by commit, no credentials.
+      - name: SPIRV-Cross header (41c2648c)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: KhronosGroup/SPIRV-Cross
-          ref: f11ba9f0b21ba8fc15153d50a2a1ae31ab1cf8f7 # vulkan-sdk-1.4.363.0
+          ref: 41c2648c7d1d45b9c97922af2f6ad75e26802c29 # scripts/build-spvc.sh
           path: ext/spirv-cross
           persist-credentials: false
           sparse-checkout: |
             spirv_cross_c.h
             spirv.h
           sparse-checkout-cone-mode: false
-      - name: app/c/test/run.sh (NSZ converter and SPIRV-Cross driver, host build)
+      - name: app/c/test/run.sh (SPIRV-Cross driver, host build)
         run: |
-          ZSTD_SRC="$GITHUB_WORKSPACE/ext/zstd/lib" SPVC_INC="$GITHUB_WORKSPACE/ext/spirv-cross" OUT="$RUNNER_TEMP/ctest" sh app/c/test/run.sh 2>&1 | tee "$RUNNER_TEMP/ctest.txt"
+          SPVC_INC="$GITHUB_WORKSPACE/ext/spirv-cross" OUT="$RUNNER_TEMP/ctest" sh app/c/test/run.sh 2>&1 | tee "$RUNNER_TEMP/ctest.txt"
           grep -q 'ALL OK (0 failures)' "$RUNNER_TEMP/ctest.txt" || { echo "::error::app/c/test/run.sh did not end with ALL OK"; exit 1; }
 
   no-spawn:

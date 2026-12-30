@@ -2,22 +2,19 @@
 //! (measured: 1.25 GiB out of a 1.3 MB zlib stream or a 41 KB zstd frame -> 2.1-2.2 GB RSS). The cap is `inflate::MAX_DECODED`, 1 GiB; the tests use `*_capped` with a small one, and assert that nothing
 //! under the cap changes.
 
+mod common;
+
+use common::{nso, with_cx};
 use ibuilder_shadersplit::archive::{
     SNOWDROP_ZLIB_MAX_RAW, lz4_frame_capped, nested_zstd, nested_zstd_capped, snowdrop_shaders,
     snowdrop_zlib_capped, unsized_frame, xnb_decompress,
 };
 use ibuilder_shadersplit::ctl;
-use ibuilder_shadersplit::ctl::KeyRules;
 use ibuilder_shadersplit::inflate::{self, MAX_DECODED, Wrap, cap_error};
-use ibuilder_shadersplit::scan_types::Ctx;
 use ibuilder_shadersplit::source::{MemSource, Source, find_from};
-use ibuilder_shadersplit::split::FileIndex;
-use ibuilder_shadersplit::unity::Trees;
 use ibuilder_shadersplit::unity_bundle::Bundle;
 use ibuilder_shadersplit::zstd::{Ruzstd, Zstd};
 use ibuilder_shadersplit::{Failure, NoGate, SplitOptions, split};
-use std::cell::RefCell;
-use std::collections::HashMap;
 use std::io::Write;
 
 fn red(e: Failure) -> String {
@@ -155,9 +152,9 @@ fn an_lz4_block_that_declares_more_than_the_cap_is_refused_with_the_cap_named() 
 
 // ---- snowdrop_zlib: the cap on one bare cache file ---------------------------------------------------------------------------------------------------------------------------------
 
-/// A TRUTHFUL zlib bomb: `chunks` consecutive zlib streams of `chunk` zeros each, the first one starting with the 0xabcd00d4 head that announces exactly `chunks * chunk` bytes.
-/// The streams after the first are one encoding of `chunk` zeros, repeated: a 2 GiB bomb costs two encodings. Since nxnative e74c3fa7 every stream must decode to exactly 64 KB (the last one
-/// to the rest), so a truthful bomb is made of 64 KB streams; a bigger stream is refused at its first block.
+/// A TRUTHFUL zlib bomb: `chunks` consecutive zlib streams of `chunk` zeros each, the first one starting with the 0xabcd00d4 head that announces exactly
+/// `chunks * chunk` bytes. The streams after the first are one encoding, repeated: a 2 GiB bomb costs two encodings. Every stream must decode to exactly 64 KB
+/// (the last one to the rest): a bigger one is refused at its first block.
 fn snowdrop_bomb(chunks: usize, chunk: usize) -> Vec<u8> {
     let total = chunks * chunk;
     let n = (total - 20) as u32;
@@ -216,30 +213,6 @@ fn a_bomb_far_over_the_cap_is_refused_at_the_cap_and_holds_little_memory() {
     );
     let peak = ibuilder_testkit::peak_rss_bytes();
     assert!(peak < 320 << 20, "peak RSS {} MiB", peak >> 20);
-}
-
-/// a scan context with nothing in it (no dictionaries, no other files), for the readers that take one
-fn with_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
-    let rules = KeyRules::default();
-    let (trees, dicts, files, log) = (
-        Trees::new(),
-        HashMap::new(),
-        FileIndex::empty(),
-        |_: &str| {},
-    );
-    let cx = Ctx {
-        rules: &rules,
-        zstd: &Ruzstd,
-        common: None,
-        borrowed: &trees,
-        zdicts: &dicts,
-        log: &log,
-        files: &files,
-        oodle: None,
-        bahs_var: RefCell::new(HashMap::new()),
-        target_nvn2: None,
-    };
-    f(&cx)
 }
 
 /// The real cap, through the public entry: it needs a real 1 GiB decode (~20 s and ~1 GiB RSS in a debug build), so it is `#[ignore]`d; the 2 GiB bomb is announced above the cap and the decode stops at it
@@ -459,25 +432,6 @@ fn unity3d(zeros: usize, file: &[u8]) -> Vec<u8> {
     d
 }
 
-/// an uncompressed NSO with `text` as its text segment
-fn nso(text: &[u8]) -> Vec<u8> {
-    let mut h = vec![0u8; 0x100];
-    h[..4].copy_from_slice(b"NSO0");
-    let (n, end) = (
-        text.len() as u32,
-        text.len().next_multiple_of(0x1000) as u32,
-    );
-    for (i, (file, mem, size)) in [(0x100, 0, n), (0x100 + n, end, 0), (0x100 + n, end, 0)]
-        .into_iter()
-        .enumerate()
-    {
-        for (k, v) in [file, mem, size].into_iter().enumerate() {
-            h[0x10 + i * 0x10 + 4 * k..][..4].copy_from_slice(&u32::to_le_bytes(v));
-        }
-    }
-    [h, text.to_vec()].concat()
-}
-
 /// A Unity game split from its files: the shader labels, the split's log
 fn split_unity(name: &str, data: &[u8]) -> (Vec<String>, String, String) {
     let dir = ibuilder_testkit::temp_dir().join(name);
@@ -531,4 +485,211 @@ fn a_unity_bundle_over_the_cap_gives_its_shaders_and_holds_little_memory() {
     assert_eq!(none, None);
     let peak = ibuilder_testkit::peak_rss_bytes();
     assert!(peak < 320 << 20, "peak RSS {} MiB", peak >> 20);
+}
+
+/// Metroid Prime's packs and the VFS2 / Level-5 VFS3 archives are read by their tables: the files a game does not need from them are never in memory. Each file here is 600 MiB
+/// (sparse on disk) with its one shader, or its tables, behind the part nobody asks for
+#[test]
+fn packs_and_archives_of_600_mib_are_read_by_ranges() {
+    use std::io::{Seek, SeekFrom};
+    const GAP: u64 = 600 << 20;
+    fn le(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    fn put(f: &mut std::fs::File, at: u64, d: &[u8]) {
+        f.seek(SeekFrom::Start(at)).unwrap();
+        f.write_all(d).unwrap();
+    }
+    let dir =
+        ibuilder_testkit::temp_dir().join(format!("shadersplit-ranges-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (romfs, prof) = (dir.join("RomFS"), dir.join("profile"));
+    std::fs::create_dir_all(&romfs).unwrap();
+    std::fs::create_dir_all(prof.join("0100TESTTEST0000")).unwrap();
+    std::fs::write(prof.join("0100TESTTEST0000/game.tsv"), "name\tPacks\n").unwrap();
+    let file = |name: &str| std::fs::File::create(romfs.join(name)).unwrap();
+    // three shaders that differ in one byte of their code, one in each file
+    let shader = |k: u8| {
+        let mut d = glslc_output();
+        *d.last_mut().unwrap() = k;
+        d
+    };
+
+    // Retro Studios: a 'PACK' form, its 'ADIR' of two 36-byte entries {type, GUID, u64 offset, u64 length}, a texture and a material form
+    let chunk = |tag: &[u8], body: &[u8]| {
+        let mut d = tag.to_vec();
+        d.extend((body.len() as u64).to_le_bytes());
+        d.extend(le(&[0, 1, 1]));
+        d.extend_from_slice(body);
+        d
+    };
+    let form = |kind: &[u8], size: u64| {
+        let mut d = b"RFRM".to_vec();
+        d.extend(size.to_le_bytes());
+        d.extend(0u64.to_le_bytes());
+        d.extend_from_slice(kind);
+        d.extend(le(&[1, 1]));
+        d
+    };
+    // one SNVN record: code length, control length, a byte, stream length, the zlib stream of the code areas then the control sections
+    let retro = shader(1);
+    let (ctl, code) = (&retro[0x120..0x970], &retro[0x970..]);
+    let mut e = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(&[code, ctl].concat()).unwrap();
+    let z = e.finish().unwrap();
+    let mut record = vec![0u8; 16];
+    record.extend(le(&[code.len() as u32, ctl.len() as u32]));
+    record.push(0);
+    record.extend(le(&[z.len() as u32]));
+    record.extend(&z);
+    record.extend([0u8; 16]);
+    let snvn = chunk(b"SNVN", &record);
+    let mtrl = [form(b"MTRL", snvn.len() as u64), snvn].concat();
+    let table = 4 + 36 * 2;
+    let first = 0x20 + 0x18 + table as u64;
+    let mut adir = le(&[2]);
+    for (kind, off, len) in [
+        (b"TXTR", first, GAP),
+        (b"MTRL", first + GAP, mtrl.len() as u64),
+    ] {
+        adir.extend_from_slice(kind);
+        adir.extend([7u8; 16]);
+        adir.extend(off.to_le_bytes());
+        adir.extend(len.to_le_bytes());
+    }
+    let mut f = file("retro.pak");
+    let head = [
+        form(b"PACK", first + GAP + mtrl.len() as u64 - 0x20),
+        chunk(b"ADIR", &adir),
+    ]
+    .concat();
+    assert_eq!(head.len() as u64, first);
+    put(&mut f, 0, &head);
+    put(&mut f, first + GAP, &mtrl);
+
+    // VFS2: no directory, two stored files (mode 0), no name table
+    let (gap, cornfox) = (GAP as u32, shader(2));
+    let mut head = b"VFS2".to_vec();
+    head.extend(le(&[
+        0,
+        2,
+        0,
+        0,
+        0,
+        0,
+        0,
+        gap,
+        1,
+        1,
+        0,
+        0,
+        gap,
+        cornfox.len() as u32,
+        0,
+    ]));
+    let mut f = file("cornfox.vfs");
+    put(&mut f, 0, &head);
+    put(&mut f, head.len() as u64 + GAP, &cornfox);
+
+    // Level-5 VFS3: the file records {offset, stored, decoded, _, index, folder, method, dictionary}, the payload, then the chunk, dictionary and name tables
+    let mut head = b"VFS3\x10\0\0\0\x01\0\0\0".to_vec();
+    head.extend(le(&[1]));
+    head.extend([0u8; 28]);
+    head.extend(le(&[2]));
+    let level5 = shader(3);
+    let n = level5.len() as u64;
+    for (i, (off, len)) in [(0u64, GAP), (GAP, n)].into_iter().enumerate() {
+        for v in [off, len, len] {
+            head.extend(v.to_le_bytes());
+        }
+        head.extend(le(&[0, i as u32, 0]));
+        head.extend([3, 0, 0xff, 0xff]);
+    }
+    let payload = (head.len() as u64 + 24).next_multiple_of(16);
+    let chunks = payload + GAP + n;
+    let chunk_table = le(&[8, 0, 0]);
+    let dicts = chunks + chunk_table.len() as u64;
+    for v in [chunks, dicts, dicts + 8] {
+        head.extend(v.to_le_bytes());
+    }
+    let mut tables = chunk_table;
+    tables.extend(le(&[0, 0, 2]));
+    for name in [&b"a.bin"[..], b"b.vfxo"] {
+        tables.extend(le(&[name.len() as u32]));
+        tables.extend_from_slice(name);
+    }
+    let mut f = file("level5.vfs");
+    put(&mut f, 0, &head);
+    put(&mut f, payload + GAP, &level5);
+    put(&mut f, chunks, &tables);
+    drop(f);
+
+    let main = dir.join("main");
+    std::fs::write(&main, nso(&[0x11; 0x100])).unwrap();
+    let (pkg, tables) = (dir.join("pkg"), dir.join("tables"));
+    let mut o = SplitOptions::single(&romfs, &main, &pkg, &tables, &prof, "0100TESTTEST0000");
+    o.jobs = 1;
+    let log = std::sync::Mutex::new(String::new());
+    split(&o, &Ruzstd, &NoGate, &|l| {
+        *log.lock().unwrap() += &format!("{l}\n");
+    })
+    .unwrap();
+    let peak = ibuilder_testkit::peak_rss_bytes();
+    let log = log.into_inner().unwrap();
+    assert!(!log.contains("[RED]"), "{log}");
+    let map = std::fs::read_to_string(tables.join("shader_map.tsv")).unwrap();
+    for source in [
+        "/cornfox.vfs/#1#GLSLC@0x0",
+        "/level5.vfs#1/b.vfxo#GLSLC@0x0",
+        "/retro.pak/07070707070707070707070707070707#SNVN@",
+    ] {
+        assert!(map.contains(source), "{source}: {map}\n{log}");
+    }
+    assert!(log.contains("shaders: 3 (pixel 3)"), "{log}");
+    assert!(peak < 320 << 20, "peak RSS {} MiB", peak >> 20);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A VFS3 whose chunk (then dictionary) lists reach the next table before every file had its own: said as a damaged table, never a subtraction below zero
+#[test]
+fn a_vfs3_table_that_ends_early_is_refused() {
+    fn le(v: &[u32]) -> Vec<u8> {
+        v.iter().flat_map(|w| w.to_le_bytes()).collect()
+    }
+    // two files, no payload; the tables: {length, lists}, {dictionaries, length, them}, {names}
+    let vfs3 = |chunks: &[u32], dicts: &[u32]| {
+        let mut d = b"VFS3\x10\0\0\0\x01\0\0\0".to_vec();
+        d.extend(le(&[1]));
+        d.extend([0u8; 28]);
+        d.extend(le(&[2]));
+        for i in 0..2u32 {
+            d.extend([0u8; 24]);
+            d.extend(le(&[0, i, 0]));
+            d.extend([3, 0, 0xff, 0xff]);
+        }
+        let at = (d.len() + 24).next_multiple_of(16);
+        let (dicts_at, names_at) = (at + 4 * chunks.len(), at + 4 * (chunks.len() + dicts.len()));
+        for v in [at, dicts_at, names_at] {
+            d.extend((v as u64).to_le_bytes());
+        }
+        d.resize(at, 0);
+        d.extend(le(chunks));
+        d.extend(le(dicts));
+        d.extend(le(&[2]));
+        for name in [&b"a.vfxo"[..], b"b.vfxo"] {
+            d.extend(le(&[name.len() as u32]));
+            d.extend_from_slice(name);
+        }
+        d
+    };
+    let read = |d: Vec<u8>| {
+        ibuilder_shadersplit::vfs3::shader_members(&MemSource(&d), "t.vfs", &Ruzstd).map_err(red)
+    };
+    // whole tables are walked to their end: the first file, of no bytes, is what is refused
+    let whole = read(vfs3(&[8, 0, 0], &[1, 4, 0])).unwrap_err();
+    assert!(whole.contains("shader asset"), "{whole}");
+    let short_chunks = read(vfs3(&[4, 0], &[0, 0])).unwrap_err();
+    assert!(short_chunks.contains("chunk list"), "{short_chunks}");
+    let short_dicts = read(vfs3(&[8, 0, 0], &[2, 8, 4, 0])).unwrap_err();
+    assert!(short_dicts.contains("dictionar"), "{short_dicts}");
 }

@@ -21,7 +21,7 @@ struct PerfImpactEstimate: Equatable {
 /// sets, and a row the player changed replaces the profile's. Every sheet row with a cost or a gain is read (`GAME_SETTING_CHOICES` of
 /// settings.rs); the figures are rough orders of magnitude, not measurements (the sheet says so), and each total is capped.
 enum PerfImpactEstimator {
-    static func estimate(preset: String, rows: [String: String]) -> PerfImpactEstimate {
+    static func estimate(preset: String, rows: [String: String], honoursRenderScale: Bool = true) -> PerfImpactEstimate {
         func r(_ k: String) -> String { (rows[k] ?? "").lowercased() }
         var fpsPct = 0
         var heatDelta = 0   // positive = cooler, negative = hotter
@@ -36,24 +36,27 @@ enum PerfImpactEstimator {
         }
 
         // Resolution: the 3D size and MetalFX's levels set the same thing (the render scale); the larger of the two gains counts, not both.
-        var scaleFps = 0, scaleHeat = 0, scaleRam = 0
-        switch r("render_scale") {
-        case "0.75", "0.67", "0.65": (scaleFps, scaleHeat) = (15, 10)
-        case "0.59", "0.5": (scaleFps, scaleHeat, scaleRam) = (25, 15, 5)
-        case "0.4", "0.33": (scaleFps, scaleHeat, scaleRam) = (35, 20, 10)
-        default: break
+        // Neither gives anything to a game whose build does not honour the render scale: MetalFX enlarges there without making the 3D smaller.
+        if honoursRenderScale {
+            var scaleFps = 0, scaleHeat = 0, scaleRam = 0
+            switch r("render_scale") {
+            case "0.75", "0.67", "0.65": (scaleFps, scaleHeat) = (15, 10)
+            case "0.59", "0.5": (scaleFps, scaleHeat, scaleRam) = (25, 15, 5)
+            case "0.4", "0.33": (scaleFps, scaleHeat, scaleRam) = (35, 20, 10)
+            default: break
+            }
+            var mfxFps = 0, mfxHeat = 0
+            switch r("upscaler") {
+            case "metalfx_quality": (mfxFps, mfxHeat) = (10, 5)
+            case "metalfx_balanced": (mfxFps, mfxHeat) = (20, 10)
+            case "metalfx_performance": (mfxFps, mfxHeat) = (30, 15)
+            case "metalfx_auto": (mfxFps, mfxHeat) = (15, 5)
+            default: break   // off, metalfx_game (in place of the game's own upscaler: no change of cost claimed)
+            }
+            fpsPct += max(scaleFps, mfxFps)
+            heatDelta += max(scaleHeat, mfxHeat)
+            ramDelta += scaleRam
         }
-        var mfxFps = 0, mfxHeat = 0
-        switch r("upscaler") {
-        case "metalfx_quality": (mfxFps, mfxHeat) = (10, 5)
-        case "metalfx_balanced": (mfxFps, mfxHeat) = (20, 10)
-        case "metalfx_performance": (mfxFps, mfxHeat) = (30, 15)
-        case "metalfx_auto": (mfxFps, mfxHeat) = (15, 5)
-        default: break   // off, metalfx_game (in place of the game's own upscaler: no change of cost claimed)
-        }
-        fpsPct += max(scaleFps, mfxFps)
-        heatDelta += max(scaleHeat, mfxHeat)
-        ramDelta += scaleRam
 
         switch r("gfx_scale") {
         case "1": fpsPct += 10; heatDelta += 10
@@ -64,6 +67,7 @@ enum PerfImpactEstimator {
         switch r("framegen") {
         case "on", "1", "perf", "ultra": fpsPct += 40; heatDelta -= 10   // frames shown, not frames the game runs
         case "eco": fpsPct += 40; heatDelta -= 3   // the GPU only moves the pictures, a fifth of the work (engine 0700)
+        case "camera": fpsPct += 40; heatDelta -= 5   // the same, and the game's depth and picture without the HUD kept for it (engine 0800)
         default: break
         }
 
@@ -89,6 +93,8 @@ enum PerfImpactEstimator {
         }
         if r("memless") == "1" { ramDelta += 5 }
         if r("low_memory") == "1" { ramDelta += 10 }
+        if r("guest_file") == "1" { ramDelta += 40 }   // Elden Ring 7.1 → 3.4 GB, Dragon's Dogma 2 8.0 → 4.1 (Mac, 2026-12-27)
+        if r("tex_evict") == "1" { ramDelta += 5 }
         // the engine ignores the limit with Metal 4 pipelines (active by default when `pso_mtl4` is auto/bases/full; C2-C-3.20)
         if ["3000", "6000"].contains(r("pso_warm_max")), ["off", "0"].contains(r("pso_mtl4")) { ramDelta += 5 }
         if let bias = Double(r("lod_bias")), bias >= 1 { fpsPct += 5; ramDelta += 5 }
@@ -100,6 +106,13 @@ enum PerfImpactEstimator {
         default: break
         }
         if let d = Double(r("ue_view_distance")), d < 1 { fpsPct += d <= 0.4 ? 15 : d <= 0.6 ? 10 : 5 }
+
+        // « Qualité du jeu »: measured on two games (docs/reference/rendering.md of the engine), a quarter to a half more GPU time
+        switch r("DM_GAME_QUALITY") {
+        case "1": heatDelta -= 5
+        case "2": heatDelta -= 15
+        default: break
+        }
 
         if r("thermal_cap") == "1" { heatDelta += 15 }
         switch r("coolboost") {

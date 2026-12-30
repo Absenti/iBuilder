@@ -48,7 +48,8 @@ MATCH_CUTS	010078D000F88000	main:Use Xenoverse 2 full-rate timing	-	DRAGON BALL 
 MATCH_CUTS	0100801011C3E000	main:60 Hz gameplay timing and presentation	-	Persona 5 Strikers
 MATCH_CUTS	010080B00AD66000	main:Undertale GameMaker startup rate	-	Undertale
 MATCH_CUTS	01008CB0156BC000	main:Reverie frame scheduler and elapsed step	-	The Legend of Heroes: Trails into Reverie
-MATCH_CUTS	01008DB008C2C000	main:Pokémon Sword and Shield 60 Hz scheduler	-	Pokémon Shield
+MATCH_CUTS	01008DB008C2C000	main:Pokémon Sword and Shield 60 Hz scheduler and cutscenes	-	Pokémon Shield
+MATCH_CUTS	01008DB008C2C000	main:Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves	-	Pokémon Shield
 MATCH_CUTS	01008F2005154000	main:Snowdrop three-pool allocator: 12 GB of ranges → 4 GB	-	South Park: The Fractured But Whole
 MATCH_CUTS	01008F6008C5E000	main:Trinity 60 fps refresh rate	-	Pokémon Violet
 MATCH_CUTS	01008F6008C5E000	main:Trinity 60 fps refresh rate	-	Pokémon Violet
@@ -56,7 +57,8 @@ MATCH_CUTS	010095300B6A4000	main:South Park 60 fps target	-	South Park: The Stic
 MATCH_CUTS	010099801C4FA001	main:Peace Walker native 60 Hz timing	-	METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)
 MATCH_CUTS	0100A3D008C5C000	main:Trinity 60 fps refresh rate	-	Pokémon Scarlet
 MATCH_CUTS	0100A3D008C5C000	main:Trinity 60 fps refresh rate	-	Pokémon Scarlet
-MATCH_CUTS	0100ABF008968000	main:Pokémon Sword and Shield 60 Hz scheduler	-	Pokémon Sword
+MATCH_CUTS	0100ABF008968000	main:Pokémon Sword and Shield 60 Hz scheduler and cutscenes	-	Pokémon Sword
+MATCH_CUTS	0100ABF008968000	main:Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves	-	Pokémon Sword
 MATCH_CUTS	0100ACD0163D0000	main:UE3's GMalloc setup skipped	-	Batman: Arkham Knight
 MATCH_CUTS	0100ACD0163D0000	main:task ring push and pop barriers	-	Batman: Arkham Knight
 MATCH_CUTS	0100BDE00862A000	main:Mario Tennis Aces 60 fps render scheduler	-	Mario Tennis Aces
@@ -100,9 +102,10 @@ MATCH_FRAME_STEP	0100A00019DE0000	main#0:render size from the host's render scal
 MATCH_FRAME_STEP	0100A3900C3E2000	main#0:Origami King base clock	da005ed4d2ef6322	Paper Mario: The Origami King
 MATCH_FRAME_STEP	0100D2F00D5C0000	main#0:frame interval from the host step	c69e9b483a8f8341	Nintendo Switch Sports
 MATCH_FRAME_STEP	0100ECD018EBE000	main#0:frame step clock	0a1224844dc62186	Paper Mario: The Thousand-Year Door
-MATCH_FRAME_STEP	0100F2C0115B6000	main#0:60 fps frame step and render scale	1837da8281259a60	The Legend of Zelda: Tears of the Kingdom
+MATCH_FRAME_STEP	0100F2C0115B6000	main#0:60 fps frame step and render scale	eb22aecb62adb4fc	The Legend of Zelda: Tears of the Kingdom
 MATCH_FRAME_STEP	0400486024DEC000	main#0:frame ratio from the host's step	7a62a5a9e1179cd4	The Legend of Zelda: Ocarina of Time
 MATCH_FRAME_STEP	0400C3F00006E000	main#0:frame interval from the host's step	5e119d2e1a7b47d9	Mario Kart World
+MATCH_STUBS	0100000000010000	main#0:serialize InitSystem before opening scene initialization	754221db6c41397a	Super Mario Odyssey
 MATCH_STUBS	010003402954C000	main#0:First-run license loads before the inactive menu scene	21596a7d391a5f3b	GRIME II
 MATCH_STUBS	01000A10041EA000	main#0:keep startup input and file I/O outside the Havok router table	4c08cd0417c9fe78	The Elder Scrolls V: Skyrim
 MATCH_STUBS	01000A10041EA000	main#1:keep startup input and file I/O outside the Havok router table	4c08cd0417c9fe78	The Elder Scrolls V: Skyrim
@@ -116,14 +119,17 @@ MATCH_STUBS	01006CF00CF60000	main#0:Storm 4 60 fps display cadence and Scaleform
 MATCH_STUBS	01006E001823C000	main#0:Select the native 60 fps timing mode for one-player races	6fca4085ec00607d	Sonic Racing: CrossWorlds
 MATCH_STUBS	010074F013262000	main#0:event completion follows the native frame interval	beeea70a15cb4f5f	Xenoblade Chronicles 3
 MATCH_STUBS	01007EF00011E000	main#0:render scale	adacc347ecfbf05e	The Legend of Zelda: Breath of the Wild
+MATCH_STUBS	01008DB008C2C000	main#0:Pokémon Sword and Shield 60 Hz battle sequence and task pacing	1c15158421deb10b	Pokémon Shield
 MATCH_STUBS	01008DD013200000	main#0:Unity's constant-buffer table locked on the shared device	b1fddf1000194ba3	Ori and the Will of the Wisps
 MATCH_STUBS	010099801C4FA001	main#0:render-thread synchronization	0705de0a3a9783a0	METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)
 MATCH_STUBS	0100A5B00BDC6000	main#0:Preserve the three mixed-case RomFS paths in BaseEngine file opens	8a6252480498a1b0	FINAL FANTASY VII
 MATCH_STUBS	0100A7C01B792000	main#0:offline skin verification skips empty entitlement set	3b9975c31285723d	Minecraft Dungeons II
 MATCH_STUBS	0100A7C01B792000	main#1:lobby disconnect null-player guard	3b9975c31285723d	Minecraft Dungeons II
+MATCH_STUBS	0100ABF008968000	main#0:Pokémon Sword and Shield 60 Hz battle sequence and task pacing	1c15158421deb10b	Pokémon Sword
 MATCH_STUBS	0100B7C00933A000	main#0:cutscene fade scheduling uses the sequence frame rate	8b2a14873f48a9d4	Pikmin 4
 MATCH_STUBS	0100C6F01C4F8001	main#0:render-thread synchronization	0705de0a3a9783a0	METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)
-MATCH_STUBS	0100C9F009F7A000	main#0:player camera angular step follows the native interval	7b058683143c9d9c	Xenoblade Chronicles 2: Torna - The Golden Country
+MATCH_STUBS	0100C9F009F7A000	main#0:player camera angular step follows the native interval	ef4ba90783fbc14d	Xenoblade Chronicles 2: Torna - The Golden Country
+MATCH_STUBS	0100C9F009F7A000	main#1:BF2 simulation, SceneView, cutscene and minigame timing follows the native interval	ef4ba90783fbc14d	Xenoblade Chronicles 2: Torna - The Golden Country
 MATCH_STUBS	0100CE4010AAC000	main#0:CFlat gameplay ticks under the Unity 60 fps target	5376691f4e512eb6	FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition
 MATCH_STUBS	0100D0400D27A000	main#0:script and transition timing under the Unity 60 fps target	5e5fb5b8238aff89	Romancing SaGa 3
 MATCH_STUBS	0100D2D0190A4000	main#0:Storm Connections native 60 fps, logo clock and stage selection	69cdb89314417906	NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS
@@ -132,12 +138,16 @@ MATCH_STUBS	0100D2F00D5C0000	main#1:Bowling step rate synced to the framework in
 MATCH_STUBS	0100DCA0064A6000	main#0:RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672)	d2e07f5c2c96efa9	Luigi's Mansion 3
 MATCH_STUBS	0100DCA0064A6000	main#1:RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672)	d2e07f5c2c96efa9	Luigi's Mansion 3
 MATCH_STUBS	0100E7A019246000	main#0:Use initialized game options when the title controller runs before the splash ends	8b64de058f4687a8	Library Of Ruina
-MATCH_STUBS	0100E95004038000	main#0:player camera angular step follows the native interval	7b058683143c9d9c	Xenoblade Chronicles 2
+MATCH_STUBS	0100E95004038000	main#0:player camera angular step follows the native interval	ef4ba90783fbc14d	Xenoblade Chronicles 2
+MATCH_STUBS	0100E95004038000	main#1:BF2 simulation, SceneView, cutscene and minigame timing follows the native interval	ef4ba90783fbc14d	Xenoblade Chronicles 2
 MATCH_STUBS	0100ED7012DB2000	main#0:Romance XIV 60 fps startup	97635a7f4cd78c4f	ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
 MATCH_STUBS	0100F0E0136BE000	main#0:60 fps frame wait and game clock	f4d62d38666348ef	Uncharted Waters IV with Power-Up Kit HD Version
+MATCH_STUBS	0100F2C0115B6000	main#0:screen-pick model finalization lifetime	eb22aecb62adb4fc	The Legend of Zelda: Tears of the Kingdom
+MATCH_STUBS	0400000000010000	main#0:serialize InitSystem before opening scene initialization	754221db6c41397a	Super Mario Odyssey
 MATCH_STUBS	04007EF01F8AE000	main#0:cloth and hair Verlet solver timing	372b65ccd048d176	Fire Emblem Fortune's Weave
 MATCH_STUBS	04008C6024BB4000	main#0:native Performance mode default	21e0c3e5fd5e9b38	The Elder Scrolls V: Skyrim Anniversary Edition
 MATCH_STUBS	0400DDB020648000	main#0:Publish shader-cache references after initialization	fc435cbd7ab48156	Cyberpunk 2077
+MATCH_STUBS	0400F2C0115B6001	main#0:screen-pick model finalization lifetime	b51775a417ce7d7c	The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition
 MATCH_STUBS	engine_patches.py	main#0:Unreal movie end marker timing	3e4ddc7850ef5d2c	engine_patches.py
 MATCH_STUBS	engine_patches.py	main#10:REDengine 3 luminance histogram clear barrier	3e4ddc7850ef5d2c	engine_patches.py
 MATCH_STUBS	engine_patches.py	main#1:Saber visibility barrier	3e4ddc7850ef5d2c	engine_patches.py

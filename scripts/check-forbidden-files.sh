@@ -107,9 +107,8 @@ if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/n
   MODE=git
   git ls-files -z --cached --others --exclude-standard > "$LIST" || { echo "check-forbidden-files: git ls-files failed" >&2; exit 2; }
 elif command -v git >/dev/null 2>&1 && [ -f .gitignore ]; then
-  # Not a git work tree (the project lives without one before its first push): git's own ignore engine on a throw-away index OUTSIDE the tree (GIT_DIR in $TMP), so the list is
-  # what a first `git add -A` would take: .gitignore applies exactly as it will on the push (dist/, target/, scripts/local.env are ignored there). Review r3 §5.14: the plain walk below
-  # listed those ignored outputs too (the .ipa and dylibs of dist/, the machine-local env file) and reported them as forbidden.
+  # Not a git work tree: git's own ignore engine on a throw-away index OUTSIDE the tree (GIT_DIR in $TMP), so the list is what a first `git add -A` would take;
+  # the plain walk below also lists ignored outputs (dist/, target/, scripts/local.env).
   MODE=gitignore
   GIT_DIR="$TMP/ignore-index" git --work-tree=. init -q >/dev/null 2>&1 \
     && GIT_DIR="$TMP/ignore-index" git --work-tree=. ls-files -z --others --exclude-standard > "$LIST" \
@@ -120,8 +119,8 @@ else
 fi
 
 hit() { printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$HITS"; }
-# hex of the first 516 bytes (enough for every magic below), lower case, no spaces or newlines. One process per file: `xxd -p -c 516` prints a single line. The previous version used a bash
-# substitution (`${h// /}`) on the `od` output, which is quadratic: 495.8 ms per call under fr_FR.UTF-8 (55.4 ms under LC_ALL=C); `od | tr -d ' \n'` is the portable fallback when xxd is missing.
+# hex of the first 516 bytes (enough for every magic below), lower case, no spaces or newlines, in one process per file: `xxd -p -c 516`, or `od | tr -d ' \n'`
+# when xxd is missing (a bash substitution on the output is quadratic: 0.5 s per file).
 if [ "$(printf 'AB' | xxd -p -c 516 -l 516 2>/dev/null)" = 4142 ]; then   # probe: an xxd that rejects -c 516 must not silently blind the magic checks
   head_hex() { xxd -p -c 516 -l 516 "$1" 2>/dev/null; }
 else

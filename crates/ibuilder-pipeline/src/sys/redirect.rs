@@ -1,6 +1,5 @@
-//! The guest's own output: nowhere to look for it otherwise (DECISIONS trap 20). The guest (the host dylib, then the game's `nnMain`) writes to fd 1 and 2. In the app those are the
-//! managed runtime's console, not a file, so a boot that died left no line saying how far it got. `dup2` the guest's stdout and stderr onto `Documents/gameapp.guest.log` for the duration of
-//! the boot, so the next "it quit" arrives with the guest's own last words (the host's banner, `>>> nnMain`, an abort message). The originals are restored if the boot returns.
+//! The guest's own output (DECISIONS trap 20): the host and the game write to fd 1 and 2, which in the app are no file. Both are `dup2`'d onto
+//! `Documents/gameapp.guest.log` for the duration of the boot, and restored if it returns.
 
 use std::ffi::CString;
 use std::path::Path;

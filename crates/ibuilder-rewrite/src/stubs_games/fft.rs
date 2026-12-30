@@ -7,6 +7,7 @@ use crate::matching::{Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::GamePort;
 use ibuilder_a64::asm::{b, ldrx, strx};
+use ibuilder_a64::bits::sx as signed;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub static PORT: GamePort = GamePort {
@@ -31,15 +32,6 @@ const SYM_UNLOCK_MUTEX: &str = "_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE";
 const LDR_X0_X0: u32 = 0xf9400000;
 const RET_WORD: u32 = 0xd65f03c0;
 const NOP_WORD: u32 = 0xd503201f;
-
-fn signed(n: u32, bits: u32) -> i64 {
-    let n = n as i64;
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
 
 fn rd_u32(img: &[u8], off: i64) -> u32 {
     let o = off as usize;

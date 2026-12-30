@@ -48,13 +48,43 @@ final class RemoteCovers: ObservableObject {
 
     /// A name that is safe as a file name and stable for one remote file.
     nonisolated static func key(_ r: RemoteFile) -> String {
-        let h = SHA256.hash(data: Data((r.sourceId + "|" + r.remote).utf8))
-        return h.prefix(12).map { String(format: "%02x", $0) }.joined()
+        // the id is the text hashed: the shelf asks every row of a source at every rebuild
+        let id = r.id as NSString
+        if let k = keys.object(forKey: id) { return k as String }
+        let h = SHA256.hash(data: Data((id as String).utf8))
+        let k = h.prefix(12).map { String(format: "%02x", $0) }.joined()
+        keys.setObject(k as NSString, forKey: id)
+        return k
     }
 
-    /// Stable cover cache key for a local game archive filename (persisted across download -> build).
-    nonisolated static func localKey(forFileName name: String) -> String {
-        let h = SHA256.hash(data: Data(name.lowercased().utf8))
+    /// `key` by file id.  `NSCache`: safe from the reading task too, and it compares the ids byte for byte, as the hash does.
+    nonisolated(unsafe) private static let keys: NSCache<NSString, NSString> = {
+        let c = NSCache<NSString, NSString>()
+        c.countLimit = 20_000
+        return c
+    }()
+
+    /// The list `coverIndex` was made from.
+    private var indexed: [RemoteFile] = []
+    private var coverIndex = RemoteCoverIndex([])
+
+    /// Uppercased 16-hex-digit title ID when `titleId` is valid, else nil.
+    nonisolated static func normalizedTitleId(_ titleId: String?) -> String? {
+        guard let raw = titleId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+              raw.count == 16,
+              raw.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) }) else {
+            return nil
+        }
+        return raw
+    }
+
+    /// Stable cover cache key for a local game archive (persisted across download -> build).
+    /// Includes the known title ID so replacing a file with another game of the same name never reuses
+    /// the old cover; falls back to the lowercased filename alone when no valid title ID is known.
+    nonisolated static func localKey(forFileName name: String, titleId: String? = nil) -> String {
+        let lower = name.lowercased()
+        let seed = normalizedTitleId(titleId).map { "\(lower)|\($0)" } ?? lower
+        let h = SHA256.hash(data: Data(seed.utf8))
         return "local-" + h.prefix(12).map { String(format: "%02x", $0) }.joined()
     }
 
@@ -128,9 +158,10 @@ final class RemoteCovers: ObservableObject {
     }
 
     /// Persists cover artwork for a downloaded or locally imported archive file.
-    func persistCover(_ data: Data, forFileName name: String, notify: Bool = true) {
+    func persistCover(_ data: Data, forFileName name: String, titleId: String? = nil, notify: Bool = true) {
         guard !data.isEmpty, !name.isEmpty else { return }
-        let k = Self.localKey(forFileName: name)
+        let effectiveTid = Self.normalizedTitleId(titleId) ?? FolderScan.titleId(in: name)
+        let k = Self.localKey(forFileName: name, titleId: effectiveTid)
         memory[k] = data
         missingCache.remove(k)
         let outURL = Self.dir.appendingPathComponent(k + ".jpg")
@@ -154,20 +185,34 @@ final class RemoteCovers: ObservableObject {
 
     /// Resolves cover art for a local unbuilt/downloaded file or external archive, falling back to matching remote source covers.
     func icon(forFileName name: String, titleId: String?, remotes: [RemoteFile]) -> Data? {
-        let k = Self.localKey(forFileName: name)
+        let effectiveTid = Self.normalizedTitleId(titleId) ?? FolderScan.titleId(in: name)
+        let k = Self.localKey(forFileName: name, titleId: effectiveTid)
         if let m = memory[k] { return m }
         if !missingCache.contains(k) {
             if let d = loadDisk(k) {
                 memory[k] = d
                 return d
             }
+            if effectiveTid != nil {
+                let legacy = Self.localKey(forFileName: name, titleId: nil)
+                if legacy != k {
+                    if let migrated = LocalCoverMigrationLogic.migrateLegacyCover(in: Self.dir, from: legacy, to: k),
+                       let d = loadDisk(migrated.deletingPathExtension().lastPathComponent) {
+                        memory[k] = d
+                        memory[legacy] = nil
+                        missingCache.remove(k)
+                        return d
+                    }
+                }
+            }
             missingCache.insert(k)
         }
-        let cleanTid = titleId?.uppercased()
-        for matched in remotes where matched.name.caseInsensitiveCompare(name) == .orderedSame
-            || (cleanTid.map { !$0.isEmpty && (matched.titleId ?? FolderScan.titleId(in: matched.name))?.uppercased() == $0 } ?? false) {
-            if let remoteIcon = icon(for: matched) {
-                persistCover(remoteIcon, forFileName: name, notify: false)
+        // the same list is seen at once (`==` compares its storage first)
+        if indexed != remotes { coverIndex = RemoteCoverIndex(remotes.map { ($0.name, self.fileTitleId(for: $0) ?? $0.titleId) }) }
+        indexed = remotes
+        for i in coverIndex.matches(name: name, titleId: effectiveTid) {
+            if let remoteIcon = icon(for: remotes[i]) {
+                persistCover(remoteIcon, forFileName: name, titleId: effectiveTid, notify: false)
                 return remoteIcon
             }
         }
@@ -188,11 +233,15 @@ final class RemoteCovers: ObservableObject {
             let fileName = url.lastPathComponent
             let ext = url.pathExtension.lowercased()
             guard ["nsp", "xci", "nsz", "xcz"].contains(ext) else { continue }
-            let tid = e.titleId ?? FolderScan.titleId(in: fileName)
+            let tid = Self.normalizedTitleId(e.titleId) ?? e.meta?.titleIdHex ?? FolderScan.titleId(in: fileName)
             if case .base = ContentKind.of(meta: e.meta, titleId: tid) {} else { continue }
-            let k = Self.localKey(forFileName: fileName)
+            let k = Self.localKey(forFileName: fileName, titleId: tid)
             let tk = "\(k)|\(e.size)"
             if memory[k] != nil || fm.fileExists(atPath: Self.dir.appendingPathComponent(k + ".jpg").path) { continue }
+            if tid != nil {
+                let legacy = Self.localKey(forFileName: fileName, titleId: nil)
+                if LocalCoverMigrationLogic.migrateLegacyCover(in: Self.dir, from: legacy, to: k) != nil { continue }
+            }
             if triedLocal.contains(tk) { continue }
             if fileName.contains("\t") || fileName.contains("\n") || e.id.contains("\t") || e.id.contains("\n") { continue }
             todo.append((fileName, e.id, e.size, ext, k, tk))
@@ -409,13 +458,7 @@ final class RemoteCovers: ObservableObject {
         let fm = FileManager.default
         let outcomes = Self.loadOutcomes()
         let haveKeys = Engine.keysPresent
-        let localNames: Set<String> = {
-            var s = Set<String>()
-            for d in [Engine.gamesDir, Engine.importsDir, Engine.documents] {
-                for n in (try? fm.contentsOfDirectory(atPath: d.path)) ?? [] { s.insert(n.lowercased()) }
-            }
-            return s
-        }()
+        let localNames = Set(SourceStore.localNames().map { $0.lowercased() })
         var todo: [(RemoteFile, String)] = []
         var keysNote = false
         for r in SourceStore.shared.files(of: sourceId) {
@@ -617,7 +660,10 @@ final class RemoteCovers: ObservableObject {
             }
         }
         Self.saveOutcomes(outcomes)
-        if newIds { SourceStore.shared.noteFileIds() }
+        if newIds {
+            indexed = []
+            SourceStore.shared.noteFileIds()
+        }
         if landed > 0 {
             revision &+= 1
             NotificationCenter.default.post(name: SourceStore.landed, object: nil)

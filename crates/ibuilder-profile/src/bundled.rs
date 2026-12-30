@@ -1,19 +1,15 @@
 //! Upstream profiles bundled with the app: the `game.tsv` (and the small tables beside it) of every game upstream (`seedds/nxnative`
-//! `dm/games/<title ID>/`) profiles and the engine tree the app is built from does not register, imported into `app/game-tables/<id>/`,
-//! which `scripts/bundle-data.sh` already bundles as `dm/games/<id>/` (its third loop: a folder with a `game.tsv` the engine does not
-//! register is copied whole, `*.tsv`). On the phone such a game is then a registered one: no network, no guess.
+//! `dm/games/<title ID>/`) profiles and the app's engine tree does not register, imported into `app/game-tables/<id>/`, which
+//! `scripts/bundle-data.sh` bundles as `dm/games/<id>/`.
 //!
-//! Each folder passes the check the online path makes ([`crate::upstream::validate_dir`]: title ID, keys within the engine's schema plus
-//! the keys of the engine's own tables ([`crate::upstream::known_keys`]), rendered, the pipeline list's rows read) before it is copied.
-//! An imported folder carries [`MARKER`] (not a `.tsv`, so it is not bundled): the commit it came from and each file's git blob SHA-1. A
-//! folder without it is hand-curated and never touched. An import run removes the imported folders it no longer imports (the game is
-//! now registered by the engine, refused, or gone upstream), so an engine that starts registering a game is not overridden by an old copy.
+//! Each folder passes the check the online path makes ([`crate::upstream::validate_dir`]) before it is copied. An imported folder carries
+//! [`MARKER`] (not a `.tsv`, so it is not bundled): the commit it came from and each file's git blob SHA-1. A folder without it is
+//! hand-curated and never touched. An import run removes the imported folders it no longer imports, so an engine that starts registering a
+//! game is not overridden by an old copy.
 //!
 //! Where a game's profile comes from on the phone (`derive::derive`), first to last:
-//! 1. this device's own corrections: a copy in `Documents/profile-derived/<id>/` with heap check notes, laid over 2 or 3 (and the
-//!    per-game `env.txt` switches at boot, over everything);
-//! 2. the bundled table, `dm/games/<id>/game.tsv`: the engine's, the hand-curated overrides of `app/game-tables`, and the upstream tables
-//!    imported here;
+//! 1. this device's own corrections, `Documents/profile-derived/<id>/`, laid over 2 or 3 (and the per-game `env.txt` switches at boot);
+//! 2. the bundled table, `dm/games/<id>/game.tsv`;
 //! 3. upstream asked online (`Documents/profiles-cache/<id>/`), only for a game none of 2 knows;
 //! 4. the guessed (provisional) profile derived from the extraction.
 use crate::upstream::{CONSUMED, SEED_LISTS, git_blob_sha1_file, is_title_id, validate_dir};

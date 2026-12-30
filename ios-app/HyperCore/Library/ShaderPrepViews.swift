@@ -12,6 +12,8 @@ struct ShaderPrepSection: View {
     @State private var scopeChoice: ShaderPrep.Scope?
     @State private var gpuArchive = GpuArchiveStatus()
     @State private var confirmGpuArchive = false
+    /// the game this block shows: a list that arrives late is of the game before, when the queue went on meanwhile
+    @State private var shownID = ""
 
     private var scope: ShaderPrep.Scope { scopeChoice ?? prep.defaultScope(plan) }
     private var running: Bool { prep.isCurrent(game.id) }
@@ -79,14 +81,14 @@ struct ShaderPrepSection: View {
             gpuArchiveBlock
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-        )
-        .onAppear {
-            prep.refreshPlan(game.id, force: true)
-            refreshGpuArchive()
+        .cardSurface()
+        .onAppear { load() }
+        // « Préparation des shaders » keeps this block in place when the queue goes to its next game: the GPU archive's counts, the chosen scope and a question
+        // still asked were the previous game's, and its buttons act on the new one
+        .onChange(of: game.id) { _, _ in
+            scopeChoice = nil
+            confirmGpuArchive = false
+            load()
         }
         .onChange(of: chain.runEndCount) { _, _ in
             prep.refreshPlan(game.id, force: true)
@@ -104,11 +106,24 @@ struct ShaderPrepSection: View {
         }
     }
 
+    private func load() {
+        let asked = game.id
+        shownID = asked
+        prep.refreshPlan(game.id, force: true)
+        refreshGpuArchive()
+        // the plan counts and orders the shaders by the game's list: asked for when it is not here, and the plan read again with it
+        SeedLists.shared.inBackground(game.id, going: "la préparation se fait") {
+            prep.refreshPlan(game.id, force: true)
+            if shownID == asked { refreshGpuArchive() }
+        }
+    }
+
     private func refreshGpuArchive() {
         let tid = game.id
         let docs = Engine.documents
         var dirs = [
             docs.appendingPathComponent("profile-derived/\(tid)"),
+            SeedLists.folderURL.appendingPathComponent(tid),
             docs.appendingPathComponent("profiles-cache/\(tid)"),
         ]
         if let bundle = Bundle.main.resourceURL {
@@ -125,11 +140,10 @@ struct ShaderPrepSection: View {
             return String(localized: "Archive GPU obsolète (mise à jour iOS détectée) · à pré-compiler.")
         }
         if gpuArchive.archivedPipelines > 0 {
-            let mb = String(format: "%.1f", Double(gpuArchive.archiveBytes) / 1_048_576.0)
-            return String(localized: "Archive GPU : \(grouped(gpuArchive.archivedPipelines)) pipelines (\(mb) Mo)")
+            return String(localized: "Archive GPU : \(grouped(gpuArchive.archivedPipelines)) pipelines (\(byteText(gpuArchive.archiveBytes)))")
         }
         if gpuArchive.archiveFiles > 0 {
-            return String(localized: "Archive GPU : \(String(format: "%.1f", Double(gpuArchive.archiveBytes) / 1_048_576.0)) Mo")
+            return String(localized: "Archive GPU : \(byteText(gpuArchive.archiveBytes))")
         }
         if gpuArchive.userPipelines > 0 {
             return String(localized: "Archive GPU vide · \(grouped(gpuArchive.userPipelines)) pipelines connus prêts à pré-compiler.")
@@ -184,7 +198,7 @@ struct ShaderPrepSection: View {
             return prep.live.state == "paused" ? String(localized: "En pause") : String(localized: "Préparation en cours")
         }
         guard let p = plan else { return String(localized: "Lecture du paquet…") }
-        if let why = p.nothing {
+        if let why = p.nothing.map({ StageTextLogic.nothingToPrepare($0) }) {
             var s = why.prefix(1).uppercased() + why.dropFirst()
             if p.airCount > 0 { s += "\n" + String(localized: "Déjà prêts en AIR (.metallib) : \(grouped(p.airCount))") }
             return s
@@ -272,7 +286,7 @@ struct ShaderPrepSection: View {
                 Text(verbatim: allLabel).tag(ShaderPrep.Scope.all)
             }.pickerStyle(.segmented)
             if scope == .start {
-                Text("Ce que cet appareil a joué et ce que les tests ont vu en premier : l'écran-titre, l'ouverture, le début du jeu. Le reste se compile pendant la partie.")
+                Text("Ce que cet appareil a joué et ce que les tests ont vu en premier : l'écran-titre, l'ouverture, le début du jeu. Le reste se compile au lancement du jeu ou pendant la partie.")
                     .font(Theme.body(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -570,11 +584,7 @@ struct ShaderPrepBuildCard: View {
                 }
                 .padding(14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous)
-                        .fill(Theme.surface)
-                        .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line))
-                )
+                .cardSurface()
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("build-shader-prep")

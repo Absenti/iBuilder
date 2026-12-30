@@ -1,0 +1,808 @@
+# 0944-host-transistor-clock-poll-entry-os-wait-chains-fpslock
+#
+# Upstream: d5816c764, b0ce0a639, cd73c64c8 (seedds/nxnative, MIT)
+#
+# 1) d5816c764: Add Transistor (0100BE500BEA2000) game profile/smoke route and
+#    general tight clock-polling spin loop back-off dm_clock_poll() called on
+#    cntpct_el0/cntvct_el0 gates and svc 0x1E.
+# 2) b0ce0a639: Guard serializing msr fpcr/fpsr writes on _dm_gate exit when
+#    unchanged; fix lazy mach_timebase_info init race in now_ns() with exact
+#    125/3 reciprocal multiply; switch h_mem_SAAllocate to HLE_FORCE_DIRECT with
+#    atomic g_sa_ready; hash wait chains into 64 buckets (g_wait_b[64]) plus
+#    dedicated g_wait_sync with O(1) doubly-linked wait_link/wait_unlink.
+# 3) cd73c64c8: Bound Frostbite fb_find() memmem scan in hle_fpslock.c to
+#    file_image_len so front-patch modules with multi-GB .bss are not paged in.
+#
+# Deviations from upstream (iBuilderNX invariants):
+# - Added dm_clock_poll stubs to 5 additional local test files (t_as_holes.c,
+#   t_layout_runtime.c, t_gl_teardown.m, t_gl_msl_src.m, t_gl_bc.m).
+# - Added g_teardown_park check to dm_clock_poll() matching dm_spin_wait().
+# - Replaced un-resettable pthread_once g_sa_once with mutex + g_sa_ready cleared
+#   in dm_os_teardown() wired into dm_host_teardown_for_shell().
+# - Updated hle_thread_teardown.inc to clear g_wait_b[64] and g_wait_sync.
+# - Preserved local g_keythr __dm_keep section, 0553 WFET, 0563 8-sig ring,
+#   0886 20 us sleep, and lock_acquire_for c->id owner fallback.
+# - pso_manifest.tsv.gz excluded from moteur/ tree per PLAN.md.
+#
+# Tests:
+# - BEFORE cd73c64c8: t_fpslock check_frostbite_bss crashed on PROT_NONE .bss (rc=134).
+# - AFTER: clang -c -arch arm64 entry.S OK; t_fpslock (81+bss) OK; t_clockwait
+#   (all 11 checks incl. 4 dm_clock_poll checks) OK; t_gates, t_condvar,
+#   t_condvar_old, t_pollwait, t_arbitrate_lock (23/23), t_sync_wait, t_preempt,
+#   t_pause, t_exl, t_heap_size, t_symbols, t_shell_crash_teardown all PASS;
+#   TSan (t_condvar, t_pollwait, t_clockwait, t_arbitrate_lock, t_sync_wait) all PASS.
+
+diff --git a/dm/games/0100BE500BEA2000/README.md b/dm/games/0100BE500BEA2000/README.md
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100BE500BEA2000/README.md
+@@ -0,0 +1,50 @@
++# Transistor (`0100BE500BEA2000`)
++
++Update 1.0.2 (`v131072`), SDK 4.5.0, NVN API 53.313. Supergiant Games' C# engine on MonoGame compiled into `main`, FMOD (`Audio/AudenFMOD`, direct `nn::audio::OpenAudioOut`), Bink 2 movies (`.bk2`), and `subsdk0` (GLSLC) on NVN. Modules: `main`, `subsdk0`, `sdk`.
++
++On the Mac (Apple M6, macOS 27.3, 1600×900 window): intro logo, title, opening Cloudbank scene (`TRANSISTOR > KILLS TODAY: 1`), pulling out the Transistor, and walking down the promenade into the first Process encounter (`PROCESS > (B) TO USE CRASH()`) at **60.0 fps** (frame time p50 16.67 ms / p95 16.67 ms, frame interval p99 16.67 ms, GPU p50 1.13–1.52 ms, CPU 13–21% of one core, 0.40–0.76 W) with music and voice audio (`DM_AUDIO_DUMP` RMS 1169, peak 15788) and no unexpected `[RED]` lines; memory steady at 2.34–2.44 GiB `phys_footprint` and 575–683 MiB Metal allocations. Not run on the iPhone yet.
++
++## What it needs
++
++The provisional profile's guesses held: no profile key override and no `patches.py` cuts are needed. One general host fix was needed (see [Found on this game](#found-on-this-game)).
++
++| Setting | Where | Why |
++|---|---|---|
++| `modules main subsdk0 sdk` | [`game.tsv`](game.tsv) | `subsdk0` is GLSLC, used at boot to compile the game's GLSL effects |
++| `sys_resource 0x0` | `game.tsv` | the NPDM declares no system resource, so virtual address memory is disabled |
++| `mem_reserve 0xf0000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | `main` has 257.4 MB of bss and takes a 2.89 GB heap inside the 3.00 GB heap region |
++| `shader_groups /glslc_capture/=runtime` | `game.tsv` | the 39 GLSLC outputs captured at boot (54 stage shaders) |
++
++## Shaders
++
++- **Current:** 54 stage shaders (37 pixel, 17 vertex) from 39 GLSLC outputs compiled at boot from `Switch/Effects/*.xnb` (`Microsoft.Xna.Framework.Content.EffectReader` holding GLSL source). All 54 of 54 translate and compile cleanly on Metal.
++- No additional GLSLC compiles occurred after boot through the opening scene and first Process encounter (comparing `glslc_capture` against a full gameplay `DM_GLSLC_CAPTURE` run).
++
++## Rendering
++
++- Window origin is lower left (GL); swapchain is 2 textures at 1600×900 (`format 0x25`).
++- Volumetric light shafts, bloom, particles, reflections, HUD icons, and text render cleanly across the opening promenade and first encounter.
++
++## Frame rate
++
++- **Resolved: 1.2 fps (730–1000 ms/frame) during boot and menus on Apple Silicon.** MonoGame's `Game.Tick` (`main+0x3cf138`) tight-polls `nn::os::GetSystemTick()` (`sdk+0x90708: mrs x0, cntpct_el0`) without yielding, converts `delta_ticks` to 10 MHz C# `TimeSpan` ticks via `trunc(delta_ticks * 10e6 / 19.2e6)`, and unconditionally overwrites `prev_ticks`. On fast Apple Silicon a single poll iteration takes ~60–90 ns (`delta_ticks == 0` or `1`), truncating `1 * 10 / 19.2 = 0.52` to `0` and discarding ~98% of elapsed time. Fixed generally in the host via `dm_clock_poll`: [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields).
++- After the fix, steady **60.0 fps** across logos, title, opening scene, and first encounter.
++
++## Audio
++
++- FMOD outputs stereo 48 kHz PCM directly via `nn::audio::OpenAudioOut`. Verified via `DM_AUDIO_DUMP` (strong music and narrator audio starting at ~15 s).
++
++## Mac routes
++
++- Fresh save into the opening scene and first Process encounter: `DM_KEYS="16:A,20:A,24:A,28:A,34:A,36:A,38:LRight~2,41:LUp~1.5,43:LRight~2,46:Y,48:LRight~2,50:ZR,52:LUp~1.5,53:ZR"`. [`smoke.tsv`](smoke.tsv) covers boot into the opening scene.
++- The prewarm list ([`pso_manifest.tsv.gz`](pso_manifest.tsv.gz)) was recorded across the opening and first encounter.
++
++## Found on this game
++
++- [Tight clock-polling spin loops without yields](../../../docs/reference/threads.md#tight-clock-polling-spin-loops-without-yields) (general, `dm/host/hle_thread.c` `dm_clock_poll`, `hle.c`, `hle_svc.c`): backs off pure `cntpct_el0` / `svc GetSystemTick` spin loops whose callee-saved registers stay constant, fixing both fast-CPU tick truncation (1.2 → 60.0 fps on Transistor) and idle core burn.
++
++## Open
++
++- Not run on the iPhone.
++- The local base NSP tested (`[ERR]`) had two files failing NCA hash checks (`/Movies/720p/MuseBlink.bk2` and `/Switch/Packages/HaunterShooter.pkg`, extracted with `--allow-damaged`), neither touched in the opening sequence; a clean base dump was not checked.
++- Only update 1.0.2 (`v131072`) is registered; base `v0` alone was not checked.
+diff --git a/dm/games/0100BE500BEA2000/game.tsv b/dm/games/0100BE500BEA2000/game.tsv
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100BE500BEA2000/game.tsv
+@@ -0,0 +1,38 @@
++# Game profile of Transistor (Switch, update 1.0.2 = v131072). Plays on the Mac (intro logo, title, opening Cloudbank scene and first Process encounter at 60.0 fps with audio).
++# Format: see dm/games/README.md
++# Supergiant Games' C# engine on MonoGame (compiled into main) with FMOD audio (nn::audio::OpenAudioOut) and Bink 2 movies, SDK 4.5.0, NVN API 53.313.
++# The shaders are GLSL sources inside Switch/Effects/*.xnb (EffectReader) compiled at boot by subsdk0 (GLSLC): 39 programs (54 stage shaders: 37 pixel, 17 vertex), captured once on the Mac.
++
++# ---- Identity ----
++title_id	0100BE500BEA2000
++program_id	0100BE500BEA2000
++
++# ---- App ----
++name	Transistor
++ipa	Transistor.ipa
++app_category	public.app-category.action-games
++
++# ---- Versions ----
++build	v131072	1.0.2	main=dbfa3893a046ee0db9e66cae8aa3cc27	subsdk0=d6fb65924348116bb5525ddd09f51aa9	sdk=d95547528dcd684e2813ec83d338a472
++package	v131072
++shader_versions	v131072
++
++# ---- Files ----
++# subsdk0 is Nintendo's GLSLC compiler, used at boot to compile the game's GLSL effects.
++modules	main subsdk0 sdk
++romfs_marker	Audio/AudenFMOD/Build/Switch/AudenFMOD_Music.bank
++zip_store	.bank:.bk2:.fsb:.mp3:.pkg:.png:.thing_text:.xnb:.metallib
++
++# ---- Memory ----
++# The NPDM declares no system resource, so virtual address memory is disabled.
++# main has 257.4 MB of bss; it takes a 2.89 GB heap within this 3.00 GB heap region.
++mem_reserve	0xf0000000
++mem_alias	0x10000000
++mem_stack	0x10000000
++app_pool	0xCD500000
++sys_resource	0x0
++
++# ---- Shader split ----
++# The split reads the 39 GLSLC outputs captured at boot (54 stage shaders).
++shader_groups	/glslc_capture/=runtime
++shader_note	Transistor shaders
+diff --git a/dm/games/0100BE500BEA2000/smoke.tsv b/dm/games/0100BE500BEA2000/smoke.tsv
+new file mode 100644
+--- /dev/null
++++ b/dm/games/0100BE500BEA2000/smoke.tsv
+@@ -0,0 +1,9 @@
++# Fresh save through the intro and title into the opening Cloudbank scene where Red stands beside the Transistor until moved.
++save	new
++keys	16:A,20:A,24:A,28:A
++secs	45
++quick	40
++reach	1800@35
++window	32	10
++shots	35,40
++hang	20
+diff --git a/dm/games/README.md b/dm/games/README.md
+--- a/dm/games/README.md
++++ b/dm/games/README.md
+@@ -669,6 +669,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
+ | [Trails in the Sky 1st Chapter](01002C9022770000/README.md) | `01002C9022770000` | 1.0.6 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
+ | [Trails in the Sky 1st Chapter, Asian release](01001E9023920000/README.md) | `01001E9023920000` | 1.0.6.1 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
+ | [Trails in the Sky 2nd Chapter](01007A2027548000/README.md) | `01007A2027548000` | 1.0.4 | 21.4.4 | Nihon Falcom's engine | NVN | — |
++| [Transistor](0100BE500BEA2000/README.md) | `0100BE500BEA2000` | 1.0.2 (Mac opening verified) | 4.5.0 | Supergiant Games' engine on MonoGame, FMOD, Bink 2 | NVN | — |
+ | [Travis Strikes Again: No More Heroes](010011600C946000/README.md) | `010011600C946000` | 1.2.1 (Mac opening verified) | 5.3.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN | — |
+ | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](0100CC80140F8000/README.md#frame-rate) |
+ | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN | — |
+diff --git a/dm/gfx/tests/t_gl_bc.m b/dm/gfx/tests/t_gl_bc.m
+--- a/dm/gfx/tests/t_gl_bc.m
++++ b/dm/gfx/tests/t_gl_bc.m
+@@ -23,6 +23,7 @@ void svc_thread_dump(void) {}
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+ void thr_svc_leave(void) {}
+diff --git a/dm/gfx/tests/t_gl_imports.m b/dm/gfx/tests/t_gl_imports.m
+--- a/dm/gfx/tests/t_gl_imports.m
++++ b/dm/gfx/tests/t_gl_imports.m
+@@ -20,6 +20,7 @@ void svc_thread_dump(void) {}
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+ void thr_svc_leave(void) {}
+diff --git a/dm/gfx/tests/t_gl_msl_src.m b/dm/gfx/tests/t_gl_msl_src.m
+--- a/dm/gfx/tests/t_gl_msl_src.m
++++ b/dm/gfx/tests/t_gl_msl_src.m
+@@ -18,6 +18,7 @@ void svc_thread_dump(void) {}
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+ void thr_svc_leave(void) {}
+diff --git a/dm/gfx/tests/t_gl_teardown.m b/dm/gfx/tests/t_gl_teardown.m
+--- a/dm/gfx/tests/t_gl_teardown.m
++++ b/dm/gfx/tests/t_gl_teardown.m
+@@ -43,6 +43,7 @@ void svc_thread_dump(void) {}
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+ void thr_svc_leave(void) {}
+diff --git a/dm/gfx/tests/t_registration.m b/dm/gfx/tests/t_registration.m
+--- a/dm/gfx/tests/t_registration.m
++++ b/dm/gfx/tests/t_registration.m
+@@ -54,6 +54,7 @@ void svc_thread_dump(void) {}
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
+ void thr_svc_leave(void) {}
+diff --git a/dm/host/dm.h b/dm/host/dm.h
+--- a/dm/host/dm.h
++++ b/dm/host/dm.h
+@@ -256,6 +256,7 @@ void dm_movie_active(int active);   // iOS movie decoder recovery waits for acti
+ enum { DM_CLOCK_APPLET = 5, DM_CLOCK_MAC_FOCUS = 6 };   // AlwaysSuspend library applet; Mac focus pause
+ void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (hle_os.c)
+ void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits during suspension or preparation
++void dm_clock_poll(uint64_t site, const uint64_t *regs);   // Tight clock-polling spin loop back-off (hle_thread.c)
+ void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate (AlwaysSuspend applet or Mac focus pause)
+ extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
+ extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
+diff --git a/dm/host/entry.S b/dm/host/entry.S
+--- a/dm/host/entry.S
++++ b/dm/host/entry.S
+@@ -113,11 +113,18 @@ _dm_gate:
+     ldr x0, [sp, #240]        // Return point = gate identifier
+     mov x1, sp                // regs
+     bl _gate_dispatch
++    // Avoid serializing msr fpcr/fpsr pipeline flushes when host code left FP control/status unchanged (the common case for SVCs).
+     ldr x9, [sp, #784]
++    mrs x10, fpcr
++    cmp x9, x10
++    b.eq 2f
+     msr fpcr, x9
+-    ldr x9, [sp, #776]
++2:  ldr x9, [sp, #776]
++    mrs x10, fpsr
++    cmp x9, x10
++    b.eq 3f
+     msr fpsr, x9
+-    ldr x9, [sp, #768]
++3:  ldr x9, [sp, #768]
+     msr nzcv, x9
+     ldp q0, q1, [sp, #256]
+     ldp q2, q3, [sp, #288]
+diff --git a/dm/host/hle.c b/dm/host/hle.c
+--- a/dm/host/hle.c
++++ b/dm/host/hle.c
+@@ -146,6 +146,7 @@ uint64_t gate_dispatch(uint64_t ret_addr, uint64_t *regs) {
+         if (g->ret == ret_addr) switch (g->kind) {
+             case G_CNTPCT: case G_CNTVCT: {
+                 guest_clock_read_wait();
++                dm_clock_poll(g->orig, regs);
+                 uint64_t t = guest_ticks();    // the system counter (19.2 / 31.25 MHz); original instruction mrs xN, cntpct_el0, arg = N
+                 // dm_gate does not restore x18 (the Apple platform register): the guest's x18 is the thread slot K18, which every rewritten x18 site reads
+                 if (g->arg == 18) pthread_setspecific(g_key18, (void *)(uintptr_t)t); else regs[g->arg] = t;
+diff --git a/dm/host/hle_fpslock.c b/dm/host/hle_fpslock.c
+--- a/dm/host/hle_fpslock.c
++++ b/dm/host/hle_fpslock.c
+@@ -253,7 +253,9 @@ static void fb_find(void) {
+     if (!m || m->native_fps_blocked || !m->text_end || !m->ro_off || m->ro_off >= m->size) return;
+     static const char cls[] = "SimulationTimeSettings";
+     uint8_t *base = m->base, *ro = base + m->ro_off; uint64_t size = m->back_off ? m->back_off : m->size;
+-    if (!memmem(ro, (size_t)(size - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
++    // The name is in the file's read-only data. A front-patch module's .bss follows the file image and can be gigabytes: reading an untouched page of it makes the page resident
++    uint64_t end = m->file_image_len > m->ro_off && m->file_image_len < size ? m->file_image_len : size;
++    if (!memmem(ro, (size_t)(end - m->ro_off), "\0SimulationTimeSettings\0", sizeof cls + 1)) return;   // not Frostbite
+     uint64_t rec = fb_find_rec(base, m->ro_off, size, cls, "ForceSimRate", &fb.off_rate, "MaxSimFps", &fb.off_max);
+     if (!rec) { LOG("[RED] main: Frostbite's %s found, but not its ForceSimRate and MaxSimFps fields; leaving the simulation rate", cls); return; }
+     const uint32_t *t = (const uint32_t *)base; uint64_t nw = m->text_end / 4;
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -122,6 +122,7 @@ __attribute__((weak)) void dm_ue_cvar_teardown(void) {}
+ __attribute__((weak)) void dm_game_quality_teardown(void) {}
+ __attribute__((weak)) void dm_wide_teardown(void) {}
+ __attribute__((weak)) void dm_guest_clock_wake_teardown(void) {}
++__attribute__((weak)) void dm_os_teardown(void) {}
+ __attribute__((weak)) void dm_sf_stop_all(void) {}
+ __attribute__((weak)) void dm_sf_teardown(void) {}
+ __attribute__((weak)) void dm_irs_teardown(void) {}
+@@ -186,6 +187,7 @@ void dm_host_teardown_for_shell(void) {
+     dm_wide_teardown();
+     dm_exl_teardown();
+     dm_jit_teardown();   // before the loader, which unmaps the plugin and the layout the image lies in
++    dm_os_teardown();
+     dm_modules_teardown();
+     dm_thread_sig_teardown();
+     dm_crash_teardown();
+diff --git a/dm/host/hle_os.c b/dm/host/hle_os.c
+--- a/dm/host/hle_os.c
++++ b/dm/host/hle_os.c
+@@ -44,10 +44,32 @@ void *objmap_del(const void *k) {
+     pthread_mutex_unlock(&g_om_lock);
+     return r;
+ }
++static _Atomic int g_tb_mode;   // 0=uninit, 1=1:1, 2=125/3 (Apple Silicon 24 MHz), 3=general
++static uint32_t g_tb_numer, g_tb_denom;
++static pthread_once_t g_tb_once = PTHREAD_ONCE_INIT;
++static void tb_init_once(void) {
++    mach_timebase_info_data_t tb = {0, 0};
++    mach_timebase_info(&tb);
++    g_tb_numer = tb.numer; g_tb_denom = tb.denom ? tb.denom : 1;
++    int m = g_tb_numer == g_tb_denom ? 1 : (g_tb_numer == 125 && g_tb_denom == 3) ? 2 : 3;
++    atomic_store_explicit(&g_tb_mode, m, memory_order_release);
++}
++static inline uint64_t ticks_to_ns(uint64_t t, int mode) {
++    if (__builtin_expect(mode == 2, 1)) {
++        // Exact division by 3 for every 64-bit unsigned x = t * 125: ceil(2^65 / 3) = 0xAAAAAAAAAAAAAAAB.
++        uint64_t x = t * 125u;
++        return (uint64_t)(((__uint128_t)x * 0xAAAAAAAAAAAAAAABull) >> 65);
++    }
++    if (mode == 1) return t;
++    return t * g_tb_numer / g_tb_denom;
++}
+ uint64_t now_ns(void) {
+-    static mach_timebase_info_data_t tb;
+-    if (!tb.denom) mach_timebase_info(&tb);
+-    return mach_absolute_time() * tb.numer / tb.denom;
++    int mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
++    if (__builtin_expect(!mode, 0)) {
++        pthread_once(&g_tb_once, tb_init_once);
++        mode = atomic_load_explicit(&g_tb_mode, memory_order_acquire);
++    }
++    return ticks_to_ns(mach_absolute_time(), mode);
+ }
+ // Guest clock: the system counters the guest can read (mrs cntpct gate, svc GetSystemTick) all go through here. Default = now_ns().
+ // Freeze (only for the test driver DM_TICK_HOLD): while frozen the guest clock does not advance ⇒ the game's next tick never comes due; after unfreezing the frozen duration is subtracted, the guest clock is continuous with no jump
+@@ -211,7 +233,8 @@ HLE_FORCE("getenv", "the game profile's game_env answers its names; the SDK's ow
+ //   Past the title screen the first allocation from it returned 0, which operator new's null check skipped, and the next returned 0x200; its constructor (main+0x5a3224 via main+0x4c754) wrote to 0x268.
+ //   Allocations of 64 KB or more are always aligned to 64 KB (Allocate(size, 0x10000)), putting pool storage on a 64 KB boundary for every game under the host's GPU = CPU address space.
+ static void *(*g_sa_alloc)(void *, size_t), *(*g_sa_alloc_al)(void *, size_t, size_t);
+-static pthread_once_t g_sa_once = PTHREAD_ONCE_INIT;
++static _Atomic int g_sa_ready;
++static pthread_mutex_t g_sa_mu = PTHREAD_MUTEX_INITIALIZER;
+ __attribute__((weak)) int dm_sdk_modules(module_t **out, int max) {   // strong definition in loader.c, standalone tests linking hle_os.c without loader.c scan g_mod
+     int n = 0;
+     for (int i = 0; i < g_nmod && n < max; i++)
+@@ -219,14 +242,27 @@ __attribute__((weak)) int dm_sdk_modules(module_t **out, int max) {   // strong
+     return n;
+ }
+ static void sa_init(void) {
+-    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
+-    for (int i = 0; i < nms && !(g_sa_alloc && g_sa_alloc_al); i++) {
+-        if (!g_sa_alloc) g_sa_alloc = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEm");
+-        if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
++    pthread_mutex_lock(&g_sa_mu);
++    if (!atomic_load_explicit(&g_sa_ready, memory_order_relaxed)) {
++        module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);   // sdk, else the subsdk module that defines it
++        for (int i = 0; i < nms && !(g_sa_alloc && g_sa_alloc_al); i++) {
++            if (!g_sa_alloc) g_sa_alloc = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEm");
++            if (!g_sa_alloc_al) g_sa_alloc_al = module_sym(ms[i], "_ZN2nn3mem17StandardAllocator8AllocateEmm");
++        }
++        if (!g_sa_alloc || !g_sa_alloc_al) { pthread_mutex_unlock(&g_sa_mu); die("StandardAllocator::Allocate not found in the SDK"); }
++        atomic_store_explicit(&g_sa_ready, 1, memory_order_release);
+     }
+-    if (!g_sa_alloc || !g_sa_alloc_al) die("StandardAllocator::Allocate not found in the SDK");
++    pthread_mutex_unlock(&g_sa_mu);
++}
++void dm_os_teardown(void) {
++    pthread_mutex_lock(&g_sa_mu);
++    g_sa_alloc = NULL; g_sa_alloc_al = NULL;
++    atomic_store_explicit(&g_sa_ready, 0, memory_order_release);
++    pthread_mutex_unlock(&g_sa_mu);
+ }
+-HLE_FORCE("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
+-    pthread_once(&g_sa_once, sa_init);
++// Direct tail-call into the SDK's own StandardAllocator::Allocate on the caller's stack: avoids a big-stack switch on every allocation.
++HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
++    if (__builtin_expect(!atomic_load_explicit(&g_sa_ready, memory_order_acquire), 0))
++        sa_init();
+     return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+ }
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -2135,7 +2135,7 @@ static uint64_t svc_dispatch_inner(int num, uint64_t *regs, uint64_t orig_addr)
+     }
+     // GetSystemTick: Horizon returns the 64-bit tick directly in x0 (libnx and the SDK's svc::GetSystemTick read x0). Returning 0 in x0 seeded exlaunch's
+     // std::mt19937_64 identically on every draw, so virtmemFindAslr drew the same address forever (Pokémon Compass on Violet)
+-    case 0x1E: { guest_clock_read_wait(); regs[0] = guest_ticks(); return 0; }
++    case 0x1E: { guest_clock_read_wait(); dm_clock_poll(orig_addr, regs); regs[0] = guest_ticks(); return 0; }
+     case 0x27: {  // OutputDebugString(str, len)
+         if (g_flag.dbg) fprintf(stderr, "[guest] %.*s\n", (int)regs[1], (char *)regs[0]);
+         regs[0] = 0; return 0;
+diff --git a/dm/host/hle_thread.c b/dm/host/hle_thread.c
+--- a/dm/host/hle_thread.c
++++ b/dm/host/hle_thread.c
+@@ -76,7 +76,8 @@ typedef struct thr {
+     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
+     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
+     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
+-    struct thr *next;          // Wait chain
++    struct thr *next, *wprev;  // Global wait chain (O(1) doubly-linked for tests / dumps)
++    struct thr *wb_next, *wb_prev, **whead;   // Bucketed wait chain (g_wait_b[hash] for kinds 1/2/3, g_wait_sync for kind 4)
+     struct thr *all;           // All-threads chain (for the state dump)
+     int last_svc; uint64_t last_lr;
+     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
+@@ -85,6 +86,8 @@ typedef struct thr {
+     uint64_t nclkyield, nclkyield_seen;       // Yields of clock waits (thr_yield), and their count at the last power report
+     uint64_t nspin, nspin_seen, spin_site; const char *spin_mod;   // Spin wait passes (dm_spin_wait; those that yield count in nyield too) and where the last one was
+     uint64_t srun_svc, srun_t0, spin_ret;     // Current spin wait: nsvc at its passes, when it began, when the last pass returned
++    uint64_t clk_site, clk_svc, clk_sig, clk_t0, clk_ret;   // Current tight clock poll (dm_clock_poll): site, nsvc, x19-x29 signature, run start, last return
++    uint32_t clk_run;                         // Consecutive matching tight clock polls at clk_site
+     uint64_t cpu_seen_us;                     // CPU time (µs) at the last power report (dm_thread_cpu)
+     uint64_t yrun_svc, yrun_yield, yrun_t0, yrun_sigs[8], yrun_tsigs[8], poll_ret;   // Current run of yields: nsvc of the last step, (nsvc + 1) of the last yield (thr_yield; only consecutive yields enter clock_wait), when the run began, and the last 8 step signatures (unmasked and with live clock-tick registers masked; a run lasts while no other SVC comes between two steps and the signature matches one of the last 8); when the last yield or short timed-out wait returned (poll_wait_begin)
+     uint8_t yrun_pos, yrun_len;               // Ring write index and valid entry count in yrun_sigs / yrun_tsigs
+@@ -142,7 +145,15 @@ static inline int g_cond_wait(pthread_cond_t *cv, const struct timespec *dl) {
+ static struct { int type; void *obj; } g_h[MAX_H];
+ static pthread_key_t g_keythr __attribute__((section("__DATA,__dm_keep")));
+ static uint64_t g_next_id = 0x51;
+-static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
++static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization; doubly-linked)
++enum { WAIT_BUCKETS = 64, WAIT_MASK = WAIT_BUCKETS - 1 };
++static thr_t *g_wait_b[WAIT_BUCKETS];   // Bucketed by lock/address/condvar key (kinds 1/2/3)
++static thr_t *g_wait_sync;              // Synchronization object waiters (kind 4)
++static inline thr_t **wait_head(int kind, uint64_t a) {
++    if (kind == 4) return &g_wait_sync;
++    uint64_t x = a >> 2;
++    return &g_wait_b[(x ^ (x >> 6) ^ (x >> 12)) & WAIT_MASK];
++}
+ 
+ static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
+     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
+@@ -318,15 +329,31 @@ void dm_host_lock(pthread_mutex_t *m) {
+ }
+ 
+ // ---------- Wait primitives (called holding G) ----------
+-static void wait_unlink(thr_t *t) {
+-    for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
+-    t->next = NULL;
++static inline void wait_link(thr_t *t) {
++    t->wprev = NULL; t->next = g_wait;
++    if (g_wait) g_wait->wprev = t;
++    g_wait = t;
++    thr_t **h = wait_head(t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
++    t->whead = h; t->wb_prev = NULL; t->wb_next = *h;
++    if (*h) (*h)->wb_prev = t;
++    *h = t;
++}
++static inline void wait_unlink(thr_t *t) {
++    if (t->whead) {
++        if (t->wb_prev) t->wb_prev->wb_next = t->wb_next; else *t->whead = t->wb_next;
++        if (t->wb_next) t->wb_next->wb_prev = t->wb_prev;
++        t->whead = NULL; t->wb_prev = t->wb_next = NULL;
++    }
++    if (t->wprev) t->wprev->next = t->next;
++    else if (g_wait == t) g_wait = t->next;
++    if (t->next) t->next->wprev = t->wprev;
++    t->wprev = t->next = NULL;
+ }
+ // Pick a waiter in kernel order: numerically lower priority first, at equal priority the earlier registered first (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
+ static uint64_t g_wseq;
+ static thr_t *pick(int kind, uint64_t a) {
+     thr_t *b = NULL;
+-    for (thr_t *t = g_wait; t; t = t->next) {
++    for (thr_t *t = *wait_head(kind, a); t; t = t->wb_next) {
+         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
+         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
+     }
+@@ -357,7 +384,7 @@ static void wake(thr_t *t, int64_t res) {
+ // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT.
+ // Relative timeouts use host time even in replay: this wait may hold up the next present that advances the guest clock.
+ static int64_t block(thr_t *t, int kind, int64_t ns) {
+-    t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
++    t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
+     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
+     hand_leave(t);
+     struct timespec dl;
+@@ -382,7 +409,7 @@ static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic
+ static void lock_handoff(uint64_t addr) {
+     thr_t *w = pick(1, addr); int more = 0;
+     if (!w) { st32(addr, 0); return; }
+-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
++    for (thr_t *t = *wait_head(1, addr); t; t = t->wb_next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
+     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
+     wake(w, 0);
+ }
+@@ -399,8 +426,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
+     thr_t *o = h_peek(own, O_THREAD);
+     if (!o && own) for (thr_t *c = g_all; c; c = c->all) if (!c->exited && (uint32_t)c->id == own) { o = c; break; }
+     if (!o) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
+-    t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
+-    t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
++    wait_unlink(t);
++    t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Re-bucketed from condition wait to lock wait
++    t->wseq = ++g_wseq;                                // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
++    wait_link(t);
+     return 0;
+ }
+ 
+@@ -853,11 +882,10 @@ static int sync_signaled(sync_ref_t ref) {   // holding G
+ // Complete each registered wait under G: a clear before the waiter resumes
+ // must not erase the notification that already made it runnable.
+ static void wake_sync_waiters(const void *obj) {
+-    for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
+-        if (w->wkind == 4)
+-            for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
+-                w->widx = i; wake(w, 0); break;
+-            }
++    for (thr_t *w = g_wait_sync; w; ) { thr_t *n = w->wb_next;
++        for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
++            w->widx = i; wake(w, 0); break;
++        }
+         w = n; }
+ }
+ // Handle thread / synchronization SVCs; returns 1 = handled
+@@ -1351,6 +1379,40 @@ void dm_spin_wait(uint64_t gate, uint64_t site) {
+     else if (g_spin_on) dm_spin_pause_ns(200);
+     me->spin_ret = now_ns();
+ }
++// Pure clock-polling spin loops (cntpct_el0 / svc GetSystemTick with no YieldThread or spin-wait gate):
++// a guest loop that polls the system counter without yielding burns a host core and, on fast Apple Silicon, can read
++// delta_ticks == 0 or 1 (~52 ns at 19.2 MHz) so integer conversions to coarser units (e.g. Transistor's MonoGame Game.Tick
++// at main+0x3cf138 converting delta_ticks to 10 MHz C# TimeSpan ticks via trunc(dt * 10 / 19.2) and unconditionally advancing
++// prev_ticks) discard almost every tick and stretch a 16.67 ms wait to ~833 ms.
++// Fast path: checking site, nsvc and gap <= CLK_POLL_GAP_NS keeps ordinary clock reads off any register hashing or sleep.
++// Once CLK_POLL_MIN consecutive polls at the same site keep identical x19-x29 (with live dm_clock_ticks masked), the thread
++// backs off with yield_for(..., clock=1), respecting DM_YIELD_CLOCK and DM_YIELD_BACKOFF, eliminating tick truncation and idle CPU burn.
++#define CLK_POLL_GAP_NS 10000
++#define CLK_POLL_MIN 16
++void dm_clock_poll(uint64_t site, const uint64_t *regs) {
++    if (!g_yield_clock || !g_bo_cap) return;
++    thr_t *me = pthread_getspecific(g_keythr);
++    if (!me) return;
++    if (atomic_load(&g_teardown_park)) { g_lock(); teardown_exit_locked(me); }
++    uint64_t now = now_ns();
++    if (site != me->clk_site || me->clk_svc != me->nsvc || now < me->clk_ret || now - me->clk_ret > CLK_POLL_GAP_NS) {
++        me->clk_site = site; me->clk_svc = me->nsvc; me->clk_run = 0; me->clk_ret = now;
++        return;
++    }
++    uint64_t sig = fnv_mix(yield_sig_ticks(regs, NULL), regs[29]);
++    if (!me->clk_run || sig != me->clk_sig) {
++        me->clk_sig = sig; me->clk_t0 = now; me->clk_run = 1; me->clk_ret = now;
++        return;
++    }
++    if (me->clk_run < CLK_POLL_MIN) me->clk_run++;
++    if (me->clk_run >= CLK_POLL_MIN && !dm_detclock_enabled()) {
++        me->nyield++; me->nclkyield++;
++        yield_for(me, now - me->clk_t0, 1);
++        me->clk_ret = now_ns();
++    } else {
++        me->clk_ret = now;
++    }
++}
+ // Short timed waits as polls. A wait with a timeout under 20 µs (a condition variable, WaitSynchronization or WaitForAddress) that times out is a poll, as a SleepThread that short is
+ // (case 0x0B): Hyrule Warriors: Definitive Edition (KTGL, SDK 3.5.1) waits out its frames in two such loops, its main thread with TimedWaitEvent(30 ns) and SleepThread(1 µs) in turn
+ // (main+0x2acdc0; 3,400 passes a frame at 60 fps), its update thread with TimedWaitEvent(500 ns) alone (main+0x2ad224). The waits were SVCs between the yields, so every yield began a new run
+@@ -1720,7 +1782,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+             uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag);
+             if (v && !bad) { bad = v; bad_thread = w->handle; bad_addr = a; }
+         }
+-        int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
++        int left = 0; for (thr_t *w = *wait_head(2, key); w; w = w->wb_next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+         if (!left) st32(key, 0);
+         g_unlock();
+         if (bad) lock_owner_red("SignalProcessWideKey", bad_addr, bad, bad & ~WAITERS_BIT, "waiter", bad_thread, "signalled from", regs[30], "InvalidState to the waiter");
+@@ -1758,7 +1820,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
+     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
+         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
+         g_lock();
+-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
++        int nw = 0; for (thr_t *w = *wait_head(3, addr); w; w = w->wb_next) if (w->wkind == 3 && w->waddr == addr) nw++;
+         int64_t r = 0;
+         if (type != 0) {
+             int32_t nv = val + 1;
+diff --git a/dm/host/hle_thread_teardown.inc b/dm/host/hle_thread_teardown.inc
+--- a/dm/host/hle_thread_teardown.inc
++++ b/dm/host/hle_thread_teardown.inc
+@@ -147,6 +147,8 @@ void dm_threads_park_all(void) {
+     }
+     if (!me) {
+         g_wait = NULL;
++        memset(g_wait_b, 0, sizeof g_wait_b);
++        g_wait_sync = NULL;
+         atomic_store(&g_teardown_park, 0);
+     }
+     g_unlock();
+diff --git a/dm/host/tests/t_as_holes.c b/dm/host/tests/t_as_holes.c
+--- a/dm/host/tests/t_as_holes.c
++++ b/dm/host/tests/t_as_holes.c
+@@ -33,6 +33,7 @@ int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (voi
+ int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+ int dm_sdk_ounce(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ uint64_t dm_entropy64(void) { return 0; }
+diff --git a/dm/host/tests/t_clockwait.c b/dm/host/tests/t_clockwait.c
+--- a/dm/host/tests/t_clockwait.c
++++ b/dm/host/tests/t_clockwait.c
+@@ -119,5 +119,56 @@ int main(void) {
+     }
+     assert(self()->nbackoff == b0);
+     puts("PASS: a clock-reading work loop with a changing non-tick register does not back off");
++
++    // Tight pure clock-polling spin loop (dm_clock_poll, no YieldThread): backs off once CLK_POLL_MIN consecutive
++    // same-site polls keep identical x19-x29 (with live dm_clock_ticks masked), while work loops and spaced reads do not.
++    other_svc(); b0 = self()->nbackoff;
++    uint64_t r[32] = {0};
++    for (int i = 19; i <= 29; i++) r[i] = 0x4000 + (uint64_t)i;
++    for (int k = 0; k < CLK_POLL_MIN; k++) {
++        uint64_t t1 = test_now_ns() / 52;
++        dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
++        r[20] = t1;
++        dm_clock_poll(0x90708, r);
++        atomic_fetch_add(&clk, 60);
++    }
++    assert(self()->nbackoff == b0);   // first CLK_POLL_MIN reads (run 0..CLK_POLL_MIN-1) do not sleep yet
++    uint64_t t_before = test_now_ns();
++    uint64_t t1 = t_before / 52;
++    dm_clock_reads++; dm_clock_ticks[dm_clock_reads & 3] = t1;
++    r[20] = t1;
++    dm_clock_poll(0x90708, r);
++    assert(self()->nbackoff == b0 + 1 && test_now_ns() - t_before >= 10000);
++    puts("PASS: a tight pure clock-polling loop backs off after CLK_POLL_MIN identical polls");
++
++    // Changing non-tick register in x19-x28 must never back off in dm_clock_poll.
++    other_svc(); b0 = self()->nbackoff;
++    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
++        r[21] = 0x5000 + (uint64_t)k;
++        dm_clock_poll(0x90708, r);
++        atomic_fetch_add(&clk, 60);
++    }
++    assert(self()->nbackoff == b0);
++    puts("PASS: a tight clock-reading work loop with a moving register does not back off in dm_clock_poll");
++
++    // Spaced-out clock reads (> CLK_POLL_GAP_NS apart) must never back off even with identical registers.
++    other_svc(); b0 = self()->nbackoff;
++    r[21] = 0x4015;
++    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
++        dm_clock_poll(0x90708, r);
++        atomic_fetch_add(&clk, CLK_POLL_GAP_NS + 5000);
++    }
++    assert(self()->nbackoff == b0);
++    puts("PASS: spaced clock reads do not back off in dm_clock_poll");
++
++    // DM_YIELD_CLOCK=0 disables dm_clock_poll back-off.
++    other_svc(); b0 = self()->nbackoff; g_yield_clock = 0;
++    for (int k = 0; k < CLK_POLL_MIN + 10; k++) {
++        dm_clock_poll(0x90708, r);
++        atomic_fetch_add(&clk, 60);
++    }
++    assert(self()->nbackoff == b0);
++    g_yield_clock = 2;
++    puts("PASS: DM_YIELD_CLOCK=0 disables dm_clock_poll back-off");
+     return 0;
+ }
+diff --git a/dm/host/tests/t_exl.c b/dm/host/tests/t_exl.c
+--- a/dm/host/tests/t_exl.c
++++ b/dm/host/tests/t_exl.c
+@@ -41,6 +41,7 @@ uint32_t hle_new_transfer_memory(hle_transfer_memory memory) { (void)memory; ret
+ int hle_get_transfer_memory(uint32_t handle, hle_transfer_memory *memory) { (void)handle; (void)memory; return 0; }
+ void dm_backtrace(uint64_t fp) { (void)fp; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return g_fake_ticks; }
+ uint64_t dm_entropy64(void) { return 0; }
+diff --git a/dm/host/tests/t_fpslock.c b/dm/host/tests/t_fpslock.c
+--- a/dm/host/tests/t_fpslock.c
++++ b/dm/host/tests/t_fpslock.c
+@@ -320,9 +320,9 @@ static void check(int which) {
+         *(uintptr_t *)(base + 0x7b32690 + 0x10) = (uintptr_t)(object + 16);
+         f = (float *)object; f[0] = f[1] = 30;
+         sync = (int32_t *)(object + 16); sync[0] = sync[1] = 2;
+-    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings
++    } else if (which == 14) {   // Frostbite frame regulator found dynamically on any build alongside SimulationTimeSettings; a front-patch module, the regulator's global in its .bss
+         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
+-        frostbite(base, object + 0x100);
++        frostbite(base, object + 0x100); g_mod[0].file_image_len = 0x44000;
+         *(float *)(object + 0x134) = 30; *(int32_t *)(object + 0x138) = 30;
+         frostbite_reg(base, 300, 0xda5d0f8, 1);
+         *(uintptr_t *)(base + 0xda5d0f8) = (uintptr_t)object;
+@@ -513,7 +513,20 @@ static void check(int which) {
+     munmap(base, len);
+ }
+ 
++// The search for Frostbite's class name stays inside a front-patch module's file image: its .bss is not read (here it cannot be)
++static void check_frostbite_bss(void) {
++    size_t len = 0x100000; uint8_t *base = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0); assert(base != MAP_FAILED);
++    assert(!mprotect(base + 0x8000, len - 0x8000, PROT_NONE));
++    g_nmod = 1; strcpy(g_mod[0].name, "main"); g_mod[0].base = base; g_mod[0].size = len;
++    g_mod[0].text_end = 0x1000; g_mod[0].ro_off = 0x4000; g_mod[0].file_image_len = 0x8000;
++    fb_find(); assert(!fb.n);
++    munmap(base, len);
++}
++
+ int main(void) {
++    pid_t bss = fork(); assert(bss >= 0);
++    if (!bss) { check_frostbite_bss(); _exit(0); }
++    int bss_status; assert(waitpid(bss, &bss_status, 0) == bss); assert(WIFEXITED(bss_status) && WEXITSTATUS(bss_status) == 0);
+     // Each process starts the production one-time initialization with a fresh build and target.
+     for (int i = 0; i < 81; i++) {
+         pid_t p = fork(); assert(p >= 0);
+diff --git a/dm/host/tests/t_gates.c b/dm/host/tests/t_gates.c
+--- a/dm/host/tests/t_gates.c
++++ b/dm/host/tests/t_gates.c
+@@ -12,6 +12,7 @@ uint64_t unimpl_stubs[MAX_STUB];
+ void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; (void)name; return fn; }
+ uint64_t guest_ticks(void) { return 123456789; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ static uint64_t entered, spun_ret, spun_orig;
+ static unsigned enters, leaves;
+diff --git a/dm/host/tests/t_heap_size.c b/dm/host/tests/t_heap_size.c
+--- a/dm/host/tests/t_heap_size.c
++++ b/dm/host/tests/t_heap_size.c
+@@ -43,6 +43,7 @@ void dm_exl_code_prepare(uint64_t src) { (void)src; }
+ int dm_exl_view_add(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+ int dm_exl_view_remove(uint64_t dst, uint64_t src, uint64_t size) { (void)dst; (void)src; (void)size; return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ uint64_t dm_entropy64(void) { return 0; }
+diff --git a/dm/host/tests/t_layout_runtime.c b/dm/host/tests/t_layout_runtime.c
+--- a/dm/host/tests/t_layout_runtime.c
++++ b/dm/host/tests/t_layout_runtime.c
+@@ -17,6 +17,7 @@ void hlecount_svc(int num) { (void)num; }
+ int svc_thread(int num, uint64_t *regs) { (void)num; (void)regs; return 0; }
+ void dm_backtrace(uint64_t fp) { (void)fp; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t dm_entropy64(void) { return 0; }
+ int dm_sdk_ounce(void) { return 0; }
+diff --git a/dm/host/tests/t_svc_memory.c b/dm/host/tests/t_svc_memory.c
+--- a/dm/host/tests/t_svc_memory.c
++++ b/dm/host/tests/t_svc_memory.c
+@@ -80,6 +80,7 @@ int dm_sdk_ounce(void) {
+ #endif
+ }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ uint64_t dm_entropy64(void) { return 0; }
+diff --git a/dm/host/tests/t_symbols.c b/dm/host/tests/t_symbols.c
+--- a/dm/host/tests/t_symbols.c
++++ b/dm/host/tests/t_symbols.c
+@@ -29,6 +29,7 @@ uint64_t now_ns(void) { return 0; }
+ uint64_t guest_ns(void) { return 0; }
+ uint64_t guest_ticks(void) { return 0; }
+ void guest_clock_read_wait(void) {}
++void dm_clock_poll(uint64_t site, const uint64_t *regs) { (void)site; (void)regs; }
+ void guest_applet_wait(void) {}
+ void hlecount_seal(void) {}
+ int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -345,6 +345,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - on an iPhone the app is ended by the system (a jetsam event: no crash report, no `[dm] CRASH` line) once its footprint reaches the limit: about 6 GB on a 12 GB iPhone with the increased memory limit (6,143 MiB measured in LiveContainer), 3.3 GB without it. The log stops mid-frame. → [iOS ends the app once the guest's touched pages reach its memory limit](../reference/memory.md#ios-ends-the-app-once-the-guests-touched-pages-reach-its-memory-limit)
+ - on an iPad (12 GB limit) the log's start line says `[mem] guest memory: memory pool 9.00 GB, room to the memory limit 11.97 GB, DM_GUEST_FILE unset: anonymous`, the footprint climbs over a long session (8.14 GB at 186 s, 10.64 at 1,255 s, 11.94 at 1,711 s), the `memory limit … MB` lines' room falls under 100 MB, and the log stops mid-line: a jetsam kill. The same game with the guest in files stays near 4.2 GB on an 8 GB iPhone. → [The guest stayed anonymous when its pool fitted the room but the host's memory did not](../reference/memory.md#the-guest-stayed-anonymous-when-its-pool-fitted-the-room-but-the-hosts-memory-did-not)
+ - on iOS under a tight per-app memory limit (an unentitled 8 GB iPhone with `room to the memory limit 3.24 GB`, or a 4 GB iPad with `2.74 GB`), a game whose static heap lives in a front-patch (`FAR`, `patch_off < 0`) module's giant `.bss` triggers `DM_GUEST_FILE` (`[mem] guest memory: ... in files` over its 1 GB `g_as`), yet its headroom drops by >2 GB within seconds (`compressed` > 1.4 GB) while Metal's residency set is ~80 MB, ending in a silent jetsam kill with no crash line. → [Giant module `.bss` stayed anonymous when guest files were active](../reference/memory.md#giant-module-bss-stayed-anonymous-when-guest-files-were-active)
++- a game whose `main` has gigabytes of `.bss` starts with all of it charged to `phys_footprint`, touched or not, and its first frame comes seconds late. → [The Frostbite search read a giant module's whole `.bss`](../reference/memory.md#the-frostbite-search-read-a-giant-modules-whole-bss)
+ - with the guest in files on an iPad, `[RED] [mem] guest file: 5.0 GB free on its disk, under 5.0: stopping the game` after a few minutes of play. The files held 6.6 GB on disk (`allocated on disk` in the `[mem] guest file` line) while the heap was 6.2 GB and the alias region had 2.5 GB mapped, though mapped up to +3.8 GB. The disk's free space went from 12.0 to 5.0 GB, almost all of it the files. → [Guest files keep the blocks of memory the game gave back](../reference/memory.md#guest-files-keep-the-blocks-of-memory-the-game-gave-back)
+ - a startup sweep can read a null alias bitmap in `guest_file_sweep`. The watcher's earlier dirty-page scan can also read the guest memory layout before initialization finishes. → [The guest-file watcher could start before guest memory was ready](../reference/memory.md#the-guest-file-watcher-could-start-before-guest-memory-was-ready)
+ - with the guest's memory in files, the game stops presenting for good while sound plays on: a black screen, or the last picture held. A `DM_CTL` `dump` shows the encode thread in the kernel under `res_commit ← gmem_map` (`iokit_user_client_trap` or `IOGPUResourceGroupUpdateResources`), the main fence completed, and at times guest threads at the same guest instruction, loads and stores, dump after dump. On the M1 iPad, Ocarina of Time froze at the title movie (frame 1614) in one run and walking in Link's house (frame ~4755) in another, with 7.6 GB of headroom and 1.6 GB resident: not memory pressure. The app cannot be started again until the device restarts. → [The residency commit froze over the guest's files](../reference/memory.md#the-residency-commit-froze-over-the-guests-files)
+@@ -425,6 +426,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - one guest thread keeps a host core at 100% with about a billion yields a minute (`SVC 0xb` in `DM_HLECOUNT`), none of them a back-off sleep, while the game itself plays normally. → [A wait at two yields is not progress](../reference/threads.md#a-wait-at-two-yields-is-not-progress)
+ - a game's frame limiter that yields and reads the clock holds 59.4–59.5 fps instead of 60 (frame time p50 about 16.8 ms instead of 16.68; the HUD rounds it to 60), and uses more CPU energy than the same game sleeping: the power line's top yielder is the main thread with thousands of yields a frame. → [Clock waits sleep to their predicted end](../reference/threads.md#clock-waits-sleep-to-their-predicted-end)
+ - one guest thread (such as Unreal's `RHIThread`) makes tens of millions of `YieldThread` / `SleepThread(0)` calls per 300 frames with `back-off sleeps 0`, pinning a performance core (+2.4–2.8 W CPU) and causing sustained thermal throttling on heavy GPU scenes. → [Timed poll loops holding live clock ticks in callee-saved registers](../reference/threads.md#timed-poll-loops-holding-live-clock-ticks-in-callee-saved-registers)
++- a game runs at ~1.2 fps (730–1000 ms per frame) with GPU times under 2 ms while the main thread pins a core inside `dm_gate` / `guest_ticks` (`cntpct_el0` or `svc GetSystemTick`), with zero `YieldThread` calls. → [Tight clock-polling spin loops without yields](../reference/threads.md#tight-clock-polling-spin-loops-without-yields)
+ - a wait times out after its event was signaled and cleared; closing and reusing a handle redirects a blocked wait to an unrelated event, or a wait on an exiting thread never completes. A signaled first entry also hides an invalid later handle. `ResetSignal` on a thread handle returns `0xfa01` (invalid state) instead of `0xe401` (invalid handle). → [Synchronization waits retain objects and completed notifications](../reference/threads.md#synchronization-waits-retain-objects-and-completed-notifications)
+ - a host helper thread aborts when signalling a destroyed `SystemEvent`; repeated `vi::GetDisplayVsyncEvent` calls double the event's tick rate. Rapid replacement can abort with `too many vsync events`, or a retired vsync worker can signal another service's event at reused storage. → [Service-event producers follow the binding lifetime](../reference/threads.md#service-event-producers-follow-the-binding-lifetime)
+ - the main thread waits forever on a job's done event at boot while every worker sleeps, two of them on one event (`main+0x1426c` waiting on `Job::m_doneEvent`); 4 of 6 Mac runs. → [One auto-clear event shared by a pool's workers](../reference/threads.md#one-auto-clear-event-shared-by-a-pools-workers)
+diff --git a/docs/reference/memory.md b/docs/reference/memory.md
+--- a/docs/reference/memory.md
++++ b/docs/reference/memory.md
+@@ -859,6 +859,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Check:** `make -C dm/host/tests memory memory-file memory-dirty memory-tsan` (`file_bss` in `t_svc_memory.c`: unaligned rejection, inactive-mode anonymous preservation, full and partial-chunk `mmap` failure rollback to anonymous RW, single- and multi-chunk `external_pager` verification with untouched `w`/`key_page` neighbors, `guest_file_dirty` / `guest_file_scan` / `fstat` block accounting), `t_symbols`, `t_nro`, Mac host build (`010093801237C000`), and iOS arm64 compile check (`xcrun --sdk iphoneos clang -fsyntax-only`). On-device iOS retest on the reported game remains open (game dump not held locally; original logs were from a third-party fork).
+ - **Found on:** [issue #3773](https://github.com/seedds/nxnative/issues/3773) (Hatsune Miku: Project DIVA Mega Mix `01001CC00FA1A000`, 2.98 GiB `main` `.bss`, iPhone 15 Pro unentitled 3.24 GB limit and iPad 10th gen 2.74 GB limit; also applies to [Metroid Dread](../../dm/games/010093801237C000/README.md#memory) and [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md#memory) when `DM_GUEST_FILE` activates).
+ 
++### The Frostbite search read a giant module's whole `.bss`
++
++- **Symptom:** a game whose `main` has gigabytes of `.bss` starts with all of it charged to `phys_footprint`, touched or not, and its first frame comes seconds late.
++- **Cause:** at the first frame the host looks for Frostbite's class name in every `main` (`fb_find` in `hle_fpslock.c`, [Frostbite's simulation rate](frame-rate.md#frostbites-simulation-rate-found-by-name)). The search ran from the read-only data to the module's end, which in a front-patch (`FAR`, `patch_off < 0`) module takes in the `.bss`. Reading an anonymous page that was never touched makes it resident, so a game that is not Frostbite had its whole `.bss` paged in.
++- **Fix:** general (`hle_fpslock.c`): the search ends with the file image (`file_image_len`, which `patch_nso.py` writes for front-patch modules); the name is in its read-only data. Other modules are searched as before.
++- **Check:** `t_fpslock`: a front-patch module whose `.bss` cannot be read (it crashes on the code before), and Frostbite still found in one whose regulator is in its `.bss`. DIVA on an M1 Pro Mac, without a window, three starts each way in turn: the search 5,692–5,697 ms → 4.4 ms, the third frame 6.4–7.0 s → 0.7–1.4 s into the run, and 6 s after that frame the footprint is 3,498–3,499 MiB → 905–906 MiB. With the guest's memory in files (`DM_GUEST_FILE=1`), where these pages stay clean and uncharged, one start each way: the search 5,991 ms → 4.4 ms, the footprint the same at that moment (459 and 457 MiB).
++- **Found on:** Hatsune Miku: Project DIVA MEGA39's (`0100F3100DA46000` 1.0.9, main `179265bd41f7781dac979e7770201124`, no profile), whose `main` has 2.97 GiB of `.bss`. [Metroid Dread](../../dm/games/010093801237C000/README.md) (1.8 GB) and [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (2.9 GB) have such modules too and were not run.
++
+ ### Guest files keep the blocks of memory the game gave back
+ 
+ - **Symptom:** with the guest in files on an iPad, `[RED] [mem] guest file: 5.0 GB free on its disk, under 5.0: stopping the game` after a few minutes of play. The files held 6.6 GB on disk (`allocated on disk` in the `[mem] guest file` line) while the heap was 6.2 GB and the alias region had 2.5 GB mapped, though mapped up to +3.8 GB. The disk's free space went from 12.0 to 5.0 GB, almost all of it the files.
+diff --git a/docs/reference/threads.md b/docs/reference/threads.md
+--- a/docs/reference/threads.md
++++ b/docs/reference/threads.md
+@@ -394,6 +394,14 @@ The yield back-off (`DM_YIELD_BACKOFF`) and the rewriter's spin waits (`patch_ns
+ - **Found on:** [FINAL FANTASY VII REMAKE INTERGRADE](../../dm/games/040093D0233B0000/README.md#frame-rate) (`RHIThread`: 21.3M yields / 300 frames → ~0, CPU energy 6.02–6.10 → 3.54–3.86 W uncapped and 5.63–5.67 → 2.74–2.80 W at 60 fps, eliminating the sustained 60.0 → 53.3 fps drop on an M4 Pro).
+ - **Check:** `make -C dm/host/tests GAME=<id> build/t_clockwait && dm/host/tests/build/t_clockwait`: a poll loop holding advancing `dm_clock_ticks` in `x23`/`x24` backs off immediately without `clock_wait` prediction, while a clock-reading loop advancing a non-tick counter in `x21` does not back off.
+ 
++### Tight clock-polling spin loops without yields
++
++- **Symptom:** a game runs at ~1.2 fps (730–1000 ms per frame) with GPU times under 2 ms while the main thread pins a core inside `dm_gate` / `guest_ticks` (`cntpct_el0` or `svc GetSystemTick`), with zero `YieldThread` calls.
++- **Cause:** a frame limiter or wait loop polls the system counter tightly without yielding or sleeping. On fast Apple Silicon, one loop iteration can finish in ~60–90 ns (`delta_ticks == 0` or `1` at 19.2 MHz, 52.08 ns/tick). Code that converts `delta_ticks` to a coarser integer unit and unconditionally advances `prev_ticks` (such as MonoGame's `Game.Tick`, which computes `trunc(delta_ticks * 10e6 / 19.2e6)` for 10 MHz C# `TimeSpan` ticks) truncates every 1-tick delta (`0.5208`) to `0` and discards nearly all elapsed time while burning 100% of a core.
++- **Fix:** general, `dm_clock_poll` (`dm/host/hle_thread.c`), called before `guest_ticks()` in `gate_dispatch` (`G_CNTPCT` / `G_CNTVCT` in `dm/host/hle.c`) and `svc 0x1E` (`dm/host/hle_svc.c`). A fast path checks the gate site, `nsvc`, and gap `<= CLK_POLL_GAP_NS` (10 µs) so ordinary clock reads do no register hashing or sleeping. Once `CLK_POLL_MIN` (16) consecutive tight polls at the same site keep identical callee-saved registers `x19–x29` (with live `dm_clock_ticks[0..3]` masked) and `DM_DETCLOCK` is off, the thread backs off with `yield_for(me, now - me->clk_t0, 1)` (respecting `DM_YIELD_CLOCK` and `DM_YIELD_BACKOFF`), eliminating sub-unit truncation and idle polling CPU burn.
++- **Found on:** [Transistor](../../dm/games/0100BE500BEA2000/README.md#frame-rate) (`main+0x3cf138`, MonoGame `Game.Tick` polling `sdk+0x90708: mrs x0, cntpct_el0` with `nn::oe::TryPopNotificationMessage` in `main+0x41a79c`): frame time on Apple M6 went from 730–1000 ms (~1.2 fps) to 16.67 ms (60.0 fps, p50 16.67 / p95 16.67 / p99 16.67 ms, main thread CPU 39–54 ms/s, total CPU 13–21% of one core, 0.40–0.76 W).
++- **Check:** `make -C dm/host/tests GAME=<id> build/t_clockwait && dm/host/tests/build/t_clockwait`: tight identical-state `dm_clock_poll` calls (including live `dm_clock_ticks` in `x20`) back off after `CLK_POLL_MIN` polls, while a moving non-tick register, spaced reads (`> CLK_POLL_GAP_NS`), and `DM_YIELD_CLOCK=0` never back off.
++
+ ## Events and notifications
+ 
+ ### Synchronization waits retain objects and completed notifications

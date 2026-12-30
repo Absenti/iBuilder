@@ -13,8 +13,7 @@ struct PreparingOverlay: View {
                 Text(name).font(Theme.body(13)).foregroundStyle(Theme.muted).lineLimit(2).multilineTextAlignment(.center)
             }
             .padding(.horizontal, 28).padding(.vertical, 22)
-            .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+            .cardSurface()
         }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("preparing-overlay")

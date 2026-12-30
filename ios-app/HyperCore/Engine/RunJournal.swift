@@ -14,6 +14,8 @@ enum RunJournal {
     static var marker: URL { docs.appendingPathComponent("gameapp.running") }
     static var stageFile: URL { docs.appendingPathComponent("gameapp.stage") }
     static var chainLog: URL { docs.appendingPathComponent("gameapp.chain.log") }
+    /// What each stage of a build says (`ibuilder_pipeline::layout::STAGES_LOG`)
+    static var stagesLog: URL { docs.appendingPathComponent("pipeline.stages.log") }
     static var guestLog: URL { docs.appendingPathComponent("gameapp.guest.log") }
     static var eventsLog: URL { docs.appendingPathComponent("gameapp.events.ndjson") }
 
@@ -23,11 +25,13 @@ enum RunJournal {
         let titleId: String
         let outcome: String
         let timestamp: TimeInterval
+        /// the `exit_code` of an end line that has one: 87 is the engine's stop for want of disk, not a crash of the game
+        var exitCode: Int? = nil
 
         var outcomeLabel: String {
             switch outcome {
             case "quit": return String(localized: "Sortie propre")
-            case "crash": return String(localized: "Plantage")
+            case "crash": return exitCode == 87 ? String(localized: "Plus de place") : String(localized: "Plantage")
             case "gpu_lost": return String(localized: "GPU perdu")
             case "boot_failed": return String(localized: "Échec au démarrage")
             default: return ev == "start" ? String(localized: "Session interrompue") : outcome
@@ -51,7 +55,7 @@ enum RunJournal {
             let tid = (obj["title_id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? (obj["pid"] as? Int).flatMap { FlagDoctorLogic.sessionTitle(pid: $0, in: text) } ?? ""
             let outcome = (obj["outcome"] as? String) ?? ""
             let ts = (obj["t"] as? Double) ?? Double((obj["t"] as? Int64) ?? 0)
-            return SessionEvent(ev: ev, titleId: tid, outcome: outcome, timestamp: ts)
+            return SessionEvent(ev: ev, titleId: tid, outcome: outcome, timestamp: ts, exitCode: obj["exit_code"] as? Int)
         }
         return nil
     }
@@ -91,12 +95,14 @@ enum RunJournal {
     }
 
     /// One line the app itself adds to the chain log: the only trace a later launch can trust when
-    /// the library had no chance to write its own.  Called from many queues (and the library writes the same file): `O_APPEND` makes
+    /// the library had no chance to write its own.
+    static func app(_ text: String) { append("[app] \(text)", to: chainLog) }
+
+    /// Called from many queues (and the library writes the same files): `O_APPEND` makes
     /// each write land at the end as one piece, where a seek then a write from two writers put both lines at the same offset.
-    static func app(_ text: String) {
-        let line = "[app] \(text)\n"
-        guard let data = line.data(using: .utf8) else { return }
-        let fd = open(chainLog.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
+    private static func append(_ line: String, to file: URL) {
+        let data = Data((line + "\n").utf8)
+        let fd = open(file.path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0o644)
         guard fd >= 0 else { return }
         defer { close(fd) }
         data.withUnsafeBytes { buf in
@@ -167,19 +173,22 @@ enum RunJournal {
         var game = ""
         let code: Int32
         let kind: String
-        let stage: String
-        let summary: String
-        let detail: String
+        var summary: String { DecisionJournalLogic.runEnd(kind) }
 
         /// The run ended the way it was meant to (its time limit, the player's Quit, the game's own exit): nothing to announce.
         var endedCleanly: Bool { code == 0 || code == 1 || code == 5 }
         /// The game itself crashed (IBUILDER_PREV_FAULT_IN_GUEST): iOS did not end it.
         var gameCrashed: Bool { code == 3 }
+        /// The engine stopped the game: the device had no room left for its memory files.
+        var diskFull = false
+        /// what the engine's stop line said (`diskFull` only), nil when the guest log has none
+        var stop: DiskRoomLogic.StopFigures? = nil
 
         /// The line the library shows about it.
         var notice: String {
-            gameCrashed ? String(localized: "Le jeu a planté au dernier lancement — voir le log")
-                        : String(localized: "iOS a mis fin au dernier run (\(kindText)) — voir le log")
+            if diskFull { return String(localized: "Le jeu a été arrêté : plus de place sur l'appareil. Voir le log.") }
+            return gameCrashed ? String(localized: "Le jeu a planté au dernier lancement — voir le log")
+                               : String(localized: "iOS a mis fin au dernier run (\(kindText)) — voir le log")
         }
 
         /// `kind` for the screen: `kind` itself stays French, it is what the journal and `.diag` carry.
@@ -191,6 +200,7 @@ enum RunJournal {
             case "faute dans l'invité": String(localized: "faute dans l'invité")
             case "sortie du jeu": String(localized: "sortie du jeu")
             case "tué ou inconnu": String(localized: "tué ou inconnu")
+            case "plus de place": String(localized: "plus de place")
             default: kind
             }
         }
@@ -211,23 +221,21 @@ enum RunJournal {
             HostStore.reconcileAtLaunch(code: -1) // no run left a marker: a boot that returned still says so in boot.marker
             return nil
         }
-        let earlyMarkerText = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
-        let earlyGame = earlyMarkerText.split(separator: "\n").compactMap { l -> String? in
+        let markerText = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
+        let game = markerText.split(separator: "\n").compactMap { l -> String? in
             guard l.hasPrefix("game=") else { return nil }
             return String(l.dropFirst("game=".count)).trimmingCharacters(in: .whitespaces)
         }.first ?? ""
         // Multi-program collection handoff: `hle_oe.c` writes `program.bin` and exits the process via `_exit(0)`
         // before `RunJournal.finish()` can run. That is an intentional program switch, not a crash.
         if let handoff = ProgramSwitch.pendingHandoff(documentsDir: docs),
-           !earlyGame.isEmpty,
-           handoff.titleID.caseInsensitiveCompare(earlyGame) == .orderedSame,
+           !game.isEmpty,
+           handoff.titleID.caseInsensitiveCompare(game) == .orderedSame,
            !RelaunchGuardStore.hasPendingMarker(documentsDir: docs),   // « Appliquer et quitter » wrote it: that quit is judged like any other
            ProgramSwitch.recordWrittenAfter(marker: marker, documentsDir: docs) {
             lastRunWasProgramHandoff = true
             HostStore.reconcileAtLaunch(code: 0)
-            let kept = docs.appendingPathComponent("gameapp.running.last")
-            try? fm.removeItem(at: kept)
-            try? fm.moveItem(at: marker, to: kept)
+            retireMarker()
             app("run précédent : bascule de programme en attente (programme \(handoff.programIndex)) pour \(handoff.titleID)")
             return nil
         }
@@ -236,75 +244,68 @@ enum RunJournal {
         // abnormal start for it (`Store::reconcile`)
         let cause = lastExitCause()
         // a game of one program that restarted itself: neither a crash nor an end, `RootView` boots it again as it does a program switch
-        if FlagDoctorLogic.markerIsBootOnly(earlyMarkerText), !earlyGame.isEmpty, RelaunchGuardLogic.restartedItself(exitCause: cause),
+        if FlagDoctorLogic.markerIsBootOnly(markerText), !game.isEmpty, RelaunchGuardLogic.restartedItself(exitCause: cause),
            let started = modified(marker), let ended = modified(guestLog),
            case let restart = RelaunchGuardLogic.selfRestart(startedAt: started, endedAt: ended, now: Date().timeIntervalSince1970, shortRuns: shortRuns), restart.isThisRun {
             UserDefaults.standard.set(restart.shortRuns, forKey: shortRestartsKey)
-            if restart.relaunch { lastRunRestartedGame = earlyGame.uppercased() }
+            if restart.relaunch { lastRunRestartedGame = game.uppercased() }
             HostStore.reconcileAtLaunch(code: 5)   // the game's own exit
-            let kept = docs.appendingPathComponent("gameapp.running.last")
-            try? fm.removeItem(at: kept)
-            try? fm.moveItem(at: marker, to: kept)
-            app("run précédent : le jeu a demandé son redémarrage (\(cause)) : \(earlyGame)\(restart.relaunch ? "" : " ; pas de relance directe (trop ancien, ou plusieurs redémarrages à la suite)")")
+            retireMarker()
+            app("run précédent : le jeu a demandé son redémarrage (\(cause)) : \(game)\(restart.relaunch ? "" : " ; pas de relance directe (trop ancien, ou plusieurs redémarrages à la suite)")")
             return nil
         }
         let stageLine = tail(stageFile)
         let chainLast = lastRunLine()
         let guestLast = tail(guestLog)
-        let code = ibuilder_classify_previous_run_exit(
+        var code = ibuilder_classify_previous_run_exit(
             stageLine.isEmpty ? nil : stageLine,
             chainLast.isEmpty ? nil : chainLast,
             guestLast.isEmpty ? nil : guestLast,
             cause.isEmpty ? nil : cause)
+        // The engine leaves the process itself after an abort of the game or with no disk left, and writes no line of it: that read as a kill by
+        // iOS.  An abort is the game's fault; a full disk is neither a fault nor a failed start of the engine host (2: nothing concluded of it).
+        var diskFull = false
+        var stop: DiskRoomLogic.StopFigures?
+        if code == 4, let pid = FlagDoctorLogic.markerPID(markerText), let started = FlagDoctorLogic.markerStart(markerText) {
+            switch CrashDoctorLogic.selfStop(events: tailText(eventsLog), pid: pid, since: started.timeIntervalSince1970) {
+            case .abort: code = 3
+            case .diskFull: (code, diskFull) = (2, true)
+                stop = DiskRoomLogic.stopFigures(guestLogURL: guestLog, pid: pid)
+            case nil: break
+            }
+        }
         // the engine host's own verdict (OTA): the boot marker + this classification confirm the host on trial or count a failed start
         HostStore.reconcileAtLaunch(code: code)
 
-        var parsed = ibuilder_stage()
-        let valid = stageLine.isEmpty ? 0 : ibuilder_parse_stage(stageLine, &parsed)
-        var stageText = "étape inconnue"
-        if valid != 0 {
-            let text: String = withUnsafePointer(to: &parsed.text) { p in
-                p.withMemoryRebound(to: CChar.self, capacity: 256) { String(cString: $0) }
-            }
-            stageText = "étape \(parsed.step)/\(parsed.of) · \(text)"
-        }
-
-        let (kind, summary): (String, String)
+        let kind: String
         switch code {
-        case 0: (kind, summary) = ("fin conçue", String(localized: "Le run précédent s'est arrêté comme prévu (arrêt demandé)."))
-        case 1: (kind, summary) = ("fin joueur", String(localized: "Le run précédent s'est terminé par une sortie de jeu."))
-        case 2: (kind, summary) = ("fin sans sortie propre", String(localized: "Le run précédent s'est arrêté sans sortie propre : il a probablement été tué pendant l'arrêt."))
-        case 3: (kind, summary) = ("faute dans l'invité", String(localized: "Le run précédent a planté dans le code du jeu (voir le log invité)."))
-        case 5: (kind, summary) = ("sortie du jeu", String(localized: "Le jeu a terminé de lui-même (svcExitProcess)."))
-        default: (kind, summary) = ("tué ou inconnu", String(localized: "Le run précédent a été tué par le système ou s'est arrêté sans rien écrire : mémoire (Jetsam), suspension, ou chien de garde iOS."))
+        case 0: kind = "fin conçue"
+        case 1: kind = "fin joueur"
+        case 2: kind = diskFull ? "plus de place" : "fin sans sortie propre"
+        case 3: kind = "faute dans l'invité"
+        case 5: kind = "sortie du jeu"
+        default: kind = "tué ou inconnu"
         }
-
-        let markerText = (try? String(contentsOf: marker, encoding: .utf8)) ?? ""
-        let game = markerText.split(separator: "\n").compactMap { l -> String? in
-            guard l.hasPrefix("game=") else { return nil }
-            return String(l.dropFirst("game=".count)).trimmingCharacters(in: .whitespaces)
-        }.first ?? ""
-
-        let detail = [
-            "verdict : \(kind) (code \(code))",
-            stageText,
-            "dernière ligne de la chaîne : \(chainLast.isEmpty ? "aucune" : chainLast)",
-            "dernière ligne invitée : \(guestLast.isEmpty ? "aucune" : guestLast)",
-        ].joined(separator: "\n")
+        // « Pourquoi ? » (one line a launch: the core's own line of the launch keeps the file within its bound)
+        append("\(Int(Date().timeIntervalSince1970))\texit\trun=\(kind)\tstage=\(stageLine)", to: docs.appendingPathComponent(DecisionJournalLogic.fileName))
 
         // A BUILD that did not finish (not a boot, not a clean end): the note the Library's « Reprendre » reads (System/ResumeBuild.swift).
         if code != 0, code != 1, code != 5 {
-            ResumeBuild.record(markerText: (try? String(contentsOf: marker, encoding: .utf8)) ?? "", stageLine: stageLine)
+            ResumeBuild.record(markerText: markerText, stageLine: stageLine, signal: ResumeBuild.signalName(from: chainLast))
         }
 
-        // Keep the evidence, drop the marker so the verdict is not repeated forever.
+        retireMarker()
+        app("run précédent : \(kind) (code \(code)) — marqueur gardé dans gameapp.running.last")
+        let verdict = Verdict(game: game, code: code, kind: kind, diskFull: diskFull, stop: stop)
+        lastVerdict = verdict
+        return verdict
+    }
+
+    /// Keep the evidence, drop the marker so the verdict is not repeated forever.
+    private static func retireMarker() {
         let kept = docs.appendingPathComponent("gameapp.running.last")
         try? fm.removeItem(at: kept)
         try? fm.moveItem(at: marker, to: kept)
-        app("run précédent : \(kind) (code \(code)) — marqueur gardé dans gameapp.running.last")
-        let verdict = Verdict(game: game, code: code, kind: kind, stage: stageText, summary: summary, detail: detail)
-        lastVerdict = verdict
-        return verdict
     }
 
     private nonisolated(unsafe) static var launchChecked = false

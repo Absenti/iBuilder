@@ -1,0 +1,1768 @@
+# 0995-nvn-shader-pairs-behind-the-first-frame
+#
+# Ours. The prepare step built the base of every shader pair before the first frame, without a bound: DM_PSO_PREPARE_PERCENT limits the pipeline lists, not the pairs. Breath of the Wild has 15,631:
+# on an iPhone 17 (A19, a player's log) 95 a second, and archive writes of 2,000 bases that each took 16.9 s with six workers waiting: about five minutes. The player left without a picture. While the
+# game runs, the prewarm's tail fills the same periods of 2,000, and a write then holds back every pipeline the draws ask for.
+# The step exists because the pairs, built beside the game, took an iPhone 17 Pro Max's GPU from 13 to 15-18 ms a frame there, and because a draw with no pulling base waits or is skipped.
+# Now it builds them only when at most DM_PSO_PREBUILD_HEAD are left (1,000), for 15 s at most. The others are built behind the first frame once the prewarm's tail has ended, by the tail's rules (QoS,
+# heat, pause, load boost, memory floor, DM_PSO_PREPARE_TAIL), on one worker, and not after a memory warning; pso_archive/prebuild_at.tsv keeps how far they got, over written files only, and the next start goes on from there.
+# DM_PSO_PREBUILD=0 no longer sweeps the files of a prebuild under way. An archive that is not this shader chain's (pso_archive/chain.tsv, or the pairs' stamp or position,
+# names another, or none does) is emptied by the first start: nothing removed those files, and they took the pairs' room. No more pairs once the archive holds 2 GB, or what a start still admits, or under 2 GB of free disk.
+# While the game runs a period is 128 captures and its write waits until no compile is under way and the game has asked for none for 250 ms (after 30 s, until no compile is under way): Metal can neither be interrupted in a write
+# nor compile beside one (#2513), so a compile that comes during a write still waits for that one, never for two in a row. Such files are named <seq>-<count>-full, take no part in a compaction, and are opened for the same
+# session's draws. mtl_prepare_skip() is the player's way out of the steps before the first frame, within 3 s: the compiles under way are waited for that long, and the writes wait for one still there; a stalled compile the step leaves behind (0558) no longer holds the first frame
+# through its period's write (8.5 s before, with a compile held for 8). The libraries host/0007 compiles from source for the pairs are not all kept for the session (the game's are).
+# DM_PSO_PREBUILD_HEAD=all builds every pair before the first frame, DM_PSO_ARCH_PLAY=0 writes the archive while the game runs, both as before; DM_PSO_PREBUILD=0 builds no pair.
+# Tests: t_pso_behind (new; its first part fails on 0994), also with the host series, whose pulling libraries are Metal source; t_pso_stall (one check depended on a race, before this change too).
+# Not run on an iPhone, nor with Breath of the Wild.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -124,6 +124,7 @@ void mtl_suspend_drain(void);                        // Wait for existing work o
+ void mtl_arch_save(int wait_ms, int ending);         // The pipeline archive's unwritten captures, written now even during the prewarm (going to the background, quitting); ending: the process ends after waiting up to wait_ms
+ enum { MTL_QUIT_ARCH_MS = 10000 };   // what quitting gives the archive's write (atexit; the graceful exit: dm.h DM_QUIT_ARCH_MS, the same): a file of 900 bases took 1.8-4 s on Macs
+ void mtl_warm_pause(int on);   // engine-patches/0415: dm_gfx_suspend(1) pauses the pipeline prewarm's tail (no new task), (0) lets it go on
++int mtl_prepare_skip(void);   // 0995: the player does not wait for the steps before the first frame any longer (the app's button): → 1 when one is under way; it takes nothing more and the game starts within a few seconds
+ void mtl_warm_stop(void);   // the process is ending: the pipeline prewarm takes no more lines, and what it has not built is left to the next start (no compiles beside the archive's write)
+ // External producers (the Vulkan layer, dm/gfx/vk): the shared Metal device; a serial for one of their textures; present it once their event reaches ev_val (ticket for mtl_present_wait)
+ void *mtl_device(void);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13,6 +13,8 @@
+ #include <sys/stat.h>
+ #include <sys/mman.h>
+ #include <sys/sysctl.h>
++#include <sys/param.h>
++#include <sys/mount.h>   // statfs: the room left for the pipeline archive (pre_full)
+ #include <fcntl.h>
+ #include <sched.h>
+ #include <zlib.h>
+@@ -21722,8 +21724,10 @@ static int arch_keys_old(NSString *path) {   // an index of keys by library file
+     return n == (ssize_t)sizeof m && !memcmp(m, "DMPSOIX1", 8);
+ }
+ // g_arch_ix: DMPSOIX2 key → the newest file whose index names it (device files and bundled prewarm files); g_arch_ix3: canonical DMPSOIX3 key → bundled pair/compute archive file.
+-// Both are filled before the first frame (pso4_init and, after a prepare-step prebuild, arch_adopt_prebuilt) and read only after (lock-free). g_arch_ixf: device files with a complete
++// Both are filled before the first frame (pso4_init and, after a prepare-step prebuild, arch_adopt_prebuilt); 0995: from there arch_adopt_files adds the files written while the game runs
++// (complete indexes only) to g_arch_ix and g_arch_ixf, under g_arch_ix_lk, which the lookups hold shared; g_arch4 and g_arch4p do not change any more. g_arch_ixf: device files with a complete
+ // index; g_arch4 and g_arch4p hold files without a complete index. g_arch_bundle_tag / g_arch_indexed_tag identify bundled pair/compute archives and whether they carry a complete index.
++static pthread_rwlock_t g_arch_ix_lk = PTHREAD_RWLOCK_INITIALIZER;
+ static nvn_hmap g_arch_ix = {.klen = sizeof(uint64_t)};
+ static nvn_hmap g_arch_ix3 = {.klen = sizeof(uint64_t)};
+ static char g_arch_bundle_tag, g_arch_indexed_tag;
+@@ -21743,7 +21747,11 @@ static int arch_keys_old(NSString *path) {   // an index of keys by library file
+ @interface ArchUse : NSObject { @public NSString *path; __weak id<MTL4Archive> a; int pf, gone; uint64_t hits, keys; } @end   // keys: the pipelines its index names (0: none)
+ @implementation ArchUse @end
+ static char g_arch_use_tag; static NSArray<ArchUse *> *g_arch_use;
+-static _Atomic int g_sweep_warm, g_sweep_pairs;   // g_sweep_warm: prewarm lists walked; g_sweep_pairs: 1 full sweep (pairs walked / no pairs), 2 plain-only (current prebuilt.tsv covers p*.mtl4a), 3 full sweep without pair walk (retiring p*.mtl4a unlinks prebuilt.tsv)
++static _Atomic int g_sweep_warm, g_sweep_pairs;   // g_sweep_warm: prewarm lists walked; g_sweep_pairs: 1 full sweep (pairs walked / no pairs), 2 plain-only (current prebuilt.tsv covers p*.mtl4a; 0995: or the pairs are under way, or their room is used up), 3 full sweep without pair walk (retiring p*.mtl4a unlinks prebuilt.tsv)
++static NSString *pre_at_path(void) { return [g_arch_dir stringByAppendingPathComponent:@"prebuild_at.tsv"]; }   // how far the pairs' prebuild got (pre_at_load)
++static void pre_stamp_drop(void) {   // a prebuild file goes: neither the stamp nor the position says any more that its bases are there
++    unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation); unlink(pre_at_path().fileSystemRepresentation);
++}
+ static void arch_used(id<MTL4Archive> a) { ArchUse *u = objc_getAssociatedObject(a, &g_arch_use_tag); if (u) __atomic_fetch_add(&u->hits, 1, __ATOMIC_RELAXED); }
+ // An archive file this host no longer uses, with its index: moved into DM_OBSOLETE's folder for this run, <DM_OBSOLETE>/<date time> <archive folder's name>/, which the NSP script's
+ // next successful build empties (the Mac run command sets DM_OBSOLETE to <id>_build/obsolete, so what is unused is in one folder to look at or delete), else deleted (the app: nobody
+@@ -21769,6 +21777,33 @@ static int arch_retire(NSString *p) {
+     }
+     return ok;
+ }
++// 0995: the archive is one shader chain's, named by the first line of pso_archive/chain.tsv. The index names a library by its bytes, so what another chain wrote is dead weight, and nothing removed it
++// unless one run walked every list and every pair, which a prebuild spread over sessions never does: it took the pairs' room (pre_full) for good. So the first start of another chain empties the
++// folder: the files with their indexes, and the pairs' stamp, position and failures. The folder is this chain's when one of chain.tsv, prebuilt.tsv and prebuild_at.tsv says so and none names
++// another (an engine from before this file, run in between, writes the second alone). chain.tsv is written now, or with the folder's first file (arch_write_batch); where it cannot be, the pairs' stamp
++// or position says the chain. The prebuild tool empties nothing and names the folder it fills; the archive bundled with the app is not looked at
++#define ARCH_CHAIN @"chain\t" DMSH_CHAIN "\n"
++static NSString *g_pre_out; static int g_arch_chain_said;
++static void arch_chain_say(void) {
++    if (!g_arch_chain_said && g_arch_dir && !g_pre_out) g_arch_chain_said = [ARCH_CHAIN writeToFile:[g_arch_dir stringByAppendingPathComponent:@"chain.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
++static void arch_chain_check(void) {   // before anything of the folder is opened or counted (pso4_init_once)
++    g_arch_chain_said = 0; if (!g_arch_dir || g_pre_tool || g_pre_out) return;
++    int ours = 0, other = 0, n = 0; unsigned long long bytes = 0;
++    for (NSString *f in @[@"chain.tsv", @"prebuilt.tsv", @"prebuild_at.tsv"]) {
++        NSString *t = [NSString stringWithContentsOfFile:[g_arch_dir stringByAppendingPathComponent:f] encoding:NSUTF8StringEncoding error:nil];
++        if ([t hasPrefix:ARCH_CHAIN]) ours = 1; else if ([t hasPrefix:@"chain\t"]) other = 1;
++    }
++    if (!ours || other) {
++        for (NSString *f in [NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch_dir error:nil]) if ([f hasSuffix:@".mtl4a"]) {
++            NSString *p = [g_arch_dir stringByAppendingPathComponent:f]; unsigned long long z = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
++            if (arch_retire(p)) { n++; bytes += z; }
++        }
++        pre_stamp_drop(); unlink([g_arch_dir stringByAppendingPathComponent:@"prebuild_failed.tsv"].fileSystemRepresentation);
++        if (n) MLOG("pipeline archive %s: %d files (%.1f MB) that are not this shader chain's (%s) moved out: their pipelines are built again", g_arch_dir.UTF8String, n, bytes / 1048576.0, DMSH_CHAIN);
++    }
++    arch_chain_say();
++}
+ // Per-archive compatibility state for fast MTL4Compiler+lookupArchives queries on indexed hits (#4007):
+ // Direct -[MTL4Archive newRenderPipelineStateWithDescriptor:error:] routes MTL4SpecializedFunctionDescriptor through
+ // Metal4To3ConversionUtility::createFunction -> newSpecializedFunctionWithDescriptor -> serial XPC to MTLCompilerService
+@@ -21944,11 +21979,14 @@ static int arch_has_kind(id<MTL4Archive> a, uint8_t want) {
+     return !k || (k & want) != 0;
+ }
+ static id<MTL4Archive> arch_index_find_ex(MTL4PipelineDescriptor *d, uint64_t *k2_out, uint64_t *k3_out) {
+-    uint64_t k = g_arch_ix.n ? arch_key(d) : 0;
++    pthread_rwlock_rdlock(&g_arch_ix_lk); uint32_t ixn = g_arch_ix.n; pthread_rwlock_unlock(&g_arch_ix_lk);
++    uint64_t k = ixn ? arch_key(d) : 0;
+     if (k2_out) *k2_out = k;
+     if (k3_out) *k3_out = 0;
+     if (k) {
++        pthread_rwlock_rdlock(&g_arch_ix_lk);
+         id<MTL4Archive> a = (__bridge id<MTL4Archive>)nvn_hm_get(&g_arch_ix, &k);
++        pthread_rwlock_unlock(&g_arch_ix_lk);
+         if (a) {
+             ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+             if (!c || atomic_load_explicit(&c->state, memory_order_acquire) >= 0) return a;
+@@ -22333,17 +22371,20 @@ static int arch_vm_room(uint64_t *free, uint64_t *largest) {
+     if (prev < hi) { uint64_t gap = hi - prev; *free += gap; *largest = MAX(*largest, gap); }
+     return 1;
+ }
++static uint64_t g_arch_room = UINT64_MAX;   // 0995: what the device's files may come to and still be admitted at the next start, beside the bundled ones; UINT64_MAX: no admission has said
+ static int arch_admit(ArchPlan *plan, NSString *device) {
+     NSMutableArray<NSString *> *paths = [NSMutableArray array];
+     if (plan->bundle) [paths addObject:plan->bundle];
+     for (NSString *n in plan->parts) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
+     for (NSString *n in plan->prewarm) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
++    NSUInteger bundled = paths.count;
+     for (NSString *n in plan->run) {
+         NSString *p = [device stringByAppendingPathComponent:n];
+         if (!arch_keys_old(arch_keys_path(p))) [paths addObject:p];   // obsolete indexes are retired before any device file is opened
+     }
+-    uint64_t bytes = 0, pg = (uint64_t)getpagesize(); unsigned files = 0;
++    uint64_t bytes = 0, pg = (uint64_t)getpagesize(), fixed = 0; unsigned files = 0; NSUInteger at = 0;
+     for (NSString *p in paths) {
++        if (at++ == bundled) fixed = bytes;
+         // Malformed or missing files never reach Metal (arch_open), so they need no mapping budget.
+         uint64_t n = arch_file_size(p, NULL); if (!n) continue;
+         if (n > UINT64_MAX - (pg - 1)) return 0;
+@@ -22362,6 +22403,8 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
+     const uint64_t reserve = 2ull << 30;
+     const uint64_t min_archive = 256ull << 20;
+     uint64_t need = bytes > min_archive ? bytes : min_archive;
++    if (at <= bundled) fixed = bytes;   // no file of the device's
++    g_arch_room = largest > reserve + min_archive + fixed ? largest - reserve - min_archive - fixed : 0;
+     int ok = need <= largest && reserve <= largest - need;
+     MLOG("archive admission: %u files, %.1f MiB (budget %.1f MiB); free address space %.1f MiB, largest gap %.1f MiB, runtime reserve %.1f MiB: %s", files, bytes / 1048576.0,
+          need / 1048576.0, free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
+@@ -22613,6 +22656,19 @@ @implementation WarmPrepareState @end
+ static int g_ser_compiles, g_ser_detached_compiles, g_ser_plain, g_ser_want;   // compiles under way, those owned by detached warm_prepare workers, those without a capture period, serializations waiting or under way
+ static __thread __unsafe_unretained WarmPrepareState *t_warm_prepare_state;
+ static _Atomic uint64_t g_ser_held_ns, g_ser_holds;   // compiles held back by a serialization: time in all, how many
++// engine-patches-next/0995: the archive while the game runs. g_arch_play: the steps before the first frame are over (warm_start), so a compile held back is a draw that waits or is skipped.
++// From there a period is handed over at ARCH_PLAY_PERIOD captures and not at ARCH_PERIOD_MAX, and its write waits for a quiet moment (ser_begin_quiet): Metal cannot be interrupted in a
++// write nor compile beside one (above), so the write is made short and is begun when the game asks for nothing. Breath of the Wild on an iPhone 17 (A19): 2,005 bases took 16.9 s to
++// write, and six compiles waited that long; 225 took 1.8 s, for as many bytes a base. t_warm_behind: this thread builds ahead beside the game (the prewarm's tail, the pairs of pre_behind_start, the harvest queue): what it
++// compiles is not the game's, and it takes no new capture while a write waits
++enum { ARCH_PLAY_PERIOD = 128, SER_QUIET_MS = 250, SER_QUIET_MAX_MS = 30000 };
++static int g_arch_play_period = ARCH_PLAY_PERIOD, g_ser_quiet_ms = SER_QUIET_MS, g_ser_quiet_max_ms = SER_QUIET_MAX_MS;   // tests may adjust
++static _Atomic int g_arch_play;
++static __thread int t_warm_behind;
++static _Atomic int g_prepare_skip;   // the player skipped the steps before the first frame (mtl_prepare_skip)
++static _Atomic uint64_t g_ser_game_ns;   // when a compile the game asked for last began or ended
++static WarmPrepareState *g_ser_left;   // 0995: the workers the player's skip left in Metal after g_prepare_cut_ms (g_ser_mu): their compiles may be sound, so a write waits for them (ser_begin_quiet)
++static int g_ser_yield, g_ser_gated;   // writes waiting for a quiet moment; compiles a write holds back, until they have gone on (g_ser_mu)
+ // Whether a compile runs on the SUBMIT path (engine-patches/0504, review L6): the stall watchdog does not count seconds in which one does. A compile is on that path when its thread is inside a
+ // graphics API call (dm_host_work, set by gfx_enter) or is the encode thread; the prewarm head and tail, the archive's queue and the Metal 4 harvesters are not (their threads are not)
+ static __thread unsigned t_fg_bits;   // one bit per nested compile of this thread, 1 when it was on the submit path
+@@ -22623,10 +22679,11 @@ @implementation WarmPrepareState @end
+ static void fg_compile_leave(void) { int fg = t_fg_bits & 1; t_fg_bits >>= 1; if (fg) atomic_fetch_sub(&g_fg_compiles, 1); }
+ static void ser_compile_enter(int plain) {
+     fg_compile_enter();   // counted from the call, so a wait behind a serialization (the gate below) is the submit path's compile too
++    if (!t_warm_behind) atomic_store_explicit(&g_ser_game_ns, bp_now(), memory_order_relaxed);
+     pthread_mutex_lock(&g_ser_mu);
+     if (g_ser_want) {
+-        uint64_t t0 = bp_now(); while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
+-        atomic_fetch_add(&g_ser_held_ns, bp_now() - t0); atomic_fetch_add(&g_ser_holds, 1);
++        uint64_t t0 = bp_now(); g_ser_gated++; while (g_ser_want) pthread_cond_wait(&g_ser_cv, &g_ser_mu);
++        g_ser_gated--; atomic_fetch_add(&g_ser_held_ns, bp_now() - t0); atomic_fetch_add(&g_ser_holds, 1);
+     }
+     WarmPrepareState *ws = t_warm_prepare_state;
+     if (ws) {
+@@ -22639,6 +22696,7 @@ static void ser_compile_enter(int plain) {
+ static void plain_compile_begin(void) { ser_compile_enter(1); }
+ static void ser_compile_leave(int plain) {
+     fg_compile_leave();
++    if (!t_warm_behind) atomic_store_explicit(&g_ser_game_ns, bp_now(), memory_order_relaxed);
+     pthread_mutex_lock(&g_ser_mu);
+     WarmPrepareState *ws = t_warm_prepare_state;
+     if (ws) {
+@@ -22646,7 +22704,7 @@ static void ser_compile_leave(int plain) {
+         if (ws->ser_detached) g_ser_detached_compiles--;
+     }
+     g_ser_plain -= plain;
+-    if (--g_ser_compiles <= g_ser_detached_compiles && g_ser_want) pthread_cond_broadcast(&g_ser_cv);
++    if (--g_ser_compiles <= g_ser_detached_compiles && (g_ser_want || g_ser_yield)) pthread_cond_broadcast(&g_ser_cv);
+     pthread_mutex_unlock(&g_ser_mu);
+ }
+ static void ser_compile_end(void) { ser_compile_leave(0); }
+@@ -22658,8 +22716,7 @@ static void ser_compile_leave(int plain) {
+ // on multi-second compute/mesh compiles while still bounding a hung compile. Play and in-app prepare keep the 2 s bound. Tests may adjust g_ser_wait_ms / g_ser_tool_wait_ms.
+ enum { SER_WAIT_MS = 2000, SER_TOOL_WAIT_MS = 120000 };
+ static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
+-static int ser_begin(void) {
+-    pthread_mutex_lock(&g_ser_mu);
++static int ser_begin_locked(void) {   // g_ser_mu held; returns without it
+     g_ser_want++;
+     if (g_ser_compiles > g_ser_detached_compiles) {
+         const int wait_ms = g_pre_tool ? g_ser_tool_wait_ms : g_ser_wait_ms;
+@@ -22673,10 +22730,37 @@ static int ser_begin(void) {
+     int plain = g_ser_plain; pthread_mutex_unlock(&g_ser_mu);
+     return plain;
+ }
++static int ser_begin(void) { pthread_mutex_lock(&g_ser_mu); return ser_begin_locked(); }
++// The gate for a write beside the running game: taken once no compile is under way and the game has asked for none for g_ser_quiet_ms. Until then the game's compiles go through as if no
++// write waited, and the workers that build ahead stop at ser_behind_yield, or their compiles would follow one another without a gap. After g_ser_quiet_max_ms (an area that never stops
++// asking) any moment without a compile will do; after twice that (a compile that does not return: those the player's skip left count as detached from here, as a stall's do), or when the
++// process ends, it is the gate above: what a period holds is not in the
++// archive before this. Two writes never follow one another over one draw's compile: what the first held back goes on before the second is let in (g_ser_gated)
++static int ser_begin_quiet(void) {
++    pthread_mutex_lock(&g_ser_mu); g_ser_yield++;
++    for (uint64_t t0 = bp_now(); !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown); ) {
++        uint64_t now = bp_now(), game = atomic_load_explicit(&g_ser_game_ns, memory_order_relaxed);
++        int late = now - t0 >= (uint64_t)g_ser_quiet_max_ms * NSEC_PER_MSEC;
++        if (now - t0 >= 2 * (uint64_t)g_ser_quiet_max_ms * NSEC_PER_MSEC && !g_ser_gated) {
++            if (g_ser_left) { g_ser_left->ser_detached = 1; g_ser_detached_compiles += g_ser_left->ser_active; g_ser_left = nil; }
++            break;
++        }
++        if (g_ser_compiles <= g_ser_detached_compiles && !g_ser_want && !g_ser_gated && (late || (now <= game ? 0 : now - game) >= (uint64_t)g_ser_quiet_ms * NSEC_PER_MSEC)) break;
++        struct timespec rel = {0, 20 * NSEC_PER_MSEC}; pthread_cond_timedwait_relative_np(&g_ser_cv, &g_ser_mu, &rel);
++    }
++    g_ser_yield--; return ser_begin_locked();
++}
++// Before a worker that builds ahead takes a capture's shader functions (fn_claim: a draw's capture of the same function waits for them): not while a write waits or is under way
++static void ser_behind_yield(void) {
++    if (!t_warm_behind) return;
++    pthread_mutex_lock(&g_ser_mu);
++    while ((g_ser_yield || g_ser_want) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) { struct timespec rel = {0, 100 * NSEC_PER_MSEC}; pthread_cond_timedwait_relative_np(&g_ser_cv, &g_ser_mu, &rel); }
++    pthread_mutex_unlock(&g_ser_mu);
++}
+ // An optional windowed write must be ready to serialize now. Leave the current period in place if play has resumed or any compile is still under way.
+ static int ser_try_begin(void) {
+     pthread_mutex_lock(&g_ser_mu);
+-    int ready = !g_ser_compiles && !g_ser_want && !arch_recent_present();
++    int ready = !g_ser_compiles && !g_ser_want && !g_ser_gated && !arch_recent_present();
+     if (ready) g_ser_want++;
+     pthread_mutex_unlock(&g_ser_mu);
+     return ready;
+@@ -22689,6 +22773,7 @@ static int ser_try_begin(void) {
+ // hands it over (arch_flush_from), compaction or not, and each period gets a fresh environment. g_arch_period_max: the tests lower it
+ enum { ARCH_PERIOD_MAX = 2000 };
+ static int g_arch_period_max = ARCH_PERIOD_MAX;
++static int arch_period_cap(void) { return atomic_load_explicit(&g_arch_play, memory_order_relaxed) && g_arch_play_period < g_arch_period_max ? g_arch_play_period : g_arch_period_max; }   // 0995
+ // Bounded-wave parallel serialization during bulk prebuild / prepare (DM_PSO_PREBUILD=tool, prepare_prebuild, warm_prepare):
+ // Metal's #2513 crash requires compiles and archive writes not to overlap (ser_begin), so writing each period as it fills
+ // idles every worker on a single-threaded write and evicts Metal's compiled-binary cache between periods. Queuing up to
+@@ -22702,13 +22787,16 @@ static int ser_try_begin(void) {
+ static NSMutableArray<ArchEpoch *> *g_arch_batch;   // completed periods waiting for a wave write (accessed only on g_arch_q)
+ static int arch_batch_limit(void) { return g_arch_ser_batch > 1 ? g_arch_ser_batch : 1; }
+ // A run file's size tier from its name, <seq>-<count>.mtl4a: 0 under PSO_ARCH_COMPACT pipelines, each next PSO_ARCH_COMPACT times larger; 8, in none, for a full period's file. One
+-// named before (<seq>.mtl4a), or with a count that is not all digits, counts as the largest tier below a full period, so an earlier compaction's files stay until that tier fills
++// named before (<seq>.mtl4a), or with a count that is not all digits, counts as the largest tier below a full period, so an earlier compaction's files stay until that tier fills.
++// 0995: <seq>-<count>-full.mtl4a is a period handed over full while the game ran (ARCH_PLAY_PERIOD): in no tier either. A session of the prewarm's tail leaves dozens, and a compaction of
++// them would build every line of the lists before the next start's first frame
++#define ARCH_PLAY_FULL @"-full"
+ static int arch_tier(NSString *path) {
+     NSString *n = path.lastPathComponent.stringByDeletingPathExtension; NSRange r = [n rangeOfString:@"-"];
+     NSString *cs = r.location == NSNotFound ? @"" : [n substringFromIndex:r.location + 1];
+     int c = cs.length && cs.length < 10 && [cs rangeOfCharacterFromSet:NSCharacterSet.decimalDigitCharacterSet.invertedSet].location == NSNotFound ? cs.intValue : 0, t = 0;
+     if (c <= 0) c = g_arch_period_max - 1;
+-    if (c >= g_arch_period_max) return 8;
++    if (c >= g_arch_period_max || [n hasSuffix:ARCH_PLAY_FULL]) return 8;
+     for (; c >= PSO_ARCH_COMPACT && t < 7; c /= PSO_ARCH_COMPACT) t++;
+     return t;
+ }
+@@ -22937,6 +23025,7 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+         if (arch_pkg_on()) arch_pkg_note_fallback(d, vd, 0, ps != nil, nil, pe);
+         return ps;
+     }
++    ser_behind_yield();
+     uint64_t fk[3]; int fn = fn_ids(d, fk);
+     if (!fn_claim(fk, fn, wait_ms)) {
+         if (busy) { *busy = 1; return nil; }
+@@ -22955,7 +23044,7 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+     if (ps) { ep_key(ep, d); if (arch_pkg_on()) arch_pkg_note_entered(d, vd, 0);
+               atomic_fetch_add(&g_arch_new, 1); if (vd) { atomic_fetch_add(&ep->vd, 1); atomic_fetch_add(&g_arch_new_vd, 1); }
+               if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) atomic_fetch_add(&ep->ms, 1);
+-              full = atomic_fetch_add(&ep->n, 1) + 1 == g_arch_period_max; }
++              full = atomic_fetch_add(&ep->n, 1) + 1 >= arch_period_cap(); }
+     ep_leave(ep); ser_compile_end();
+     if (ps) { if (captured) *captured = 1; if (full) arch_flush_full(ep); return ps; }
+     NSError *pe = nil; ps = plain_rps(d, &pe);
+@@ -22975,6 +23064,7 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+         if (arch_pkg_on()) arch_pkg_note_fallback(d, 0, 1, ps != nil, nil, pe);
+         return ps;
+     }
++    ser_behind_yield();
+     uint64_t fk[3]; int fn = fn_ids(d, fk);
+     if (!fn_claim(fk, fn, wait_ms)) {
+         if (busy) { *busy = 1; return nil; }
+@@ -22990,7 +23080,7 @@ static void arch_pkg_period_done(ArchEpoch *ep, int ok) {
+     fn_release(fk, fn);
+     int full = 0;
+     if (ps) { ep_key(ep, d); if (arch_pkg_on()) arch_pkg_note_entered(d, 0, 1);
+-              atomic_fetch_add(&g_arch_new, 1); atomic_fetch_add(&ep->cs, 1); full = atomic_fetch_add(&ep->n, 1) + 1 == g_arch_period_max; }
++              atomic_fetch_add(&g_arch_new, 1); atomic_fetch_add(&ep->cs, 1); full = atomic_fetch_add(&ep->n, 1) + 1 >= arch_period_cap(); }
+     ep_leave(ep); ser_compile_end();
+     if (ps) { if (captured) *captured = 1; if (full) arch_flush_full(ep); return ps; }
+     NSError *pe = nil; ps = plain_cps(d, &pe);
+@@ -23216,7 +23306,8 @@ static void arch_warm_bg_all(int bundles_only) {
+         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+         if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
+     }
+-    for (id<MTL4Archive> a in g_arch_ixf) {
++    pthread_rwlock_rdlock(&g_arch_ix_lk); NSArray<id<MTL4Archive>> *ixf = g_arch_ixf; pthread_rwlock_unlock(&g_arch_ix_lk);
++    for (id<MTL4Archive> a in ixf) {
+         ArchCompat *c = objc_getAssociatedObject(a, &g_arch_compat_tag);
+         if (c && atomic_load_explicit(&c->state, memory_order_acquire) == 1) arch_warm_kick(a, c, 0);
+     }
+@@ -23230,6 +23321,7 @@ static void pso4_init_once(void) {
+         if (!pso4_on() || ![(id)g_dev respondsToSelector:@selector(newCompilerWithDescriptor:error:)]) return;   // no Metal 4 compiler (t_pso_pending's fake device): the MTLDevice path
+         const char *e = getenv("DM_PSO_ARCHIVE"); NSString *user = pso_user_path();
+         g_arch_dir = e && !strcmp(e, "off") ? nil : e && *e ? @(e) : user ? [user.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_archive"] : nil;
++        arch_chain_check();   // 0995
+         ArchPlan *plan = arch_plan(g_arch_dir);
+         if (!arch_admit(plan, g_arch_dir)) { g_arch_dir = nil; return; }   // no compiler also selects the normal render / compute fallback and disables hybrids and prebuild
+         NSMutableArray<id<MTL4Archive>> *arch = [NSMutableArray array], *archp = [NSMutableArray array];
+@@ -23269,7 +23361,7 @@ static void pso4_init_once(void) {
+                 if (!arch_keys_old(arch_keys_path(p))) { [keep addObject:n]; continue; }
+                 arch_retire(p); nold++; pold += [n hasPrefix:@"p"];
+             }
+-            if (pold) unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
++            if (pold) pre_stamp_drop();
+             if (nold) MLOG("pipeline archive: %d files indexed by library file names moved out (%d of them the prebuild's): their bases are built again once", nold, pold);
+             names = keep;
+             // each file with its index, in parallel: opening one takes about 15 ms (Breath of the Wild: 52 files in 715 ms, 78 in 1.2 s, one at a time)
+@@ -23296,7 +23388,7 @@ static void pso4_init_once(void) {
+                     // prebuild file takes the prebuild's stamp with it, or the prebuild is skipped and its bases are left to the draws (about 0.3 s each on the submit thread, M1 Pro)
+                     MLOG("[RED] pipeline archive file %s not usable (%s): moved out, its bases are built again", p.UTF8String, why[i] != NSNull.null ? [why[i] UTF8String] : "not a pipeline archive");
+                     arch_retire(p);
+-                    if (pf) unlink([g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"].fileSystemRepresentation);
++                    if (pf) pre_stamp_drop();
+                     continue;
+                 }
+                 id<MTL4Archive> a = opened[i]; NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
+@@ -23373,6 +23465,7 @@ static void arch_harvest(MTL4PipelineDescriptor *d, int compact) {
+     if (!arch_capturing()) { if (compact) g_compact_bad = 1; return; }
+     if (compact) atomic_fetch_add(&g_compact_harvests, 1);
+     bg_async(arch_harvest_q(), ^{ @autoreleasepool {
++        t_warm_behind = 1;   // 0995: a capture for the next start, of a pipeline the game has already
+         NSError *ce = nil; int cap = 0, compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
+         id ps = compute ? (id)arch_capture_cs_sparse((MTL4ComputePipelineDescriptor *)d, &ce, &cap) : (id)arch_capture_sparse(d, &ce, 0, &cap);
+         if (cap) { if (compact) g_compacted++; arch_note_new(); }
+@@ -23385,6 +23478,7 @@ static void arch_harvest(MTL4PipelineDescriptor *d, int compact) {
+         }
+         // the prewarm's last recapture, after the prewarm: the flush that closes the compaction (warm_finish's held back while this was queued)
+         if (compact && atomic_fetch_sub(&g_compact_harvests, 1) == 1 && !atomic_load(&g_warm_running)) arch_flush_from(nil);
++        t_warm_behind = 0;
+     } });
+ }
+ // Waits until every capture queued on the harvest queue so far has joined its period (a marker behind them on that serial queue: captures queued later are not waited for, so
+@@ -23470,8 +23564,10 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
+ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError **e) { return cps_new_b_a(f, off, e, NULL); }
+ static id<MTLComputePipelineState> cps_new(id<MTLFunction> f, NSError **e) { return cps_new_b(f, 0, e); }
+ // Writes one or a wave of completed flush periods as the next archive file(s), on g_arch_q once every compile in each period has returned
+-static void arch_compact_finish(void);
++static void arch_compact_finish(void); static void arch_adopt_files(int prebuilt_only);
++static _Atomic uint64_t g_arch_handed, g_arch_finished;   // periods handed over, and those of them written or dropped since: equal, everything captured before the last hand-over is on the disk or was dropped (0995)
+ static void arch_finish_epoch(ArchEpoch *ep) {
++    atomic_fetch_add(&g_arch_finished, 1);
+     if (ep->compacting && atomic_fetch_sub(&g_compact_periods, 1) == 1 && atomic_load(&g_compact_closed)) arch_compact_finish();   // the compaction's last period to be written
+     dispatch_group_leave(g_arch_pending);
+ }
+@@ -23484,7 +23580,8 @@ static void arch_write_batch(int gate_held) {
+         else arch_finish_epoch(ep);
+     }
+     if (!live.count) { if (gate_held) ser_end(); return; }
+-    int plain = gate_held ? 0 : ser_begin();   // a plain compile may report service death only after Metal's retries: an expired wait cannot certify these periods
++    int play = atomic_load(&g_arch_play);
++    int plain = gate_held ? 0 : play || atomic_load(&g_prepare_skip) ? ser_begin_quiet() : ser_begin();   // a plain compile may report service death only after Metal's retries: an expired wait cannot certify these periods
+     uint64_t deaths = atomic_load(&g_arch_deaths);
+     NSMutableArray<ArchEpoch *> *work = [NSMutableArray arrayWithCapacity:live.count];
+     for (ArchEpoch *ep in live) {
+@@ -23505,12 +23602,14 @@ static void arch_write_batch(int gate_held) {
+     if (!work.count) { ser_end(); return; }
+     NSUInteger nw = work.count;
+     [NSFileManager.defaultManager createDirectoryAtPath:g_arch_dir withIntermediateDirectories:YES attributes:nil error:nil];
++    arch_chain_say();   // 0995
+     NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:nw], *tmps = [NSMutableArray arrayWithCapacity:nw];
+     int any_compact = 0;
+     for (NSUInteger i = 0; i < nw; i++) {
+         ArchEpoch *ep = work[i];
+         int n = atomic_load(&ep->n), vd = atomic_load(&ep->vd), cs = atomic_load(&ep->cs);
+-        NSString *path = [g_arch_dir stringByAppendingPathComponent:vd || cs ? [NSString stringWithFormat:@"%05d-%d.mtl4a", g_arch_seq++, n] : [NSString stringWithFormat:@"p%05d.mtl4a", g_arch_seq++]];
++        NSString *full = play && n >= g_arch_play_period && n < g_arch_period_max ? ARCH_PLAY_FULL : @"";   // 0995 (arch_tier)
++        NSString *path = [g_arch_dir stringByAppendingPathComponent:vd || cs ? [NSString stringWithFormat:@"%05d-%d%@.mtl4a", g_arch_seq++, n, full] : [NSString stringWithFormat:@"p%05d.mtl4a", g_arch_seq++]];
+         [paths addObject:path]; [tmps addObject:[path stringByAppendingString:@".tmp"]];
+         if (ep->compacting) any_compact = 1;
+     }
+@@ -23561,6 +23660,8 @@ static void arch_write_batch(int gate_held) {
+         }
+     }
+     if (wave_ok) arch_compat_save();
++    // 0995: what was built beside the game serves this session's draws, not only the next one's. Read again: a write the first frame did not wait for (warm_finish_ex) ends while the game runs
++    if (wave_ok && atomic_load(&g_arch_play) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) arch_adopt_files(0);
+     for (NSUInteger i = 0; i < nw; i++) arch_finish_epoch(work[i]);
+     free(oks); free(durs); free(errs);
+     if (nw > 1 && wave_ok)
+@@ -23642,7 +23743,7 @@ static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
+             old->compacting = 1; atomic_fetch_add(&g_compact_periods, 1);
+             if (!atomic_load(&g_warm_running) && !atomic_load(&g_compact_harvests)) atomic_store(&g_compact_closed, 1);
+         }
+-        dispatch_group_enter(g_arch_pending);
++        dispatch_group_enter(g_arch_pending); atomic_fetch_add(&g_arch_handed, 1);
+     }
+     os_unfair_lock_unlock(&g_ep_lock);
+     if (!any) { if (windowed_timer) ser_end(); else if (!batchable) arch_batch_drain(); return 0; }
+@@ -24430,6 +24531,10 @@ void mtl_pso_line(char *o, size_t n) {
+ // builds none of them, only the pairs that archive left to the device (rest_pairs.tsv beside it: functions with constants)
+ static _Atomic int g_pre_running, g_pre_flushing; static _Atomic int g_pre_next, g_pre_done, g_pre_built, g_pre_archived, g_pre_skipped, g_pre_failed;   // g_pre_next: pairs handed to a worker
+ static int g_pre_tail_ms = 10000;   // bounded wait in prepare_prebuild for the last in-flight compiles after every pair is handed out (tests may shorten)
++static _Atomic int g_pre_cut;      // 0995: the prepare step's time for the pairs is over, or the player skipped it: no more pairs are taken, the rest is built behind the first frame
++static _Atomic int g_pre_behind;   // 0995: pairs are left for pre_behind_start
++static _Atomic int g_pre_walks;    // 0995: walks begun (pre_pairs_load)
++static _Atomic int g_play_begun; static _Atomic uint64_t g_pre_mp0;   // 0995: the steps before the first frame are over; the system's memory warnings by then
+ // Pairs whose base failed to build, kept with the system build and the stamp they failed under (prebuild_failed.tsv beside prebuilt.tsv): prebuilt.tsv is written with them, and a
+ // later start with both the same leaves them to the draws instead of building them again, which would fail the same way (Metal reports a compile that its compiler service
+ // could not finish only after retrying it itself: Super Mario Odyssey's alRenderMaterialUber at -O2, 33.7 minutes, on every start in the background). Another system build (a new
+@@ -24459,7 +24564,7 @@ static int pre_later_take(PreLater *l, int wait) {
+             if (!fn_busy(g_pre_later[i].k, g_pre_later[i].n) && g_fn_nbusy + g_pre_later[i].n <= FN_BUSY_MAX) {
+                 *l = g_pre_later[i]; g_pre_later[i] = g_pre_later[--g_pre_later_n]; pthread_mutex_unlock(&g_fn_mu); return 1;
+             }
+-        if (!wait || !g_pre_later_n || atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown)) break;
++        if (!wait || !g_pre_later_n || atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_pre_cut)) break;
+         struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec++;   // the process ending sets no condition: looked at every second
+         pthread_cond_timedwait(&g_fn_cv, &g_fn_mu, &until);
+     }
+@@ -24675,17 +24780,57 @@ static int compile_tasks(void) {
+     }];
+     return ord;
+ }
+-// threads: workers; wait: run on the calling thread until done (the tool), else in the background. Returns the number of pairs, -1 when there is nothing to do
+-static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
++// 0995: how far the prebuild got (pso_archive/prebuild_at.tsv), so a start goes on where the last one stopped. What it belongs to: the stamp's pair lists, chain and depth mode, the order the
++// pairs are taken in, the system build and the GPU (a pair whose base failed is tried again on another system build, and an archive opens on neither). next: the pairs before it, in
++// pre_order's order, are in files written to the end or left to the draws; libs: a library file some of them needed and the app did not carry (pre_lib_absent). Beside the files, so the
++// two go together. The prebuild tool, whose work folder starts empty, has none
++#define PRE_ORDER_ID @"order\tshared-vertex-1\n"
++static NSString *pre_at_head(NSString *want) { return [NSString stringWithFormat:@"%@%@%@gpu\t%@\n", want, PRE_ORDER_ID, arch_os_build(), g_dev.architecture.name ?: @""]; }
++static int pre_at_load(NSString *want, NSString **nolib) {
++    if (nolib) *nolib = nil;
++    NSString *t = g_arch_dir && !g_pre_tool ? [NSString stringWithContentsOfFile:pre_at_path() encoding:NSUTF8StringEncoding error:nil] : nil, *head = pre_at_head(want);
++    if (![t hasPrefix:head]) return 0;
++    int next = 0; NSString *lib = nil;
++    for (NSString *l in [[t substringFromIndex:head.length] componentsSeparatedByString:@"\n"]) {
++        if ([l hasPrefix:@"next\t"]) next = [l substringFromIndex:5].intValue;
++        else if ([l hasPrefix:@"libs\tmissing\t"]) lib = [l substringFromIndex:13];
++    }
++    if (next <= 0) return 0;
++    if (lib.length) {   // the app carries it now: the pairs that wanted it are somewhere before the position
++        if ([lib rangeOfString:@"/"].location != NSNotFound || msl_has([msl_dir_at(msl_lib_index(lib)) stringByAppendingPathComponent:lib])) return 0;
++        if (nolib) *nolib = lib;
++    }
++    return next;
++}
++static void pre_at_save(NSString *want, int next) {   // a .tmp renamed over the file
++    if (g_pre_tool || next <= 0) return;
++    NSString *t = [NSString stringWithFormat:@"%@next\t%d\n%@", pre_at_head(want), next, g_pre_nolib_file ? [NSString stringWithFormat:@"libs\tmissing\t%@\n", g_pre_nolib_file] : @""];
++    NSString *tmp = [pre_at_path() stringByAppendingString:@".tmp"];
++    if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, pre_at_path().fileSystemRepresentation);
++}
++// The pairs of one prebuild: from: where it goes on; done: per rank (the pair's place in ord), set once the pair is built, found or left to the draws
++@interface PrePairs : NSObject { @public NSArray<NSArray<NSString *> *> *pairs; NSArray<NSNumber *> *ord; NSString *want, *stamp, *failp, *files; int n, from, zero; uint64_t t0, disc0; _Atomic uint8_t *done; } @end
++@implementation PrePairs
++- (void)dealloc { free(done); }
++@end
++static void pre_fails_save(PrePairs *P) {   // the pairs that failed, on an earlier start or in this run (pre_fail_load)
++    os_unfair_lock_lock(&g_pre_fail_lock); NSMutableArray<NSString *> *fails = [NSMutableArray arrayWithArray:g_pre_known.allValues]; [fails addObjectsFromArray:g_pre_fails]; os_unfair_lock_unlock(&g_pre_fail_lock);
++    if (fails.count) [NSFileManager.defaultManager createDirectoryAtPath:P->failp.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];   // before the first file of bases
++    if (fails.count) [[NSString stringWithFormat:@"# pipeline prebuild: pairs whose base failed to build on this system build, left to the draws until it or the stamp changes (nvn_mtl.m, pre_fail_load)\n%@%@\n",
++                        pre_fail_head(P->want), [fails componentsJoinedByString:@"\n"]] writeToFile:P->failp atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    else unlink(P->failp.fileSystemRepresentation);
++}
++// The pairs left to build, with g_pre_running taken; nil (and g_pre_running free again): nothing to do
++static PrePairs *pre_pairs_load(void) {
+     shmap_load(); pso4_init();
+-    if (!g_comp4 || (!g_arch_bundles.count && !g_arch_cap) || atomic_exchange(&g_pre_running, 1)) return -1;
++    if (!g_comp4 || (!g_arch_bundles.count && !g_arch_cap) || atomic_exchange(&g_pre_running, 1)) return nil;
+     // The pairs: shader_pairs.tsv (BNSH variations and the other readers' pairs) and pso_pairs.tsv (agl BAHS program variations, also read by vs_pad; DM_PSO_PAIRS: another path),
+     // both beside the shader map
+     NSString *pp = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_pairs.tsv"];
+     const char *ev = getenv("DM_PSO_PAIRS");
+     NSString *pp2 = ev && *ev ? @(ev) : [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_pairs.tsv"];
+     NSString *txt = [NSString stringWithContentsOfFile:pp encoding:NSUTF8StringEncoding error:nil], *txt2 = [NSString stringWithContentsOfFile:pp2 encoding:NSUTF8StringEncoding error:nil];
+-    if (!txt) { MLOG("pipeline prebuild: no %s, nothing to build", pp.UTF8String); g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return -1; }   // no pairs: no pulling base is wanted
++    if (!txt) { MLOG("pipeline prebuild: no %s, nothing to build", pp.UTF8String); g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return nil; }   // no pairs: no pulling base is wanted
+     NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithObject:txt];
+     if (txt2) { [parts addObject:txt2]; txt = [txt stringByAppendingString:txt2]; }
+     int zero = atomic_load(&g_depth_zero);
+@@ -24699,72 +24844,106 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
+                      have && [have rangeOfString:zero ? @"depth\tnear=-w" : @"depth\tnear=0"].location != NSNotFound ? " (the game's depth mode is not the one built for: the profile key depth_mode)" : "");
+         }
+         MLOG("pipeline prebuild: no prebuild pairs (only padding covers or header)");
+-        g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return -1;
++        g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return nil;
+     }
+     NSString *rp = g_arch_bundles.count ? [g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] : nil, *rest = rp ? [NSString stringWithContentsOfFile:rp encoding:NSUTF8StringEncoding error:nil] : nil;
+     if (g_arch_bundles.count && pso_bundle_covers(pairs, want, zero, rest)) {   // the archive made offline holds them: only the pairs it left to the device (function constants) are built here
+-        if (!rest.length) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 3); arch_sweep(); return -1; }
++        if (!rest.length) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 3); arch_sweep(); return nil; }
+         txt = rest; want = pre_stamp(rest, zero); pairs = pre_parse(rest); pp = rp; txt2 = nil;
+     }
+-    if (!g_arch_cap) { g_pre_running = 0; return -1; }
++    if (!g_arch_cap) { g_pre_running = 0; return nil; }
+     NSString *stamp = [g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"], *failp = [g_arch_dir stringByAppendingPathComponent:@"prebuild_failed.tsv"];
+     int other = 0; g_pre_known = pre_fail_load(failp, want, &other); g_pre_fails = [NSMutableArray array]; g_pre_known_n = 0;
+     // done, unless its failures were found on another system build: then they are tried again (the rest are taken from the archive)
+-    if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return -1; }
+-    g_pre_nolib = 0; g_pre_nolib_file = nil;
+-    int n = (int)pairs.count; uint64_t t0 = bp_now(); int done0 = g_pre_done; uint64_t disc0 = atomic_load(&g_arch_discarded);
+-    MLOG("pipeline prebuild: %d shader pairs of %s%s%s, %d workers (%s)", n, pp.UTF8String, txt2 ? " and " : "", txt2 ? pp2.UTF8String : "", threads, wait ? "tool" : prepare_on() ? "prepare step, before the first frame" : "background");
+-    atomic_store(&g_pre_next, 0); atomic_store(&g_pre_flushing, 0); g_pre_later_n = 0; g_pre_deferred = 0;
+-    NSArray<NSNumber *> *ord = pre_order(pairs);
+-    void (^pre_done)(void) = ^{
++    if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return nil; }
++    PrePairs *P = [PrePairs new]; NSString *nolib = nil; g_pre_walks++;
++    P->pairs = pairs; P->ord = pre_order(pairs); P->want = want; P->stamp = stamp; P->failp = failp; P->n = (int)pairs.count; P->zero = zero; P->t0 = bp_now(); P->disc0 = atomic_load(&g_arch_discarded);
++    P->from = MIN(other ? 0 : pre_at_load(want, &nolib), P->n); g_pre_nolib = 0; g_pre_nolib_file = P->from ? nolib : nil;
++    P->files = [NSString stringWithFormat:@"%@%@%@", pp, txt2 ? @" and " : @"", txt2 ? pp2 : @""];
++    if (!(P->done = calloc((size_t)P->n, sizeof *P->done))) abort();
++    if (P->from) MLOG("pipeline prebuild: earlier sessions got to pair %d of %d (prebuild_at.tsv): the rest is built", P->from, P->n);
++    atomic_store(&g_pre_next, P->from); atomic_store(&g_pre_flushing, 0); atomic_store(&g_pre_cut, 0); g_pre_later_n = 0; g_pre_deferred = 0;
++    return P;
++}
++// The end of a walk over P's pairs, behind its workers: what they captured written, then the stamp once every pair is done, else how far it got
++static void pre_pairs_end(PrePairs *P, int done0) {
++    int n = P->n;
++    if (!atomic_load(&g_gfx_teardown)) {
++        atomic_store(&g_pre_flushing, 1);
++        arch_flush_wait();
++        int missing = arch_pkg_on() ? arch_pkg_recover() : 0;
++        int intact = arch_pkg_on() ? !missing && !atomic_load(&g_arch_cap_off) : atomic_load(&g_arch_discarded) == P->disc0 && !atomic_load(&g_arch_cap_off);
++        pre_fails_save(P);
++        int at = P->from; while (at < n && atomic_load(&P->done[at])) at++;
++        // a prebuild cut short (the process's end, the first frame's turn), or whose archive dropped a period: no stamp, so it goes on later (what it built past the position it finds in the archive)
++        if (at >= n && intact) { [pre_device_stamp(P->want) writeToFile:P->stamp atomically:YES encoding:NSUTF8StringEncoding error:nil]; unlink(pre_at_path().fileSystemRepresentation); }
++        else if (intact && at > P->from) pre_at_save(P->want, at);
++        MLOG("pipeline prebuild %s: %d pairs, %d bases built, %d already archived, %d left to the draws, %d failed, %.1f s; %d times a pair was put back while another capture had one of its shader functions (fn_claim)",
++             at >= n ? "done" : [NSString stringWithFormat:@"stopped at pair %d of %d", at, n].UTF8String, n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - P->t0) / 1e9, (int)g_pre_deferred);
++        if (at >= n && g_pre_done - done0 == n - P->from && !atomic_load(&g_warm_stop)) { atomic_store(&g_sweep_pairs, P->from ? 2 : 1); arch_sweep(); }   // every pair's base was asked for; from a position, those before it were not
++        if (g_pre_nolib) MLOG("[RED] pipeline prebuild: %d pairs need a library file this app does not carry (first: %s), left to the draws until a package with them is installed (the pulling libraries <key>_bp.metallib: an IPA packed with IOS_PULL=0 leaves them out)", (int)g_pre_nolib, g_pre_nolib_file.UTF8String);
++        unsigned long fails = g_pre_known.count + g_pre_fails.count;
++        if (fails) MLOG("pipeline prebuild: %lu pairs whose base failed are left to the draws (%s; %d of them failed on an earlier start of this system build, not built again); another system build tries them again",
++                        fails, P->failp.UTF8String, (int)g_pre_known_n);
++    }
++    g_pre_running = 0;
++    atomic_store(&g_pre_flushing, 0);
++}
++// 0995: no more pairs once the device's files hold g_pre_room bytes (some 27,000 bases), or what a start still admits (arch_admit refuses every archive past that, and the game loses the Metal
++// 4 path with it), or once the disk has under PRE_DISK_FREE left. Breath of the Wild's 15,631 pairs come to 1.2 GB; Dragon's Dogma 2 has 203,135, 16 GB of guesses. Looked at every 2 s
++enum { PRE_BASE_BYTES = 80 << 10 }; static const uint64_t PRE_ROOM = 2ull << 30, PRE_DISK_FREE = 2ull << 30;
++static uint64_t g_pre_room = PRE_ROOM, g_pre_base_bytes = PRE_BASE_BYTES, g_pre_full_ns = 2 * NSEC_PER_SEC;   // tests lower them
++static int pre_full(void) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT; static uint64_t at; static int full, walk;
++    if (g_pre_tool || !g_arch_dir) return 0;
++    os_unfair_lock_lock(&lock); uint64_t now = bp_now(); int same = at && walk == g_pre_walks;   // what an earlier walk was told is not this one's (another game, another start)
++    if (same && now - at < g_pre_full_ns) { int f = full; os_unfair_lock_unlock(&lock); return f; }
++    @autoreleasepool {
++        uint64_t bytes = (uint64_t)MAX(atomic_load(&g_arch_new), 0) * g_pre_base_bytes, room = MIN(g_pre_room, g_arch_room); struct statfs fs;
++        for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch_dir error:nil]) { struct stat st; if ([n hasSuffix:@".mtl4a"] && !stat([g_arch_dir stringByAppendingPathComponent:n].fileSystemRepresentation, &st)) bytes += (uint64_t)st.st_size; }
++        uint64_t left = statfs(g_arch_dir.fileSystemRepresentation, &fs) ? UINT64_MAX : (uint64_t)fs.f_bavail * fs.f_bsize; int was = same && full;
++        full = bytes >= room || left < PRE_DISK_FREE; at = now; walk = g_pre_walks;
++        if (full && !was) MLOG("pipeline prebuild: no more pairs: the archive holds %.0f MB (at most %.0f), %.1f GB left on the disk; the others are left to the draws", bytes / 1048576.0, room / 1048576.0, left == UINT64_MAX ? 0 : left / 1073741824.0);
++    }
++    int f = full; os_unfair_lock_unlock(&lock); return f;
++}
++static void pre_pairs_run(PrePairs *P, int threads, int wait, dispatch_qos_class_t qos) {
++    int n = P->n, zero = P->zero, done0 = g_pre_done; uint64_t t0 = P->t0; NSArray<NSArray<NSString *> *> *pairs = P->pairs; NSArray<NSNumber *> *ord = P->ord;
++    MLOG("pipeline prebuild: %d shader pairs of %s, %d workers (%s)", n - P->from, P->files.UTF8String, threads, wait ? "tool" : prepare_on() ? "prepare step, before the first frame" : "background");
++    void (^pre_done)(int) = ^(int rank) {
++        atomic_store(&P->done[rank], 1);
+         int d = ++g_pre_done;
+         if (d % 1000 == 0) {
+-            MLOG("pipeline prebuild: %d of %d pairs, %d built, %d already archived, %d left to the draws, %d failed, %.0f s", d, n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - t0) / 1e9);
++            MLOG("pipeline prebuild%s: %d of %d pairs, %d built, %d already archived, %d left to the draws, %d failed, %.0f s", wait || prepare_on() ? "" : " in the background", d, n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - t0) / 1e9);
+         }
+     };
+     // a pair: built, or put back while another capture has one of its shader functions
+-    void (^one)(int) = ^(int p) { PreLater l = {.p = p}; if (pre_pair(pairs[p][0], pairs[p][1], zero, &l)) pre_later_put(&l); else pre_done(); };
++    void (^one)(int) = ^(int rank) { NSArray<NSString *> *p = pairs[ord[(NSUInteger)rank].unsignedIntegerValue]; PreLater l = {.p = rank}; if (pre_pair(p[0], p[1], zero, &l)) pre_later_put(&l); else pre_done(rank); };
+     dispatch_group_enter(bg_group());
+     dispatch_group_t g = dispatch_group_create();
+     for (int t = 0; t < threads; t++) dispatch_group_async(g, dispatch_get_global_queue(qos, 0), ^{
+         PreLater l;
+         for (;;) {
+-            if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown)) break;   // the process is ending, or the shell tears the host down: the pairs left are built at the next start
++            if (pre_full()) atomic_store(&g_pre_cut, 1);
++            if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_pre_cut)) break;   // the process is ending, or the shell tears the host down: the pairs left are built at the next start; cut: behind the first frame
+             // a pair put back whose functions are free now goes before a new one: the captures of a shader function many pairs share (Ocarina of Time: one vertex shader
+             // in 996) follow one another all along the prebuild, not all at its end
+             if (pre_later_take(&l, 0)) { one(l.p); continue; }
+             int i = atomic_fetch_add(&g_pre_next, 1);
+             // the first worker to find no pair left hands the period over: it is written once the compiles still under way in it return, not after the slowest of all
+             if (i >= n) { if (i == n) arch_flush(); break; }
+-            one(ord[(NSUInteger)i].intValue);
++            one(i);
+         }
+-        while (!atomic_load(&g_gfx_teardown) && pre_later_take(&l, 1)) one(l.p);   // then the ones still put back, each once its functions are free: every worker stays until none is left
++        while (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop) && !atomic_load(&g_pre_cut) && pre_later_take(&l, 1)) one(l.p);   // then the ones still put back, each once its functions are free: every worker stays until none is left
+     });
+-    dispatch_block_t done = ^{
+-        if (!atomic_load(&g_gfx_teardown)) {
+-            atomic_store(&g_pre_flushing, 1);
+-            arch_flush_wait();
+-            int missing = arch_pkg_on() ? arch_pkg_recover() : 0;
+-            int intact = arch_pkg_on() ? !missing && !atomic_load(&g_arch_cap_off) : atomic_load(&g_arch_discarded) == disc0 && !atomic_load(&g_arch_cap_off);
+-            NSMutableArray<NSString *> *fails = [NSMutableArray arrayWithArray:g_pre_known.allValues]; [fails addObjectsFromArray:g_pre_fails];
+-            if (fails.count) [[NSString stringWithFormat:@"# pipeline prebuild: pairs whose base failed to build on this system build, left to the draws until it or the stamp changes (nvn_mtl.m, pre_fail_load)\n%@%@\n",
+-                                pre_fail_head(want), [fails componentsJoinedByString:@"\n"]] writeToFile:failp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-            else unlink(failp.fileSystemRepresentation);
+-            // a prebuild the process's end cut short, or whose archive dropped a period: no stamp, so the next start builds what is left (the rest it finds in the archive)
+-            if (atomic_load(&g_pre_next) >= n && !g_pre_later_n && intact) [pre_device_stamp(want) writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+-            MLOG("pipeline prebuild done: %d pairs, %d bases built, %d already archived, %d left to the draws, %d failed, %.1f s; %d times a pair was put back while another capture had one of its shader functions (fn_claim)",
+-                 n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - t0) / 1e9, (int)g_pre_deferred);
+-            if (g_pre_done - done0 == n && !atomic_load(&g_warm_stop)) { atomic_store(&g_sweep_pairs, 1); arch_sweep(); }   // every pair's base was asked for
+-            if (g_pre_nolib) MLOG("[RED] pipeline prebuild: %d pairs need a library file this app does not carry (first: %s), left to the draws until a package with them is installed (the pulling libraries <key>_bp.metallib: an IPA packed with IOS_PULL=0 leaves them out)", (int)g_pre_nolib, g_pre_nolib_file.UTF8String);
+-            if (fails.count) MLOG("pipeline prebuild: %lu pairs whose base failed are left to the draws (%s; %d of them failed on an earlier start of this system build, not built again); another system build tries them again",
+-                                  (unsigned long)fails.count, failp.UTF8String, (int)g_pre_known_n);
+-        }
+-        g_pre_running = 0;
+-        atomic_store(&g_pre_flushing, 0);
+-        dispatch_group_leave(bg_group());
+-    };
++    dispatch_block_t done = ^{ pre_pairs_end(P, done0); dispatch_group_leave(bg_group()); };
+     if (wait) { dispatch_group_wait(g, DISPATCH_TIME_FOREVER); done(); }
+     else dispatch_group_notify(g, dispatch_get_global_queue(qos, 0), done);
++}
++// threads: workers; wait: run on the calling thread until done (the tool), else in the background. Returns the number of pairs, -1 when there is nothing to do
++static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
++    PrePairs *P = pre_pairs_load(); if (!P) return -1;
++    int n = P->n; pre_pairs_run(P, threads, wait, qos);
+     return n;
+ }
+ static int prepare_on(void);
+@@ -24773,7 +24952,7 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
+ static int pre_stamp_current(void) {
+     if (!g_arch_dir) return 0;
+     NSString *have = [NSString stringWithContentsOfFile:[g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil];
+-    if (!have.length) return 0;
++    if (!have.length && access(pre_at_path().fileSystemRepresentation, F_OK)) return 0;   // 0995: one still under way behind the first frames counts too: its files are not swept
+     shmap_load();
+     if (!g_shmap_path.length) return 0;
+     NSString *pp = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_pairs.tsv"];
+@@ -24784,10 +24963,10 @@ static int pre_stamp_current(void) {
+     NSString *txt2 = [NSString stringWithContentsOfFile:pp2 encoding:NSUTF8StringEncoding error:nil];
+     if (txt2) txt = [txt stringByAppendingString:txt2];
+     int zero = atomic_load(&g_depth_zero);
+-    if (pre_stamp_done(have, pre_stamp(txt, zero))) return 1;
++    if (pre_stamp_done(have, pre_stamp(txt, zero)) || pre_at_load(pre_stamp(txt, zero), NULL)) return 1;
+     if (g_arch_bundles.count && g_bundle_dir.length) {
+         NSString *rest = [NSString stringWithContentsOfFile:[g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+-        if (rest.length && pre_stamp_done(have, pre_stamp(rest, zero))) return 1;
++        if (rest.length && (pre_stamp_done(have, pre_stamp(rest, zero)) || pre_at_load(pre_stamp(rest, zero), NULL))) return 1;
+     }
+     return 0;
+ }
+@@ -24795,8 +24974,9 @@ static void prebuild_skip_sweep(void) {
+     atomic_store(&g_sweep_pairs, pre_stamp_current() ? 2 : 3);
+     arch_sweep();
+ }
+-static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a prepare step (with one, prepare_prebuild builds them before the first frame)
+-    if (prepare_on()) return;
++static void pre_behind_start(void);
++static void pso_prebuild_bg(void) {   // after the prewarm: in the app without a prepare step, and with one the pairs prepare_prebuild left for after the first frame (0995)
++    if (prepare_on()) { if (atomic_exchange(&g_pre_behind, 0)) pre_behind_start(); return; }
+     const char *e = getenv("DM_PSO_PREBUILD");
+     if ((e && !strcmp(e, "0")) || !hybrid_on()) { prebuild_skip_sweep(); return; }
+     int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
+@@ -25079,6 +25259,7 @@ @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @en
+ @implementation WarmLoad @end
+ static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
+ static _Atomic int g_warm_prepare_detached;
++static _Atomic int g_prepare_skip, g_warm_prepare_cut;   // 0995: the player skips the steps before the first frame (mtl_prepare_skip); lines of the lists were left out for it, with no compile left behind
+ static void (*g_warm_task_hook)(long idx);
+ static void warm_dict_reset(void) {
+     os_unfair_lock_lock(&g_warm_dict_lock);
+@@ -25091,7 +25272,7 @@ static void warm_dict_clear(void) {
+     os_unfair_lock_unlock(&g_warm_dict_lock);
+ }
+ static inline int warm_task_abort(WarmPrepareState *st) {
+-    return atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || (st && atomic_load_explicit(&st->detached, memory_order_acquire));
++    return atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || (st && (atomic_load_explicit(&st->detached, memory_order_acquire) || atomic_load(&g_prepare_skip)));   // 0995: skipped: no other line; what is under way is kept (warm_task_abort_mid)
+ }
+ static inline int warm_task_abort_mid(WarmPrepareState *st) {
+     return atomic_load(&g_gfx_teardown) || (st && (atomic_load(&g_warm_stop) || atomic_load_explicit(&st->detached, memory_order_acquire)));
+@@ -25835,9 +26016,9 @@ static void warm_later_put(WarmLater *wl) {
+     pthread_cond_broadcast(&g_fn_cv);
+     pthread_mutex_unlock(&g_fn_mu);
+ }
+-static WarmLater *warm_later_take(int wait) {
++static WarmLater *warm_later_take(int wait, WarmPrepareState *st) {
+     pthread_mutex_lock(&g_fn_mu);
+-    for (;;) {
++    while (!warm_task_abort(st)) {   // 0995: before one is taken: the player's skip may have come while this worker waited
+         NSUInteger n = g_warm_later.count;
+         for (NSUInteger i = 0; i < n; i++) {
+             WarmLater *wl = g_warm_later[i];
+@@ -26098,8 +26279,29 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+ // and only then may the archive's sweep run: with DM_PSO_PREPARE_PERCENT the head alone is not "the lists' pipelines were asked for", and a file only a tail pipeline lives in would go.
+ // keep_dict: the head of a split prewarm ends here and its tail goes on with warm_shader, whose dictionary and load table must stay until the tail has joined (the tail's own end drops them)
+ static int g_warm_tail_skipped;   // engine-patches/0415: the tail left out rows walked in earlier sessions (no sweep: those rows were not asked for in this run)
++// 0995: arch_flush_wait before the first frame: → 1 once everything captured is written. Without a limit, as there, but for a step the player skips (g_prepare_cut_ms from the press) or that
++// left a stalled compile behind (g_warm_prepare_detached: its period is written when that compile returns, which can be never, GitHub issue #294: g_prepare_cut_ms from here): then 0
++static int g_prepare_cut_ms; static _Atomic uint64_t g_prepare_skip_ns;   // when the player pressed
++static int prepare_skip_over(uint64_t now) { return atomic_load(&g_prepare_skip) && now >= atomic_load(&g_prepare_skip_ns) + (uint64_t)g_prepare_cut_ms * NSEC_PER_MSEC; }
++static int arch_flush_wait_prepare(void) {
++    __block uint64_t cut = 0;
++    int (^until)(long (^)(dispatch_time_t)) = ^int(long (^wait)(dispatch_time_t)) {
++        while (wait(dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
++            uint64_t now = bp_now();
++            if (!cut && atomic_load(&g_warm_prepare_detached)) cut = now;
++            if (prepare_skip_over(now) || (cut && now - cut >= (uint64_t)g_prepare_cut_ms * NSEC_PER_MSEC)) return 0;
++        }
++        return 1;
++    };
++    int n = atomic_load(&g_arch_new);
++    if (n > 0) MLOG("pipeline prepare: writing %d new pipelines into the archive", n);
++    dispatch_block_t mark = dispatch_block_create(0, ^{}); dispatch_async(arch_harvest_q(), mark);
++    int ok = until(^long(dispatch_time_t t) { return dispatch_block_wait(mark, t); });
++    arch_flush(); arch_batch_drain();
++    return (!g_arch_pending || until(^long(dispatch_time_t t) { return dispatch_group_wait(g_arch_pending, t); })) && ok;
++}
+ static void warm_finish_ex(int walked_all, int keep_dict) {
+-    int partial = atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop) || atomic_load(&g_warm_prepare_detached);
++    int partial = atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop) || atomic_load(&g_warm_prepare_detached) || atomic_load(&g_warm_prepare_cut);
+     int compile_only = atomic_load(&g_warm_compile_only);
+     if (walked_all && !partial && (g_warm_rps + g_warm_cps + g_warm_mps)) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
+     MLOG("pipeline prewarm %s: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu%s",
+@@ -26128,9 +26330,10 @@ static void warm_finish_ex(int walked_all, int keep_dict) {
+     if (compile_only && !atomic_load(&g_warm_bg)) {
+         // Flush any newly compiled or compacted periods synchronously and adopt the new archive files before frame 1
+         // so draws in this same session find them in g_arch_ix without recompiling.
+-        arch_flush_wait();
+-        if (g_arch_q) dispatch_sync(g_arch_q, ^{});
+-        if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
++        if (arch_flush_wait_prepare()) {
++            if (g_arch_q) dispatch_sync(g_arch_q, ^{});
++            if (!atomic_load(&g_warm_stop)) arch_adopt_files(0);
++        } else MLOG("pipeline archive: %d pipelines of the prepare step are not written yet: the game does not wait for them, the draws take them once they are", (int)atomic_load(&g_arch_new));
+         arch_compat_save();
+     } else arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
+     if (g_comp4 && !g_pre_tool && !atomic_load(&g_warm_stop)) arch_warm_bg_all(0);
+@@ -26178,6 +26381,20 @@ static int prepare_on(void) {
+         else v = (e && !strcmp(e, "1")) || front_metal_layer() != NULL; }
+     return v;
+ }
++// 0995: the player does not wait any longer (the app's button). The steps before the first frame that are under way (the head of the lists, the write of what it captured, the pairs) take
++// nothing more, wait g_prepare_cut_ms at most for what Metal is doing, and the game goes on: what is left is built behind it, at the next start or by the draws. Returns 0 when no
++// step is under way. Any thread
++enum { PREPARE_CUT_MS = 3000 };
++static int g_prepare_cut_ms = PREPARE_CUT_MS;   // tests may shorten
++static _Atomic int g_prepare_busy;
++int mtl_prepare_skip(void) {
++    if (!atomic_load(&g_prepare_busy)) return 0;
++    if (!atomic_load(&g_prepare_skip)) atomic_store(&g_prepare_skip_ns, bp_now());
++    int told = !atomic_exchange(&g_prepare_skip, 1);
++    pthread_mutex_lock(&g_fn_mu); pthread_cond_broadcast(&g_fn_cv); pthread_mutex_unlock(&g_fn_mu);   // after g_prepare_skip: the workers that wait for a shader function (warm_later_take)
++    if (told) MLOG("pipeline prepare: the player skips it: the game starts, the rest is built behind it or by the draws");
++    return 1;
++}
+ static int prepare_workers(void) {
+     const char *e = getenv("DM_PSO_PREPARE_THREADS"); int n = e ? atoi(e) : 0;
+     if (n <= 0) { size_t sz = sizeof n; if (sysctlbyname("hw.activecpu", &n, &sz, NULL, 0) || n < 2) n = 2; }
+@@ -26269,7 +26486,7 @@ static uint64_t prepare_stall_ms(void) {
+     long done0, total;
+     uint64_t t0, built0, arch0, reused0, spec0;
+     uint64_t shaders0, rps0, cps0, hits0, comp0;
+-    int workers, shown, detached;
++    int workers, shown, detached, cut;   // cut: lines left out, the player skipped (0995)
+ } warm_prog_t;
+ static void warm_prog_begin(warm_prog_t *p, long total) {
+     memset(p, 0, sizeof *p);
+@@ -26296,20 +26513,22 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     st->live_workers = prog->workers; st->lock = OS_UNFAIR_LOCK_INIT;
+     warm_later_reset();
+     atomic_store(&g_warm_defer_on, 1);
++    long line0 = atomic_load(&g_warm_done), lines = 0; for (WarmTask *t in ordered) lines += warm_task_lines(t);
++    int stalled = 0;
+     __block _Atomic long next = 0;
+     dispatch_group_t g = dispatch_group_create();
+     for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+         t_warm_prepare_state = st;
+         for (;;) {
+             if (warm_task_abort(st) || warm_budget_exceeded()) break;
+-            WarmLater *wl = warm_later_take(0);
++            WarmLater *wl = warm_later_take(0, st);
+             if (wl) { warm_run_later(wl); continue; }
+             long i = warm_claim_index(&next, n);
+             if (i < 0) break;
+             if (g_warm_task_hook) g_warm_task_hook(i);
+             warm_task_c(ordered[(NSUInteger)i], st);
+         }
+-        for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
++        for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1, st)) != nil; ) warm_run_later(wl);
+         t_warm_prepare_state = nil;
+         os_unfair_lock_lock(&st->lock);
+         if (atomic_load_explicit(&st->detached, memory_order_relaxed)) atomic_fetch_sub(&g_warm_detached_inflight, 1);
+@@ -26340,8 +26559,12 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+         long cur_next = atomic_load(&next);
+         uint64_t limit_ms = cur_next >= n ? stall_ms : (stall_ms <= 300000ull ? 2 * stall_ms : 600000ull);
+         int stop_break = stopping && (now - stop_t0) >= 150000000ull;
+-        int stall_break = stall_ms > 0 && (now - last_progress) >= limit_ms * 1000000ull;
+-        if (stop_break || stall_break) {
++        int stall_break = stall_ms > 0 && !atomic_load(&g_prepare_skip) && (now - last_progress) >= limit_ms * 1000000ull;
++        // 0995: the player's skip. The workers take no other line (warm_task_abort) and what they have in Metal is waited for, g_prepare_cut_ms from the press at most: a sound compile left
++        // behind would be beside the archive's write that follows (ser_begin_locked does not wait for a detached one, and Metal crashes on that, #2513). One still there then is left, and
++        // may be sound too, only long: the first frame goes on, and the writes wait for it (g_ser_left)
++        int skip_break = prepare_skip_over(now);
++        if (stop_break || stall_break || skip_break) {
+             os_unfair_lock_lock(&st->lock);
+             atomic_store_explicit(&st->detached, 1, memory_order_release);
+             int inflight = st->live_workers;
+@@ -26349,15 +26572,18 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+             if (inflight > 0) atomic_fetch_add(&g_warm_detached_inflight, inflight);
+             os_unfair_lock_unlock(&st->lock);
+             pthread_mutex_lock(&g_ser_mu);
+-            if (!st->ser_detached) {
++            if (skip_break && !stop_break) g_ser_left = st;
++            else if (!st->ser_detached) {
+                 st->ser_detached = 1;
+                 g_ser_detached_compiles += st->ser_active;
+             }
+             pthread_cond_broadcast(&g_ser_cv);
+             pthread_mutex_unlock(&g_ser_mu);
+             atomic_store(&g_warm_prepare_detached, 1);
+-            prog->detached = 1;
+-            if (stop_break && !stall_break) {
++            prog->detached = 1; stalled = !atomic_load(&g_prepare_skip);
++            if (skip_break && !stop_break && !stall_break) {
++                MLOG("pipeline prepare: skipped with %ld of %ld lines done and %d worker(s) still in Metal after %.1f s", done, prog->total, inflight, (now - atomic_load(&g_prepare_skip_ns)) / 1e9);
++            } else if (stop_break && !stall_break) {
+                 MLOG("pipeline prepare: stopping (%ld of %ld lines done) with %d worker(s) still in Metal; detaching after %.0f ms",
+                      done, prog->total, inflight, (now - stop_t0) / 1e6);
+             } else if (cur_next >= n) {
+@@ -26372,9 +26598,13 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     }
+     // A compacting start removes the old archive files for the bases it captured again (arch_compact_finish). Cut short (stalled compiles left behind, the process ending), it has not reached them
+     // all: the old files stay, and the next start compacts them
+-    if (g_compact_enabled && (atomic_load(&st->detached) || warm_task_abort(NULL))) {
++    if (atomic_load(&g_prepare_skip) && !atomic_load(&st->detached) && atomic_load(&g_warm_done) - line0 < lines) {   // 0995: skipped, and every compile returned
++        prog->cut = 1; atomic_store(&g_warm_prepare_cut, 1);
++        MLOG("pipeline prepare: skipped with %ld of %ld lines done", warm_prog_done(prog), prog->total);
++    }
++    if (g_compact_enabled && (atomic_load(&st->detached) || prog->cut || warm_task_abort(NULL))) {
+         atomic_store(&g_compact_bad, 1);
+-        if (!warm_task_abort(NULL)) arch_compact_cut();   // by a stalled compile
++        if (stalled && !warm_task_abort(NULL)) arch_compact_cut();   // by a stalled compile; 0995: the player's skip is none
+     }
+     atomic_store(&g_warm_defer_on, 0);
+     warm_later_reset();
+@@ -26391,6 +26621,7 @@ static void warm_prog_end(const warm_prog_t *prog, long cached_lines) {
+     char stopped[96] = "";
+     if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, prog->total);
+     else if (prog->detached) snprintf(stopped, sizeof stopped, " (detached with stalled compiles in background)");
++    else if (prog->cut) snprintf(stopped, sizeof stopped, " (cut short: the player skipped it)");
+     char co_info[144] = "";
+     if (atomic_load(&g_warm_compile_only)) {
+         uint64_t hits = cached_lines ? atomic_load(&g_warm_arch_hits) : atomic_load(&g_warm_arch_hits) - prog->hits0;
+@@ -26423,10 +26654,17 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long head, long lines) {
+     warm_prog_end(&prog, 0);
+ }
+ // Opens newly written archive files into g_arch_ix / g_arch4 / g_arch4p before frame 0, so the session that just ran prepare_prebuild() or compile-only warm_prepare()
+-// finds those pipelines without waiting for a restart (and without duplicating them). Called synchronously before frame 0 (no draw or worker runs concurrently, keeping
+-// arch_lookup lock-free), while honoring arch_admit's address-space reserve. Newly adopted files stay out of g_arch_use so arch_sweep does not retire them before play has queried them.
++// finds those pipelines without waiting for a restart (and without duplicating them). Called synchronously before frame 0 (no draw or worker runs concurrently), while honoring
++// arch_admit's address-space reserve. Newly adopted files stay out of g_arch_use so arch_sweep does not retire them before play has queried them. 0995: also after each write while the
++// game runs (g_arch_play, on g_arch_q), for the files with a complete index alone: the lists of the others are read without a lock, so such a file waits for the next start
++static void arch_adopt_files_locked(int prebuilt_only);
+ static void arch_adopt_files(int prebuilt_only) {
+-    if (!g_arch_dir || !g_comp4 || g_pre_tool) return;
++    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; if (!g_arch_dir || !g_comp4 || g_pre_tool) return;
++    pthread_mutex_lock(&mu); @autoreleasepool { arch_adopt_files_locked(prebuilt_only); } pthread_mutex_unlock(&mu);
++}
++static void arch_adopt_files_locked(int prebuilt_only) {
++    int play = atomic_load(&g_arch_play);
++    uint64_t avail = play ? warm_avail_bytes() : 0; if (avail && avail < warm_tail_floor_bytes()) return;   // the game needs the memory more: the next start opens them
+     NSArray<NSString *> *all = [NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch_dir error:nil];
+     NSMutableArray<NSString *> *names = [NSMutableArray array];
+     for (NSString *n in all) {
+@@ -26485,24 +26723,28 @@ static void arch_adopt_files(int prebuilt_only) {
+     for (NSUInteger i = 0; i < nn; i++) {
+         NSString *n = names[i], *p = [g_arch_dir stringByAppendingPathComponent:n];
+         int pf = [n hasPrefix:@"p"];
++        [g_arch_opened addObject:p];   // usable or not: not tried again after each write (0995)
+         if (opened[i] == NSNull.null) {
+             MLOG("[RED] pipeline archive: newly %s file %s not usable (%s)", prebuilt_only ? "prebuilt" : "compiled", p.UTF8String, why[i] != NSNull.null ? [why[i] UTF8String] : "not a pipeline archive");
+             continue;
+         }
+         id<MTL4Archive> a = opened[i]; NSArray *ix = ixs[i] != NSNull.null ? ixs[i] : nil;
+-        [g_arch_opened addObject:p];
++        if (play && (!ix || ![ix[1] intValue])) continue;
+         uint64_t fsz = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+         open_bytes += fsz;
+         nopen++; nidx += ix != nil;
+         if (!ix) { [pf ? archp : arch insertObject:a atIndex:0]; continue; }
+         arch_compat_attach(a, n, fsz, 1);
+         NSData *keys = ix[0]; const uint64_t *kv = keys.bytes; NSUInteger nk = keys.length / sizeof(uint64_t);
++        pthread_rwlock_wrlock(&g_arch_ix_lk);
++        if (play) g_arch_ixf = [g_arch_ixf ?: @[] arrayByAddingObject:a];   // it owns the archive: before the index can hand it out
+         for (NSUInteger j = 0; j < nk; j++) if (!nvn_hm_put(&g_arch_ix, &kv[j], (__bridge void *)a)) nkeys++;
++        pthread_rwlock_unlock(&g_arch_ix_lk);
+         if ([ix[1] intValue]) [ixf addObject:a]; else [pf ? archp : arch insertObject:a atIndex:0];
+     }
+     if (!nopen) return;
+     arch_compat_save();
+-    g_arch_ixf = ixf; g_arch4 = arch; g_arch4p = archp;
++    if (!play) { g_arch_ixf = ixf; g_arch4 = arch; g_arch4p = archp; }
+     os_unfair_lock_lock(&g_pbase_lock);
+     nvn_hm_clear(&g_pbase_miss, hm_rel);
+     os_unfair_lock_unlock(&g_pbase_lock);
+@@ -26515,34 +26757,66 @@ static void arch_adopt_files(int prebuilt_only) {
+ // from about 13 to 15-18 ms a frame in Breath of the Wild (the compiler's load on the shared power budget); a first start waits for them instead. It waits until every pair is
+ // handed to a worker, then briefly for the last compiles and final archive flush so arch_adopt_prebuilt can open the newly written p*.mtl4a files before frame 0; a compile that
+ // does not return (a base Apple's compiler cannot build, GitHub issue #294) still never holds the game's start past g_pre_tail_ms
++// 0995: that wait has no bound of its own, and grows with the game: Breath of the Wild has 15,631 pairs, of which an iPhone 17 (A19) built 95 a second and wrote 120 a second, five
++// minutes behind a screen that said the preparation was over (DM_PSO_PREPARE_PERCENT=2 bounds the lists, not the pairs); its player left after 2,670 without a picture. So the step
++// builds the pairs only when at most DM_PSO_PREBUILD_HEAD are left (default PRE_HEAD_PAIRS; "all": every one, as before), and for g_pre_head_ms at most. The others are built behind
++// the first frame, after the prewarm's tail and by its rules (pre_behind_start), slowly enough for the frame times above, and over as many sessions as it takes
++enum { PRE_HEAD_PAIRS = 1000, PRE_HEAD_MS = 15000 };
++static int g_pre_head_ms = PRE_HEAD_MS;   // tests may shorten
++static int pre_head_pairs(void) {   // -1: all of them
++    const char *e = getenv("DM_PSO_PREBUILD_HEAD"); if (!e || !*e) return PRE_HEAD_PAIRS;
++    if (dm_flag_is(e, "all")) return -1;
++    char *end = NULL; long v = strtol(e, &end, 10);
++    if (end == e || *end || v < 0 || v > INT_MAX) { MLOG("DM_PSO_PREBUILD_HEAD=%s is neither a number of pairs nor \"all\": %d", e, PRE_HEAD_PAIRS); return PRE_HEAD_PAIRS; }
++    return (int)v;
++}
+ static void prepare_prebuild(void) {
+-    const char *e = getenv("DM_PSO_PREBUILD");
++    const char *e = getenv("DM_PSO_PREBUILD"); atomic_store(&g_pre_behind, 0);
+     if ((e && !strcmp(e, "0")) || !hybrid_on()) { prebuild_skip_sweep(); return; }
+-    arch_batch_begin();
+-    int n = pso_prebuild(prepare_workers(), 0, QOS_CLASS_USER_INITIATED);
+-    if (n <= 0) { arch_batch_end(); return; }
+-    uint64_t t0 = bp_now(); int shown = 0;
+-    // every pair handed out and none put back (pre_pair): a pair whose shader function was under way waits in g_pre_later, and counts as not yet built
+-    for (;;) {
+-        pthread_mutex_lock(&g_fn_mu); int later = g_pre_later_n; pthread_mutex_unlock(&g_fn_mu);
+-        if (!atomic_load(&g_pre_running) || atomic_load(&g_warm_stop) || (atomic_load(&g_pre_next) >= n && !later)) break;
+-        usleep(50000);
+-        if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
+-        if (shown) front_progress("Preparing pipelines", g_pre_done, n);
++    // DM_PSO_PREPARE_TAIL=0: nothing is built beside the game; =user: nothing the game did not ask for
++    int behind = prepare_tail_on() && !dm_flag_is(getenv("DM_PSO_PREPARE_TAIL"), "user"), done0 = g_pre_done;
++    const char *rest = behind ? "built behind the first frame" : "left to the draws (DM_PSO_PREPARE_TAIL)";
++    if (atomic_load(&g_prepare_skip)) {   // before the lists are read: Dragon's Dogma 2 has 203,135 pairs
++        MLOG("pipeline prepare: the shader pairs are not looked at, the player skips the step: those not built yet are %s", rest);
++        atomic_store(&g_pre_behind, behind); return;
++    }
++    PrePairs *P = pre_pairs_load(); if (!P) return;
++    int n = P->n, head = pre_head_pairs();
++    if (atomic_load(&g_prepare_skip) || (head >= 0 && n - P->from > head)) {
++        char why[64] = "the player skips the step"; if (head >= 0 && n - P->from > head) snprintf(why, sizeof why, "more than DM_PSO_PREBUILD_HEAD (%d)", head);
++        MLOG("pipeline prepare: %d of the game's %d shader pairs are not built yet, %s: the first frame does not wait for them, they are %s", n - P->from, n, why, rest);
++        g_pre_running = 0; atomic_store(&g_pre_behind, behind); return;
+     }
+-    // Wait briefly for the last in-flight compiles so the final flush period can be opened before frame 0; once every worker has returned (g_pre_flushing), wait for the flush
+-    uint64_t tail0 = bp_now();
++    arch_batch_begin();
++    pre_pairs_run(P, prepare_workers(), 0, QOS_CLASS_USER_INITIATED);
++    uint64_t t0 = bp_now(), tail0 = 0, said = t0; int shown = 0, cut = 0, writing = 0, skip0 = 0;
++    // every pair handed out and none put back (pre_pair): a pair whose shader function was under way waits in g_pre_later, and counts as not yet built. Then the last in-flight compiles,
++    // briefly, so the final flush period can be opened before frame 0; once every worker has returned (g_pre_flushing), the flush
+     while (atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop)) {
+-        if (!atomic_load(&g_pre_flushing) && bp_now() - tail0 >= (uint64_t)g_pre_tail_ms * NSEC_PER_MSEC) break;
+         usleep(50000);
+-        if (!shown && bp_now() - t0 >= 500000000ull) shown = 1;
+-        if (shown) front_progress("Preparing pipelines", g_pre_done, n);
++        uint64_t now = bp_now(); int done = (int)g_pre_done - done0;   // of the pairs left at this start, as pre_pairs_run announces them
++        if (!shown && now - t0 >= 500000000ull) shown = 1;
++        if (shown) front_progress("Preparing pipelines", done, n - P->from);
++        if (now - said >= NSEC_PER_SEC && !atomic_load(&g_pre_flushing)) { said = now; MLOG("pipeline prepare: %d of %d shader pairs after %.1f s", done, n - P->from, (now - t0) / 1e9); }
++        skip0 = atomic_load(&g_prepare_skip);
++        if (!cut && (skip0 || atomic_load(&g_pre_cut) || (head >= 0 && now - t0 >= (uint64_t)g_pre_head_ms * NSEC_PER_MSEC))) {
++            cut = 1; atomic_store(&g_pre_cut, 1); pthread_mutex_lock(&g_fn_mu); pthread_cond_broadcast(&g_fn_cv); pthread_mutex_unlock(&g_fn_mu);   // the workers waiting for a function
++        }
++        pthread_mutex_lock(&g_fn_mu); int later = g_pre_later_n; pthread_mutex_unlock(&g_fn_mu);
++        if (!tail0 && (cut || (atomic_load(&g_pre_next) >= n && !later))) tail0 = now;
++        if (atomic_load(&g_pre_flushing) && !writing) { writing = 1; MLOG("pipeline prepare: writing %d new pipelines into the archive", (int)atomic_load(&g_arch_new)); }
++        if (tail0 && !atomic_load(&g_pre_flushing) && now - tail0 >= (uint64_t)g_pre_tail_ms * NSEC_PER_MSEC) break;
++        if (prepare_skip_over(now)) break;
+     }
+     arch_batch_end();
+-    int left = atomic_load(&g_pre_running) ? n - (int)g_pre_done : 0;   // a worker's last compile can still be under way
+-    if (left > 0) MLOG("pipeline prepare: every shader pair handed out after %.1f s; %d compiles still under way finish in the background", (bp_now() - t0) / 1e9, left);
+-    if (!atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop)) arch_adopt_prebuilt();
+-    if (shown) front_progress(NULL, n, n);
++    int running = atomic_load(&g_pre_running), done = (int)g_pre_done - done0, left = n - P->from;
++    if (!atomic_load(&g_warm_stop)) {
++        if (running && !atomic_load(&g_pre_flushing) && !cut) MLOG("pipeline prepare: every shader pair handed out after %.1f s; %d compiles still under way finish in the background", (bp_now() - t0) / 1e9, left - done);
++        if (cut && done < left) MLOG("pipeline prepare: %d of %d shader pairs after %.1f s, %s: the others are %s", done, left, (bp_now() - t0) / 1e9, skip0 ? "skipped by the player" : pre_full() ? "the archive is large enough" : "the step's time for them", rest);
++        if (!running) arch_adopt_prebuilt();
++        atomic_store(&g_pre_behind, behind && (cut || running));
++    }
++    if (shown) front_progress(NULL, left, left);
+ }
+ // ---- The prebuild tool: what a first start would build, made with no game ----
+ // The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv.gz / pso_manifest.tsv (beside the shader map), any downloaded pso_manifest.tsv.gz
+@@ -26582,13 +26856,13 @@ static long pre_warm_lists(NSArray<NSString *> *paths, int threads) {
+     for (int w = 0; w < threads; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+         for (;;) {
+             if (atomic_load(&g_warm_stop)) break;
+-            WarmLater *wl = warm_later_take(0);
++            WarmLater *wl = warm_later_take(0, NULL);
+             if (wl) { warm_run_later(wl); continue; }
+             long i = atomic_fetch_add(&next, 1);
+             if (i >= n) break;
+             warm_task(tasks[(NSUInteger)i]);
+         }
+-        for (WarmLater *wl; (wl = warm_later_take(1)) != nil; ) warm_run_later(wl);
++        for (WarmLater *wl; (wl = warm_later_take(1, NULL)) != nil; ) warm_run_later(wl);
+     });
+     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 10 * (int64_t)NSEC_PER_SEC))) {
+         MLOG("pipeline prebuild: %ld of %ld prewarm lines, %llu bases compiled, %llu already archived, %d failed, %.0f s", (long)g_warm_done, lines, (unsigned long long)(g_pb_built - built0),
+@@ -27379,6 +27653,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     static const char *const kname[4] = {"S", "R", "C", "M"};
+     // one worker's walk: the tail's loop of 0412 / 0415, for any number of them. boost: the number, from 1, of a load boost's worker (tail_boost_kick), which leaves when the boost is over; 0: the tail's own
+     void (^walk)(int) = ^(int boost) {
++        t_warm_behind = 1;   // 0995
+         for (;;) {
+             if (boost > 1) while (boost_stands() && boost > boost_allowed() && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // the load needs the CPU
+             if (boost && !boost_stands()) break;
+@@ -27414,6 +27689,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+                 MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s;%s", (long)atomic_load(&r->ran), n - from - skipping, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9, per);
+             }
+         }
++        t_warm_behind = 0;
+     };
+     bg_async(q, ^{ @autoreleasepool {
+         // worker 0 is this block; the others run beside it on their own queue and are joined here, so the end below runs once, after every worker's last task
+@@ -27451,6 +27727,153 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+         }
+     } });
+ }
++// ---- 0995: the shader pairs' bases behind the first frame ----
++// What prepare_prebuild left, once the prewarm's tail has ended (what players drew comes before what a game could draw). By the tail's rules: its queue's QoS (DM_PSO_TAIL_QOS), its load
++// boost, no pair while the app is away or its governor pauses the prewarm (g_warm_pause), nor at thermal state serious (DM_PSO_TAIL_HOT=1: all the same), and under its memory floor
++// (DM_PSO_TAIL_FLOOR_MB) none until there is room again; the system's own memory warning ends it until the next start. One worker (DM_PSO_TAIL_THREADS sets another number): a pair is a guess.
++// A worker takes all the pairs of one vertex shader, whose captures cannot run at once anyway (fn_claim), so none is put back and read again for another worker's sake.
++// What it builds goes into periods of ARCH_PLAY_PERIOD, written at quiet moments (ser_begin_quiet) and opened for this session's draws (arch_adopt_files). The position moves only over
++// pairs whose periods are written: a session that iOS ends keeps every file it had, and the next one goes on from there
++enum { PRE_BEHIND_THREADS = 1, PRE_BUSY_POLLS = 100, PRE_BUSY_TRIES = 3 };
++static int g_pre_busy_polls = PRE_BUSY_POLLS;   // tests shorten: looks, 20 ms apart, at a vertex shader another capture has, before its pairs wait behind the rest
++typedef struct { int at, end, tries; } PreSpan;   // ranks (PrePairs.ord); tries: how often its vertex shader was found busy that long
++@interface PreBehind : NSObject { @public PrePairs *P; WarmTailRun *r; PreSpan *span; NSMutableArray<NSValue *> *back, *later; int given_up; uint64_t floor, mp0, avail_ns, saved_ns, said_ns; int hot_ok, low_mem, mp_lv, low, saved, cand; uint64_t cand_h; _Atomic int why; NSMutableSet<NSString *> *src; } @end
++@implementation PreBehind
++- (void)dealloc { free(span); }
++@end
++static int pre_span_pop(PreBehind *b, NSMutableArray<NSValue *> *l, PreSpan *s) {   // the oldest of l
++    os_unfair_lock_lock(&b->r->low_lock); NSValue *v = l.firstObject; if (v) [l removeObjectAtIndex:0]; os_unfair_lock_unlock(&b->r->low_lock);
++    if (v) [v getValue:s size:sizeof *s];
++    return v != nil;
++}
++// What a load boost's worker left (back) first, then the next vertex shader's pairs, and once there is none those whose vertex shader another capture kept (later)
++static int pre_span_take(PreBehind *b, PreSpan *s) {
++    if (pre_span_pop(b, b->back, s)) return 1;
++    long i = warm_claim_index(&b->r->next, b->r->n); if (i < 0) return pre_span_pop(b, b->later, s);
++    *s = b->span[i]; return 1;
++}
++// busy: its vertex shader stayed in another capture. After PRE_BUSY_TRIES of those its pairs are left for the next start: that compile may never return (GitHub issue #294)
++static void pre_span_back(PreBehind *b, PreSpan s, int busy) {
++    s.tries += busy; os_unfair_lock_lock(&b->r->low_lock);
++    if (s.tries >= PRE_BUSY_TRIES) b->given_up += s.end - s.at; else [busy ? b->later : b->back addObject:[NSValue valueWithBytes:&s objCType:@encode(PreSpan)]];
++    os_unfair_lock_unlock(&b->r->low_lock);
++}
++// 1: a pair may be built now. Waits while it may not; 0: no more of them in this run (or, for a load boost's worker, at this load)
++static int pre_behind_go(PreBehind *b, int boost) {
++    static const char *const why_s[] = {"", "paused (the app is in the background, or cools down)", "the device is hot", "short of memory"};
++    for (int flushed = 0;; ) {
++        if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || (boost && !boost_stands())) return 0;
++        if (warm_mp_count(b->mp_lv) > b->mp0 || pre_full()) return 0;
++        uint64_t now = bp_now(); os_unfair_lock_lock(&b->r->low_lock);
++        if (b->floor && now - b->avail_ns >= NSEC_PER_SEC) { b->avail_ns = now; uint64_t a = warm_avail_bytes(); b->low_mem = a && a < b->floor; }
++        int low = b->low_mem; os_unfair_lock_unlock(&b->r->low_lock);
++        int why = atomic_load(&g_warm_pause) ? 1 : !b->hot_ok && warm_thermal() >= 2 ? 2 : low ? 3 : 0, was = atomic_exchange(&b->why, why);
++        if (why != was) MLOG("pipeline prebuild behind the game: %s", why ? why_s[why] : "goes on");
++        if (!why && !(boost > 1 && boost > boost_allowed())) return 1;
++        if (why == 3 && !flushed) { flushed = 1; arch_flush(); }   // what is captured leaves the memory for the archive
++        usleep((useconds_t)g_warm_tail_poll_ms * 1000);
++    }
++}
++static void pre_behind_done(PreBehind *b, int rank) {   // a pair is done: the position, once what it covers is written, and a line a minute
++    PrePairs *P = b->P; atomic_store(&P->done[rank], 1); int d = ++g_pre_done, at = 0; uint64_t now = bp_now();
++    os_unfair_lock_lock(&b->r->low_lock);
++    while (b->low < P->n && atomic_load(&P->done[b->low])) b->low++;
++    uint64_t f = atomic_load(&g_arch_finished), h = atomic_load(&g_arch_handed);   // finished first: equal means every one of the h was written or dropped
++    if (f == h && atomic_load(&g_arch_discarded) == P->disc0 && !atomic_load(&g_arch_cap_off)) {   // after a dropped period the position stays: the next start finds what is missing
++        if (h > b->cand_h) at = b->cand;
++        else if (!atomic_load(&g_arch_new) && now - b->saved_ns >= 5 * NSEC_PER_SEC) at = b->low;   // nothing captured waits for a file: pairs the archive had already
++    }
++    if (h == b->cand_h || f == h) { b->cand = b->low; b->cand_h = h; }   // read after the pairs: what they captured is in the h periods handed over or in the current one
++    if (at <= b->saved) at = 0; else { b->saved = at; b->saved_ns = now; }
++    int say = now - b->said_ns >= 60 * NSEC_PER_SEC; if (say) b->said_ns = now;
++    os_unfair_lock_unlock(&b->r->low_lock);
++    if (at) { pre_fails_save(P); pre_at_save(P->want, at); }
++    if (say) MLOG("pipeline prebuild behind the game: pair %d of %d (%d in this session: %d built, %d already archived, %d left to the draws, %d failed)", b->low, P->n, d, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed);
++}
++#ifdef HOST_SRC_TEARDOWN
++// host/0007 keeps each library it compiled from Metal source for the whole session. The pairs ask for one per vertex shader (<key>_bp), thousands that no draw may ever use: past PRE_SRC_KEEP
++// of them, those the walk itself had compiled are let go, never one the game did. One a program draws with stays with it; one asked for again comes back from the system's compile cache
++enum { PRE_SRC_KEEP = 256 };
++static int g_pre_src_keep = PRE_SRC_KEEP;   // tests lower it
++static void pre_src_note(PreBehind *b, NSString *key, int vertex) {   // before a pair loads its library (pre_desc): one that no one has compiled is the walk's
++    @autoreleasepool {
++        NSString *dir = msl_dir_at(msl_lib_index(key)), *p = [dir stringByAppendingFormat:@"/%@%s.metal", key, vertex ? "_bp" : "_b"]; NSData *d = msl_data(p); NSString *dg = d ? lib_digest(d.bytes, d.length) : nil;
++        if (!dg) return;
++        pthread_mutex_lock(&g_src_lib_mu); if (!g_src_libs[dg] && !g_src_busy[dg]) [b->src addObject:dg]; pthread_mutex_unlock(&g_src_lib_mu);
++    }
++}
++static void pre_src_trim(PreBehind *b) {
++    pthread_mutex_lock(&g_src_lib_mu);
++    if (b->src.count > (NSUInteger)g_pre_src_keep) { [g_src_libs removeObjectsForKeys:b->src.allObjects]; [b->src removeAllObjects]; }
++    pthread_mutex_unlock(&g_src_lib_mu);
++}
++#else
++#define pre_src_note(b, key, vertex) ((void)0)
++#define pre_src_trim(b) ((void)0)
++#endif
++static void pre_behind_walk(PreBehind *b, int boost) {
++    PrePairs *P = b->P; PreSpan s; t_warm_behind = 1;
++    while (pre_behind_go(b, boost) && pre_span_take(b, &s)) {
++        pre_src_trim(b); pre_src_note(b, P->pairs[P->ord[(NSUInteger)s.at].unsignedIntegerValue][0], 1);
++        int busy = 0;
++        while (s.at < s.end) @autoreleasepool {
++            if (!pre_behind_go(b, boost)) break;
++            NSArray<NSString *> *p = P->pairs[P->ord[(NSUInteger)s.at].unsignedIntegerValue]; PreLater l = {0};
++            pre_src_note(b, p[1], 0);
++            if (pre_pair(p[0], p[1], P->zero, &l)) {   // a draw's capture has the vertex shader: it is asked again, and after a while its pairs wait behind the rest
++                if (++busy > g_pre_busy_polls) break;
++                usleep(20000); continue;
++            }
++            busy = 0; atomic_fetch_add(&b->r->ran, 1); if (boost) atomic_fetch_add(&b->r->boosted, 1);
++            pre_behind_done(b, s.at++);
++        }
++        if (s.at < s.end) pre_span_back(b, s, busy > g_pre_busy_polls);
++    }
++    t_warm_behind = 0;
++}
++static void pre_behind_start(void) {
++    if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;
++    if (atomic_load(&g_warm_budget_stop) || warm_mp_count(warm_mp_level()) > atomic_load(&g_pre_mp0)) {   // the prewarm's tail stopped on memory, or the system warned while it ran: no guess after it
++        MLOG("pipeline prebuild behind the game: not begun, the system was short of memory in this session: the next start goes on"); return;
++    }
++    int bad = 0; const char *te = getenv("DM_PSO_TAIL_THREADS"); int workers = te && *te ? warm_tail_threads(&bad) : PRE_BEHIND_THREADS; qos_class_t qos = warm_tail_qos(&bad);
++    dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-pairs", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0));
++    dispatch_queue_t hq = workers > 1 ? dispatch_queue_create("dm.nvn.pso-pairs-n", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_CONCURRENT, qos, 0)) : nil;
++    bg_async(q, ^{ @autoreleasepool {
++        while (atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) usleep((useconds_t)g_warm_tail_poll_ms * 1000);   // a last compile of the prepare step
++        if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown)) return;
++        PrePairs *P = pre_pairs_load(); if (!P) return;
++        int done0 = g_pre_done; WarmTailRun *r = [WarmTailRun new]; PreBehind *b = [PreBehind new];
++        r->low_lock = OS_UNFAIR_LOCK_INIT; r->helpers = dispatch_group_create();
++        b->P = P; b->r = r; b->back = [NSMutableArray array]; b->later = [NSMutableArray array]; b->src = [NSMutableSet set]; b->low = b->saved = b->cand = P->from; b->cand_h = atomic_load(&g_arch_handed); b->saved_ns = b->said_ns = bp_now(); int bad_h = 0; b->hot_ok = dm_env_flag("DM_PSO_TAIL_HOT", 0, &bad_h);
++        uint64_t avail = warm_avail_bytes(); b->floor = warm_tail_floor_for(warm_tail_floor_bytes(), avail, TARGET_OS_IPHONE); b->mp_lv = warm_mp_level(); b->mp0 = atomic_load(&g_pre_mp0);
++        if (!(b->span = malloc((size_t)(P->n - P->from + 1) * sizeof *b->span))) abort();
++        for (int i = P->from; i < P->n; ) {
++            NSString *vk = P->pairs[P->ord[(NSUInteger)i].unsignedIntegerValue][0]; int k = i + 1; while (k < P->n && [P->pairs[P->ord[(NSUInteger)k].unsignedIntegerValue][0] isEqualToString:vk]) k++;
++            b->span[r->n++] = (PreSpan){i, k}; i = k;
++        }
++        MLOG("pipeline prebuild behind the game: %d of %d shader pairs left (%ld vertex shaders), %d worker%s at %s QoS, memory floor %llu MB (%llu MB now)", P->n - P->from, P->n, r->n, workers, workers == 1 ? "" : "s",
++             qos == QOS_CLASS_BACKGROUND ? "background" : "utility", (unsigned long long)(b->floor >> 20), (unsigned long long)(avail >> 20));
++        r->walk = ^(int boost) { pre_behind_walk(b, boost); };
++        os_unfair_lock_lock(&g_tail_run_lock); g_tail_run = r; os_unfair_lock_unlock(&g_tail_run_lock);
++        tail_boost_kick();   // as warm_tail_start
++        for (int w = 1; w < workers; w++) dispatch_group_async(r->helpers, hq, ^{ @autoreleasepool { pre_behind_walk(b, 0); } });
++        pre_behind_walk(b, 0);
++        for (int left = 1; left; ) {
++            dispatch_group_wait(r->helpers, DISPATCH_TIME_FOREVER);
++            os_unfair_lock_lock(&g_tail_run_lock); left = atomic_load(&r->boosters) != 0; if (!left) g_tail_run = nil; os_unfair_lock_unlock(&g_tail_run_lock);
++        }
++        r->walk = nil;
++        if ((b->back.count || b->later.count) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) pre_behind_walk(b, 0);   // what a load boost's worker left as the last one here ended
++        int whole = b->low >= P->n; if (!whole) { b->low = P->from; while (b->low < P->n && atomic_load(&P->done[b->low])) b->low++; whole = b->low >= P->n; }
++        if (whole && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) { pre_pairs_end(P, done0); return; }
++        MLOG("pipeline prebuild behind the game: stopped at pair %d of %d (%d in this session), %s: the next start goes on from pair %d", b->low, P->n, (int)g_pre_done - done0,
++             atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) ? "the game ends" : pre_full() ? "the archive is large enough" : b->given_up ? "a compile that has their vertex shader does not return" : "the system is short of memory", b->saved);
++        if (!atomic_load(&g_gfx_teardown)) pre_fails_save(P);   // those since the position was last written: the next start does not fail them again
++        if (!atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) { arch_flush(); atomic_store(&g_sweep_pairs, 2); arch_sweep(); }
++        g_pre_running = 0;
++    } });
++}
+ static NSArray<WarmTask *> *warm_cap_tasks(NSArray<WarmTask *> *tasks, long max_lines, long *lines, long *skipped) {
+     if (max_lines <= 0) { atomic_store(&g_warm_capped, 0); if (skipped) *skipped = 0; return tasks; }
+     NSMutableArray<WarmTask *> *out = [NSMutableArray arrayWithCapacity:tasks.count];
+@@ -27475,8 +27898,22 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     *lines = n;
+     return out;
+ }
++static void arch_play_begin(void) {   // 0995: no step holds the first frame back any more. DM_PSO_ARCH_PLAY=0: periods and writes while the game runs as before it (ARCH_PLAY_PERIOD)
++    const char *e = getenv("DM_PSO_ARCH_PLAY");
++    if (g_pre_tool || !prepare_on() || atomic_exchange(&g_play_begun, 1)) return;
++    atomic_store(&g_pre_mp0, warm_mp_count(warm_mp_level()));
++    if (!(e && !strcmp(e, "0"))) atomic_store(&g_arch_play, 1);
++}
++static void warm_start_steps(void);
+ static void warm_start(void) {
+     if (g_warm_started++) return;
++    atomic_store(&g_prepare_skip, 0); atomic_store(&g_warm_prepare_cut, 0); atomic_store(&g_play_begun, 0);
++    uint64_t t0 = bp_now();
++    warm_start_steps();
++    arch_play_begin();   // the starts with no list, or none of the steps
++    if (atomic_exchange(&g_prepare_busy, 0)) MLOG("pipeline prepare: over after %.1f s: the game goes on to its first frame", (bp_now() - t0) / 1e9);   // whatever step was the last, and however it ended: the front end's screen waits for this line
++}
++static void warm_start_steps(void) {
+     const char *manifest_env = getenv("DM_PSO_MANIFEST");
+     NSArray<NSString *> *paths = warm_paths(manifest_env);
+     if (!paths) return;
+@@ -27508,6 +27945,7 @@ static void warm_start(void) {
+     warm_budget_begin(!g_pre_tool && !compile_only);
+     atomic_store(&g_warm_running, 1);
+     if (prepare_on()) {
++        atomic_store(&g_prepare_busy, 1);
+         int pct = prepare_percent();
+         if (pct < 100 && g_compact_enabled) { MLOG("DM_PSO_PREPARE_PERCENT=%d: this start compacts the pipeline archive, and a compaction has to see the whole prewarm: every line is built before the first frame", pct); pct = 100; }
+         uint64_t prep_t0 = bp_now();
+@@ -27566,6 +28004,7 @@ static void warm_start(void) {
+                 if (na_lines > 0) { warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
+                 for (NSUInteger pi = 0; pi < scan_files.count; pi++) {
+                     if (atomic_load(&g_warm_stop)) break;
++                    if (atomic_load(&g_prepare_skip)) { prog.cut = 1; atomic_store(&g_warm_prepare_cut, 1); break; }   // 0995: the lists left were not walked
+                     WarmScanFile *sf = scan_files[pi];
+                     uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz;
+                     uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
+@@ -27576,7 +28015,7 @@ static void warm_start(void) {
+                     NSData *na_text = nil;
+                     NSData *kdata = warm_rec_finish(&uncacheable, &uncaptured, &na_text, &rec_na_lines, &rec_na_rps, &rec_na_cps);
+                     // A list cut short (lines left to stalled compiles) is not done: recorded, the next start would skip the lines left, and a compaction would then remove the files holding them
+-                    if (!atomic_load(&g_warm_stop) && !atomic_load(&g_warm_prepare_detached) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
++                    if (!atomic_load(&g_warm_stop) && !atomic_load(&g_warm_prepare_detached) && !atomic_load(&g_warm_prepare_cut) && sf->file_hash.length == 32 && sf->lines > 0 && !sf->skipped &&
+                         !atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop) &&
+                         g_pre_warm_failed == fail0 && !uncacheable && !uncaptured && kdata.length) {
+                         WarmKeyRec *r = [WarmKeyRec new];
+@@ -27638,8 +28077,10 @@ static void warm_start(void) {
+             warm_keys_save(save_list);
+         }
+         @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
++        arch_play_begin();   // 0995: before the walks beside the game: their first period is a period of play already
+         if (tail && atomic_load(&g_warm_prepare_detached)) warm_dict_reset();
+-        if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines);
++        if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines);   // the pairs left (0995) come after it (warm_finish_ex)
++        else pso_prebuild_bg();
+         return;
+     }
+     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);   // Not optional background work: it decides whether the pipelines are ready before the player enters a run
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -815,7 +815,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     atomic_store(&g_ep_t0, 0); g_warm_flush_ms = -1; atomic_store(&g_warm_flushes, 0);
+     g_arch_use = nil; g_arch_cap = 0; atomic_store(&g_arch_cap_off, 0);
+     atomic_store(&g_arch_sched, 0); atomic_store(&g_arch_new, 0); atomic_store(&g_arch_new_vd, 0);
+-    g_arch_seq = 0; g_prewarm_open = nil; g_prewarm_files = 0;
++    g_arch_seq = 0; g_arch_room = UINT64_MAX; g_prewarm_open = nil; g_prewarm_files = 0;
++    atomic_store(&g_arch_play, 0); atomic_store(&g_ser_game_ns, 0); atomic_store(&g_prepare_busy, 0); atomic_store(&g_prepare_skip, 0); atomic_store(&g_warm_prepare_cut, 0); pthread_mutex_lock(&g_ser_mu); g_ser_left = nil; pthread_mutex_unlock(&g_ser_mu); atomic_store(&g_pre_behind, 0); atomic_store(&g_play_begun, 0); atomic_store(&g_pre_cut, 0);   // 0995
+     atomic_store(&g_pre_running, 0); atomic_store(&g_pre_flushing, 0); atomic_store(&g_pre_next, 0); atomic_store(&g_pre_done, 0);
+     atomic_store(&g_pre_built, 0); atomic_store(&g_pre_archived, 0); atomic_store(&g_pre_skipped, 0); atomic_store(&g_pre_failed, 0);
+     g_bc_cpu = 0; g_bc_gpu = 1; g_no_bc_cache = -1; g_astc_mode_cache = -1; g_keep_on_cache = -1; g_bcp_on_cache = -1; nvn_bc_set_bc6h_rgb9e5(0);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -963,6 +963,12 @@ check_t_pso_admission: t_pso_admission
+ t_pso_stall: $(OBJ_DIR)/t/t_pso_stall.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_pso_stall: RUN_ENV = MTL_DEBUG_LAYER=1
++# The shader pairs' prebuild behind the first frame, the archive's writes while the game runs, the player's skip (engine-patches-next/0995): the real warm_start, synthetic libraries
++t_pso_behind: $(OBJ_DIR)/t/t_pso_behind.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_pso_behind
++check_t_pso_behind: t_pso_behind
++	MTL_DEBUG_LAYER=1 ./t_pso_behind
+ t_pso_race: $(OBJ_DIR)/t/t_pso_race.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_pso_race
+diff --git a/dm/gfx/tests/t_pso_admission.m b/dm/gfx/tests/t_pso_admission.m
+--- a/dm/gfx/tests/t_pso_admission.m
++++ b/dm/gfx/tests/t_pso_admission.m
+@@ -85,7 +85,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     if (!empty) for (NSString *p in paths) archive(p, G / 2);
+     NSString *stamp = [device stringByAppendingPathComponent:@"prebuilt.tsv"];
+     [NSFileManager.defaultManager createDirectoryAtPath:device withIntermediateDirectories:YES attributes:nil error:nil];
+-    [@"keep this stamp\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    [@"chain\t" DMSH_CHAIN "\nkeep this stamp\n" writeToFile:stamp atomically:YES encoding:NSUTF8StringEncoding error:nil];
+     setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1); setenv("DM_PSO_ARCHIVE", device.UTF8String, 1); setenv("DM_PSO_MTL4", "1", 1);
+     AdmissionDevice *dev = [AdmissionDevice new]; dev->pipeline = [NSObject new]; g_dev = (id)dev;
+     setenv("DM_PSO_BINARY_DIR", tmp, 1);
+@@ -130,7 +130,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     EXPECT("compute through the device", 1, cps_new(k, NULL) == dev->pipeline);
+     EXPECT("render device call", 1, dev->renders); EXPECT("compute device call", 1, dev->computes);
+     if (!empty) for (NSString *p in paths) EXPECT("valid archive preserved", 1, [NSFileManager.defaultManager fileExistsAtPath:p]);
+-    EXPECT("prebuild stamp preserved", 1, [[NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"keep this stamp\n"]);
++    EXPECT("prebuild stamp preserved", 1, [[NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil] isEqualToString:@"chain\t" DMSH_CHAIN "\nkeep this stamp\n"]);
+     if (g_dva_q) dispatch_sync(g_dva_q, ^{ DVA_ST_SET(2); });   // the stand-in archive takes nothing: no write at exit
+     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
+     printf("t_pso_admission %s: %d checks, %d failed\n", argv[1], checks, failed);
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -0,0 +1,358 @@
++// The shader pairs' prebuild never holds the first frame (engine-patches-next/0995). The real warm_start with the prepare step on this Mac's Metal 4 compiler, synthetic shader
++// libraries, a compiler in front of it that counts, slows and holds the captures. What it shows:
++//  - many pairs (24, DM_PSO_PREBUILD_HEAD=8), the compiler holding the first one: warm_start returns while it is held (before 0995 it stayed until g_pre_tail_ms, and as long as the
++//    whole list took), then every pair is built behind it, one capture at a time, stamped, and no file holds more than a period of play;
++//  - the draws of the same session find those bases (a lookup that missed before); a write waits while the game compiles, does not hold those compiles, and the workers that build ahead
++//    wait for it; a compile that comes during a write waits for that write alone;
++//  - a session cut short: the position covers written files only, the next start goes on from there, builds only what is missing and stamps; its files are the same and more;
++//  - few pairs: all of them before the first frame, as before 0995 (adopted, stamped); a compiler too slow for the step's time: the first frame comes, the rest is built behind;
++//  - the player's skip (mtl_prepare_skip): during the pairs, and during the head of the lists with a compile that does not return, the start goes on within g_prepare_cut_ms;
++//  - thermal state serious, a paused prewarm, a low memory floor: no pair is built until it is over; the system's memory warning ends the walk;
++//  - a skip while the lists' compiles are sound (0.2 s each): the workers take no other line, those compiles are waited for, no write runs beside one, no period is dropped, and a compaction
++//    it cuts short does not count as one a stalled compile cut; a write the first frame did not wait for is opened for this session's draws all the same;
++//  - a vertex shader another capture keeps: the pairs of the others are built, its own wait behind them, and the walk ends if it never comes free;
++//  - an archive that is not this shader chain's (another's name, or none) is emptied by the first start and kept by the next, also where chain.tsv cannot be written; this chain's is left whole;
++//  - a game that never stops asking: one of its compiles waits for one write, never for two;
++//  - DM_PSO_PREPARE_TAIL=0 / user: none is built beside the game; DM_PSO_PREBUILD=0: nothing at all, and a prebuild under way keeps its files; DM_PSO_PREBUILD_HEAD=all: all before the frame.
++// With the host-level patches (HOST_SRC_TEARDOWN) the pulling libraries are Metal source, and the walk keeps few of those it compiled.
++// Built against the engine before 0995 (no PRE_ORDER_ID there), the first part runs alone and fails
++#include "../nvn/nvn_mtl.m"
++#include <fcntl.h>
++#include <unistd.h>
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++#define EXPECT_TRUE(name, cond) EXPECT(name, 1, (cond) ? 1 : 0)
++#define EXPECT_LOG(name, log, needle) do { checks++; if ([(log) rangeOfString:@needle].location == NSNotFound) { printf("FAIL %s: the log has no \"%s\"\n--- log\n%s\n---\n", name, needle, [(log) UTF8String]); failed++; } } while (0)
++#define EXPECT_NOLOG(name, log, needle) do { checks++; if ([(log) rangeOfString:@needle].location != NSNotFound) { printf("FAIL %s: the log has \"%s\"\n--- log\n%s\n---\n", name, needle, [(log) UTF8String]); failed++; } } while (0)
++#ifdef HOST_SRC_TEARDOWN
++#define SRC_EXT @"metal"
++#else
++#define SRC_EXT @"metallib"
++#endif
++enum { NV = 4, NF = 6, NP = NV * NF };
++static NSString *g_root, *g_tables, *g_arch; static int g_logfd; static off_t g_logmark;
++static NSString *log_since(void) {
++    off_t end = lseek(g_logfd, 0, SEEK_END); NSString *s = @"";
++    if (end > g_logmark) {
++        NSMutableData *d = [NSMutableData dataWithLength:(NSUInteger)(end - g_logmark)]; ssize_t n = pread(g_logfd, d.mutableBytes, d.length, g_logmark);
++        if (n > 0) s = [[NSString alloc] initWithBytes:d.bytes length:(NSUInteger)n encoding:NSUTF8StringEncoding] ?: [[NSString alloc] initWithBytes:d.bytes length:(NSUInteger)n encoding:NSISOLatin1StringEncoding];
++    }
++    g_logmark = end; return s;
++}
++static int until(int (^cond)(void), double seconds) { uint64_t t0 = bp_now(); while (!cond()) { if (bp_now() - t0 > seconds * 1e9) return 0; usleep(2000); } return 1; }
++
++// the captures' compilers, made through the device: how many captures, how many side by side, each slowed, and held while hold is set
++static _Atomic int g_caps, g_in, g_in_max, g_hold, g_held; static _Atomic useconds_t g_slow;
++// the pixel shader "bad": both compilers refuse its pairs
++static int is_bad(MTL4PipelineDescriptor *d) { MTL4FunctionDescriptor *f = [d isKindOfClass:MTL4RenderPipelineDescriptor.class] ? ((MTL4RenderPipelineDescriptor *)d).fragmentFunctionDescriptor : nil; return [f isKindOfClass:MTL4LibraryFunctionDescriptor.class] && [((MTL4LibraryFunctionDescriptor *)f).name isEqualToString:@"bad"]; }
++static id refuse(NSError **e) { if (e) *e = [NSError errorWithDomain:@"test" code:1 userInfo:@{NSLocalizedDescriptionKey: @"refused"}]; return nil; }
++@interface GateCompiler : NSObject { @public id<MTL4Compiler> c; } @end
++@implementation GateCompiler
++- (id)forwardingTargetForSelector:(SEL)s { return c; }
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e {
++    atomic_fetch_add(&g_caps, 1); int in = atomic_fetch_add(&g_in, 1) + 1; for (int m = atomic_load(&g_in_max); in > m && !atomic_compare_exchange_weak(&g_in_max, &m, in);) {}
++    if (atomic_load(&g_slow)) usleep(atomic_load(&g_slow));
++    if (is_bad(d)) { atomic_fetch_sub(&g_in, 1); return refuse(e); }
++    if (atomic_load(&g_hold)) { atomic_fetch_add(&g_held, 1); while (atomic_load(&g_hold)) usleep(1000); atomic_fetch_sub(&g_held, 1); }
++    id ps = [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; atomic_fetch_sub(&g_in, 1); return ps;
++}
++@end
++@interface PlainCompiler : NSObject { @public id<MTL4Compiler> c; } @end
++@implementation PlainCompiler
++- (id)forwardingTargetForSelector:(SEL)s { return c; }
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return is_bad(d) ? refuse(e) : [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
++@end
++// the periods' serializers: how many writes, each slowed, and those that ran while a capture was in the compiler
++static _Atomic int g_writes, g_beside; static _Atomic useconds_t g_wslow;
++@interface GateSerializer : NSObject { @public id<MTL4PipelineDataSetSerializer> s; } @end
++@implementation GateSerializer
++- (id)forwardingTargetForSelector:(SEL)sel { return s; }
++- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)u error:(NSError **)e {
++    int in = atomic_load(&g_in); usleep(atomic_load(&g_wslow)); BOOL ok = [s serializeAsArchiveAndFlushToURL:u error:e];
++    if (in || atomic_load(&g_in)) atomic_fetch_add(&g_beside, 1);
++    atomic_fetch_add(&g_writes, 1); return ok;
++}
++@end
++@interface GateDevice : NSObject { @public id<MTLDevice> d; } @end
++@implementation GateDevice
++- (id)forwardingTargetForSelector:(SEL)s { return d; }
++- (BOOL)respondsToSelector:(SEL)s { return [(id)d respondsToSelector:s]; }
++- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)cd error:(NSError **)e {
++    id ser = cd.pipelineDataSetSerializer; if ([ser isKindOfClass:GateSerializer.class]) { cd = [cd copy]; cd.pipelineDataSetSerializer = ((GateSerializer *)ser)->s; }
++    id<MTL4Compiler> c = [d newCompilerWithDescriptor:cd error:e]; if (!c) return nil;
++    if (!ser) { PlainCompiler *p = [PlainCompiler new]; p->c = c; return (id<MTL4Compiler>)p; }
++    GateCompiler *g = [GateCompiler new]; g->c = c; return (id<MTL4Compiler>)g;
++}
++- (id<MTL4PipelineDataSetSerializer>)newPipelineDataSetSerializerWithDescriptor:(MTL4PipelineDataSetSerializerDescriptor *)sd {
++    id<MTL4PipelineDataSetSerializer> s = [d newPipelineDataSetSerializerWithDescriptor:sd]; if (!s) return nil;
++    GateSerializer *g = [GateSerializer new]; g->s = s; return (id<MTL4PipelineDataSetSerializer>)g;
++}
++@end
++static void put(NSString *path, NSString *text) { [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]; [text writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
++static NSString *vkey(int i) { return [NSString stringWithFormat:@"%016x", 0xa0000000u + (unsigned)i]; }
++static NSString *fkey(int i) { return [NSString stringWithFormat:@"%016x", 0xb0000000u + (unsigned)i]; }
++static int run(NSArray<NSString *> *args) { NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; t.arguments = args; if (![t launchAndReturnError:nil]) return -1; [t waitUntilExit]; return t.terminationStatus; }
++static int fixtures(NSString *msl, int first, int end, int salt) {   // each shader its own library, with a constant of its own: no two pairs are one pipeline; those from first to end, again with another salt: as another chain writes them
++    [NSFileManager.defaultManager createDirectoryAtPath:msl withIntermediateDirectories:YES attributes:nil error:nil]; NSMutableDictionary *map = [NSMutableDictionary dictionaryWithDictionary:g_shmap ?: @{}]; salt = (salt + getpid()) & 0x3fff;
++    for (int i = first; i < end; i++) {
++        int v = i < NV; NSString *k = v ? vkey(i) : fkey(i - NV), *name = [k stringByAppendingString:v ? @"_bp" : @"_b"], *m = [msl stringByAppendingFormat:@"/%@.metal", name];
++        put(m, v ? [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 main0(uint id [[vertex_id]]) { float2 uv = float2((id << 1) & 2, id & 2); return float4(uv * 2 - 1, %d.0 / 16384.0, 1); }\n", salt + i]
++                 : [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 %s() { return float4(%d.0 / 16384.0, 0, 0, 1); }\n", i == NV + NF ? "bad" : "main0", salt + i]);
++#ifdef HOST_SRC_TEARDOWN
++        if (v) goto described;   // host/0007: the pulling libraries as Metal source, as an iPhone that translated the game's shaders itself has them
++#endif
++        if (run(@[@"-sdk", @"macosx", @"metal", m, @"-o", [msl stringByAppendingFormat:@"/%@.metallib", name]])) return 0;
++        [NSFileManager.defaultManager removeItemAtPath:m error:nil];
++#ifdef HOST_SRC_TEARDOWN
++    described:;
++#endif
++        put([msl stringByAppendingFormat:@"/%@_b.json", k], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"%s\", \"entry_z\": \"main0\", \"bindings\": [], \"vertex_inputs\": [%s}", DMSH_CHAIN, i == NV + NF ? "bad" : "main0", v ? "{\"location\": 0, \"msl_type\": \"float4\"}], \"pull\": {}" : "]"]);
++        map[k] = v ? @"vertex" : @"pixel";
++    }
++    g_shmap = map; g_msl_dir = msl; return 1;
++}
++static NSString *g_more = @"";
++static void pairs(int nv) { NSMutableString *s = [NSMutableString stringWithFormat:@"# pairs\n%@", g_more]; for (int f = 0; f < NF; f++) for (int v = 0; v < nv; v++) [s appendFormat:@"%@\t%@\n", vkey(v), fkey(f)]; put([g_tables stringByAppendingPathComponent:@"shader_pairs.tsv"], s); }
++static NSArray<NSString *> *files(NSString *suffix) { return [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:g_arch error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH %@", suffix]] sortedArrayUsingSelector:@selector(compare:)]; }
++static NSString *slurp(NSString *name) { return [NSString stringWithContentsOfFile:[g_arch stringByAppendingPathComponent:name] encoding:NSUTF8StringEncoding error:nil]; }
++static int indexed(int *most) { int n = 0; *most = 0; for (NSString *f in files(@".mtl4a")) { int whole = 0; int k = (int)(arch_keys_read(arch_keys_path([g_arch stringByAppendingPathComponent:f]), &whole).length / 8); n += k; *most = MAX(*most, k); } return n; }
++static _Atomic int g_heat; static int heat(void) { return atomic_load(&g_heat); }
++static _Atomic uint64_t g_room = 8ull << 30; static uint64_t room(void) { return atomic_load(&g_room); }
++static int idle(double s) { return until(^{ return (int)(!atomic_load(&g_pre_running) && !atomic_load(&g_warm_running)); }, s); }
++static int stamped(double s) { return until(^{ return (int)[slurp(@"prebuilt.tsv") hasPrefix:@"chain\t" DMSH_CHAIN]; }, s) && idle(s); }   // the walk behind the frame begins on a queue of its own: "idle" is also true before it
++// a new start of the app: nothing of the last one in memory, the archive folder as it left it (fresh: empty)
++static void restart(int fresh) {
++    atomic_store(&g_hold, 0); atomic_store(&g_warm_stop, 1); dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER); mtl_arch_save(20000, 0); if (g_arch_q) dispatch_sync(g_arch_q, ^{});
++    arch_warm_drain();   // the driver opens an archive again by its path at its first use there: not once the folder is gone
++    atomic_store(&g_warm_stop, 0);
++    if (fresh) [NSFileManager.defaultManager removeItemAtPath:g_arch error:nil];
++    nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_miss, hm_rel); nvn_hm_clear(&g_arch_ix, NULL); g_arch4 = @[]; g_arch4p = @[]; g_arch_ixf = nil; g_arch_run = nil; g_arch_use = nil; g_arch_opened = nil;
++    g_compact_enabled = 0; g_compact_files = nil; free(g_compact_state); g_compact_state = NULL; g_compact_cuts = 0; atomic_store(&g_compacted, 0); atomic_store(&g_compact_periods, 0); atomic_store(&g_compact_closed, 0); atomic_store(&g_compact_bad, 0);
++    g_warm_dict = nil; g_warm_loads = nil; g_warm_items = nil; g_shcache = nil; g_comp4 = nil; g_ep = nil; g_arch_cap = 0; g_arch_q = nil; g_arch_pending = nil; atomic_store(&g_arch_new, 0); atomic_store(&g_arch_new_vd, 0); g_arch_seq = 0;
++    g_pso4_done = 0; atomic_store(&g_pso4_state, 0); g_warm_started = 0; atomic_store(&g_warm_bg, 0); atomic_store(&g_warm_running, 0); atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
++    g_warm_rps = g_warm_cps = g_warm_mps = 0; g_pre_done = g_pre_built = g_pre_archived = g_pre_skipped = g_pre_failed = 0;
++#ifdef PRE_ORDER_ID
++    atomic_store(&g_arch_play, 0); atomic_store(&g_ser_game_ns, 0);
++#endif
++    atomic_store(&g_caps, 0); atomic_store(&g_in_max, 0); atomic_store(&g_writes, 0); atomic_store(&g_beside, 0); (void)log_since();
++}
++static NSString *row(int v, int f) {   // a line of the prewarm lists: the pipeline of these two shaders with a vertex layout
++    NvShader *vs = [NvShader new], *fs = [NvShader new]; strcpy(vs->key, [vkey(v) stringByAppendingString:@"_b"].UTF8String); strcpy(fs->key, [fkey(f) stringByAppendingString:@"_b"].UTF8String); fs->stage = 1;
++    pso_key k = {0}; k.cfmt[0] = MTLPixelFormatRGBA8Unorm; k.samples = 1; k.chmask = 15; pso_skey sk; char hex[sizeof sk * 2 + 1]; pso_skey_from(&k, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex); return [NSString stringWithFormat:@"R\t%s\n", hex];
++}
++static double boot(void) { uint64_t t0 = bp_now(); pso4_init(); warm_start(); return (bp_now() - t0) / 1e9; }
++
++int main(void) { uint64_t began = bp_now(); @autoreleasepool {
++    alarm(300); setvbuf(stdout, NULL, _IOLBF, 0);
++    for (NSString *k in @[@"DM_PSO_RECORD", @"DM_SAVE", @"DM_PSO_PREBUILD", @"DM_PSO_PREBUILD_HEAD", @"DM_PSO_HYBRID", @"DM_PSO_PREPARE_TAIL", @"DM_PSO_PREPARE_PERCENT", @"DM_PSO_TAIL_THREADS", @"DM_PSO_TAIL_QOS", @"DM_PSO_TAIL_HOT", @"DM_PSO_ARCH_PLAY", @"DM_PSO_MTL4", @"DM_PSO_PAIRS"]) unsetenv(k.UTF8String);
++    char tmpl[] = "/tmp/t_pso_behind.XXXXXX"; if (!mkdtemp(tmpl)) return 1;
++    g_root = @(tmpl); g_tables = [g_root stringByAppendingPathComponent:@"tables"]; g_arch = [g_root stringByAppendingPathComponent:@"archive"]; NSString *msl = [g_root stringByAppendingPathComponent:@"msl"];
++    g_logfd = open([g_root stringByAppendingPathComponent:@"engine.log"].fileSystemRepresentation, O_RDWR | O_CREAT | O_TRUNC, 0600); if (g_logfd < 0 || dup2(g_logfd, 2) < 0) return 1;
++    setenv("DM_PSO_ARCHIVE", g_arch.UTF8String, 1); setenv("DM_PSO_PREPARE", "1", 1); setenv("DM_PSO_USER", [g_root stringByAppendingPathComponent:@"pso_user.tsv"].UTF8String, 1); setenv("DM_PSO_MANIFEST", [g_tables stringByAppendingPathComponent:@"list.tsv"].UTF8String, 1);
++    if (!fixtures(msl, 0, NV + NF + 1, 0)) { printf("t_pso_behind: no Metal compiler (xcrun metal), not run\n"); return 0; }
++    put([g_tables stringByAppendingPathComponent:@"list.tsv"], @"# nothing\n"); g_shmap_path = [g_tables stringByAppendingPathComponent:@"shader_map.tsv"]; put(g_shmap_path, @"# empty\n");
++    mtl_init(); GateDevice *gd = [GateDevice new]; gd->d = g_dev; g_dev = (id<MTLDevice>)gd;
++    pso4_init(); if (!g_comp4 || !g_arch_cap) { printf("t_pso_behind: no Metal 4 compiler, not run\n"); return 0; }
++
++    // ---- 1. many pairs, the first capture held: the first frame does not wait
++    pairs(NV); setenv("DM_PSO_PREBUILD_HEAD", "8", 1);
++    restart(1); g_pre_tail_ms = 6000; atomic_store(&g_hold, 1);
++#ifndef PRE_ORDER_ID
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&g_hold, 0); });   // it would wait for good
++#endif
++    double t = boot();
++    printf("-- %d pairs, a compiler that holds them: warm_start returned after %.2f s\n", NP, t);
++    EXPECT_TRUE("many: the first frame does not wait for the pairs", t < 3.0);
++#ifndef PRE_ORDER_ID
++    atomic_store(&g_hold, 0); (void)idle(60); [NSFileManager.defaultManager removeItemAtPath:g_root error:nil];
++    printf("t_pso_behind: %d checks, %d failed (the engine before 0995: its first part alone)\n", checks, failed); return failed != 0;
++#else
++    int most = 0; g_warm_tail_poll_ms = 10; g_warm_thermal = heat; g_warm_avail_fn = room; g_ser_quiet_ms = 60; g_arch_play_period = 5; NSString *log;
++#ifdef HOST_SRC_TEARDOWN
++    g_pre_src_keep = 1;
++#endif
++    EXPECT_TRUE("many: one is under way behind it", until(^{ return (int)(atomic_load(&g_held) == 1); }, 20));
++    MTL4RenderPipelineDescriptor *d0 = pre_desc(vkey(0), fkey(0), 0); EXPECT_TRUE("many: a draw's lookup misses", d0 && !arch_lookup(d0, 0, NULL));
++#ifdef HOST_SRC_TEARDOWN
++    // the game compiles a library of its own while the pairs are walked
++    put([msl stringByAppendingPathComponent:@"game_b.metal"], [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nfragment float4 main0() { return float4(%d.0 / 16384.0, 1, 0, 1); }\n", getpid() & 0x3fff]);
++    id<MTLLibrary> game = lib_from_file([msl stringByAppendingPathComponent:@"game_b.metallib"], nil); NSString *gdig = game ? objc_getAssociatedObject(game, &g_lib_tag) : nil; EXPECT_TRUE("many: the game's own library", gdig && g_src_libs[gdig]);
++#endif
++    atomic_store(&g_hold, 0); EXPECT_TRUE("many: all of them are built", stamped(120)); log = log_since();
++    EXPECT_LOG("many: the steps say that they are over", log, "pipeline prepare: over after");
++    EXPECT_LOG("many: said", log, "24 of the game's 24 shader pairs are not built yet, more than DM_PSO_PREBUILD_HEAD (8): the first frame does not wait for them, they are built behind the first frame");
++    EXPECT("many: each captured once", NP, atomic_load(&g_caps)); EXPECT("many: one at a time", 1, atomic_load(&g_in_max));
++    EXPECT("many: every base in an index", NP, indexed(&most)); EXPECT_TRUE("many: no file past a period of play", most <= 5 && files(@".mtl4a").count >= 5);
++#ifdef HOST_SRC_TEARDOWN
++    printf("-- %lu libraries compiled from source kept, of %d vertex shaders\n", (unsigned long)g_src_libs.count, NV); EXPECT_TRUE("many: the libraries compiled for the pairs are not kept", g_src_libs.count <= 3); EXPECT_TRUE("many: the game's is", g_src_libs[gdig] != nil);
++#endif
++    EXPECT_TRUE("many: stamped", slurp(@"prebuilt.tsv") != nil); EXPECT_TRUE("many: no position left", slurp(@"prebuild_at.tsv") == nil);
++    EXPECT_TRUE("many: the same draw's lookup finds it in this session", arch_lookup(d0, 0, NULL) != nil);
++    restart(0); t = boot(); (void)idle(10); EXPECT("many: the next start builds none", 0, atomic_load(&g_caps)); EXPECT_NOLOG("many: nor walks the pairs", log_since(), "behind the game");
++
++    // ---- 2. a write beside the game: not while it compiles, and it holds none of those compiles; the workers that build ahead stop for it
++    restart(1); atomic_store(&g_slow, 1000); (void)boot(); __block _Atomic int stop = 0; __block _Atomic int games = 0; __block _Atomic uint64_t worst = 0; dispatch_group_t gg = dispatch_group_create();
++    dispatch_group_async(gg, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ while (!atomic_load(&stop)) { uint64_t a = bp_now(); plain_compile_begin(); uint64_t w = bp_now() - a; if (w > atomic_load(&worst)) atomic_store(&worst, w); usleep(4000); plain_compile_end(); atomic_fetch_add(&games, 1); usleep(4000); } });
++    EXPECT_TRUE("write: a period fills", until(^{ return (int)(atomic_load(&g_arch_handed) > atomic_load(&g_arch_finished)); }, 20));
++    int caps0 = atomic_load(&g_caps), files0 = (int)files(@".mtl4a").count, g0 = atomic_load(&games); usleep(600000);
++    EXPECT("write: none while the game compiles", files0, files(@".mtl4a").count); EXPECT_TRUE("write: the game's compiles go on", atomic_load(&games) - g0 > 20); EXPECT_TRUE("write: none of them held back", atomic_load(&worst) < 50 * NSEC_PER_MSEC);
++    EXPECT_TRUE("write: the pairs wait for it", atomic_load(&g_caps) - caps0 <= 1);
++    atomic_store(&stop, 1); dispatch_group_wait(gg, DISPATCH_TIME_FOREVER);
++    EXPECT_TRUE("write: made once the game is quiet", until(^{ return (int)((int)files(@".mtl4a").count > files0); }, 10)); EXPECT_TRUE("write: and the pairs go on", stamped(60)); EXPECT("write: all of them", NP, indexed(&most)); atomic_store(&g_slow, 0);
++    { int c = arch_period_cap(); EXPECT("the period while the game runs", 5, c); EXPECT("a full period of play is in no tier", 8, arch_tier(@"/x/00001-128-full.mtl4a")); EXPECT("a session's leftover is", 2, arch_tier(@"/x/00001-128.mtl4a")); }
++    // a game that never stops asking: the write goes ahead after g_ser_quiet_max_ms
++    { g_ser_quiet_max_ms = 300; atomic_store(&g_ser_game_ns, bp_now() + 3600ull * NSEC_PER_SEC); uint64_t a = bp_now(); EXPECT("write: never quiet: no plain compile left", 0, ser_begin_quiet()); uint64_t w = bp_now() - a; ser_end(); EXPECT_TRUE("write: never quiet: it is made all the same", w >= 290 * NSEC_PER_MSEC && w < 5 * NSEC_PER_SEC); g_ser_quiet_max_ms = SER_QUIET_MAX_MS; atomic_store(&g_ser_game_ns, 0); }
++
++    {   // two writes in a row: the compile the first held back goes on before the second begins
++        int twice = 0; g_ser_quiet_ms = 20;
++        for (int i = 0; i < 20; i++) {
++            (void)ser_begin(); __block _Atomic int through = 0; dispatch_group_t one = dispatch_group_create();
++            dispatch_group_async(one, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ plain_compile_begin(); atomic_store(&through, 1); plain_compile_end(); });
++            uint64_t h = atomic_load(&g_ser_game_ns); (void)until(^{ return (int)(atomic_load(&g_ser_game_ns) != h); }, 5); usleep(30000);   // it waits, and the game has "asked for nothing" since
++            ser_end(); (void)ser_begin_quiet(); twice += !atomic_load(&through); ser_end(); dispatch_group_wait(one, DISPATCH_TIME_FOREVER);
++        }
++        EXPECT("two writes: no compile waits for both", 0, twice); g_ser_quiet_ms = 60;
++    }
++    {   // a game that never stops compiling, with three files due: each write goes ahead after the limit, and a compile of the game waits for one of them at most
++        pairs(1); setenv("DM_PSO_PREBUILD", "0", 1); restart(1); (void)boot(); g_ser_quiet_max_ms = 400; atomic_store(&g_wslow, 250000); atomic_store(&stop, 0); __block _Atomic int most_writes = 0; __block _Atomic uint64_t longest = 0; dispatch_group_t ng = dispatch_group_create();
++        dispatch_group_async(ng, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ while (!atomic_load(&stop)) { int w0 = atomic_load(&g_writes); uint64_t a = bp_now(); plain_compile_begin(); uint64_t w = bp_now() - a; int d = atomic_load(&g_writes) - w0; if (w > atomic_load(&longest)) atomic_store(&longest, w); if (d > atomic_load(&most_writes)) atomic_store(&most_writes, d); usleep(6000); plain_compile_end(); usleep(4000); } });
++        for (int i = 0; i < 15; i++) { NSError *ce = nil; int cap = 0; (void)arch_capture_sparse(pre_desc(vkey(i / NF), fkey(i % NF), 0), &ce, 0, &cap); }   // the draws' own captures: three periods of 5
++        EXPECT_TRUE("never quiet: the three files are written", until(^{ return (int)(atomic_load(&g_writes) >= 3); }, 30)); atomic_store(&stop, 1); dispatch_group_wait(ng, DISPATCH_TIME_FOREVER);
++        printf("-- a game that never stops asking, three files of 0.25 s: its longest wait %.0f ms\n", atomic_load(&longest) / 1e6); EXPECT("never quiet: a compile waits for one write", 1, atomic_load(&most_writes)); EXPECT("... no write beside a capture", 0, atomic_load(&g_beside));
++        atomic_store(&g_wslow, 0); g_ser_quiet_max_ms = SER_QUIET_MAX_MS; unsetenv("DM_PSO_PREBUILD"); pairs(NV);
++    }
++
++    // ---- 3. a session cut short, then the next start
++    restart(1); atomic_store(&g_slow, 30000); (void)boot(); EXPECT_TRUE("cut: a position is kept", until(^{ return (int)(slurp(@"prebuild_at.tsv") != nil); }, 60)); atomic_store(&g_warm_stop, 1); EXPECT_TRUE("cut: it stops", idle(20)); dispatch_group_wait(bg_group(), DISPATCH_TIME_FOREVER);
++    int at = pre_at_load(pre_stamp([NSString stringWithContentsOfFile:[g_tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil], 0), NULL), kept = indexed(&most), done = atomic_load(&g_caps);
++    printf("-- cut short: %d captured, %d in files, the position %d\n", done, kept, at); EXPECT_TRUE("cut: the position covers written pairs only", at > 0 && at <= kept && done < NP);
++    { NSArray<NSArray<NSString *> *> *pp = pre_parse([NSString stringWithContentsOfFile:[g_tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil]); NSArray<NSNumber *> *o = pre_order(pp); int in = 0;
++      for (int i = 0; i < at; i++) in += arch_index_has(pre_desc(pp[o[(NSUInteger)i].unsignedIntegerValue][0], pp[o[(NSUInteger)i].unsignedIntegerValue][1], 0), 0, NULL, NULL); EXPECT("cut: each pair before it is in the archive", at, in); }
++    EXPECT_TRUE("cut: no stamp", slurp(@"prebuilt.tsv") == nil); NSSet *before = [NSSet setWithArray:files(@".mtl4a")];
++    restart(0); before = [before setByAddingObjectsFromArray:files(@".mtl4a")]; kept = indexed(&most); atomic_store(&g_slow, 0); (void)boot(); EXPECT_TRUE("next start: it ends", stamped(60)); log = log_since();
++    EXPECT("next start: only what is missing is built", NP - kept, atomic_load(&g_caps)); EXPECT_LOG("next start: goes on", log, "earlier sessions got to pair"); EXPECT_TRUE("next start: no pair before the position is looked at", g_pre_done <= NP - at);
++    EXPECT_TRUE("next start: stamped", slurp(@"prebuilt.tsv") != nil && slurp(@"prebuild_at.tsv") == nil); EXPECT_TRUE("next start: every file of the first session is still there", [before isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]); EXPECT("next start: every base", NP, indexed(&most));
++    // DM_PSO_PREBUILD=0 (the player's "Bases") in between: nothing is built, and what is under way stays
++    restart(1); atomic_store(&g_slow, 30000); (void)boot(); (void)until(^{ return (int)(slurp(@"prebuild_at.tsv") != nil); }, 60); restart(0); atomic_store(&g_slow, 0); before = [NSSet setWithArray:files(@".mtl4a")]; setenv("DM_PSO_PREBUILD", "0", 1);
++    (void)boot(); (void)idle(10); usleep(100000); atomic_store(&g_sweep_warm, 1); arch_sweep(); EXPECT("PREBUILD=0: no capture", 0, atomic_load(&g_caps)); EXPECT("PREBUILD=0: the files under way are not swept", 2, atomic_load(&g_sweep_pairs));
++    EXPECT_TRUE("PREBUILD=0: they stay, with their position", [before isEqualToSet:[NSSet setWithArray:files(@".mtl4a")]] && slurp(@"prebuild_at.tsv") != nil); unsetenv("DM_PSO_PREBUILD");
++    {   // the pairs left are built before the first frame: the count is of those, from its first line to its last
++        int from = pre_at_load(pre_stamp([NSString stringWithContentsOfFile:[g_tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil], 0), NULL); setenv("DM_PSO_PREBUILD_HEAD", "all", 1); restart(0); atomic_store(&g_slow, 400000); (void)boot(); log = log_since(); atomic_store(&g_slow, 0);
++        EXPECT_TRUE("resumed before the frame: from a position", from > 0); NSString *of = [NSString stringWithFormat:@" of %d shader pairs after", NP - from], *said = [NSString stringWithFormat:@"pipeline prebuild: %d shader pairs of", NP - from];
++        EXPECT_TRUE("resumed before the frame: the same total all along", [log containsString:said] && [log containsString:of] && ([log rangeOfString:([NSString stringWithFormat:@"of %d shader pairs after", NP])].location == NSNotFound)); setenv("DM_PSO_PREBUILD_HEAD", "8", 1); }
++    pre_stamp_drop(); EXPECT_TRUE("a prebuild file that goes takes the position with it", slurp(@"prebuild_at.tsv") == nil);
++
++    // ---- 4. few pairs: before the first frame, as ever; too slow for the step's time: the rest behind it
++    pairs(1); restart(1); (void)boot(); EXPECT("few: all built before the first frame", NF, atomic_load(&g_caps)); EXPECT("few: over before it", 0, atomic_load(&g_pre_running)); EXPECT_TRUE("few: stamped", slurp(@"prebuilt.tsv") != nil);
++    EXPECT_TRUE("few: the first frame's draws find them", arch_lookup(pre_desc(vkey(0), fkey(3), 0), 0, NULL) != nil); EXPECT_NOLOG("few: nothing behind", log_since(), "behind the game");
++    pairs(NV); setenv("DM_PSO_PREBUILD_HEAD", "100", 1); setenv("DM_PSO_PREPARE_THREADS", "2", 1); restart(1); atomic_store(&g_slow, 100000); g_pre_head_ms = 500; t = boot(); int head = g_pre_done; log = log_since();
++    printf("-- 24 pairs of 100 ms on 2 workers, 0.5 s for them: %d before the first frame, after %.2f s\n", head, t);
++    EXPECT_TRUE("slow: some before the first frame", head > 0 && head < NP); EXPECT_TRUE("slow: it came in time", t < 4); EXPECT_LOG("slow: said", log, "the step's time for them: the others are built behind the first frame");
++    atomic_store(&g_slow, 0); EXPECT_TRUE("slow: the rest behind it", stamped(60)); EXPECT("slow: each once", NP, atomic_load(&g_caps)); g_pre_head_ms = PRE_HEAD_MS;
++    setenv("DM_PSO_PREBUILD_HEAD", "all", 1); restart(1); (void)boot(); EXPECT("all: every pair before the first frame", NP, atomic_load(&g_caps)); EXPECT_TRUE("all: stamped", slurp(@"prebuilt.tsv") != nil);
++
++    // ---- 5. the player skips
++    EXPECT("skip: nothing under way, nothing to skip", 0, mtl_prepare_skip()); g_prepare_cut_ms = 400;
++    restart(1); atomic_store(&g_hold, 1); __block _Atomic int took = 0; dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
++    t = boot(); EXPECT("skip, pairs: taken", 1, atomic_load(&took)); EXPECT_TRUE("skip, pairs: the start goes on", t > 0.6 && t < 3); atomic_store(&g_hold, 0); EXPECT_TRUE("skip, pairs: the rest behind it", stamped(60)); EXPECT("skip: over, nothing to skip", 0, mtl_prepare_skip());
++    {   // the head of the lists, its compiles held: the lists' lines are pipelines with a vertex layout of the same shaders
++        NSMutableString *l = [NSMutableString string]; for (int f = 0; f < NF; f++) [l appendString:row(f % NV, f)];
++        for (int v = 0; v < NV; v++) [NSFileManager.defaultManager copyItemAtPath:[msl stringByAppendingFormat:@"/%@_bp.%@", vkey(v), SRC_EXT] toPath:[msl stringByAppendingFormat:@"/%@_b.%@", vkey(v), SRC_EXT] error:nil];
++        put([g_tables stringByAppendingPathComponent:@"list.tsv"], l); setenv("DM_PSO_PREBUILD", "0", 1); restart(1); atomic_store(&g_hold, 1); atomic_store(&took, 0);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 700 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
++        t = boot(); log = log_since(); printf("-- the head of the lists with a compile that does not return, skipped after 0.7 s: %.2f s\n", t); EXPECT("skip, lists: taken", 1, atomic_load(&took)); EXPECT_TRUE("skip, lists: the start goes on", t > 0.6 && t < 3);
++        EXPECT_LOG("skip, lists: said", log, "pipeline prepare: skipped with 0 of 6 lines done"); EXPECT_LOG("skip, lists: the write is not waited for", log, "are not written yet: the game does not wait for them");
++        // the same without a skip: the step leaves a stalled compile behind (0558), and its period's file no longer holds the first frame either
++        setenv("DM_PSO_PREPARE_STALL_MS", "300", 1); restart(1); atomic_store(&g_hold, 1); t = boot(); EXPECT_TRUE("stalled: the first frame comes", t < 4); unsetenv("DM_PSO_PREPARE_STALL_MS"); unsetenv("DM_PSO_PREBUILD");
++        EXPECT_LOG("stalled: and the screen is told", log_since(), "pipeline prepare: over after"); atomic_store(&g_hold, 0); g_prepare_cut_ms = PREPARE_CUT_MS;
++
++        // ---- 5b. the skip while every compile is sound: two workers, 0.2 s a line, a file a line
++        l = [NSMutableString string]; for (int i = 0; i < 12; i++) [l appendString:row(i % NV, (i / NV * 2 + i % 2) % NF)];
++        put([g_tables stringByAppendingPathComponent:@"list.tsv"], l); g_arch_period_max = 1; restart(1); int drop0 = (int)atomic_load(&g_arch_discarded); atomic_store(&g_slow, 200000);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
++        t = boot(); int in = atomic_load(&g_in), c = atomic_load(&g_caps); log = log_since(); printf("-- the lists skipped after 0.3 s with sound compiles of 0.2 s: the start goes on after %.2f s, %d of 12 lines built\n", t, c);
++        EXPECT_TRUE("skip, sound compiles: the start goes on", t < 2); EXPECT("skip, sound compiles: they have all returned", 0, in); EXPECT_TRUE("skip, sound compiles: no line after the skip", c >= 2 && c <= 4); EXPECT("skip, sound compiles: none left behind", 0, atomic_load(&g_warm_prepare_detached));
++        EXPECT_LOG("skip, sound compiles: said", log, "(cut short: the player skipped it)"); EXPECT_LOG("skip, sound compiles: over", log, "pipeline prepare: over after"); EXPECT_LOG("skip: the pairs' lists are not read before the frame", log, "the shader pairs are not looked at, the player skips the step");
++        atomic_store(&g_slow, 0); (void)stamped(60); EXPECT("skip, sound compiles: no write beside a compile", 0, atomic_load(&g_beside)); EXPECT("skip, sound compiles: no period dropped", drop0, atomic_load(&g_arch_discarded));
++        setenv("DM_PSO_PREBUILD", "0", 1); restart(0); int had = 0; for (NSString *f in files(@".mtl4a")) { int whole = 0; if (![f hasPrefix:@"p"]) had += (int)(arch_keys_read(arch_keys_path([g_arch stringByAppendingPathComponent:f]), &whole).length / 8); } EXPECT("skip, sound compiles: what they built is in the archive", c, had); setenv("DM_PSO_PREPARE_THREADS", "1", 1); (void)boot(); setenv("DM_PSO_PREPARE_THREADS", "2", 1); EXPECT("skip, sound compiles: the next start builds the others alone", 12 - c, atomic_load(&g_caps));
++        // the same during a compaction (10 files or more of a line or two): cut short, and not by a stalled compile
++        g_arch_period_max = ARCH_PERIOD_MAX; restart(0); NSSet *twelve = [NSSet setWithArray:files(@".mtl4a")]; atomic_store(&g_slow, 200000);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
++        (void)boot(); atomic_store(&g_slow, 0); EXPECT("skip, compaction: one was under way", 1, g_compact_enabled); EXPECT_TRUE("skip, compaction: cut short", atomic_load(&g_caps) < 12); EXPECT_TRUE("skip, compaction: not counted as a stalled one", slurp(@"compact-cuts") == nil);
++        (void)idle(10); arch_flush_wait(); EXPECT_TRUE("skip, compaction: the old files stay", [twelve isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]);
++        // skipped while the archive is written: the first frame comes before the end of the write, and this session's draws find what it held
++        g_prepare_cut_ms = 300; restart(1); atomic_store(&g_wslow, 1500000); dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ (void)until(^{ return (int)(g_arch_batch.count == 0 && atomic_load(&g_caps) == 12); }, 20); usleep(300000); atomic_store(&took, mtl_prepare_skip()); });
++        t = boot(); EXPECT("skip, write: it is still under way", 0, atomic_load(&g_writes)); EXPECT("skip, write: nothing to find yet", 0, g_arch_ix.n); EXPECT_TRUE("skip, write: then this session finds its pipelines", until(^{ pthread_rwlock_rdlock(&g_arch_ix_lk); int k = (int)g_arch_ix.n; pthread_rwlock_unlock(&g_arch_ix_lk); return (int)(k == 12); }, 10)); atomic_store(&g_wslow, 0); g_prepare_cut_ms = PREPARE_CUT_MS; unsetenv("DM_PSO_PREBUILD");
++        // a sound compile of 6 s, with full periods waiting for their write, and the skip as it begins: the first frame comes after 3 s, no write begins before the compile has returned
++        setenv("DM_PSO_PREBUILD", "0", 1); g_arch_period_max = 1; int wave = g_arch_ser_batch; g_arch_ser_batch = 100; restart(1); atomic_store(&g_slow, 50000); __block _Atomic uint64_t press = 0, back = 0; __block _Atomic int early = 0;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= 5); }, 20); atomic_store(&g_hold, 1); (void)until(^{ return (int)(atomic_load(&g_held) > 0); }, 5); atomic_store(&press, bp_now()); atomic_store(&took, mtl_prepare_skip());
++            (void)until(^{ if (atomic_load(&g_writes)) atomic_store(&early, 1); return (int)(bp_now() - atomic_load(&press) >= 6 * NSEC_PER_SEC); }, 10); atomic_store(&back, bp_now()); atomic_store(&g_hold, 0); });
++        (void)boot(); t = (bp_now() - atomic_load(&press)) / 1e9; printf("-- a sound compile of 6 s, skipped as it began: the start goes on %.2f s after the skip\n", t); EXPECT_TRUE("skip, long compile: the first frame comes after 3 s", t > 2.8 && t < 4); EXPECT("skip, long compile: it is still under way", 0, atomic_load(&back) != 0);
++        EXPECT_TRUE("skip, long compile: then the periods are written", until(^{ return (int)(atomic_load(&back) && atomic_load(&g_writes) >= 3); }, 20)); EXPECT("skip, long compile: none before it returned", 0, atomic_load(&early)); EXPECT("skip, long compile: nor beside a compile", 0, atomic_load(&g_beside));
++        // one that never returns: the writes go ahead after twice the quiet limit, as after a stall
++        restart(1); g_ser_quiet_max_ms = 500; g_prepare_cut_ms = 300; dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= 5); }, 20); atomic_store(&g_hold, 1); (void)until(^{ return (int)(atomic_load(&g_held) > 0); }, 5); atomic_store(&press, bp_now()); atomic_store(&took, mtl_prepare_skip()); });
++        (void)boot(); EXPECT_TRUE("skip, a compile that never returns: written all the same", until(^{ return (int)(atomic_load(&g_writes) >= 1); }, 10)); t = (bp_now() - atomic_load(&press)) / 1e9; EXPECT_TRUE("... after the wait", t > 1.2 && atomic_load(&g_held) > 0);
++        atomic_store(&g_hold, 0); atomic_store(&g_slow, 0); g_ser_quiet_max_ms = SER_QUIET_MAX_MS; g_prepare_cut_ms = PREPARE_CUT_MS; g_arch_ser_batch = wave; g_arch_period_max = ARCH_PERIOD_MAX; unsetenv("DM_PSO_PREBUILD");
++        // the skip while a worker waits for the vertex shader another one compiles with: it takes none of the lines put back for it
++        put([g_tables stringByAppendingPathComponent:@"list.tsv"], [NSString stringWithFormat:@"%@%@%@%@", row(0, 0), row(0, 1), row(0, 2), row(0, 3)]); setenv("DM_PSO_PREBUILD", "0", 1); restart(1); atomic_store(&g_hold, 1); __block _Atomic int waits = 0;
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&waits, until(^{ pthread_mutex_lock(&g_fn_mu); int n = (int)g_warm_later.count; pthread_mutex_unlock(&g_fn_mu); return (int)(n == 3 && atomic_load(&g_held) == 1); }, 10)); usleep(100000); atomic_store(&took, mtl_prepare_skip()); usleep(100000); atomic_store(&g_hold, 0); });
++        t = boot(); EXPECT("skip, lines put back: three wait for one", 1, atomic_load(&waits)); EXPECT_TRUE("skip, lines put back: the start goes on", t < 2.5); EXPECT("skip, lines put back: none is built after it", 1, atomic_load(&g_caps)); unsetenv("DM_PSO_PREBUILD"); put([g_tables stringByAppendingPathComponent:@"list.tsv"], l);
++        // the lists' tail, and the system's memory warning while it runs: no pair after it
++        setenv("DM_PSO_PREPARE_PERCENT", "10", 1); setenv("DM_PSO_PREBUILD_HEAD", "8", 1); restart(1); atomic_store(&g_slow, 40000); (void)boot(); EXPECT_TRUE("warned in the tail: it runs", atomic_load(&g_warm_running)); atomic_fetch_add(&g_mp_n[2], 1); __block NSMutableString *all = [NSMutableString string];
++        EXPECT_TRUE("warned in the tail: no pair is begun", until(^{ [all appendString:log_since()]; return (int)[all containsString:@"pipeline prebuild behind the game: not begun, the system was short of memory"]; }, 20)); EXPECT_TRUE("warned in the tail: none built", idle(5) && atomic_load(&g_caps) == 12); atomic_store(&g_slow, 0); unsetenv("DM_PSO_PREPARE_PERCENT");
++        put([g_tables stringByAppendingPathComponent:@"list.tsv"], @"# nothing\n");
++    }
++    g_prepare_cut_ms = PREPARE_CUT_MS;
++
++    // ---- 5c. a vertex shader that another capture keeps for good: the pairs of the others, then an end
++    {   setenv("DM_PSO_PREBUILD_HEAD", "8", 1); restart(1); g_pre_busy_polls = 5; uint64_t k[3]; MTL4RenderPipelineDescriptor *kept = pre_desc(vkey(1), fkey(0), 0); int kn = fn_ids(kept, k); EXPECT("kept: its vertex shader is taken", 1, kn > 0 && fn_claim(k, kn, 0));
++        (void)boot(); EXPECT_TRUE("kept: the pairs of the others are built", until(^{ return (int)(atomic_load(&g_caps) == NP - NF); }, 20)); EXPECT_TRUE("kept: the walk ends all the same", until(^{ return (int)!atomic_load(&g_pre_running); }, 20)); log = log_since();
++        EXPECT_LOG("kept: said", log, "a compile that has their vertex shader does not return: the next start goes on"); EXPECT_TRUE("kept: no stamp", slurp(@"prebuilt.tsv") == nil); fn_release(k, kn); int c = atomic_load(&g_caps);
++        restart(0); (void)boot(); EXPECT_TRUE("kept: the next start ends them", stamped(60)); EXPECT("kept: it builds the rest alone", NP - c, atomic_load(&g_caps));
++        // taken for a while: this session builds them, after the others
++        restart(1); (void)pre_desc(vkey(1), fkey(0), 0); EXPECT("busy: taken", 1, fn_claim(k, kn, 0)); (void)boot(); EXPECT_TRUE("busy: the others first", until(^{ return (int)(atomic_load(&g_caps) == NP - NF); }, 20)); fn_release(k, kn); EXPECT_TRUE("busy: then its own, in this session", stamped(30)); EXPECT("busy: each once", NP, atomic_load(&g_caps)); g_pre_busy_polls = PRE_BUSY_POLLS;
++        // a pair whose base fails, in a session cut before a position is written: the next start does not try it again
++        g_more = [NSString stringWithFormat:@"%@\t%@\n", vkey(0), fkey(NF)]; pairs(NV); g_arch_play_period = 100; restart(1); atomic_store(&g_slow, 30000); (void)boot(); EXPECT_TRUE("failed: seen", until(^{ return (int)(atomic_load(&g_pre_failed) == 1); }, 30)); atomic_fetch_add(&g_mp_n[2], 1); EXPECT_TRUE("failed: the walk is cut", idle(20));
++        EXPECT_TRUE("failed: kept all the same", [slurp(@"prebuild_failed.tsv") containsString:g_more.UTF8String ? [g_more substringToIndex:g_more.length - 1] : @"?"]); atomic_store(&g_slow, 0); g_arch_play_period = 5; g_more = @""; pairs(NV);
++    }
++
++    // ---- 5d. an archive that is not this chain's
++    {   NSString *stamp = [g_arch stringByAppendingPathComponent:@"prebuilt.tsv"], *name = [g_arch stringByAppendingPathComponent:@"chain.tsv"], *theirs = @"chain\tbfe61e92d46e\n"; NSFileManager *fm = NSFileManager.defaultManager;
++        void (^start)(const char *, int, int) = ^(const char *what, int built, int said) { restart(0); (void)boot(); printf("-- %s\n", what); EXPECT_TRUE("chain: the pairs are there", stamped(60)); usleep(50000); EXPECT("chain: how many are built", built, atomic_load(&g_caps)); EXPECT("chain: every base", NP, indexed(&(int){0})); EXPECT("chain: said", said, [log_since() containsString:@"that are not this shader chain's"]); };
++        restart(1); (void)boot(); (void)stamped(60); EXPECT("chain: the folder names it", 1, [slurp(@"chain.tsv") isEqualToString:@"chain\t" DMSH_CHAIN "\n"]);
++        start("this chain's", 0, 0); restart(0); [fm removeItemAtPath:stamp error:nil]; start("this chain's, with no stamp: walked, none built", 0, 0); restart(0); [fm removeItemAtPath:name error:nil]; start("this chain's by its stamp alone", 0, 0);
++        restart(0); put(stamp, theirs); [fm removeItemAtPath:name error:nil]; start("another chain's, as 0.2.7 stamped it", NP, 1); start("the start after it", 0, 0);
++        restart(0); [fm removeItemAtPath:stamp error:nil]; [fm removeItemAtPath:name error:nil]; put([g_arch stringByAppendingPathComponent:@"00077-3.mtl4a"], @"x"); start("no name at all, as 0.2.7 leaves a prebuild cut short", NP, 1); EXPECT_TRUE("chain: the lists' files too", ![files(@".mtl4a") containsObject:@"00077-3.mtl4a"]); start("the start after it", 0, 0);
++        restart(0); put(stamp, theirs); start("another chain's stamp beside this one's name (an older engine in between)", NP, 1); start("the start after it", 0, 0);
++        // chain.tsv cannot be written: emptied once, then the stamp says the chain, or the position of a prebuild cut short
++        restart(0); [fm removeItemAtPath:stamp error:nil]; [fm removeItemAtPath:name error:nil]; [fm createDirectoryAtPath:[name stringByAppendingPathComponent:@"x"] withIntermediateDirectories:YES attributes:nil error:nil]; start("no name, and none can be written", NP, 1); start("the start after it", 0, 0);
++        restart(0); [fm removeItemAtPath:stamp error:nil]; atomic_store(&g_slow, 30000); (void)boot(); EXPECT_TRUE("chain: a position", until(^{ return (int)(slurp(@"prebuild_at.tsv") != nil); }, 60)); restart(0); atomic_store(&g_slow, 0); int kept = indexed(&(int){0}); EXPECT_TRUE("chain: cut short", kept > 0 && kept < NP); start("the start after one cut short", NP - kept, 0); [fm removeItemAtPath:name error:nil];
++    }
++
++    // ---- 5e. the room of the device's files: beside the bundled ones; none is none
++    {   restart(1); (void)boot(); (void)stamped(60); NSString *one = [g_arch stringByAppendingPathComponent:files(@".mtl4a")[0]]; ArchPlan *p = [ArchPlan new]; (void)arch_admit(p, g_arch); uint64_t alone = g_arch_room, z = arch_file_size(one, NULL); p->dir = g_arch; p->prewarm = @[one.lastPathComponent]; (void)arch_admit(p, g_arch);
++        printf("-- room for the device's files: %.0f MB alone, %llu bytes less beside a bundled file of %llu\n", alone / 1048576.0, (unsigned long long)(alone - g_arch_room), (unsigned long long)z); EXPECT_TRUE("room: less by the bundled files", alone > g_arch_room && alone - g_arch_room >= z);
++        uint64_t room0 = g_arch_room; g_arch_room = 0; g_pre_full_ns = 0; EXPECT("room: none left is full", 1, pre_full()); g_arch_room = UINT64_MAX; EXPECT("room: not known is no limit", 0, pre_full()); g_arch_room = room0; g_pre_full_ns = 2 * NSEC_PER_SEC; }
++
++    // ---- 6. when no pair is built beside the game
++    setenv("DM_PSO_PREBUILD_HEAD", "8", 1); atomic_store(&g_heat, 2); restart(1); (void)boot(); usleep(400000); EXPECT("hot: none", 0, atomic_load(&g_caps)); EXPECT_LOG("hot: said", log_since(), "pipeline prebuild behind the game: the device is hot");
++    atomic_store(&g_heat, 0); EXPECT_TRUE("hot: then they are built", until(^{ return (int)(atomic_load(&g_caps) > 2); }, 20)); mtl_warm_pause(1); usleep(100000); int c1 = atomic_load(&g_caps); usleep(300000); EXPECT("paused: none", c1, atomic_load(&g_caps)); mtl_warm_pause(0);
++    EXPECT_TRUE("paused: then they are", until(^{ return (int)(atomic_load(&g_caps) > c1); }, 20)); EXPECT_TRUE("and all of them", stamped(60)); EXPECT("each once", NP, atomic_load(&g_caps));
++    atomic_store(&g_room, 200ull << 20); restart(1); (void)boot(); usleep(400000); EXPECT("low memory: none", 0, atomic_load(&g_caps)); EXPECT_LOG("low memory: said", log_since(), "short of memory");
++    atomic_store(&g_room, 8ull << 30); EXPECT_TRUE("room again: they are built", until(^{ return (int)(atomic_load(&g_caps) > 2); }, 20)); atomic_fetch_add(&g_mp_n[2], 1); EXPECT_TRUE("the system's warning ends them", idle(20)); EXPECT_TRUE("... before the last", atomic_load(&g_caps) < NP); EXPECT_LOG("... said", log_since(), "the system is short of memory: the next start goes on from pair");
++    // the archive large enough: no more pairs, at this start or the next, and nothing is lost
++    { g_pre_room = 1; restart(1); atomic_store(&g_slow, 200000); (void)boot(); EXPECT_TRUE("full: it stops", until(^{ return (int)(atomic_load(&g_caps) > 0 && !atomic_load(&g_pre_running)); }, 30) || atomic_load(&g_caps) == 0); int c = atomic_load(&g_caps); usleep(300000); EXPECT("full: no more pairs", c, atomic_load(&g_caps)); EXPECT_TRUE("full: not all of them", c < NP);
++      EXPECT_TRUE("full: no stamp", slurp(@"prebuilt.tsv") == nil); g_pre_room = PRE_ROOM; atomic_store(&g_slow, 0); restart(0); (void)boot(); EXPECT_TRUE("room again: the rest is built", stamped(60)); EXPECT("room again: every base", NP, indexed(&most)); }
++    {   // an open file of the archive costs no descriptor (a session may leave hundreds; a process has few)
++        int fds = 0; for (int fd = 0; fd < 1024; fd++) { char p[MAXPATHLEN]; if (!fcntl(fd, F_GETPATH, p) && strstr(p, ".mtl4a")) fds++; } EXPECT_TRUE("files are open", g_arch_opened.count >= 5); EXPECT("and hold no descriptor", 0, fds); }
++    for (NSString *m in @[@"0", @"user"]) { setenv("DM_PSO_PREPARE_TAIL", m.UTF8String, 1); restart(1); (void)boot(); usleep(300000); EXPECT("DM_PSO_PREPARE_TAIL=0 / user: none beside the game", 0, atomic_load(&g_caps)); EXPECT_LOG("... said", log_since(), "left to the draws (DM_PSO_PREPARE_TAIL)"); }
++    unsetenv("DM_PSO_PREPARE_TAIL");
++    restart(1); g_dev = gd->d; g_warm_thermal = NULL; g_warm_avail_fn = NULL; [NSFileManager.defaultManager removeItemAtPath:g_root error:nil];
++    printf("-- %.0f s in all\n", (bp_now() - began) / 1e9); printf("t_pso_behind: %d checks, %d failed\n", checks, failed); return failed != 0;
++#endif
++} }
+diff --git a/dm/gfx/tests/t_pso_prewarm.m b/dm/gfx/tests/t_pso_prewarm.m
+--- a/dm/gfx/tests/t_pso_prewarm.m
++++ b/dm/gfx/tests/t_pso_prewarm.m
+@@ -261,6 +261,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     EXPECT("tool 2: stamp, depth near=0", 1, [slurp([devout stringByAppendingPathComponent:@"prewarm.tsv"]) containsString:@"depth\tnear=0\n"]);
+     NSError *err = nil; [NSFileManager.defaultManager createDirectoryAtPath:dev withIntermediateDirectories:YES attributes:nil error:nil];
+     BOOL copied = [NSFileManager.defaultManager copyItemAtPath:[devout stringByAppendingFormat:@"/%@-prewarm-00.mtl4a", gpu] toPath:[dev stringByAppendingPathComponent:@"00000.mtl4a"] error:&err];
++    [ARCH_CHAIN writeToFile:[dev stringByAppendingPathComponent:@"chain.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil];   // 0995: this chain's files
+     EXPECT("device file copied", 1, copied);
+     for (NSUInteger i = 0; i < files.count; i++) {
+         NSString *kp = [bundle stringByAppendingPathComponent:[files[i].stringByDeletingPathExtension stringByAppendingString:@".keys"]]; int cx = 0;
+@@ -275,6 +276,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     EXPECT("device form: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"tool", @"DM_PSO_ARCHIVE": devarch, @"DM_PSO_PREBUILD_OUT": @"", @"DM_PSO_MANIFEST": @"", @"DM_PSO_BUNDLE": @"off"}, [root stringByAppendingPathComponent:@"tool4.log"]));
+     EXPECT("device form: the 5 bases compiled into the device's archive", 1, [slurp([root stringByAppendingPathComponent:@"tool4.log"]) containsString:@"(bases 5 compiled, 0 already archived)"] && mtl4a(devarch).count > 0);
+     EXPECT("device form: no pipelines script", 0, [[NSFileManager.defaultManager contentsOfDirectoryAtPath:devarch error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4-json'"]].count);
++    EXPECT("device form: the folder names this shader chain (0995: the app would empty it)", 1, [slurp([devarch stringByAppendingPathComponent:@"chain.tsv"]) isEqualToString:ARCH_CHAIN]);
+     // DM_PSO_MANIFEST=off: the lists are left to the first start
+     NSString *nowarm = [root stringByAppendingPathComponent:@"nowarm"];
+     EXPECT("manifest off: exit 0", 0, run_self(@[@"--tool", root], @{@"DM_PSO_PREBUILD": @"tool", @"DM_PSO_ARCHIVE": nowarm, @"DM_PSO_PREBUILD_OUT": @"", @"DM_PSO_MANIFEST": @"off", @"DM_PSO_BUNDLE": @"off"}, [root stringByAppendingPathComponent:@"tool5.log"]));
+@@ -313,6 +315,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     NSString *dev2 = [root stringByAppendingPathComponent:@"dev2"];
+     [NSFileManager.defaultManager createDirectoryAtPath:exp_bundle withIntermediateDirectories:YES attributes:nil error:nil];
+     [NSFileManager.defaultManager createDirectoryAtPath:dev2 withIntermediateDirectories:YES attributes:nil error:nil];
++    [ARCH_CHAIN writeToFile:[dev2 stringByAppendingPathComponent:@"chain.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil];   // 0995: this chain's files
+     BOOL copied2 = [NSFileManager.defaultManager copyItemAtPath:[devout stringByAppendingFormat:@"/%@-prewarm-00.mtl4a", gpu] toPath:[dev2 stringByAppendingPathComponent:@"00000.mtl4a"] error:nil];
+     EXPECT("export device file copied", 1, copied2);
+     NSString *pycode = @"import os, sys; sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(sys.argv[6])), '../tools')); import pso_offline as po; "
+diff --git a/dm/gfx/tests/t_pso_stall.m b/dm/gfx/tests/t_pso_stall.m
+--- a/dm/gfx/tests/t_pso_stall.m
++++ b/dm/gfx/tests/t_pso_stall.m
+@@ -386,8 +386,10 @@ int main(void) { @autoreleasepool {
+     put([tables stringByAppendingPathComponent:@"shader_pairs.tsv"], @"# pairs\nv3\tf1\nv1\tf4\n");
+     HoldCompiler *hold2 = [HoldCompiler new]; hold2->entered = dispatch_semaphore_create(0); hold2->release = dispatch_semaphore_create(0);
+     arm(hold2); reset_counts(); int saved_tail = g_pre_tail_ms; g_pre_tail_ms = 200;
++    setenv("DM_PSO_PREPARE_THREADS", "2", 1);   // one worker a pair: a third, with none to take, handed the armed period over before the held pair joined it (1 run in 6)
+     uint64_t t7 = bp_now();
+     prepare_prebuild();
++    unsetenv("DM_PSO_PREPARE_THREADS");
+     uint64_t dt7 = bp_now() - t7;
+     EXPECT("adopt held: returned after bounded tail wait", 1, dt7 >= 150 * NSEC_PER_MSEC && dt7 < 5 * NSEC_PER_SEC);
+     EXPECT("adopt held: prebuild still running in background", 1, (int)atomic_load(&g_pre_running));
+diff --git a/dm/gfx/tests/test_pso_archive.py b/dm/gfx/tests/test_pso_archive.py
+--- a/dm/gfx/tests/test_pso_archive.py
++++ b/dm/gfx/tests/test_pso_archive.py
+@@ -6,6 +6,8 @@ import sys
+ import tempfile
+ import unittest
+ 
++CHAIN = (Path(__file__).resolve().parent.parent / 'nvn/dmsh_chain.h').read_text().split('"')[1]   # an archive of another chain is emptied at the start (engine-patches-next/0995)
++
+ 
+ @unittest.skipUnless(__name__ == '__main__', 'run test_pso_archive.py with the native t_pso_archive path')
+ class ArchiveRestartTests(unittest.TestCase):
+@@ -37,7 +39,7 @@ class ArchiveRestartTests(unittest.TestCase):
+             first = sorted(root.glob('*.mtl4a'))[0]
+             (root / 'p00009.mtl4a').write_bytes(first.read_bytes())
+             (root / 'p00009.keys').write_bytes(first.with_suffix('.keys').read_bytes())
+-            (root / 'prebuilt.tsv').write_text('chain\tx\n')
++            (root / 'prebuilt.tsv').write_text(f'chain\t{CHAIN}\n')
+             for keys in root.glob('*.keys'):
+                 data = keys.read_bytes()
+                 self.assertEqual(data[:8], b'DMPSOIX2')
+@@ -65,7 +67,7 @@ class ArchiveRestartTests(unittest.TestCase):
+             first = sorted(root.glob('*.mtl4a'))[0]
+             (root / 'p00009.mtl4a').write_bytes(b'not a pipeline archive')
+             (root / 'p00009.keys').write_bytes(first.with_suffix('.keys').read_bytes())
+-            (root / 'prebuilt.tsv').write_text('chain\tx\n')
++            (root / 'prebuilt.tsv').write_text(f'chain\t{CHAIN}\n')
+             log = run('next')   # every base from the archive
+             self.assertIn('p00009.mtl4a not usable', log)
+             self.assertFalse((root / 'p00009.mtl4a').exists() or (root / 'p00009.keys').exists() or (root / 'prebuilt.tsv').exists())
+diff --git a/docs/development.md b/docs/development.md
+--- a/docs/development.md
++++ b/docs/development.md
+@@ -877,7 +877,7 @@ Every 300 frames the log has a `pipelines up to frame` line. It gives the submit
+ 
+ The **prebuild** puts the pulling base of every known shader pair into the archive (`pso_prebuild`), so a cold start's draws have stand-ins. The pairs come from the profile's `shader_pairs.tsv` and `pso_pairs.tsv`. `shader_pairs.tsv` pairs the stages of one BNSH variation (and the other readers' programs). It held none of the pairs from agl's BAHS shader archives (`.sharcb`, the agl / gsys / terrain resource packs), and in Breath of the Wild 109 of the 543 pairs drawn on entering Zora's Domain came from those. `shader_split.py` now reads the binary and program arrays of a BAHS file (`bahs_variations`) and pairs the n-th vertex binary of a program with its n-th fragment binary. Those pairs go to `pso_pairs.tsv`. The shader build reads both tables to pad every vertex output its pixel partners need ([reference](reference/shaders.md#pixel-shader-inputs-the-vertex-shader-does-not-write)); the pairs also control build order and cache dependencies. The profile's `pso_pairs.tsv` is part of its inputs digest. For Breath of the Wild that is 3,012 more pairs, and all 543 pairs drawn are now known. A profile made before the table existed still packs: the NSP script then keeps the table beside the shader package, where the shader build reads it, and hands it to the prebuild (`DM_PSO_PAIRS`). Super Mario Odyssey, Mario Bros. Wonder, Mario Kart 8 Deluxe, 3D World, Animal Crossing, Captain Toad and Tears of the Kingdom have BAHS files too; their tables are made at their next pack.
+ 
+-With the prepare step (a window, the iPhone) the prebuild runs right after it when the bases are not there yet, before the game's first frame, behind the same progress screen ("Preparing pipelines"), on every core, flushing every 1,000 bases; a first start waits for it once, until every pair is handed to a worker (the compiles still under way then finish in the background). Built in the background while playing instead, they took an iPhone 17 Pro Max's GPU from about 13 to 15–18 ms a frame in Breath of the Wild, through the compiler's load on the shared power budget. Without a prepare step it still runs in the background after the prewarm, on a utility queue on half the performance cores (`DM_PSO_PREBUILD=0` turns it off either way). On the Mac it also runs as a tool, `DM_PSO_PREBUILD=tool`: what a first start would build, then exit. The NSP script runs the tool in a `--platform mac` build, into `<id>_build/run/pso_archive` (log `pso_prebuild.log`): this is how the Mac gets its archive. The pairs run once per chain version, depth mode and pair list (`pso_archive/prebuilt.tsv`: the pair lists' size and SHA-256). Then the tool builds the prewarm lists' pipelines (the lists a start reads: `DM_PSO_MANIFEST`, or the profile's `pso_manifest.tsv` and the device's `pso_user.tsv`) with the prepare step's own decode, the `R` rows' bases, the `C` rows' compute pipelines and the `M` rows' mesh pipelines, capturing them and keeping nothing (no specialization: none is archived), so the first run's prepare step finds them; once they are in the archive this takes seconds, so the lists have no stamp. `DM_PSO_MANIFEST=off` leaves them to the first start. Pairs whose base failed to build are listed in `pso_archive/prebuild_failed.tsv` with the system build they failed on; a later start of that system build leaves them to the draws, another one tries them again. `DM_PSO_PREBUILD_DEPTH=zero` serves a game that sets the near=0 depth mode (the NSP script sets it from the profile key `depth_mode`); `DM_PSO_PREBUILD_THREADS=<n>` sets the workers (default: as many as Metal's compiler runs at once; [A prebuild pool sized from the Super cores](reference/shaders.md#a-prebuild-pool-sized-from-the-super-cores)). Its files hold bases without a vertex layout only, and are named `pNNNNN.mtl4a`; a base with a vertex layout is never looked up in them, and compaction leaves them alone. Breath of the Wild on an M2 Max: 15,767 bases, 910 MB in 16 files, 187 s with 7 workers for the first 12,755 and 19 s for the 3,012 more. Opening the files took 2.2 s on the first start (0.25 s from the file cache). The host's footprint is about 850 MB larger with them open (2,067 against 1,215 MiB at the title); `arch_admit` falls back to `MTLDevice` on devices without room for the archives plus its 2 GiB runtime reserve. On iOS, an offline archive made on the Mac (`--gpu` / `DM_PSO_GPUS`, next section) avoids the first-start wait; otherwise the device's own prebuild runs on first start.
++With the prepare step (a window, the iPhone) the prebuild runs right after it when the bases are not there yet, before the game's first frame, behind the same progress screen ("Preparing pipelines"), on every core, flushing every 1,000 bases; a first start waits for it once, until every pair is handed to a worker (the compiles still under way then finish in the background). Built in the background while playing instead, they took an iPhone 17 Pro Max's GPU from about 13 to 15–18 ms a frame in Breath of the Wild, through the compiler's load on the shared power budget. That wait grows with the game (15,631 pairs: over five minutes on an iPhone 17), so the step does it only when at most `DM_PSO_PREBUILD_HEAD` pairs are left (1,000; `all`: every one), for 15 s at most. The others are built behind the first frame once the prewarm's tail has ended, by the tail's rules and with one worker at background QoS (`pre_behind_start`): none while the app is away, hot or short of memory. `pso_archive/prebuild_at.tsv` keeps how far they got, over written files only, and the next start goes on from there. While the game runs an archive file takes 128 captures instead of 2,000 and its write waits for a moment without compiles (`ser_begin_quiet`), as Metal can neither be interrupted in a write nor compile beside one; the session's draws then find what it holds (`arch_adopt_files`). `mtl_prepare_skip` is the player's way out of the step. Without a prepare step it still runs in the background after the prewarm, on a utility queue on half the performance cores (`DM_PSO_PREBUILD=0` turns it off either way). On the Mac it also runs as a tool, `DM_PSO_PREBUILD=tool`: what a first start would build, then exit. The NSP script runs the tool in a `--platform mac` build, into `<id>_build/run/pso_archive` (log `pso_prebuild.log`): this is how the Mac gets its archive. The pairs run once per chain version, depth mode and pair list (`pso_archive/prebuilt.tsv`: the pair lists' size and SHA-256). Then the tool builds the prewarm lists' pipelines (the lists a start reads: `DM_PSO_MANIFEST`, or the profile's `pso_manifest.tsv` and the device's `pso_user.tsv`) with the prepare step's own decode, the `R` rows' bases, the `C` rows' compute pipelines and the `M` rows' mesh pipelines, capturing them and keeping nothing (no specialization: none is archived), so the first run's prepare step finds them; once they are in the archive this takes seconds, so the lists have no stamp. `DM_PSO_MANIFEST=off` leaves them to the first start. Pairs whose base failed to build are listed in `pso_archive/prebuild_failed.tsv` with the system build they failed on; a later start of that system build leaves them to the draws, another one tries them again. `DM_PSO_PREBUILD_DEPTH=zero` serves a game that sets the near=0 depth mode (the NSP script sets it from the profile key `depth_mode`); `DM_PSO_PREBUILD_THREADS=<n>` sets the workers (default: as many as Metal's compiler runs at once; [A prebuild pool sized from the Super cores](reference/shaders.md#a-prebuild-pool-sized-from-the-super-cores)). Its files hold bases without a vertex layout only, and are named `pNNNNN.mtl4a`; a base with a vertex layout is never looked up in them, and compaction leaves them alone. Breath of the Wild on an M2 Max: 15,767 bases, 910 MB in 16 files, 187 s with 7 workers for the first 12,755 and 19 s for the 3,012 more. Opening the files took 2.2 s on the first start (0.25 s from the file cache). The host's footprint is about 850 MB larger with them open (2,067 against 1,215 MiB at the title); `arch_admit` falls back to `MTLDevice` on devices without room for the archives plus its 2 GiB runtime reserve. On iOS, an offline archive made on the Mac (`--gpu` / `DM_PSO_GPUS`, next section) avoids the first-start wait; otherwise the device's own prebuild runs on first start.
+ 
+ Breath of the Wild's cold starts with and without the prebuild and `pso_pairs.tsv`: [its note](../dm/games/01007EF00011E000/README.md#pipelines-on-a-cold-start).
+ 
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -430,6 +430,7 @@ DM_PROGRAMS	path	Table of a game's programs on the Mac (`programs.tsv`: index, h
+ DM_PROGRAM_ID	switch	`=<hex>`: the program ID the host reports from `svcGetInfo(ProgramId)` (default: the profile's `program_id`)
+ DM_PRO_STICKS	switch	On the Mac, `0` disables the automatic per-stick passive HID fallback for a single Switch Pro-compatible controller whose GameController stick stays zero while report `0x30` moves (`motion_pro_mac.h`, `pad_pro.h`); enabled by default, independent of `DM_MOTION` / `DM_MOTION_HID`
+ DM_PSO_ARCHIVE	path	The folder of the per-game Metal 4 pipeline archive of pipeline bases (default `pso_archive/` beside `pso_user.tsv`); `off` keeps no archive
++DM_PSO_ARCH_PLAY	switch	`0`: while the game runs, the pipeline archive is written as before it (2,000 captures a file, at once, not opened in this session); by default a file takes 128 captures, is written once the game has asked for no pipeline for 250 ms, and is opened for this session's draws (engine-patches-next/0995)
+ DM_PSO_ARCH_WARM_FLUSH_MS	test	`=<ms>`: during a prewarm the game plays through (no prepare step) that is not compacting, the timer's flush hands the archive's period over once it is that old, then twice as long each time up to 16 times (default 60000; `0`: no flush until the prewarm ends or the period is full)
+ DM_PSO_BUNDLE	path	The pipeline archive made offline (`<GPU architecture>.mtl4a`, `prebuilt.tsv`), read only; the iOS app and Mac launcher set it to their `pso/` folder; `off` ignores it
+ DM_PSO_CACHE_CAP	diagnostic	`=<n>`: per-generation watermark of archive-backed Metal 4 pipelines before two-generation (`hot` / `warm`) rotation retires idle entries (default `2000` on `>= 6 GB` working sets, `1000` on `< 6 GB`; `0` disables rotation)
+@@ -445,6 +446,7 @@ DM_PSO_NOWAIT_MS	switch	`=<ms>` (default 50): with `DM_PSO_NOWAIT`, how long a f
+ DM_PSO_PAIRS	path	The prebuild's second shader pair table (default: `pso_pairs.tsv` beside the shader map)
+ DM_PSO_PREBUILD	player	`0` turns off the prebuild of every known shader pair's pulling base into the pipeline archive (on by default); `tool` runs on the Mac what a first start would build and exits: the pairs' bases, then the prewarm lists' pipelines; `export` resolves the prewarm lists' Metal 4 descriptors and `arch_key` values into `DM_PSO_PREBUILD_OUT/prewarm_export.json` without compiling any pipeline, for `pso_offline.py` to compile in cached `metal-tt` batches
+ DM_PSO_PREBUILD_DEPTH	switch	`zero`: the prebuild tool (`DM_PSO_PREBUILD=tool`) builds bases for the near = 0 depth mode; the NSP script sets it from the profile's `depth_mode`
++DM_PSO_PREBUILD_HEAD	switch	`=<pairs>` (default 1000) or `all`: the prepare step builds the shader pairs' pulling bases before the first frame only when at most that many are left, and for 15 s at most; the others are built behind the first frame, after the prewarm's tail and by its rules (`DM_PSO_PREPARE_TAIL`, `DM_PSO_TAIL_QOS`, `DM_PSO_TAIL_HOT`, `DM_PSO_TAIL_FLOOR_MB`; one worker unless `DM_PSO_TAIL_THREADS` says otherwise), over as many sessions as it takes (`pso_archive/prebuild_at.tsv`); `all`: every pair before the first frame, as before (engine-patches-next/0995)
+ DM_PSO_PREBUILD_OUT	path	`=<folder>`: output folder for `DM_PSO_PREBUILD=export` (`prewarm_export.json` and `prewarm.tsv` for `pso_offline.py`) or `DM_PSO_PREBUILD=tool`'s bundle form (`<GPU>-prewarm-<NN>.mtl4a`, `.keys`, `prewarm-<NN>.mtl4-json`, and `prewarm.tsv`)
+ DM_PSO_PREBUILD_THREADS	switch	`=<n>`: the workers of the prebuild tool (`DM_PSO_PREBUILD=tool`; default: Metal's concurrent compiles, `maximumConcurrentCompilationTaskCount`)
+ DM_PSO_PREPARE	switch	`0` runs the prewarm in the background while the game starts, as without a window; `1` makes the first submission wait for the prewarm lists also without a window

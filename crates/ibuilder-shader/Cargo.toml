@@ -10,6 +10,8 @@ autotests = false # tests/all.rs: one program for the files that can share a pro
 doctest = false
 
 [dependencies]
+# the compressed text files of a library image, for the audit of its sources (`air_audit.rs`)
+ibuilder-libpack = { path = "../ibuilder-libpack" }
 rayon = { workspace = true }
 # memchr: the SIMD substring search the scanners use instead of regular expressions (already in the lock through serde_json; pure Rust, builds for iOS)
 memchr = "2"

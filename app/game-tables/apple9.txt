@@ -1,0 +1,5 @@
+# Titles whose geometry needs an Apple9 GPU (A17 Pro, M3 or later): 64-bit image atomics (dm/gfx/nvn/nvn_mtl.m dev_atomic64).
+# One title ID per line; the app shows a note on these games' sheets on an older chip.
+0400A58024718000  # Resident Evil Requiem
+0400BB80271AE000  # Dragon's Dogma 2: Dark Arisen
+0400C76024710000  # PRAGMATA

@@ -3,7 +3,7 @@
 //! `unity_fps.py`) and GS.m_framecount, and returns the transition step in w16 and the script tick in w17; the timers' sites add those instead of their constants. The rule
 //! has `fps_required`: native engine frame targets stay off unless every correction is installed (`ctx.fps_ready`), which needs all 13 other functions and the QualitySettings.
 
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, scan_words};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, orig_word, word_hex};
 use crate::{Fail, Res};
@@ -53,50 +53,15 @@ fn decode_adrp_ldr(img: &[u8], pc: i64) -> Option<(i64, u32, u32)> {
     Some((page + off12, rd, w1 & 0x1f))
 }
 
-fn scan_words(img: &[u8], text_end: i64, pat: &[u32]) -> Vec<i64> {
-    let mut needle = Vec::with_capacity(pat.len() * 4);
-    for &w in pat {
-        needle.extend_from_slice(&w.to_le_bytes());
-    }
-    let hi = (text_end as usize).min(img.len());
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    while pos + needle.len() <= hi {
-        if let Some(rel) = img[pos..hi].windows(needle.len()).position(|w| w == needle) {
-            let at = pos + rel;
-            if at.is_multiple_of(4) {
-                out.push(at as i64);
-                pos = at + 4;
-            } else {
-                pos = at + (4 - (at % 4));
-            }
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
     let text_end = module.text_end;
     let n_words = (text_end.min(img.len() as i64) / 4) as usize;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
-    let fn_of = |addr: i64| -> Option<(i64, i64)> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        let e = *module.functions.get(&s)?;
-        (s <= addr && addr < e).then_some((s, e))
-    };
 
     // 1. ScriptDrive.Update: contains 999999 cap, two countdowns, virtual frame increment, Process1Step, ActionVM loop, and EventUtil.UpdateFade.
     let mut sd_hits = Vec::new();
     for p in scan_words(img, text_end, &[0x5288_47e8, 0x72a0_01e8]) {
-        let Some((s, e)) = fn_of(p) else {
+        let Some((s, e)) = module.fn_of(p) else {
             continue;
         };
         let mut subs = Vec::new();
@@ -174,9 +139,9 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
             continue;
         }
         let ev_fade = fade_calls.last().unwrap().1;
-        if fn_of(ev_fade).is_none()
-            || fn_of(step_calls[0].1).is_none()
-            || fn_of(act_calls[0].1).is_none()
+        if module.fn_of(ev_fade).is_none()
+            || module.fn_of(step_calls[0].1).is_none()
+            || module.fn_of(act_calls[0].1).is_none()
         {
             continue;
         }
@@ -202,7 +167,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
         sd_hits[0];
 
     // 2. EventUtil.UpdateFade: unique add w1, w9, #2 followed by bl clamp_fn.
-    let (ef_s, ef_e) = fn_of(ev_fade).unwrap();
+    let (ef_s, ef_e) = module.fn_of(ev_fade).unwrap();
     let mut ef_adds = Vec::new();
     let mut q = ef_s;
     while q < ef_e - 8 {
@@ -233,7 +198,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
     let mut gs_uf: Option<(i64, i64, Vec<(i64, i64)>)> = None;
     let mut gs_sb: Option<(i64, i64, i64)> = None;
     for q in gs_hits {
-        let Some((s, e)) = fn_of(q) else {
+        let Some((s, e)) = module.fn_of(q) else {
             return Err(MatchError(format!(
                 "GS candidate at {q:#x} outside unwind functions"
             )));
@@ -247,7 +212,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
         let mut r = s;
         while r < e - 4 {
             if let Some((tr_t, true)) = b_or_bl(rd32(img, r as usize), r)
-                && let Some((cs, ce)) = fn_of(tr_t)
+                && let Some((cs, ce)) = module.fn_of(tr_t)
             {
                 let mut c_adds = Vec::new();
                 let mut cq = cs;
@@ -340,7 +305,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
     for i in 0..n_words {
         let pc = (i as i64) * 4;
         if b_or_bl(rd32(img, i * 4), pc) == Some((sd_s, true))
-            && let Some((s, e)) = fn_of(pc)
+            && let Some((s, e)) = module.fn_of(pc)
         {
             let mut c1 = Vec::new();
             let mut q = s;
@@ -375,7 +340,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
                 let r_hi = e.min(pc + 0x80);
                 while r < r_hi {
                     if let Some((tr_t, true)) = b_or_bl(rd32(img, r as usize), r)
-                        && let Some((ms, me)) = fn_of(tr_t)
+                        && let Some((ms, me)) = module.fn_of(tr_t)
                     {
                         let mut m_adds = Vec::new();
                         let mut mq = ms;
@@ -422,7 +387,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
     let t1 = b_or_bl(rd32(img, (mp - 0x28) as usize), mp - 0x28);
     let t2 = b_or_bl(rd32(img, (mp - 0x18) as usize), mp - 0x18);
     let Some((bf_s, bf_e)) = (match (t1, t2) {
-        (Some((a, true)), Some((b, true))) if a == b => fn_of(a),
+        (Some((a, true)), Some((b, true))) if a == b => module.fn_of(a),
         _ => None,
     }) else {
         return Err(MatchError(
@@ -454,7 +419,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
         &[0xb941_9a68, 0xb941_9269, 0x1100_0508, 0x7100_293f],
     );
     let Some((ssc_s, _)) = (ss_callers.len() == 1)
-        .then(|| fn_of(ss_callers[0]))
+        .then(|| module.fn_of(ss_callers[0]))
         .flatten()
     else {
         return Err(MatchError(format!(
@@ -476,7 +441,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
             bl_ss.len()
         )));
     }
-    let Some((ss_s, ss_e)) = fn_of(bl_ss[0]) else {
+    let Some((ss_s, ss_e)) = module.fn_of(bl_ss[0]) else {
         return Err(MatchError(
             "SSObject.Update outside unwind functions".into(),
         ));
@@ -510,7 +475,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
         &[0x295b_a668, 0xf80d_c27f, 0x291a_a668, 0xf80e_c27f],
     );
     let Some((fs_s, _)) = (scroll_tails.len() == 1)
-        .then(|| fn_of(scroll_tails[0]))
+        .then(|| module.fn_of(scroll_tails[0]))
         .flatten()
     else {
         return Err(MatchError(format!(
@@ -538,7 +503,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
     for i in 0..n_words {
         let pc = (i as i64) * 4;
         if b_or_bl(rd32(img, i * 4), pc) == Some((fs_s, true))
-            && let Some((cs, _)) = fn_of(pc)
+            && let Some((cs, _)) = module.fn_of(pc)
         {
             let mut loop_calls = Vec::new();
             let mut q = cs.max(pc - 0x60);
@@ -563,7 +528,7 @@ fn locate_script_and_transition_timing(module: &mut Image) -> Result<(i64, Found
     let Some(&fc_s) = (fc_targets.len() == 1)
         .then(|| fc_targets.iter().next())
         .flatten()
-        .filter(|&&s| fn_of(s).is_some())
+        .filter(|&&s| module.fn_of(s).is_some())
     else {
         return Err(MatchError(format!(
             "expected 1 Field.CharaUpdate target, found {}",

@@ -162,15 +162,6 @@ pub fn counts(classes: &[u8]) -> [usize; 3] {
     n
 }
 
-/// The keys of the shaders of a class (a set, for the milestones)
-pub fn keys_of(keys: &[String], classes: &[u8], class: u8) -> HashSet<String> {
-    keys.iter()
-        .zip(classes)
-        .filter(|(_, c)| **c == class)
-        .map(|(k, _)| k.clone())
-        .collect()
-}
-
 /// Fast-boot partial shader build mode (generic for any game).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FastBootMode {

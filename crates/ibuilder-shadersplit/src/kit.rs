@@ -8,7 +8,7 @@
 
 use crate::error::{Failure, Res, SplitError};
 use crate::scan::{FileRef, scan_blob};
-use crate::scan_types::{Ctx, Extra, FileResult, Shader};
+use crate::scan_types::{Ctx, FileResult, Shader};
 use crate::source::Source;
 use std::collections::{HashMap, HashSet};
 
@@ -319,29 +319,7 @@ fn run(cx: &Ctx<'_>, job: &KitJob, files: &[FileRef]) -> Res<FileResult> {
 
 /// The job as `scan_file` runs it: a member that cannot be read leaves the job's shaders out (`[RED] <why> (its shaders are left out)`)
 pub fn scan(cx: &Ctx<'_>, job: &KitJob, files: &[FileRef]) -> Result<FileResult, String> {
-    match run(cx, job, files) {
-        Ok(r) => Ok(r),
-        Err(Failure::Unsupported(m)) => Err(m),
-        Err(e) => {
-            let rel = job.file.rel.clone();
-            let msg = e.to_string();
-            let why = if msg
-                .trim_start_matches('/')
-                .starts_with(rel.trim_start_matches('/'))
-            {
-                msg
-            } else {
-                format!("{rel}: {msg}")
-            };
-            cx.print(&format!("[RED] {why} (its shaders are left out)"));
-            Ok(FileResult {
-                rel,
-                uniq: vec![],
-                pairs: vec![],
-                extra: Extra::Unreadable { why, count: 1 },
-            })
-        }
-    }
+    crate::falcom::left_out(cx, &job.file.rel, run(cx, job, files))
 }
 
 #[cfg(test)]

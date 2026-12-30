@@ -43,6 +43,26 @@ impl Fx {
             mem,
         }
     }
+    /// A game `tid` extracted and derived, ready for stage 3 against a host of `chain` (the caller wires the shader backend)
+    pub fn stage3(tid: &str, chain: &str) -> Fx {
+        let mut fx = Fx::new();
+        let table = format!("title_id\t{tid}\n");
+        write(fx.p(&format!("profile-derived/{tid}/game.tsv")), &table);
+        fx.profile(&table);
+        write(fx.p("extract/RomFS.img"), "rom");
+        write(fx.p("extract/ExeFS/main"), "main");
+        for (k, v) in [
+            ("shader_chain", chain),
+            ("shader_free_gib", "0"),
+            ("shader_tables", "0"),
+        ] {
+            fx.set_cfg(k, v);
+        }
+        fx.set_cfg("romfs", &fx.p("extract/RomFS.img").to_string_lossy());
+        fx.set_cfg("exe_dir", &fx.p("extract/ExeFS").to_string_lossy());
+        fx.ctx.adapters.tools = Some(ibuilder_pipeline::mock::mock_tools());
+        fx
+    }
     pub fn docs(&self) -> &Path {
         self.dir.path()
     }
@@ -61,6 +81,29 @@ impl Fx {
         write(&p, text);
         self.ctx.cfg.set("profile", p.to_string_lossy().to_string());
     }
+}
+
+/// A library image of one Metal source (32 bytes of header, the data, the index: one entry and its name), its text compressed or not
+pub fn library_image(packed: bool) -> Vec<u8> {
+    const NAME: &str = "a_b.metal";
+    let src = "fragment float4 main0() { return 1.0; }\n".repeat(300);
+    let file = ibuilder_libpack::stored(NAME, src.as_bytes(), packed).unwrap();
+    let mut out = vec![0u8; 32];
+    out.extend_from_slice(&file);
+    out.resize(out.len().next_multiple_of(16), 0);
+    let at = out.len() as u64;
+    out.extend_from_slice(&32u64.to_le_bytes());
+    out.extend_from_slice(&(file.len() as u64).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(NAME.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[1, ibuilder_libpack::entry_flags(&file)]);
+    out.extend_from_slice(NAME.as_bytes());
+    let index = out.len() as u64 - at;
+    out[..8].copy_from_slice(b"DMROMFS1");
+    for (i, v) in [at, index, 1].iter().enumerate() {
+        out[8 + 8 * i..16 + 8 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    out
 }
 
 pub fn rows(n: usize) -> String {

@@ -1,0 +1,110 @@
+# 0955-mesh-compose-clip-z
+#
+# Source: seedds/nxnative e269d64a1 (MIT)
+# Later-commit check (r/): 52eda669a touches dmsh_mesh.py only for dm_sb_fits / function constant hoisting (Part H, unrelated).
+#
+# Port dmsh_mesh.compose clip-z passthrough geometry composition: allow word 2
+# (gl_Position.z) in capture reads when main0_z exists; in GL depth mode
+# (dm_mesh / dm_mesh_run) call dm_vs_main0_z, capture raw clip z into dm_rec,
+# then apply the GL [-w,w]->[0,w] fma remap before dm_m.set_vertex.
+#
+# Deviations from upstream:
+# - DMSH_CHAIN in dmsh_chain.h left untouched (single chain bump at end of Lot 2).
+# - Unrelated game README community test reports and upstream docs omitted.
+#
+# Tests (moteur-F, CHAIN_ANY=1):
+# - BEFORE fix: test_dmsh_geometry.py MeshPassthrough.test_compose_clip_z FAILED
+#   (ValueError: mesh: the kernel reads clip z or nothing).
+# - AFTER fix: test_dmsh_geometry.py 27 tests (22 ok, 5 skipped), including
+#   test_compose_clip_z compiling cleanly for macosx and iphoneos.
+
+diff --git a/dm/gfx/tests/test_dmsh_geometry.py b/dm/gfx/tests/test_dmsh_geometry.py
+--- a/dm/gfx/tests/test_dmsh_geometry.py
++++ b/dm/gfx/tests/test_dmsh_geometry.py
+@@ -527,10 +527,39 @@ class MeshPassthrough(unittest.TestCase):
+         self.assertIn('[[mesh]] void dm_mesh(', src)
+         self.assertNotIn('dm_mesh_run', src.replace('struct dm_mesh_rec', ''))
+ 
+-    def test_compose_rejects_clip_z(self):
++    def test_compose_clip_z(self):
+         lean, _ = dmsh_geometry.lean(LEAN_KERNEL, 134)
+-        with self.assertRaisesRegex(ValueError, 'clip z'):
+-            dmsh_mesh.compose(MESH_VS, MESH_HEAD + lean, [2])
++        src = dmsh_mesh.compose(MESH_VS, MESH_HEAD + '\n' + lean, [2])
++        # Extract each composed mesh entry body to check ordering of raw clip-z capture vs GL depth remap
++        def entry_body(name):
++            m = re.search(rf'\[\[mesh\]\] void {name}\(.*?\n\{{(.*?)\n\}}', src, re.S)
++            self.assertIsNotNone(m, name)
++            return m[1]
++        for gl_name in ('dm_mesh', 'dm_mesh_run'):
++            body = entry_body(gl_name)
++            self.assertIn('main0_out dm_o = dm_vs_main0_z(', body)
++            store_at = body.index('dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);')
++            fma_at = body.index('dm_o.gl_Position.z = fma(dm_o.gl_Position.z, 0.5, dm_o.gl_Position.w * 0.5);')
++            set_at = body.index('dm_m.set_vertex(dm_t, dm_o);')
++            self.assertLess(store_at, fma_at)
++            self.assertLess(fma_at, set_at)
++        for z_name in ('dm_mesh_z', 'dm_mesh_run_z'):
++            body = entry_body(z_name)
++            self.assertIn('main0_out dm_o = dm_vs_main0_z(', body)
++            self.assertIn('dm_rec[dm_t * 1u + 0u] = as_type<float>(dm_o.gl_Position.z);', body)
++            self.assertNotIn('fma(dm_o.gl_Position.z', body)
++        with self.assertRaisesRegex(ValueError, 'reads nothing'):
++            dmsh_mesh.compose(MESH_VS, MESH_HEAD + '\n' + lean, [])
++        no_z = MESH_VS[:MESH_VS.index('vertex main0_out main0_z(')]
++        with self.assertRaisesRegex(ValueError, 'main0_z'):
++            dmsh_mesh.compose(no_z, MESH_HEAD + '\n' + lean, [2])
++        if shutil.which('xcrun') and sys.platform == 'darwin':
++            with tempfile.TemporaryDirectory() as d:
++                Path(d, 'm.metal').write_text(src)
++                for sdk in ('macosx', 'iphoneos'):
++                    r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '-c', '-fmodules-cache-path=' + d + '/modules',
++                                        str(Path(d, 'm.metal')), '-o', str(Path(d, sdk + '.air'))], capture_output=True, text=True)
++                    self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+ 
+     @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE') and shutil.which('xcrun'), 'requires the offline translator and Metal compiler')
+     def test_translated_primitive_id_crosses_mesh_groups(self):
+diff --git a/dm/gfx/tools/dmsh_mesh.py b/dm/gfx/tools/dmsh_mesh.py
+--- a/dm/gfx/tools/dmsh_mesh.py
++++ b/dm/gfx/tools/dmsh_mesh.py
+@@ -82,10 +82,12 @@ def guards(src):
+ def compose(vs_src, gs_src, reads):
+     """vs_src: the vertex shader's library source (<key>_b.metal); gs_src: the lean kernel
+     (<geometry key>_bl3.metal) and the capture words it reads, in its record order."""
+-    if 2 in reads or not reads: raise ValueError('mesh: the kernel reads clip z or nothing')
++    if not reads: raise ValueError('mesh: the kernel reads nothing')
+     pulled, info = dmsh_pull.variant(vs_src)   # keeps main0 / main0_z only
+     if pulled is None or not isinstance(info, dict): raise ValueError(f'mesh: no pulling entry: {info}')
+     words = dmsh_geometry.output_words(pulled)
++    raw_z = 2 in reads and 2 in words
++    if raw_z and not info.get('entry_z'): raise ValueError('mesh: clip z requires main0_z')
+     pulled = pulled.replace(' [[point_size]];', ';')   # a triangle mesh has no point size
+     P = prims_for(out_bytes(pulled))
+     # The vertex entries as functions; their resource parameters become the mesh entry's
+@@ -151,8 +153,14 @@ def compose(vs_src, gs_src, reads):
+     run_res = [m for m in (re.fullmatch(r'constant (.+?)& (\w+) \[\[buffer\((\d+)\)\]\]', p) for p in res) if m and int(m[3]) < RUN_SLOTS]
+     run_ok = len(run_res) == len(res)
+     head = f'metal::mesh<main0_out, dm_mesh_prim, {3 * P}, {P}, metal::topology::triangle> dm_m'
++    # When the kernel reads clip z (word 2), the GL entry (main0) runs main0_z first so the kernel sees the raw
++    # guest gl_Position.z (as main0_gs captures it) before the GL [-w, w] -> [0, w] depth remap reaches set_vertex.
++    z_fix = f'\n        dm_o.{words[2][4:]} = fma(dm_o.{words[2][4:]}, 0.5, dm_o.{words[3][4:]} * 0.5);' if raw_z else ''
+     for name, args in entries.items():
+         sfx = f'{name[5:]}{"" if P == PRIMS else f"_p{P}"}'
++        call_name = info['entry_z'] if raw_z and name == info['entry'] else name
++        call_args = entries[call_name]
++        fix = z_fix if raw_z and name == info['entry'] else ''
+         body = f'''
+     threadgroup float dm_rec[{3 * P * n}];
+     uint dm_p0 = dm_tg * {P}u, dm_np = min({P}u, dm_d.count / 3u - dm_p0);
+@@ -160,9 +168,9 @@ def compose(vs_src, gs_src, reads):
+         uint dm_i = dm_d.first + dm_p0 * 3u + dm_t;
+         uint dm_ix = dm_d.itype == 0u ? dm_i : dm_d.itype == 1u ? uint(dm_d.ib[dm_i]) : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i]) : ((device const uint*)dm_d.ib)[dm_i];
+         uint dm_vid = dm_ix + uint(dm_d.base_vertex), dm_bv = uint(dm_d.base_vertex), dm_bi = dm_d.base_instance, dm_iid = dm_bi;
+-        main0_out dm_o = dm_vs_{name}({', '.join(args)});
++        main0_out dm_o = dm_vs_{call_name}({', '.join(call_args)});
++        {stores}{fix}
+         dm_m.set_vertex(dm_t, dm_o);
+-        {stores}
+     }}
+     if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+     threadgroup_barrier(mem_flags::mem_threadgroup);

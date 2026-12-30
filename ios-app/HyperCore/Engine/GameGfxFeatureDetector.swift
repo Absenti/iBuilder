@@ -94,6 +94,11 @@ enum GameGfxFeatureDetector {
             ]
             if let bundleDir {
                 manifestDirs.append(bundleDir.appendingPathComponent("dm/games/\(tid)"))
+                // the lists the app downloads: their index says the stages they name, whether the list is here or not
+                if let stages = indexStages(of: tid, bundleDir: bundleDir) {
+                    staticTess = staticTess || stages.contains("tess")
+                    staticGeo = staticGeo || stages.contains("geo")
+                }
             }
             for dir in manifestDirs {
                 let gz = dir.appendingPathComponent("pso_manifest.tsv.gz")
@@ -142,6 +147,18 @@ enum GameGfxFeatureDetector {
         }
     }
 
+    /// The stages the index names for a list the bundle does not hold (`dm/games/pso_lists.tsv`), its lines read one by one up to the game's; nil without a row.
+    private static func indexStages(of tid: String, bundleDir: URL) -> [Substring]? {
+        var found: [Substring]?
+        streamLines(url: bundleDir.appendingPathComponent("dm/games/\(SeedListsLogic.index)")) { line in
+            guard line.hasPrefix(tid) else { return true }
+            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+            if fields.count >= 7 { found = fields[6].split(separator: ",").map { Substring(String($0)) } }
+            return false
+        }
+        return found
+    }
+
     static func parseRuntimeTokens(_ text: String) -> Set<String> {
         var out: Set<String> = []
         for tok in text.lowercased().components(separatedBy: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ","))) {
@@ -166,28 +183,6 @@ enum GameGfxFeatureDetector {
             geo = true
         } else if s == "hull" || s == "domain" || s == "hs" || s == "ds" || s == "tess_control" || s == "tess_eval" {
             tess = true
-        }
-    }
-
-    static func scanShaderMap(_ text: String, tess: inout Bool, geo: inout Bool) {
-        for line in text.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("#") { continue }
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            if fields.count >= 3 {
-                applyShaderMapStage(fields[2], tess: &tess, geo: &geo)
-            }
-            if tess && geo { return }
-        }
-    }
-
-    static func scanPsoManifest(_ text: String, tess: inout Bool, geo: inout Bool) {
-        for line in text.split(whereSeparator: \.isNewline) {
-            if line.hasPrefix("#") { continue }
-            let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
-            if fields.count >= 3 && fields[0] == "S" {
-                applyPsoStage(fields[2], tess: &tess, geo: &geo)
-            }
-            if tess && geo { return }
         }
     }
 

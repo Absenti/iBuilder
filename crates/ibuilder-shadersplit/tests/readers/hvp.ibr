@@ -1,0 +1,40 @@
+ibr 1
+reader hvp 1 "Godot HVP (Brotato)"
+match ext ".hvp" and magic 0 "\0\0\x06\0\0\0\0\0"
+
+let count = u32(file, 8)
+let names = load(file[20..+u32(file, 16)])
+let rows = load(file[20 + len(names)..+count * 28])
+let start = 20 + len(names) + len(rows)
+for i in 0..count {
+    let row = rows[i * 28..+28]
+    let flags = u32(row, 4)
+    if flags == 4 { continue }
+    let name = zstr(names, u32(row, 16))
+    if !ends(name, ".zfx") { continue }
+    let size = u32(row, 12)
+    let at = u32(row, 20)
+    let label = f"#HVP@{at:#x}/{name}"
+    need start <= at && 0 < u32(row, 24) && 0 < size && size < 1 << 28, f"{label}: invalid size or location"
+    let d = file[at..+u32(row, 24)]
+    if flags == 1 { d = unpack("lzo", d, size) }
+    need flags <= 1 && len(d) == size && d[4..8] == "SERZ", f"{label}: invalid encoding"
+    stages(d, label)
+}
+
+# every control section with its code right before it, and both lengths before the code
+fn stages(d: bytes, label: bytes) {
+    let c = find(d, "\x34\x12\x76\x98")
+    while c >= 0 {
+        if c + 0x760 <= len(d) {
+            let code = u32(d, c + 0x704)
+            let k = c - code
+            if k >= 8 && d[k..+4] == "\x78\x56\x34\x12" {
+                let ctl = u32(d, c + 0x20)
+                need u32(d, k - 8) == code && u32(d, k - 4) == ctl && ctl >= 0x760, f"{label}: invalid lengths at {k:#x}"
+                shader d[c..+ctl], d[k..c] as f"{label}@{k:#x}"
+            }
+        }
+        c = find(d, "\x34\x12\x76\x98", c + 4)
+    }
+}

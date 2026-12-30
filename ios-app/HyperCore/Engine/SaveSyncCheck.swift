@@ -39,7 +39,9 @@ enum SaveSidecar {
         let stored = SaveVault.readStored(snapshotDir)
         let manifestEntries = (stored?.manifest?.entries ?? []) + (stored?.manifest?.deviceEntries ?? [])
         let latestFileMtime = manifestEntries.compactMap { $0.mtime }.filter { $0 > 0 }.max()
-        let savedAt = latestFileMtime.map { Date(timeIntervalSince1970: $0) } ?? stored?.date ?? Date()
+        // never later than the snapshot: a file written while the device's date was ahead keeps that date for good
+        let taken = stored?.date ?? Date()
+        let savedAt = latestFileMtime.map { min(Date(timeIntervalSince1970: $0), taken) } ?? taken
         return SaveSidecarPlan(titleID: titleID,
                                savedAt: savedAt,
                                deviceName: SaveSyncLogic.sanitizeComponent(UIDevice.current.name),
@@ -194,7 +196,12 @@ final class SaveSyncCheck: ObservableObject {
         return (best, reachedSourceIDs)
     }
 
+    /// The sidecars read since the launch: one is never written again, and each took a connection of its own, at every check.  One `look` runs at a time.
+    nonisolated(unsafe) private static var read: [String: SaveSyncLogic.Manifest] = [:]
+
     nonisolated private static func fetch(_ entry: SFTP.Entry, src: GameSource) -> SaveSyncLogic.Manifest? {
+        let key = "\(src.id)|\(entry.path)|\(entry.size)"
+        if let known = read[key] { return known }
         // a sidecar is a few KB: anything big is not one
         guard entry.size > 0, entry.size <= 4 * 1024 * 1024,
               let cfg = src.sftp, let secret = SFTPSecrets.get(source: src.id, field: "secret") else { return nil }
@@ -205,7 +212,8 @@ final class SaveSyncCheck: ObservableObject {
             SFTP.download(cfg, secret: secret, passphrase: SFTPSecrets.get(source: src.id, field: "passphrase"), remote: entry.path, part: tmp.path, cancel: flag)
         }
         guard rc == 0, let data = try? Data(contentsOf: tmp) else { return nil }
-        return SaveSyncLogic.decode(data)
+        read[key] = SaveSyncLogic.decode(data)
+        return read[key]
     }
 
     /// The live save's files (path -> hash, matching `SaveVault.materializedPayload`: account save + optional `.ibuilder_save_device/`

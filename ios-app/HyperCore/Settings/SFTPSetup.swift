@@ -95,6 +95,7 @@ struct SFTPSetupSheet: View {
             }
             .padding(.horizontal, 20).padding(.top, 14).padding(.bottom, 30)
         }
+        .scrollDismissesKeyboard(.immediately)
         .background(Theme.sheet.ignoresSafeArea())
         .preferredColorScheme(.dark)
         .onAppear(perform: load)
@@ -339,6 +340,8 @@ struct SFTPSetupSheet: View {
     }
 
     private func connectDirect() {
+        // the port's number pad has no return key and covers the answer, the server's fingerprint and its button
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         message = nil
         if keyPinned {
             connectAndBrowse(path: folder)
@@ -370,7 +373,13 @@ struct SFTPSetupSheet: View {
         // a passphrase typed alone (the stored key re-encrypted) is the one tried, not the stored one
         let pass = stored && passphrase.isEmpty ? editing.flatMap { SFTPSecrets.get(source: $0.id, field: "passphrase") } : passphrase
         Task.detached {
-            let r = SFTP.listDirs(cfg, secret: secret, passphrase: pass, folder: path)
+            var r = SFTP.listDirs(cfg, secret: secret, passphrase: pass, folder: path)
+            // the games' folder was renamed or removed on the NAS: only this step lets another one be picked, and it opened on that folder alone.  From the login folder instead, and said
+            var gone = false
+            if case .failure = r, !path.isEmpty, case .success(let home) = SFTP.listDirs(cfg, secret: secret, passphrase: pass, folder: "") {
+                r = .success(home)
+                gone = true
+            }
             await MainActor.run {
                 busy = false
                 switch r {
@@ -379,6 +388,7 @@ struct SFTPSetupSheet: View {
                     folder = res.root
                     dirs = res.dirs
                     step = .browse
+                    if gone { message = (String(localized: "Le dossier « \(path) » ne s'ouvre pas : il a peut-être été renommé. Choisis le dossier des jeux."), false) }
                 case .failure(let e):
                     message = (e.text, false)
                 }

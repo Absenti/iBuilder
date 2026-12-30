@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Dev-time generator of tests/fixtures/layout/: the Python oracle of `src/layout.rs` (nxnative's dm/tools/mod_layout.py, 17454fc3 + 65dfeb33).
 
-Writes small synthetic modules (no game code: the images of upstream's dm/tools/tests/test_mod_layout.py and variants) and what mod_layout.relayout_module() makes of them:
+Writes small synthetic modules (no game code: the images of upstream's dm/tools/tests/test_mod_layout.py and test_exl_mod.py, and variants) and what mod_layout.relayout_module() makes of them:
   base.<name>.bin        a module file (an NRO, or an uncompressed NSO)
   manifest.tsv           case, base, pokes (file offset=u32 word, comma-separated; - for none), then D, the segments, the SHA-256 of the image and the notes,
                          or `error` and mod_layout.Error's message, or `crash` and the exception the Python stops with (a module it cannot read: the Rust returns an error)
 The fuzzed cases poke words into an NRO (instructions of the function region, relocation addends, symbol values, dynamic tags) from a fixed seed, so the inputs stay small.
 
-usage: layoutcases.py --tools <nxnative dm/tools at 65dfeb33 or later, with tests/test_mod_layout.py> --out crates/ibuilder-rewrite/tests/fixtures/layout [--fuzz N]
+usage: layoutcases.py --tools <dm/tools of a whole engine tree whose mod_layout.py has has_raw_eh> --out crates/ibuilder-rewrite/tests/fixtures/layout [--fuzz N]
                       [--rewrite-oracle <dm/tools of the pinned engine + engine-patches/0409 + mod_layout.py and its two patch_nso.py hunks>]
        (a Python with Capstone 5: mod_layout reads the text's data blocks with it)
   --rewrite-oracle also runs that patch_nso.py (no DM_GAME, DM_REWRITE_J=1, module name nro0) on a subset of the cases and writes rewrite.tsv: the SHA-256 of every
@@ -21,6 +21,7 @@ a = ap.parse_args()
 sys.path.insert(0, a.tools); sys.path.insert(0, os.path.join(a.tools, 'tests'))
 import mod_layout, nso   # noqa: E402
 import test_mod_layout as T   # noqa: E402
+import test_exl_mod as X   # noqa: E402
 from nso_asm import ADRP   # noqa: E402
 
 
@@ -55,7 +56,7 @@ def fitting():
     return bytes(ok)
 
 
-bases = {'math': bytes(T.math_nro()), 'small': T.small_nso()[0], 'eh': eh_variant(), 'fitting': fitting()}
+bases = {'math': bytes(T.math_nro()), 'small': T.small_nso()[0], 'eh': eh_variant(), 'fitting': fitting(), 'raw-eh': X.devkita64_nso(small_relayout=True)}
 
 
 def run(raw):
@@ -92,6 +93,10 @@ rows += [
     ('math-prfm', 'math', [(T.FN + 12, 0xd8010000 | 3)]),                                             # prfm (literal) into data
     ('math-ldrsw', 'math', [(T.FN + 12, 0x98010003)]),                                                # ldrsw (literal) into data
     ('math-ldr-q', 'math', [(T.FN + 16, 0x9c000004 | ((0x20 - 16) >> 2) << 5)]),                      # ldr q4 (literal) to the pool: 16 bytes of literal words
+    # the raw .eh_frame starts at 0x1300 of the module, 0x1400 of the file; its CIE is 24 bytes
+    ('raw-eh-empty', 'raw-eh', [(0x1400, 0)]),                                                        # the terminator only: left alone
+    ('raw-eh-no-cie', 'raw-eh', [(0x1404, 4)]),                                                       # its first record is no CIE: left alone
+    ('raw-eh-64bit', 'raw-eh', [(0x1418, 0xffffffff)]),                                               # a 64-bit record after the CIE
 ]
 rnd = random.Random(20261123)
 FN, SIZE = T.FN, T.SIZE

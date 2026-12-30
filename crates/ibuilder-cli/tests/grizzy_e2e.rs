@@ -1,10 +1,10 @@
-//! The real chain on Grizzy and the Lemmings (the reference game), through the real stage crates: profile -> rewrite -> assemble -> sign. Heavy (the 75 MB `main` rewrite, ~2 GB of
-//! RAM under the Python; far less here) and it needs read-only fixtures that are not in the repo, so it is `#[ignore]`d and skips when they are absent:
+//! The real chain on Grizzy and the Lemmings, through the real stage crates: profile -> rewrite -> assemble -> sign. Heavy, and it needs read-only fixtures
+//! that are not in the repo, so it is `#[ignore]`d and skips when they are absent:
 //!
 //!   cargo test --release -p ibuilder-cli --test grizzy_e2e -- --ignored --nocapture
 //!
-//! What it proves: every file the Rust rewrite writes for main / subsdk0 / sdk is byte-identical to the Python oracle's (`out-py/pyrewrite/out/<module>/`), the framework is assembled
-//! and signed, and the signature verifies (`ibuilder_sign::verify_file`, and `codesign --verify --strict` on the Mach-O when codesign exists).
+//! What it proves: every file the Rust rewrite writes for main / subsdk0 / sdk is byte-identical to the Python oracle's, the framework is assembled and signed,
+//! and the signature verifies (`ibuilder_sign::verify_file`, and `codesign --verify --strict` when codesign exists).
 
 use ibuilder_cli::{CliArgs, adapters::wired, format_report, run};
 use ibuilder_testkit::{FIXTURES, compare_files, grizzy_exefs, grizzy_oracle};

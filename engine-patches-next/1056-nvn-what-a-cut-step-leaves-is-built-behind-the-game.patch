@@ -1,0 +1,359 @@
+# 1056-nvn-what-a-cut-step-leaves-is-built-behind-the-game
+#
+# iBuilderNX (Claude). With every line of the lists asked for before the first frame (DM_PSO_PREPARE_PERCENT=100), a player who skips the step lost what was left of it: warm_start knew no tail but the one past
+# the percentage, so the lines left were built by the draws that needed them, or at the next start. The app says that the rest is prepared while the game runs.
+#
+# Change.
+#   - A step that ends before its last line, by the player's skip (mtl_prepare_skip) or by a compile that hangs (0558: the same lines were lost, though the log said "finish in the background"), hands what is left
+#     to the tail there is (warm_tail_start), with its rules: one worker or DM_PSO_TAIL_THREADS, its QoS, heat, memory, the app away, DM_PSO_PREPARE_TAIL=0 (none) and =user. The pairs left come after it, as
+#     before. The lines a head shorter than the lists left (DM_PSO_PREPARE_PERCENT under 100) go there too.
+#   - The tail walks the whole list in its own order and is told which tasks the step built (warm_built): they count as done, so the place it keeps (pso_tail.tsv, 0415) passes no line that is not built. The step
+#     builds in another order (warm_order) on several workers; a task gone through in part is walked again.
+#   - No line is compiled twice: its key stays claimed (g_warm_seen), or it is in the archive. A capture that was put back for its shader function and never made gives its key back (warm_later_reset). When a
+#     period of the archive was dropped during the step, every line is looked at again.
+#   - A start that compacts the archive: the compaction is cut as before (arch_compact_cut, the old files stay), and the tail captures nothing again for it (g_warm_rest).
+# A step that ends whole starts nothing more. No switch, no export.
+#
+# Tests: t_pso_behind: 25 more checks, real Metal 4 archives (skipped on one worker and on three, a compile that hangs, the tail turned off, the game ended while the tail runs; a clean second start each time).
+# 9 fail without the change. Its cases of 0995 about the archive a skip leaves turn the tail off.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index cfa64a2..d5eda3d 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -21884,6 +21884,7 @@ static int pso4_on(void) {
+ // queued on the harvest queue (arch_harvest) and not in a period yet: the compaction closes only once there are none, so a late one is in a compacting period and its failure keeps the
+ // old files (before, the flush after the prewarm closed it while some were queued: one that failed then found its old file removed, and was compiled again at the next start)
+ static _Atomic int g_compact_periods, g_compact_closed, g_compact_bad, g_compact_harvests;
++static _Atomic int g_warm_rest;   // 1056: the tail builds what a cut step left: the compaction was cut with it (arch_compact_cut), nothing is captured again for it
+ // Keep the crash-recovery guard if a compaction still fails in Metal. Markers name the OS build and capture method: a marker from the old archive-import path must not
+ // disable the safer original-function capture. A failed flush of this method disables compaction on this OS build until it changes; ordinary archive reads remain available.
+ static NSString *arch_compact_marker(void) { return [g_arch_dir stringByAppendingPathComponent:@"compacting"]; }
+@@ -23917,7 +23918,7 @@ static int fd_host_fc(MTL4FunctionDescriptor *fd) {
+         int from_run = 0, from_bundle = 0;
+         if ((ps = arch_lookup_sparse_ex(d, 1, &from_run, &from_bundle, &fb_used))) {
+             atomic_fetch_add(from_bundle ? &g_cps_arch : &g_cps_run, 1);
+-            int compacting = from_run && g_compact_enabled && atomic_load(&g_warm_running);
++            int compacting = from_run && g_compact_enabled && !atomic_load(&g_warm_rest) && atomic_load(&g_warm_running);
+             if (compacting) arch_harvest(fb_used ?: d, 1);
+             if (archived_out && !compacting) *archived_out = 1;
+         } else if (g_arch_bundles.count) {
+@@ -24488,7 +24489,7 @@ static int pso_desc_formats_valid(MTLRenderPipelineDescriptor *d, int *bad_slot,
+         base = known ? nil : arch_lookup_sparse_ex(b, vd, &from_run, NULL, &fb_used);
+         uint64_t t1 = bp_now();
+         int from_arch = base != nil;
+-        int compacting = from_run && g_compact_enabled && atomic_load_explicit(&g_warm_running, memory_order_relaxed);
++        int compacting = from_run && g_compact_enabled && !atomic_load(&g_warm_rest) && atomic_load_explicit(&g_warm_running, memory_order_relaxed);
+         base_arch = from_arch && rast && !compacting;
+         if (base) { g_pb_archived++; g_pt_hit_n++; g_pt_hit_ns += t1 - t0; }
+         job->found = base; job->found_arch = base_arch; dispatch_group_leave(job->looked);   // before the compaction's capture below, which compiles
+@@ -25698,7 +25699,7 @@ static int pso_skip_safe(NvProg *pr) {
+ // The prewarm runs the lines of its lists as tasks: a compute pipeline (C), every render pipeline (R) of one shader pair, or a native mesh pipeline (M). The pipelines of a pair share their
+ // bases, so one worker builds them one after the other. The tasks keep the lists' order (a render pair at its first line). Legacy S rows are ignored; each pipeline loads its own shaders.
+ // Shaders share one dictionary. Only one worker prepares a key, including its pulling entry; a failed warm load stays NSNull for this prewarm only.
+-@interface WarmTask : NSObject { @public int kind, stage; NSString *key, *vkey, *fkey, *tkey; NSMutableArray<NSData *> *rs; int src; long line; } @end   // src, line: the list (its index in warm_parse's paths) and the line of the task's first row (engine-patches/0415)
++@interface WarmTask : NSObject { @public int kind, stage; NSString *key, *vkey, *fkey, *tkey; NSMutableArray<NSData *> *rs; int src; long line; _Atomic int built, put_back; } @end   // built: a prepare step's worker went through it; put_back: captures of its lines that wait for their shader function (WarmLater): both for 1056 (warm_rest_of). src, line: the list (its index in warm_parse's paths) and the line of the task's first row (engine-patches/0415)
+ @implementation WarmTask @end
+ static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock = OS_UNFAIR_LOCK_INIT;
+ @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
+@@ -25884,7 +25885,9 @@ static int warm_budget_exceeded(void) {
+ }
+ static nvn_hmap g_warm_seen = {.klen = sizeof(uint64_t)};   // arch_key deduplication across workers in compile-only prewarm
+ static os_unfair_lock g_warm_seen_lock = OS_UNFAIR_LOCK_INIT;
++static __thread uint64_t t_warm_claim; static __thread __unsafe_unretained WarmTask *t_warm_task;   // 1056: the key and the prepare step's task a capture is made for: a put-back capture keeps them
+ static int warm_claim_key(uint64_t k) {
++    t_warm_claim = k;
+     if (!k) return 1;
+     os_unfair_lock_lock(&g_warm_seen_lock);
+     int fresh = nvn_hm_get(&g_warm_seen, &k) == NULL;
+@@ -25930,7 +25933,7 @@ static int arch_index_has_ex(MTL4PipelineDescriptor *d, int plain, int *need_com
+         }
+         if (named) {
+             arch_used(named);
+-            if (need_compact && g_compact_enabled && arch_compact_takes(named)) *need_compact = 1;
++            if (need_compact && g_compact_enabled && !atomic_load(&g_warm_rest) && arch_compact_takes(named)) *need_compact = 1;
+             return 1;
+         }
+     }
+@@ -25941,7 +25944,7 @@ static int arch_index_has_ex(MTL4PipelineDescriptor *d, int plain, int *need_com
+             if (g_arch_bundles.count && bundle_compute_unindexed((MTL4ComputePipelineDescriptor *)d)) return 1;
+             int from_run = 0;
+             if (g_arch4.count && arch_lookup(d, 1, &from_run)) {
+-                if (need_compact && from_run && g_compact_enabled) *need_compact = 1;
++                if (need_compact && from_run && g_compact_enabled && !atomic_load(&g_warm_rest)) *need_compact = 1;
+                 return 1;
+             }
+         }
+@@ -25951,7 +25954,7 @@ static int arch_index_has_ex(MTL4PipelineDescriptor *d, int plain, int *need_com
+     @autoreleasepool {
+         int from_run = 0;
+         if (arch_lookup(d, plain, &from_run)) {
+-            if (need_compact && from_run && g_compact_enabled) *need_compact = 1;
++            if (need_compact && from_run && g_compact_enabled && !atomic_load(&g_warm_rest)) *need_compact = 1;
+             return 1;
+         }
+     }
+@@ -26447,17 +26450,23 @@ static void warm_enqueue(WarmItem *item) {
+ static void arch_adopt_files(int prebuilt_only);
+ // Compile-only prewarm captures whose shader function was under way in another capture (fn_claim): deferred like PreLater so workers
+ // keep compiling unrelated pipelines and never fall back to unarchived plain_rps/plain_cps builds whose result would be discarded (#4007).
+-@interface WarmLater : NSObject { @public int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
++@interface WarmLater : NSObject { @public WarmTask *task; uint64_t claim; int kind, vd, need_compact, fn, count_done; uint64_t fk[3]; MTL4PipelineDescriptor *desc; NSString *err_ctx; } @end
+ @implementation WarmLater @end
+ static NSMutableArray<WarmLater *> *g_warm_later;
+ static _Atomic int g_warm_defer_on;
+ static void warm_later_reset(void) {
+     pthread_mutex_lock(&g_fn_mu);
+-    [g_warm_later removeAllObjects];
++    NSArray<WarmLater *> *left = [g_warm_later copy]; [g_warm_later removeAllObjects];
+     pthread_mutex_unlock(&g_fn_mu);
++    os_unfair_lock_lock(&g_warm_seen_lock); for (WarmLater *wl in left) if (wl->claim) nvn_hm_del(&g_warm_seen, &wl->claim); os_unfair_lock_unlock(&g_warm_seen_lock);   // 1056: not built: their lines may ask again
+ }
+ static void warm_later_put(WarmLater *wl) {
+     pthread_mutex_lock(&g_fn_mu);
++    if (!atomic_load(&g_warm_defer_on)) {   // 1056: a worker the step left in Metal: no one takes it any more (warm_later_reset)
++        pthread_mutex_unlock(&g_fn_mu);
++        if (wl->claim) { os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_del(&g_warm_seen, &wl->claim); os_unfair_lock_unlock(&g_warm_seen_lock); }
++        return;
++    }
+     if (!g_warm_later) g_warm_later = [NSMutableArray array];
+     [g_warm_later addObject:wl];
+     pthread_cond_broadcast(&g_fn_cv);
+@@ -26491,7 +26500,7 @@ static void warm_compile_capture_ex(int kind, MTL4PipelineDescriptor *d, int vd,
+                       : (id)arch_capture_sparse_try(d, &e, vd, &cap, wait_ms, allow_defer ? &busy : NULL, NULL);
+     if (busy) {
+         WarmLater *wl = [WarmLater new];
+-        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->count_done = count_done; wl->desc = d; wl->err_ctx = err_ctx;
++        wl->kind = kind; wl->vd = vd; wl->need_compact = need_compact; wl->count_done = count_done; wl->desc = d; wl->err_ctx = err_ctx; wl->claim = t_warm_claim; if ((wl->task = t_warm_task)) atomic_fetch_add(&wl->task->put_back, 1);
+         wl->fn = fn_ids(d, wl->fk);
+         warm_later_put(wl);
+         return;
+@@ -26523,7 +26532,9 @@ static void warm_compile_capture(int kind, MTL4PipelineDescriptor *d, int vd, in
+     warm_compile_capture_ex(kind, d, vd, need_compact, err_ctx, allow_defer, 1);
+ }
+ static void warm_run_later(WarmLater *wl) {
++    t_warm_claim = wl->claim; t_warm_task = wl->task;
+     @autoreleasepool { warm_compile_capture_ex(wl->kind, wl->desc, wl->vd, wl->need_compact, wl->err_ctx, 1, wl->count_done); }
++    t_warm_task = nil; if (wl->task) atomic_fetch_sub(&wl->task->put_back, 1);   // built, or put back again and counted again
+ }
+ static int warm_compute_offs(NvShader *cs, int include_pm_off, int offs[2]) {
+     int base = FN_OFF_BORDER | FN_OFF_SPARSE | (sb_checked_need(NULL, cs) ? 0 : FN_OFF_SB);
+@@ -26975,7 +26986,8 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+             long i = warm_claim_index(&next, n);
+             if (i < 0) break;
+             if (g_warm_task_hook) g_warm_task_hook(i);
+-            warm_task_c(ordered[(NSUInteger)i], st);
++            WarmTask *t = ordered[(NSUInteger)i]; t_warm_task = t; warm_task_c(t, st); t_warm_task = nil;
++            if (!warm_task_abort(st)) atomic_store(&t->built, 1);   // 1056
+         }
+         for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1, st)) != nil; ) { warm_away_wait(st); if (!warm_task_abort(st)) warm_run_later(wl); }
+         t_warm_prepare_state = nil;
+@@ -28090,7 +28102,25 @@ static void tail_boost_kick(void) {
+     os_unfair_lock_unlock(&lock);
+     if (on && secs) tail_boost_kick();
+ }
+-static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines) {
++// 1056: a step before the first frame that ended before its last line, by the player's skip or a compile that hangs (0558): the lines left go to the tail too. The step's lists are read one file at a time and
++// walked in another order (warm_order), so the tail takes the whole list as a split start has it, in its own order and with its places (pso_tail.tsv), and is told which lines the step built: those tasks count as
++// done from the start. A task gone through in part is walked again: its lines are found in the archive, or their keys were claimed by this start (g_warm_seen), and none is compiled twice
++static NSData *warm_row_id(const WarmTask *t, NSUInteger i) {
++    NSMutableData *d = [NSMutableData dataWithBytes:&t->kind length:sizeof t->kind];
++    for (NSString *s in @[t->key ?: @"", t->vkey ?: @"", t->fkey ?: @"", t->tkey ?: @""]) { const char *c = s.UTF8String; [d appendBytes:c length:strlen(c) + 1]; }
++    if (i < t->rs.count) [d appendData:t->rs[i]];
++    return d;
++}
++static NSSet<NSData *> *warm_built(NSArray<WarmTask *> *tasks) {   // the lines the step built, of the tasks it was given
++    NSMutableSet<NSData *> *m = [NSMutableSet set];
++    for (WarmTask *t in tasks) if (atomic_load(&t->built) && !atomic_load(&t->put_back)) for (NSUInteger i = 0, n = (NSUInteger)warm_task_lines(t); i < n; i++) [m addObject:warm_row_id(t, i)];
++    return m;
++}
++static int warm_task_built(const WarmTask *t, NSSet<NSData *> *built) {
++    for (NSUInteger i = 0, n = (NSUInteger)warm_task_lines(t); i < n; i++) if (![built containsObject:warm_row_id(t, i)]) return 0;
++    return built != nil;
++}
++static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent, long head_lines, long total_lines, NSSet<NSData *> *built) {
+     long n = (long)tasks.count, tail_lines = total_lines - head_lines;
+     if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop)) return;   // the process or the graphics are ending: the tail is built at the next start
+     warm_tail_floor_begin();   // engine-patches-next/0583: the tail's floor is absolute, not the head's 25%
+@@ -28110,19 +28140,21 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+     if (user_only) { resume = 1; skip_line = LONG_MAX; }
+     for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if (t->src != seed) continue; seed_tasks++; if (t->line >= seed_end) seed_end = t->line + 1; if (resume && t->line < skip_line) skipping++; }
+     g_warm_tail_skipped = skipping > 0;
++    WarmTailRun *r = [WarmTailRun new];
++    atomic_store(&r->next, from); r->n = n; r->low = from; r->low_lock = OS_UNFAIR_LOCK_INIT; atomic_store(&r->last, t0);
++    r->done = calloc((size_t)(n > 0 ? n : 1), sizeof *r->done);
++    long had = 0, had_lines = 0;   // 1056: built by the step already
++    if (built.count) for (long i = from; i < n; i++) { WarmTask *t = tasks[(NSUInteger)i]; if ((!resume || t->src != seed || t->line >= skip_line) && warm_task_built(t, built)) { atomic_store(&r->done[i], 1); had++; had_lines += warm_task_lines(t); } }
+     NSUInteger mc = [(id)g_dev respondsToSelector:@selector(maximumConcurrentCompilationTaskCount)] ? g_dev.maximumConcurrentCompilationTaskCount : 0;
+     if (workers == 1 && qos == QOS_CLASS_UTILITY)
+-        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), one worker at utility QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from, tail_lines, (t0 - g_warm_t0) / 1e9, percent);
++        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), one worker at utility QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from - had, tail_lines - had_lines, (t0 - g_warm_t0) / 1e9, percent);
+     else
+-        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), %d worker%s at %s QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from, tail_lines, workers, workers == 1 ? "" : "s", qname, (t0 - g_warm_t0) / 1e9, percent);
++        MLOG("pipeline prewarm tail: started in the background, %ld tasks (%ld lines), %d worker%s at %s QoS, %.1f s after the prewarm began (DM_PSO_PREPARE_PERCENT=%d)", n - from - had, tail_lines - had_lines, workers, workers == 1 ? "" : "s", qname, (t0 - g_warm_t0) / 1e9, percent);
+     MLOG("pipeline prewarm tail: %d worker%s at %s QoS (DM_PSO_TAIL_THREADS, DM_PSO_TAIL_QOS: engine-patches/0545); Metal compiles side by side: %lu (maximumConcurrentCompilationTaskCount)", workers, workers == 1 ? "" : "s", qname, (unsigned long)mc);
+     if (user_only) MLOG("pipeline prewarm tail: DM_PSO_PREPARE_TAIL=user: only this device's rows (%ld tasks), the seed list's %ld tasks are left out", n - from - seed_tasks, seed_tasks);
+     else if (seed >= 0 && skip_line && resume) MLOG("pipeline prewarm tail: earlier sessions walked the seed list to its line %ld (pso_tail.tsv): %ld of the tail's %ld seed tasks are left out%s (DM_PSO_TAIL_RESUME=0 walks them again)",
+                                                 skip_line, skipping, seed_tasks, skipping == seed_tasks ? ", only this device's rows are built" : "");
+     else if (seed >= 0 && skip_line) MLOG("pipeline prewarm tail: earlier sessions walked the seed list to its line %ld (pso_tail.tsv); DM_PSO_TAIL_RESUME=0: walked again", skip_line);
+-    WarmTailRun *r = [WarmTailRun new];
+-    atomic_store(&r->next, from); r->n = n; r->low = from; r->low_lock = OS_UNFAIR_LOCK_INIT; atomic_store(&r->last, t0);
+-    r->done = calloc((size_t)(n > 0 ? n : 1), sizeof *r->done);
+     static const char *const kname[4] = {"S", "R", "C", "M"};
+     // one worker's walk: the tail's loop of 0412 / 0415, for any number of them. boost: the number, from 1, of a load boost's worker (tail_boost_kick), which leaves when the boost is over; 0: the tail's own
+     void (^walk)(int) = ^(int boost) {
+@@ -28136,6 +28168,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             if (boost && !boost_stands()) break;   // the load ended while the app was away: no task taken after it
+             if (atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
+             long i = warm_claim_index(&r->next, n); if (i < 0) break;
++            if (atomic_load(&r->done[i])) continue;   // 1056
+             WarmTask *t = tasks[(NSUInteger)i];
+             if (t->src == seed) {
+                 if (resume && t->line < skip_line) { atomic_fetch_add(&r->left_out, 1); atomic_store(&r->done[i], 1); continue; }
+@@ -28159,7 +28192,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+                 if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 0);
+                 char per[160] = ""; size_t o = 0;
+                 for (int j = 0; j < 4; j++) { uint64_t c = atomic_load(&r->cnt[j]); if (c && o < sizeof per) o += (size_t)snprintf(per + o, sizeof per - o, " %s %llu (%.0f ms each)", kname[j], (unsigned long long)c, atomic_load(&r->ns[j]) / 1e6 / (double)c); }
+-                MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s;%s", (long)atomic_load(&r->ran), n - from - skipping, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9, per);
++                MLOG("pipeline prewarm tail: %ld of %ld tasks done, %ld of %ld lines, after %.0f s;%s", (long)atomic_load(&r->ran), n - from - skipping - had, (long)atomic_load(&g_warm_done) - head_lines, tail_lines, (now - t0) / 1e9, per);
+             }
+         }
+         t_warm_behind = 0;
+@@ -28184,7 +28217,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             // engine-patches-next/0584: stopped on memory: the position is where the walk got to (not the seed's end), so the next start builds what this one left out
+             if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 1);
+             MLOG("pipeline prewarm tail: stopped on memory (%s) after %ld of %ld tasks, %.1f s: the rest is built at the next start or on demand", mem_stop == 1 ? "the OS's memory pressure" : "under the headroom floor",
+-                 ran, n - from - skipping, (bp_now() - t0) / 1e9);
++                 ran, n - from - skipping - had, (bp_now() - t0) / 1e9);
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             warm_finish_ex(0, 0);   // not walked whole: no sweep of the archive
+         } else if (!atomic_load(&g_gfx_teardown) && !atomic_load(&g_warm_stop)) {
+@@ -28194,7 +28227,7 @@ static void warm_tail_start(NSArray<WarmTask *> *tasks, long from, int percent,
+             if (left_out) warm_finish_ex(0, 0); else warm_finish();
+         } else {
+             if (seed >= 0 && !user_only && at > skip_line) warm_tail_keep(at, 0);
+-            MLOG("pipeline prewarm tail: stopped after %ld of %ld tasks, %.1f s (the process or the graphics are ending): the rest is built at the next start or on demand", ran, n - from - skipping, (bp_now() - t0) / 1e9);
++            MLOG("pipeline prewarm tail: stopped after %ld of %ld tasks, %.1f s (the process or the graphics are ending): the rest is built at the next start or on demand", ran, n - from - skipping - had, (bp_now() - t0) / 1e9);
+             if (ran) MLOG("pipeline prewarm tail: time per task, summed over its %d worker%s:%s", workers, workers == 1 ? "" : "s", per);
+             warm_dict_clear(); atomic_store(&g_warm_running, 0);
+         }
+@@ -28381,7 +28414,7 @@ static void arch_play_begin(void) {   // 0995: no step holds the first frame bac
+ static void warm_start_steps(void);
+ static void warm_start(void) {
+     if (g_warm_started++) return;
+-    atomic_store(&g_prepare_skip, 0); atomic_store(&g_warm_prepare_cut, 0); atomic_store(&g_play_begun, 0);
++    atomic_store(&g_prepare_skip, 0); atomic_store(&g_warm_prepare_cut, 0); atomic_store(&g_warm_rest, 0); atomic_store(&g_play_begun, 0);
+     uint64_t t0 = bp_now();
+     warm_start_steps();
+     arch_play_begin();   // the starts with no list, or none of the steps
+@@ -28432,6 +28465,7 @@ static void warm_start_steps(void) {
+         long cached_lines = 0, total_lines = 0;
+         NSArray<WarmTask *> *tail_tasks = nil;
+         long tail_head = 0, tail_head_lines = 0, tail_total_lines = 0;
++        NSMutableArray<WarmTask *> *asked = [NSMutableArray array]; uint64_t dropped0 = atomic_load(&g_arch_discarded);   // 1056: the tasks the step was given; the archive's periods dropped before it
+         int split = 0, tail = 0;
+         if (use_kcache) {
+             NSMutableArray<WarmKeyRec *> *loaded = warm_keys_load();
+@@ -28475,7 +28509,7 @@ static void warm_start_steps(void) {
+                 warm_prog_t prog;
+                 warm_prog_begin(&prog, total_lines);
+                 arch_batch_begin();
+-                if (na_lines > 0) { warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
++                if (na_lines > 0) { [asked addObjectsFromArray:na_tasks]; warm_prepare_run(na_tasks, &prog); na_tasks = nil; }
+                 for (NSUInteger pi = 0; pi < scan_files.count; pi++) {
+                     if (atomic_load(&g_warm_stop)) break;
+                     if (atomic_load(&g_prepare_skip)) {   // 0995: the lists left were not walked; 1037: nor their bases captured again: the old files stay
+@@ -28485,7 +28519,7 @@ static void warm_start_steps(void) {
+                     WarmScanFile *sf = scan_files[pi];
+                     uint64_t rps0 = g_warm_rps, cps0 = g_warm_cps, mps0 = g_warm_mps, fz0 = g_warm_skip_fz;
+                     uint64_t hits0 = atomic_load(&g_warm_arch_hits), fail0 = g_pre_warm_failed;
+-                    warm_rec_begin();
++                    warm_rec_begin(); [asked addObjectsFromArray:sf->tasks];
+                     warm_prepare_run(sf->tasks, &prog);
+                     sf->tasks = nil;
+                     uint32_t uncacheable = 0, uncaptured = 0, rec_na_lines = 0, rec_na_rps = 0, rec_na_cps = 0;
+@@ -28546,7 +28580,9 @@ static void warm_start_steps(void) {
+             tail_tasks = tasks; tail_head = head; tail_head_lines = head_lines; tail_total_lines = lines;
+         }
+         if (atomic_load(&g_warm_stop)) { warm_dict_clear(); atomic_store(&g_warm_running, 0); return; }   // the process is ending: what is left is built at the next start
+-        warm_finish_ex(!split, tail);   // a split prewarm has not asked for every line: no archive sweep, and the tail keeps the shader dictionary
++        // 1056: lines are left that the first frame did not wait for: the tail builds them (as those past DM_PSO_PREPARE_PERCENT), and what a list's head left as well
++        int rest = prepare_tail_on() && (atomic_load(&g_warm_prepare_cut) || atomic_load(&g_warm_prepare_detached));
++        warm_finish_ex(!split, tail || rest);   // a split prewarm has not asked for every line: no archive sweep, and the tail keeps the shader dictionary
+         if (use_kcache && new_recs.count && !atomic_load(&g_warm_stop)) {
+             // Save newly recorded manifests only after warm_finish() flushed/adopted newly compiled archives and saved arch_compat.tsv.
+             NSMutableArray<WarmKeyRec *> *save_list = [NSMutableArray arrayWithArray:new_recs];
+@@ -28555,8 +28591,16 @@ static void warm_start_steps(void) {
+         }
+         @autoreleasepool { prepare_prebuild(); }   // then the bases every shader pair's hybrid draws need, before the first frame too (once)
+         arch_play_begin();   // 0995: before the walks beside the game: their first period is a period of play already
+-        if (tail && atomic_load(&g_warm_prepare_detached)) warm_dict_reset();
+-        if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines);   // the pairs left (0995) come after it (warm_finish_ex)
++        if ((tail || rest) && atomic_load(&g_warm_prepare_detached)) warm_dict_reset();
++        if (rest) {
++            NSSet<NSData *> *built = nil; int dropped = atomic_load(&g_arch_discarded) != dropped0;
++            if (tail_tasks) [asked addObjectsFromArray:[tail_tasks subarrayWithRange:NSMakeRange(0, (NSUInteger)tail_head)]];
++            else { long skipped = 0; tail_tasks = warm_cap_tasks(warm_seen_first(warm_parse(paths, &tail_total_lines), &tail_total_lines), cap, &tail_total_lines, &skipped); }
++            if (!dropped) built = warm_built(asked);
++            else { os_unfair_lock_lock(&g_warm_seen_lock); nvn_hm_clear(&g_warm_seen, NULL); os_unfair_lock_unlock(&g_warm_seen_lock); }   // what a dropped period held is not in the archive: every line is looked at again
++            atomic_store(&g_warm_rest, 1);
++            warm_tail_start(tail_tasks, 0, pct, 0, tail_total_lines, built);
++        } else if (tail) warm_tail_start(tail_tasks, tail_head, pct, tail_head_lines, tail_total_lines, nil);   // the pairs left (0995) come after it (warm_finish_ex)
+         else pso_prebuild_bg();
+         return;
+     }
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+index 230dade..8d33505 100644
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -298,12 +298,13 @@ static void library_image(NSString *path, int n, int size) {   // n files of siz
+ 
+         // ---- 5b. the skip while every compile is sound: two workers, 0.2 s a line, a file a line
+         l = [NSMutableString string]; for (int i = 0; i < 12; i++) [l appendString:row(i % NV, (i / NV * 2 + i % 2) % NF)];
+-        put([g_tables stringByAppendingPathComponent:@"list.tsv"], l); g_arch_period_max = 1; restart(1); int drop0 = (int)atomic_load(&g_arch_discarded); atomic_store(&g_slow, 200000);
++        put([g_tables stringByAppendingPathComponent:@"list.tsv"], l); g_arch_period_max = 1; setenv("DM_PSO_PREPARE_TAIL", "0", 1);   // 1056: what the skip leaves would go on behind the frame (5h): left to the next start here
++        restart(1); int drop0 = (int)atomic_load(&g_arch_discarded); atomic_store(&g_slow, 200000);
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&took, mtl_prepare_skip()); });
+         t = boot(); int in = atomic_load(&g_in), c = atomic_load(&g_caps); log = log_since(); printf("-- the lists skipped after 0.3 s with sound compiles of 0.2 s: the start goes on after %.2f s, %d of 12 lines built\n", t, c);
+         EXPECT_TRUE("skip, sound compiles: the start goes on", t < 2); EXPECT("skip, sound compiles: they have all returned", 0, in); EXPECT_TRUE("skip, sound compiles: no line after the skip", c >= 2 && c <= 4); EXPECT("skip, sound compiles: none left behind", 0, atomic_load(&g_warm_prepare_detached));
+         EXPECT_LOG("skip, sound compiles: said", log, "(cut short: the player skipped it)"); EXPECT_LOG("skip, sound compiles: over", log, "pipeline prepare: over after"); EXPECT_LOG("skip: the pairs' lists are not read before the frame", log, "the shader pairs are not looked at, the player skips the step");
+-        atomic_store(&g_slow, 0); (void)stamped(60); EXPECT("skip, sound compiles: no write beside a compile", 0, atomic_load(&g_beside)); EXPECT("skip, sound compiles: no period dropped", drop0, atomic_load(&g_arch_discarded));
++        atomic_store(&g_slow, 0); (void)idle(10); arch_flush_wait(); EXPECT("skip, sound compiles: no write beside a compile", 0, atomic_load(&g_beside)); EXPECT("skip, sound compiles: no period dropped", drop0, atomic_load(&g_arch_discarded));
+         setenv("DM_PSO_PREBUILD", "0", 1); restart(0); int had = 0; for (NSString *f in files(@".mtl4a")) { int whole = 0; if (![f hasPrefix:@"p"]) had += (int)(arch_keys_read(arch_keys_path([g_arch stringByAppendingPathComponent:f]), &whole).length / 8); } EXPECT("skip, sound compiles: what they built is in the archive", c, had); setenv("DM_PSO_PREPARE_THREADS", "1", 1); (void)boot(); setenv("DM_PSO_PREPARE_THREADS", "2", 1); EXPECT("skip, sound compiles: the next start builds the others alone", 12 - c, atomic_load(&g_caps));
+         // the same during a compaction (10 files or more of a line or two): cut short, and not by a stalled compile
+         g_arch_period_max = ARCH_PERIOD_MAX; restart(0); NSSet *twelve = [NSSet setWithArray:files(@".mtl4a")]; atomic_store(&g_slow, 200000);
+@@ -315,6 +316,7 @@ static void library_image(NSString *path, int n, int size) {   // n files of siz
+             put(u, [[[ls subarrayWithRange:NSMakeRange(0, 6)] componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]); put(man, [[[ls subarrayWithRange:NSMakeRange(6, 6)] componentsJoinedByString:@"\n"] stringByAppendingString:@"\n"]); unsetenv("DM_PSO_MANIFEST"); setenv("DM_PSO_PREPARE_THREADS", "1", 1);
+             restart(0); atomic_store(&g_skip_after, 6); (void)boot(); atomic_store(&g_skip_after, 0); (void)idle(10); arch_flush_wait(); EXPECT("skip between two lists: a compaction, the first list captured again", 6, g_compact_enabled * atomic_load(&g_caps)); EXPECT("skip between two lists: the old files stay", 1, [all isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]);
+             EXPECT("skip between two lists: the second cut", 1, [slurp(@"compact-cuts") hasSuffix:@"cuts\t2\n"]); restart(0); (void)boot(); (void)idle(10); EXPECT("two cuts in a row: the next start rests", 0, g_compact_enabled); EXPECT_LOG("... said", log_since(), "2 compactions in a row were cut short: the files are left as they are for 7 more starts"); EXPECT("... and builds nothing again", 0, atomic_load(&g_caps));
++            unsetenv("DM_PSO_PREPARE_TAIL");
+             // 1037: the tail's place, while its file waits for a compile of the game; then a period that is dropped
+             g_arch_play_period = 100; setenv("DM_PSO_TAIL_QOS", "utility", 1);
+             put(u, @""); put(man, l); setenv("DM_PSO_PREPARE_PERCENT", "10", 1); NSString *place = [g_root stringByAppendingPathComponent:@"pso_tail.tsv"]; NSString *(^at)(void) = ^{ return [NSString stringWithContentsOfFile:place encoding:NSUTF8StringEncoding error:nil]; };
+@@ -436,6 +438,26 @@ static void library_image(NSString *path, int n, int size) {   // n files of siz
+         g_pre_tail_ms = tail; setenv("DM_PSO_PREPARE_THREADS", "2", 1); (void)idle(20);
+         atomic_store(&g_wslow, 0); restart(1); g_arch_period_max = ARCH_PERIOD_MAX; g_arch_ser_batch = wave; g_prepare_cut_ms = PREPARE_CUT_MS; unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_STALL_MS"); unsetenv("DM_PSO_PREBUILD"); setenv("DM_PSO_MANIFEST", was.UTF8String, 1); }
+ 
++    // ---- 5h. 1056: the whole lists before the first frame, cut short: the lines left are built behind the game, each once, and the next start has nothing to build
++    {   NSString *was = @(getenv("DM_PSO_MANIFEST")), *u = @(getenv("DM_PSO_USER")), *man = [g_tables stringByAppendingPathComponent:@"pso_manifest.tsv"], *place = [g_root stringByAppendingPathComponent:@"pso_tail.tsv"]; dispatch_queue_t gq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++        NSMutableString *mine = [NSMutableString string], *seed = [NSMutableString string]; for (int i = 0; i < 12; i++) [(i < 3 ? mine : seed) appendString:row(i % NV, (i / NV * 2 + i % 2) % NF)];
++        put(u, mine); put(man, seed); unsetenv("DM_PSO_MANIFEST"); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_PREPARE_PERCENT", "100", 1); setenv("DM_PSO_TAIL_QOS", "utility", 1); setenv("DM_PSO_PREPARE_STALL_MS", "200", 1); int period = g_arch_play_period; g_prepare_cut_ms = 300;
++        NSString *(^at)(void) = ^{ return [NSString stringWithContentsOfFile:place encoding:NSUTF8StringEncoding error:nil]; };
++        for (int c = 0; c < 4; c++) {   // the player skips on 1 worker, on 3 (lines of one vertex shader put back); a compile that hangs; the tail is off
++            char w[48]; snprintf(w, sizeof w, "%s", (const char *[]){"cut, skipped", "cut, skipped, 3 workers", "cut, a compile that hangs", "cut, no tail"}[c]); setenv("DM_PSO_PREPARE_THREADS", c == 1 ? "3" : c == 2 ? "2" : "1", 1); if (c == 3) setenv("DM_PSO_PREPARE_TAIL", "0", 1);
++            [NSFileManager.defaultManager removeItemAtPath:place error:nil]; restart(1); g_arch_play_period = 3; atomic_store(&g_slow, 40000);
++            dispatch_async(gq, ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= 4); }, 20); if (c == 2) atomic_store(&g_hold, 1); else (void)mtl_prepare_skip(); });
++            (void)boot(); int before = atomic_load(&g_caps); if (c == 2) { EXPECT(w, 1, atomic_load(&g_warm_prepare_detached)); usleep(100000); atomic_store(&g_hold, 0); }
++            EXPECT_TRUE(w, before >= 4 && before < 12); EXPECT_TRUE(w, idle(20)); arch_flush_wait(); usleep(100000); atomic_store(&g_slow, 0);
++            EXPECT(w, c == 3 ? before : 12, atomic_load(&g_caps)); EXPECT(w, c == 3 ? before : 12, indexed(&most)); if (c == 3) { EXPECT(w, 1, at() == nil); unsetenv("DM_PSO_PREPARE_TAIL"); }
++            printf("-- %s: %d lines before the first frame, %d behind it\n", w, before, atomic_load(&g_caps) - before);
++            setenv("DM_PSO_PREPARE_THREADS", "2", 1); restart(0); (void)boot(); EXPECT(w, c == 3 ? 12 - before : 0, atomic_load(&g_caps)); (void)idle(10); }
++        // the game ends while the tail builds what was left: the lines before the kept place are in files, and a later start's tail, which begins there, leaves none out
++        [NSFileManager.defaultManager removeItemAtPath:place error:nil]; restart(1); g_arch_play_period = 1; atomic_store(&g_slow, 60000); setenv("DM_PSO_PREPARE_THREADS", "3", 1); dispatch_async(gq, ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= 4); }, 20); (void)mtl_prepare_skip(); });
++        (void)boot(); int before = atomic_load(&g_caps); (void)until(^{ return (int)(atomic_load(&g_caps) >= before + 2); }, 20); restart(0); int kept = indexed(&most); atomic_store(&g_slow, 0); setenv("DM_PSO_PREPARE_THREADS", "2", 1); setenv("DM_PSO_PREPARE_PERCENT", "5", 1);
++        EXPECT_TRUE("cut, then ended: some lines are left", kept > before - 1 && kept < 12); (void)boot(); (void)idle(20); arch_flush_wait(); EXPECT("cut, then ended: the next tail builds the others alone", 12 - kept, atomic_load(&g_caps)); EXPECT("cut, then ended: every line is in a file", 12, indexed(&most));
++        g_arch_play_period = period; g_prepare_cut_ms = PREPARE_CUT_MS; restart(1); for (NSString *f in @[u, man, place]) [NSFileManager.defaultManager removeItemAtPath:f error:nil]; for (NSString *k in @[@"DM_PSO_PREPARE_PERCENT", @"DM_PSO_TAIL_QOS", @"DM_PSO_PREPARE_STALL_MS", @"DM_PSO_PREBUILD"]) unsetenv(k.UTF8String); setenv("DM_PSO_MANIFEST", was.UTF8String, 1); }
++
+     // ---- 6. when no pair is built beside the game
+     setenv("DM_PSO_PREBUILD_HEAD", "8", 1); atomic_store(&g_heat, 2); restart(1); (void)boot(); usleep(400000); EXPECT("hot: none", 0, atomic_load(&g_caps)); EXPECT_LOG("hot: said", log_since(), "pipeline prebuild behind the game: the device is hot");
+     atomic_store(&g_heat, 0); EXPECT_TRUE("hot: then they are built", until(^{ return (int)(atomic_load(&g_caps) > 2); }, 20)); mtl_warm_pause(1); usleep(100000); int c1 = atomic_load(&g_caps); usleep(300000); EXPECT("paused: none", c1, atomic_load(&g_caps)); mtl_warm_pause(0);

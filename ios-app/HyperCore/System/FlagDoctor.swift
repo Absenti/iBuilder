@@ -7,7 +7,7 @@ import Foundation
 ///   `bootonly=1` marker, the game Documents boots: `BuildSlots.owner()`).
 /// * The candidates are the experimental settings that really change something for that game now: a wired flag whose switches no row,
 ///   profile or env.txt decides (`Engine.acceleratorEnvForRun`, the run's own rule), and an explicit experimental row (`ExperimentalRow`).
-/// * Every write goes through the existing writers: `Engine.setFlags` (`ibuilder_flags_save`, what `LibraryStore.setFlag` calls) and
+/// * Every write goes through the existing writers: `Engine.setFlags` (`ibuilder_flags_save`) and
 ///   `GameSettingsFile.set` (each value checked with `GameSettingsFile.accepts`).
 /// * Files, in Application Support/FlagDoctor/: `session.json` (the search under way, `FlagDoctorSession`) and `known-fixes.tsv`
 ///   (`KnownFlagFixes`, format in FlagDoctorLogic.swift).
@@ -146,6 +146,7 @@ final class FlagDoctor: ObservableObject {
         case "upscaler": return String(localized: "Upscaling MetalFX")
         case "framegen": return String(localized: "Frame generation")
         case "pso_mtl4": return String(localized: "Pipelines Metal 4 (expérimental)")
+        case "present_direct": return String(localized: "Affichage direct (expérimental)")
         default: return key
         }
     }
@@ -353,6 +354,8 @@ final class FlagDoctor: ObservableObject {
     /// The proposal for this game after its failed play run, nil when there is none (no plausible crash, no active experimental setting,
     /// a search already under way, the player said no).
     func offer(for titleID: String, chain: ChainRunner) async -> Offer? {
+        // a search left by a game that is gone (deleted from Fichiers, or by an earlier app) refused every other game's offer, with no card left to stop it on
+        if let s = session, !Self.gameIsThere(s.titleID) { gameDeleted(s.titleID) }
         guard !ExportedGame.isPlayer, session == nil, !titleID.isEmpty else { return nil }
         var report: CrashReport?
         if chain.lastRunWasPlay, chain.lastRunProgram == 0, !chain.running, let rc = chain.lastRC, FlagDoctorLogic.isFailureCode(rc),
@@ -502,6 +505,24 @@ final class FlagDoctor: ObservableObject {
         s.pending = nil
         restore(&s)
         if s.settingsDirty { persist(s) } else { persist(nil) }
+    }
+
+    /// `games/<id>` is there (any case: a hand-copied folder may not be in capitals).
+    private static func gameIsThere(_ titleID: String) -> Bool {
+        if FileManager.default.fileExists(atPath: Engine.gameDir(titleID).path) { return true }
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: Engine.gamesDir.path)) ?? []
+        return names.contains { $0.caseInsensitiveCompare(titleID) == .orderedSame }
+    }
+
+    /// The game was deleted: its search ends.  With its folder gone there are no settings to put back (writing them would make the folder again, and the library
+    /// would show it as a game); only the test's time limit leaves the config.  A folder that could not be deleted gets the player's settings back.
+    func gameDeleted(_ titleID: String) {
+        if launchCrash?.titleID.caseInsensitiveCompare(titleID) == .orderedSame { launchCrash = nil }
+        guard var s = session, s.titleID.caseInsensitiveCompare(titleID) == .orderedSame else { return }
+        guard !Self.gameIsThere(s.titleID) else { closeSession(); return }
+        if s.configPatched { _ = Self.patchConfig(seconds: s.configOriginalBootSeconds) }
+        persist(nil)
+        RunJournal.app("médecin automatique : le jeu est supprimé, sa recherche est fermée (\(s.titleID))")
     }
 
     /// « Appliquer » on a known fix: its candidates turned off, the rest kept.

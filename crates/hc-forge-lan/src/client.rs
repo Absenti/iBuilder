@@ -98,10 +98,9 @@ impl Client {
         handshake(stream, opts)
     }
 
-    /// [`connect_with`](Client::connect_with) that stops with [`Error::Cancelled`] within [`CANCEL_POLL`] of `cancel` being set, at any point: the name resolution and
-    /// the TCP connect (up to `connect_timeout` per address) run on a helper thread this call stops waiting for (it ends by itself and closes what it opened), and the
-    /// `HELLO` exchange (up to `read_timeout`) runs under a watcher that shuts the socket down. A failure that is not the cancel's doing (a refused connection, an
-    /// unknown host, a server's ERROR) is reported as such.
+    /// [`connect_with`](Client::connect_with) that stops with [`Error::Cancelled`] within [`CANCEL_POLL`] of `cancel` being set: the name resolution and the
+    /// TCP connect run on a helper thread this call stops waiting for, and the `HELLO` exchange under a watcher that shuts the socket down. A failure that is
+    /// not the cancel's doing is reported as such.
     pub fn connect_with_cancel(
         addr: &str,
         opts: &ClientOptions,
@@ -227,10 +226,9 @@ impl Client {
         }
     }
 
-    /// [`read_range`](Client::read_range) that stops with [`Error::Cancelled`] within [`CANCEL_POLL`] of `cancel` being set, the `GET` written or not, a `DATA` frame
-    /// half received or not (a watcher shuts the socket down under the blocked read or write, as for [`list_with_cancel`](Client::list_with_cancel)). A flag already
-    /// set returns at once without a request. After a cancel the connection is closed: the client is spent. A failure that is not the cancel's doing (a server's ERROR,
-    /// a range past the end) is reported as such.
+    /// [`read_range`](Client::read_range) that stops with [`Error::Cancelled`] within [`CANCEL_POLL`] of `cancel` being set, at any point (a watcher shuts the
+    /// socket down). A flag already set returns at once without a request. After a cancel the connection is closed: the client is spent. A failure that is not
+    /// the cancel's doing is reported as such.
     pub fn read_range_with_cancel(
         &mut self,
         title_id: &str,
@@ -253,9 +251,8 @@ impl Client {
         self.download_with_cancel(title_id, dest, &never)
     }
 
-    /// Downloads one game, resuming from any existing `.part`, and stops cleanly when `cancel` becomes true: between chunks, inside a blocked read or write (a watcher
-    /// shuts the socket down) and between the 1 MiB blocks of a hash (an existing file, a complete `.part`, the finished part). The `.part` stays for a later call.
-    /// [`Error::Cancelled`] only for what the cancel caused; a real failure that came with it (a full disk, a hash mismatch, a file in the way) is reported as such.
+    /// Downloads one game, resuming from any existing `.part`, and stops cleanly when `cancel` becomes true: between chunks, inside a blocked read or write,
+    /// and between the 1 MiB blocks of a hash. The `.part` stays for a later call. [`Error::Cancelled`] only for what the cancel caused.
     pub fn download_with_cancel(
         &mut self,
         title_id: &str,

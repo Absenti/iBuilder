@@ -7,7 +7,7 @@ name: Build IPA
 #   git push <remote> v0.2.0                                     the same as the first line, for the tagged commit
 #
 # What is built here and what is not:
-#   * built from this repository: the Rust core (scripts/build-ios-ffi.sh), the C shim with zsign / OpenSSL / zstd / SPIRV-Cross / glslang (scripts/fetch-deps.sh --app-only, all pinned by
+#   * built from this repository: the Rust core (scripts/build-ios-ffi.sh), the C shim with zsign / OpenSSL / SPIRV-Cross / glslang (scripts/fetch-deps.sh --app-only, all pinned by
 #     sha256), the SwiftUI app (xcodegen + xcodebuild), the bundle, the signatures (ldid), the checks (scripts/verify-ipa.sh, scripts/check-no-spawn.sh);
 #   * prebuilt, pinned by sha256 in sidestore/engine-inputs.env: the engine host dylib, the Ryujinx shader bridge, the engine's game tables and host sources, the shared-font stand-ins
 #     (scripts/make-engine-inputs.sh on the maintainer's Mac, scripts/fetch-engine-inputs.sh here). The host takes hours and the engine's own toolchain to build.
@@ -93,7 +93,7 @@ jobs:
         with:
           save-if: false
 
-      - name: App dependencies (zsign, OpenSSL, zstd, SPIRV-Cross, glslang)
+      - name: App dependencies (zsign, OpenSSL, SPIRV-Cross, glslang)
         run: scripts/fetch-deps.sh device --app-only
 
       - name: Engine inputs (pinned by sidestore/engine-inputs.env)
@@ -139,6 +139,22 @@ jobs:
         with:
           name: iBuilder-${{ env.VERSION }}-ipa
           path: dist/release/
+          retention-days: 7
+
+      # Before the IPA goes out: without them no game finds its list. They are published by a person, once for each content (docs/RELEASE-PIPELINE.md): the file is this run's artifact then.
+      - name: The seed lists the app asks for are published
+        id: lists
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          games=("$RUNNER_TEMP"/app/Payload/*.app/dm/games)
+          if [ -f "${games[0]}/pso_lists.tsv" ]; then python3 -I scripts/seed-lists.py online "${games[0]}"; else echo "this app asks for none"; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: failure() && steps.lists.outcome == 'failure'
+        with:
+          name: seed-lists
+          path: dist/seed-lists/
           retention-days: 7
 
       - name: Attach to the release and publish it

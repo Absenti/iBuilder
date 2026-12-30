@@ -1,0 +1,651 @@
+# 0910-nvn-bindless-sparse-write-b2b-coherence
+#
+# Upstream: seedds/nxnative f6a8b4f79 (MIT).
+#
+# Ensures bindless texture pool tables observe in-place writes to sparse-pool
+# storage and intra-submission CopyBufferToBuffer runs:
+# - Splits WATCH_SPARSE physical-page writes (nvn_dirty_sparse_phys_writes) from
+#   shadow-copy notifications, records shadowed sparse write virtual ranges in
+#   g_vsh_note (nvn_sparse_shadow_gen / _notes / _since), runs treg_sparse_notes()
+#   after nvn_shadow_sync() in mtl_sub_begin(), notifies materialized sparse
+#   descriptors (NvPkg, pk->ps, NvSparseTbuf) on overlapping shadow writes or
+#   confirmed WATCH_SPARSE writes, gates mtl_sub_can_coalesce(), and replaces the
+#   60-frame throttle in sparse_look() / sparse_buf_tex_refresh().
+# - Defers treg_sparse_notes() and treg_sampled_pkg_notes(0) from b2b_flush() to
+#   the next non-OP_COPY_B2B command boundary in mtl_exec() (outside g_rmu) via
+#   g_b2b_notes_pend and gates mtl_sub_can_coalesce() on it.
+#
+# Deviations from upstream:
+# - pkg_edges_clean() GPU-write bailout is already present in a stricter
+#   sub-page form (gw_live_exact / sbw_hits_exact) via 0867; not duplicated.
+# - Added full teardown resets in hle_nvn_teardown.inc (g_vsh_gen, g_vsh_note)
+#   and nvn_teardown.inc (g_sp_sh_noted, g_sp_phys_noted, g_b2b_notes_pend,
+#   file-scope g_sp_notes_shr).
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_pool_notes 2 failed (intra-submission OP_COPY_B2B),
+#   t_sparse_pool_cache 137 checks / 3 failed (aligned CPU write, shadowed B2B,
+#   consecutive placement-sparse rewrites < 60 frames).
+# - AFTER: t_dirty_slots OK, t_pool_notes 206/206, t_sparse_pool_cache 137/137,
+#   t_sparse_shadow 116/116, t_sparse_tiles 4387/4387, t_sparse_copy 130/130,
+#   t_pkg_edges_oom 54/54, t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -4738,6 +4738,9 @@ static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_v
+ // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
+ enum { VNOTE_N = 8192 };
+ static struct { uint64_t gen, lo, hi; } g_vnote[VNOTE_N];   // under g_vp_mu
++// Shadowed sparse copy writes' host virtual ranges [lo, hi) (vshadow_written -> nvn_sparse_shadow_notes)
++static _Atomic uint64_t g_vsh_gen;
++static struct { uint64_t gen, lo, hi; } g_vsh_note[VNOTE_N];   // under g_vp_mu
+ static struct vpool *vpool_of(const pool_t *o) { return o->vp; }
+ // An address in the pool's own range has left the host before its first mapping: an object keeps it (a texture's or event's storage, command memory) or the game was given it (a buffer
+ // or texture address, a map). The range then stays, so the first mapping makes the pool sparse rather than giving the range back for an alias (MapVirtual)
+@@ -4872,7 +4875,14 @@ static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l =
+ static const uint8_t *vpte_mem(const struct vpool *v, const vpte *e, uint64_t o) { return !e || !e->phys ? NULL : e->shadow ? v->base + (o & ~0xFFFull) : e->phys; }
+ static void vshadow_written(struct vpool *v, uint64_t lo, uint64_t hi) {   // the shadow copy changed over [lo, hi): textures over it upload again (nvn_sparse_since)
+     nvn_dirty_touch(); nvn_dirty_note_sparse_write(); uint64_t st = nvn_dirty_now();
+-    for (uint64_t o = lo & ~0xFFFull; o < hi && o < v->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
++    uint64_t vlo = lo & ~0xFFFull, vhi = hi < v->size ? hi : v->size;
++    if (vhi > vlo) {
++        uint64_t gen = atomic_fetch_add(&g_vsh_gen, 1) + 1;
++        g_vsh_note[gen % VNOTE_N].gen = gen;
++        g_vsh_note[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + vlo;
++        g_vsh_note[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + vhi;
++    }
++    for (uint64_t o = vlo; o < vhi; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
+ }
+ // For the address notes (nvn_mtl.m dm_gfx_addr_note, DM_CTL "addr", the crash dump): the sparse pool an address is in, whether its page is mapped, and the mapped run holding it.
+ // Takes g_vp_mu only if it is free (the crash dump may run with it held)
+@@ -6119,6 +6129,36 @@ int nvn_sparse_notes(uint64_t *seen, uint64_t (*out)[2], int max) {
+     }
+     *seen = now; pthread_mutex_unlock(&g_vp_mu); return n;
+ }
++uint64_t nvn_sparse_shadow_gen(void) { return atomic_load(&g_vsh_gen); }
++int nvn_sparse_shadow_notes(uint64_t *seen, uint64_t (*out)[2], int max) {
++    pthread_mutex_lock(&g_vp_mu);
++    uint64_t now = atomic_load(&g_vsh_gen); int n = 0;
++    if (now - *seen > (uint64_t)max || now - *seen > VNOTE_N) n = -1;
++    else for (uint64_t g = *seen + 1; g <= now; g++) {
++        if (g_vsh_note[g % VNOTE_N].gen != g) { n = -1; break; }
++        out[n][0] = g_vsh_note[g % VNOTE_N].lo; out[n][1] = g_vsh_note[g % VNOTE_N].hi; n++;
++    }
++    *seen = now; pthread_mutex_unlock(&g_vp_mu); return n;
++}
++int nvn_sparse_shadow_since(const void *pool, uint64_t a, uint64_t n, uint64_t stamp) {
++    if (!n) return 0;
++    pthread_mutex_lock(&g_vp_mu);
++    struct vpool *v = vpool_at(pool, a);
++    int hit = 0;
++    if (v && v->nsh) {
++        uint64_t lo = a - (uint64_t)(uintptr_t)v->base, hi = n < v->size - lo ? lo + n : v->size;
++        for (size_t k = vshadow_first(v, lo); k < v->nsh && v->sh[k].voff < hi && !hit; k++) {
++            uint64_t s0 = (lo > v->sh[k].voff ? lo : v->sh[k].voff) & ~0xFFFull;
++            uint64_t s1 = hi < v->sh[k].voff + v->sh[k].size ? hi : v->sh[k].voff + v->sh[k].size;
++            for (uint64_t o = s0; o < s1; o += 0x1000) {
++                const vpte *e = vpt_get(v, o);
++                if (e && e->shadow && e->wst > stamp) { hit = 1; break; }
++            }
++        }
++    }
++    pthread_mutex_unlock(&g_vp_mu);
++    return hit;
++}
+ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
+     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); uint64_t miss = 0;
+     if (!v) { pthread_mutex_unlock(&g_vp_mu); memset(dst, 0, n); return n; }
+diff --git a/dm/gfx/nvn/hle_nvn_teardown.inc b/dm/gfx/nvn/hle_nvn_teardown.inc
+--- a/dm/gfx/nvn/hle_nvn_teardown.inc
++++ b/dm/gfx/nvn/hle_nvn_teardown.inc
+@@ -51,6 +51,8 @@ void nvn_hle_teardown(void) {
+     g_nvun = 0;
+     memset(g_vun, 0, sizeof g_vun);
+     memset(g_vnote, 0, sizeof g_vnote);
++    atomic_store(&g_vsh_gen, 0);
++    memset(g_vsh_note, 0, sizeof g_vsh_note);
+     pthread_mutex_unlock(&g_vp_mu);
+ 
+     pthread_mutex_lock(&g_hostseg_mu);
+diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
+--- a/dm/gfx/nvn/nvn_dirty.c
++++ b/dm/gfx/nvn/nvn_dirty.c
+@@ -273,12 +273,15 @@ static _Atomic(pthread_t) g_own; static _Atomic uint64_t g_own_writes;
+ static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_order_relaxed); if (o && pthread_equal(o, pthread_self())) atomic_fetch_add(&g_own_writes, 1); }
+ void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
+ uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
+-static _Atomic uint64_t g_sparse_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
++static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
+ static void watch_note(range_t *r, uintptr_t p) {
+     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
+     if (!w) return;
+     uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
+-    if (prev & WATCH_SPARSE) atomic_fetch_add(&g_sparse_writes, 1);
++    if (prev & WATCH_SPARSE) {
++        atomic_fetch_add(&g_sparse_writes, 1);
++        atomic_fetch_add(&g_sparse_phys_writes, 1);
++    }
+     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
+ }
+ static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
+@@ -733,6 +736,7 @@ void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0
+ // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
+ void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
+ uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
++uint64_t nvn_dirty_sparse_phys_writes(void) { return atomic_load(&g_sparse_phys_writes); }
+ void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
+ // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
+ void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }
+diff --git a/dm/gfx/nvn/nvn_dirty.h b/dm/gfx/nvn/nvn_dirty.h
+--- a/dm/gfx/nvn/nvn_dirty.h
++++ b/dm/gfx/nvn/nvn_dirty.h
+@@ -12,7 +12,8 @@ void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed);    // Cumulative
+ int nvn_dirty_tracked(const void *addr, size_t len);
+ void nvn_dirty_protect(const void *addr, size_t len);              // Set the covered pages read-only
+ void nvn_dirty_protect_sparse(const void *addr, size_t len);       // The same, for the pages behind a placement sparse tile or whole-uploaded sparse texture: a later write to one moves nvn_dirty_sparse_writes
+-uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way
++uint64_t nvn_dirty_sparse_writes(void);                            // Writes so far to pages protected that way (plus shadow copy updates via nvn_dirty_note_sparse_write)
++uint64_t nvn_dirty_sparse_phys_writes(void);                       // Writes so far to physical pages armed with WATCH_SPARSE (excludes shadow copy updates)
+ void nvn_dirty_note_sparse_write(void);                            // Record a write to sparse-backed storage that did not fault on a watched page (shadow copy update)
+ void nvn_dirty_protect_shadow(const void *addr, size_t len);       // The same, for physical pages behind a misaligned sparse shadow copy: a later write moves nvn_dirty_shadow_writes
+ uint64_t nvn_dirty_shadow_writes(void);                            // Writes so far to pages protected for shadow copies
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4286,7 +4286,7 @@ static void up_owner_check(const char *where) {
+ static id<MTLCommandBuffer> q_cb(void) { if (on_sub_thread()) { up_flush(); rec_drain(); up_wait_zero(&g_up_pending, WS_OLDQ); } return cl_cb(); }
+ static post_op *g_post; static size_t g_npost, g_postcap;
+ enum { B2B_MAX = 4096 };   // Destinations of the current run of buffer copies (b2b_note, b2b_flush)
+-static uint64_t g_b2b_lo[B2B_MAX], g_b2b_hi[B2B_MAX]; static int g_b2b_n, g_b2b_over;
++static uint64_t g_b2b_lo[B2B_MAX], g_b2b_hi[B2B_MAX]; static int g_b2b_n, g_b2b_over, g_b2b_notes_pend;
+ // A command buffer can contain several runs. Keep the union of their destination ranges until it commits.
+ enum { B2B_PENDING_MAX = 64 };
+ static uint64_t g_b2b_pending_gen, g_b2b_pending_lo = UINT64_MAX, g_b2b_pending_hi;
+@@ -4397,12 +4397,12 @@ void mtl_sub_begin(void) {
+     if (dm_frame_deadline_on()) dm_frame_deadline_begin(fdl_now());
+     mtl_init(); g_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+     g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
+-    treg_sparse_notes();   // the mappings made before this submission
+     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
+     { void nvn_shadow_sync(void); void nvn_shadow_sub_begin(uint64_t, uint64_t); uint64_t nvn_shadow_trim(uint64_t, uint64_t, uint64_t);
+       nvn_shadow_sync();   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
+       if ((g_sub_serial & 63) == 0) (void)nvn_shadow_trim(g_done, g_sub_serial, 256);   // reclaim idle completed shadow page snapshots
+       nvn_shadow_sub_begin(g_fence + 1, g_sub_serial); }
++    treg_sparse_notes();   // sparse mappings, run replacements, shadow syncs, and physical writes made before this submission
+     int pkg_kept_full = 0;
+     if (g_pkg_kept) {
+         g_pkg_kept = 0;
+@@ -4467,7 +4467,7 @@ void mtl_sub_begin(void) {
+     // The overflow buffer created when the previous submission ran out of slots (see g_vis_n >= VIS_SLOTS): retire it. It used to be just cleared here and stayed in the residency set for good (from d2r-mobile 2eb575877)
+     if (g_vis && !vis_in_ring(g_vis)) defer_obj_release(g_vis);
+     g_npost = 0; g_vis = nil; g_vis_n = 0; g_vis_cur = -1; pend_reset();
+-    g_b2b_n = 0; g_b2b_over = 0;   // copies made outside mtl_exec (tests) keep only their completion stamp
++    g_b2b_n = 0; g_b2b_over = 0; g_b2b_notes_pend = 0;   // copies made outside mtl_exec (tests) keep only their completion stamp
+     g_vis_ring_i = -1;   // its visibility buffer is taken by its first pass that counts samples (vis_take)
+     void arena_begin(void); arena_begin();
+     if (atomic_load_explicit(&g_wt_pending, memory_order_acquire)) wt_flush_pending();
+@@ -8793,6 +8793,7 @@ static void up_blit_add_fill(id<MTLBuffer> src, size_t off, size_t row, size_t i
+ static uint64_t g_direct_uploads, g_direct_dispatches;
+ int nvn_host_readable(uint64_t a, uint64_t n);   // hle_nvn.c: guest memory and sparse pools
+ uint64_t nvn_sparse_gen(void); uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n); int nvn_sparse_notes(uint64_t *seen, uint64_t (*out)[2], int max);
++uint64_t nvn_sparse_shadow_gen(void); int nvn_sparse_shadow_notes(uint64_t *seen, uint64_t (*out)[2], int max); int nvn_sparse_shadow_since(const void *pool, uint64_t a, uint64_t n, uint64_t stamp);
+ int nvn_sparse_pages(const void *pool, uint64_t a, uint64_t n, const uint8_t **out);
+ // A texture of a sparse pool uploaded whole (pkg_upload_) is its storage as the pool's page table maps it: the physical memory behind each 4 KB page, 0 where nothing is mapped. The GPU
+ // reads and writes it there through a table of each page's GPU address, so that both happen in the queue's order. A copy into such a texture, a clear or a render pass writes that
+@@ -9495,7 +9496,7 @@ @interface NvSparse : NSObject { @public
+     uint64_t gen, stamp;               // the page table's generation and the dirty-page stamp at the last look
+     int gpu;                           // the GPU writes it (a render target or image): tiles are mapped and unmapped, nothing is uploaded
+     uint64_t seq;                      // the pool's change log up to here has been handled (nvn_sparse_log_read)
+-    uint64_t wseen, wframe, wown;      // sparse writes, frame and replay-ordered writes at the last tile sync
++    uint64_t wseen, wphys_seen, wsh_seen, wframe, wown;      // sparse writes (total, WATCH_SPARSE physical, shadow-gen), frame and replay-ordered writes at the last tile sync
+     uint8_t undrawn, is3d;             // undrawn: a 2D tile was mapped since the GPU last wrote through this texture; is3d: 3D placement sparse (MTLSparsePageSize16)
+ } @end   // tex is weak: the NvPkg of a packaged texture owns it, a GPU texture owns its NvSparse (sparse_gpu_look)
+ @implementation NvSparse
+@@ -9787,8 +9788,9 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
+     if (whole) s->wown = nvn_dirty_own_writes();   // a mapping-only scan has not checked writes into the tiles already mapped
+     enum { RANGES = 4096 }; uint64_t (*ranges)[2] = NULL; int nr = -1;
+     uint64_t gen = nvn_sparse_gen(), stamp = nvn_dirty_now();
++    uint64_t sp_phys = nvn_dirty_sparse_phys_writes(), sh_gen = nvn_sparse_shadow_gen(), sw = nvn_dirty_sparse_writes();
+     if (whole == 1) s->seq = nvn_sparse_log_seq(t->pool);
+-    else if (whole >= 2) { s->wseen = nvn_dirty_sparse_writes(); s->wframe = atomic_load(&g_cur_frame); }
++    if (whole) { s->wseen = sw; s->wphys_seen = sp_phys; s->wsh_seen = sh_gen; s->wframe = atomic_load(&g_cur_frame); }
+     else { if (!(ranges = malloc(RANGES * sizeof *ranges))) MDIE("sparse mapping ranges"); nr = nvn_sparse_log_read(t->pool, &s->seq, ranges, RANGES); if (!nr) { free(ranges); return; } }
+     uint32_t nheaps = (uint32_t)(s->is3d ? g_sp16_heaps.count : g_sp_heaps.count) + 64;
+     sp_look c = {.s = s, .t = t, .tex = stex, .nheaps = nheaps, .zb = s->is3d ? zero_buf((size_t)SP16_UNIT * SP16_PAGE * 2) : nil, .force = whole == 3, .stamp = stamp}; c.bpb = nvn_fmt_bpb(t->d.format, &c.bw, &c.bh);
+@@ -9834,12 +9836,19 @@ static void sparse_sync(NvSparse *s, const tex_t *t, int whole) {
+                   (unsigned long long)c.up, (unsigned long long)c.unmapped, (unsigned long long)g_sp_live, (unsigned long long)g_sp_shared, (unsigned long long)g_sp_peak, (unsigned long long)(g_sp_peak * SP_TILE >> 20));
+     } }
+ }
+-// A look when the texture is resolved: only a new mapping request in its pool costs anything, or a write to a page behind a tile, which no game seen does to a tile it keeps mapped (none of 42,072
+-// in Mario Kart World's first race): at most once a second, as the look goes over every mapped tile, so a rewritten tile can show its old content for that long
++// A look when the texture is resolved: only a new mapping request in its pool costs anything, or a write to a WATCH_SPARSE physical page or overlapping shadow copy.
+ static inline void sparse_look(NvSparse *s, const tex_t *t) {
+     if (nvn_sparse_log_seq(t->pool) != s->seq) sparse_sync(s, t, 0);
+     if (atomic_load_explicit(&g_up_lost_n, memory_order_relaxed) && !s->gpu && up_lost_take(s->tex)) { sparse_sync(s, t, 3); return; }
+-    if (!s->gpu && nvn_dirty_sparse_writes() != s->wseen && (s->wown != nvn_dirty_own_writes() || atomic_load(&g_cur_frame) - s->wframe >= 60)) sparse_sync(s, t, 2);
++    if (!s->gpu) {
++        uint64_t sp_phys = nvn_dirty_sparse_phys_writes(), sh_gen = nvn_sparse_shadow_gen();
++        if (sp_phys != s->wphys_seen) {
++            sparse_sync(s, t, 2);
++        } else if (sh_gen != s->wsh_seen) {
++            if (nvn_sparse_shadow_since(t->pool, (uint64_t)(uintptr_t)t->mem, t->L.size, s->stamp)) sparse_sync(s, t, 2);
++            else { s->wsh_seen = sh_gen; s->wseen = nvn_dirty_sparse_writes(); }
++        }
++    }
+ }
+ static char g_sp_key;   // a GPU texture's NvSparse, as its associated object
+ static _Atomic uint64_t g_sp_gpu_n;
+@@ -12219,7 +12228,8 @@ static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+ @interface NvSparseTbuf : NSObject {
+ @public
+     id<MTLBuffer> buf;
+-    uint64_t seq, vgen, stamp, wseen, wown, wframe, mapped_end;
++    uint64_t seq, vgen, stamp, wseen, wphys_seen, wsh_seen, wown, wframe, mapped_end;
++    uint8_t sp_untracked;
+ }
+ @end
+ @implementation NvSparseTbuf
+@@ -12258,8 +12268,9 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
+                 id<MTLBuffer> sb = [g_dev newBufferWithLength:row_ options:MTLResourceStorageModeShared];
+                 if (!sb) { RED_ONCE(39, "cannot create sparse buffer texture: %u elements format %#x", t->d.width, t->d.format); return nil; }
+                 uint64_t vg = nvn_sparse_gen(), stmp = nvn_dirty_now();
++                uint64_t sp_phys = nvn_dirty_sparse_phys_writes(), sh_gen = nvn_sparse_shadow_gen(), sw = nvn_dirty_sparse_writes();
+                 nvn_sparse_copy_tbuf(t->pool, (uint64_t)t->mem, copy_bytes, (uint8_t *)sb.contents, NULL);
+-                nvn_sparse_protect(t->pool, (uint64_t)t->mem, copy_bytes);
++                int tracked = nvn_sparse_protect(t->pool, (uint64_t)t->mem, copy_bytes);
+                 res_add(sb);
+                 MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)pf width:mtw resourceOptions:sb.resourceOptions
+                                                                                                  usage:tbuf_usage((MTLPixelFormat)pf)];
+@@ -12267,8 +12278,8 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
+                 if (!mt) { defer_obj_release(sb); RED_ONCE(39, "cannot create sparse buffer texture: %u elements format %#x", t->d.width, t->d.format); return nil; }
+                 NvSparseTbuf *stb = [NvSparseTbuf new];
+                 stb->buf = sb; stb->seq = nvn_sparse_log_seq(t->pool); stb->vgen = vg; stb->stamp = stmp;
+-                stb->wseen = nvn_dirty_sparse_writes(); stb->wown = nvn_dirty_own_writes();
+-                stb->wframe = atomic_load(&g_cur_frame); stb->mapped_end = mapped_end;
++                stb->wseen = sw; stb->wphys_seen = sp_phys; stb->wsh_seen = sh_gen; stb->wown = nvn_dirty_own_writes();
++                stb->wframe = atomic_load(&g_cur_frame); stb->mapped_end = mapped_end; stb->sp_untracked = (uint8_t)!tracked;
+                 objc_setAssociatedObject(mt, &g_tbuf_sparse_key, stb, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                 return mt;
+             }
+@@ -12325,21 +12336,24 @@ - (void)dealloc { if (buf) defer_obj_release(buf); }
+         NvSparseTbuf *stb = objc_getAssociatedObject(root, &g_tbuf_sparse_key);
+         if (stb) {
+             uint64_t lseq = nvn_sparse_log_seq(t->pool);
+-            uint64_t sw = nvn_dirty_sparse_writes();
++            uint64_t sp_phys = nvn_dirty_sparse_phys_writes(), sh_gen = nvn_sparse_shadow_gen(), sw = nvn_dirty_sparse_writes();
+             uint64_t fnow = atomic_load(&g_cur_frame);
+             int map_chg = lseq != stb->seq;
+-            int cpu_chg = sw != stb->wseen && (stb->wown != nvn_dirty_own_writes() || fnow - stb->wframe >= 60);
+-            if (!map_chg && !cpu_chg) return cur;
++            int cpu_chg = stb->sp_untracked || sp_phys != stb->wphys_seen ||
++                          (sh_gen != stb->wsh_seen && nvn_sparse_shadow_since(t->pool, (uint64_t)(uintptr_t)t->mem, need, stb->stamp));
++            if (!map_chg && !cpu_chg) { stb->wsh_seen = sh_gen; stb->wseen = sw; return cur; }
+             if (!need || !bpb || !t->mem) { own_drop_object(root); return nil; }
+             if (!mtl_addr((uint64_t)(uintptr_t)t->mem, need, &mb, &mo)) {
+                 uint64_t mapped_end = 0;
+                 int has = t->pool && nvn_sparse_pool(t->pool) && nvn_sparse_copy_tbuf(t->pool, (uint64_t)(uintptr_t)t->mem, need, NULL, &mapped_end);
+                 if (!has) { own_drop_object(root); return nil; }
+-                int dirty = (mapped_end != stb->mapped_end) ||
++                int dirty = stb->sp_untracked || (mapped_end != stb->mapped_end) ||
+                             nvn_sparse_since(t->pool, (uint64_t)(uintptr_t)t->mem, need, stb->vgen, stb->stamp);
+                 if (!dirty) {
+                     stb->seq = lseq;
+                     stb->wseen = sw;
++                    stb->wphys_seen = sp_phys;
++                    stb->wsh_seen = sh_gen;
+                     stb->wown = nvn_dirty_own_writes();
+                     stb->wframe = fnow;
+                     return cur;
+@@ -16460,17 +16474,20 @@ static void treg_sampled_pkg_notes(int force_full) {
+ // mappings made before it (sparse_checked), so those made during its replay are noted at the next one. Before, once any sparse mapping existed, every serial change sent every ID
+ // down the slow path and built every texture pool table whole, and a mapping change with no serial change in between was not seen at all (PR #1721, NicholasDominici)
+ static int *g_treg_sp; static size_t g_ntreg_sp, g_treg_sp_cap;   // the IDs registered with a texture of a sparse pool (treg_t.sp; one that no longer holds one leaves at the next note), under g_rmu
+-static uint64_t g_sp_noted, g_prun_noted;   // the mapping and pool-run-replacement generations noted so far (the submit thread)
++static uint64_t g_sp_noted, g_prun_noted, g_sp_sh_noted, g_sp_phys_noted;   // the mapping, pool-run-replacement, shadow-write, and WATCH_SPARSE physical-write generations noted so far (the submit thread)
+ static void tb2_gone_drop_bufs(const void *const *bufs, int nb);
+-static uint64_t (*g_sp_notes_r)[2], (*g_sp_notes_pr)[2], *g_sp_notes_ser;
++static uint64_t (*g_sp_notes_r)[2], (*g_sp_notes_pr)[2], (*g_sp_notes_shr)[2], *g_sp_notes_ser;
+ static size_t g_sp_notes_ser_cap;
+ static void treg_sparse_notes(void) {
+     uint64_t sg_now = nvn_sparse_gen();
+     uint64_t pg_now = atomic_load_explicit(&g_prun_gen, memory_order_acquire);
+-    if (sg_now == g_sp_noted && pg_now == g_prun_noted) return;
++    uint64_t sh_now = nvn_sparse_shadow_gen();
++    uint64_t spw_now = nvn_dirty_sparse_phys_writes();
++    if (sg_now == g_sp_noted && pg_now == g_prun_noted && sh_now == g_sp_sh_noted && spw_now == g_sp_phys_noted) return;
+     enum { NOTES = 4096 }; static const void *pbufs[PRUN_N];
+     if (!g_sp_notes_r) g_sp_notes_r = realloc_or_die(NULL, NOTES * sizeof *g_sp_notes_r, "the sparse mapping notes");
+     if (!g_sp_notes_pr) g_sp_notes_pr = realloc_or_die(NULL, PRUN_N * sizeof *g_sp_notes_pr, "the sparse run notes");
++    if (!g_sp_notes_shr) g_sp_notes_shr = realloc_or_die(NULL, NOTES * sizeof *g_sp_notes_shr, "the sparse shadow write notes");
+     int n = sg_now != g_sp_noted ? nvn_sparse_notes(&g_sp_noted, g_sp_notes_r, NOTES) : 0, m = 0;   // n < 0: too many to look at, every sparse texture is noted
+     if (n > 0) {   // sorted and joined: disjoint ranges in order, so the first that ends past a texture's start is the only one that can overlap it
+         qsort(g_sp_notes_r, (size_t)n, sizeof g_sp_notes_r[0], sp_cmp);
+@@ -16484,7 +16501,15 @@ static void treg_sparse_notes(void) {
+         for (int k = 1; k < pn; k++) { if (g_sp_notes_pr[k][0] <= g_sp_notes_pr[pm][1]) { if (g_sp_notes_pr[k][1] > g_sp_notes_pr[pm][1]) g_sp_notes_pr[pm][1] = g_sp_notes_pr[k][1]; } else { pm++; g_sp_notes_pr[pm][0] = g_sp_notes_pr[k][0]; g_sp_notes_pr[pm][1] = g_sp_notes_pr[k][1]; } }
+         pm++;
+     }
+-    if (!n && !pn) return;
++    int shn = sh_now != g_sp_sh_noted ? nvn_sparse_shadow_notes(&g_sp_sh_noted, g_sp_notes_shr, NOTES) : 0, shm = 0;
++    if (shn > 0) {
++        qsort(g_sp_notes_shr, (size_t)shn, sizeof g_sp_notes_shr[0], sp_cmp);
++        for (int k = 1; k < shn; k++) { if (g_sp_notes_shr[k][0] <= g_sp_notes_shr[shm][1]) { if (g_sp_notes_shr[k][1] > g_sp_notes_shr[shm][1]) g_sp_notes_shr[shm][1] = g_sp_notes_shr[k][1]; } else { shm++; g_sp_notes_shr[shm][0] = g_sp_notes_shr[k][0]; g_sp_notes_shr[shm][1] = g_sp_notes_shr[k][1]; } }
++        shm++;
++    }
++    int phys_chg = spw_now != g_sp_phys_noted;
++    g_sp_phys_noted = spw_now;
++    if (!n && !pn && !shn && !phys_chg) return;
+     size_t ns = 0, w = 0;
+     os_unfair_lock_lock(&g_rmu);
+     if (pn) tb2_gone_drop_bufs(pbufs, npb);
+@@ -16501,8 +16526,30 @@ static void treg_sparse_notes(void) {
+             if (pn < 0) hit = 1;
+             else { int a = 0, b = pm; while (a < b) { int c = (a + b) / 2; if (g_sp_notes_pr[c][1] <= lo) a = c + 1; else b = c; } hit = a < pm && g_sp_notes_pr[a][0] < hi; }
+         }
+-        if (!hit) continue;
+-        if (rp->stand_no == STAND_WAIT) rp->stand_no = 0;   // a stand-in refused for an unmapped page: looked at again (stand_make_)
++        int write_hit = 0;
++        if (!hit && rp->view && (rp->view_pkg || rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER)) {
++            if (shn < 0) write_hit = 1;
++            else if (shm) { int a = 0, b = shm; while (a < b) { int c = (a + b) / 2; if (g_sp_notes_shr[c][1] <= lo) a = c + 1; else b = c; } write_hit = a < shm && g_sp_notes_shr[a][0] < hi; }
++            if (!write_hit && phys_chg) {
++                if (rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER) {
++                    id<MTLTexture> root = (__bridge id<MTLTexture>)rp->view;
++                    while (root.parentTexture) root = root.parentTexture;
++                    NvSparseTbuf *stb = objc_getAssociatedObject(root, &g_tbuf_sparse_key);
++                    if (stb && (stb->sp_untracked || nvn_sparse_since(rp->t.pool, lo, stb->mapped_end, ~0ull, stb->stamp))) write_hit = 1;
++                } else {
++                    id h = (__bridge id)own_peek_ref(rp->t.serial);
++                    if ([h isKindOfClass:[NvPkg class]]) {
++                        NvPkg *pk = (NvPkg *)h;
++                        if (pk->ps) { NvSparse *ps = (NvSparse *)pk->ps; if (!ps->gpu && nvn_sparse_since(rp->t.pool, lo, rp->t.L.size, ~0ull, ps->stamp)) write_hit = 1; }
++                        else if (pk->sp_untracked || nvn_sparse_since(rp->t.pool, lo, rp->t.L.size, pk->vgen, pk->stamp)) write_hit = 1;
++                    } else if (!h) {
++                        write_hit = 1;
++                    }
++                }
++            }
++        }
++        if (!hit && !write_hit) continue;
++        if (hit && rp->stand_no == STAND_WAIT) rp->stand_no = 0;   // a stand-in refused for an unmapped page: looked at again (stand_make_)
+         if (!rp->t.serial) continue;
+         if (ns == g_sp_notes_ser_cap) { g_sp_notes_ser_cap = g_sp_notes_ser_cap ? g_sp_notes_ser_cap * 2 : 64; g_sp_notes_ser = realloc_or_die(g_sp_notes_ser, g_sp_notes_ser_cap * sizeof *g_sp_notes_ser, "the sparse mapping notes"); }
+         g_sp_notes_ser[ns++] = rp->t.serial;
+@@ -40629,6 +40676,7 @@ static void b2b_flush(void) {
+     if (++g_b2b_runs <= 3 || g_b2b_runs % 500 == 0) MLOG("buffer copy runs %llu: %llu prefixes submitted for dependent GPU uploads, %.1f MB stamped%s",
+         (unsigned long long)g_b2b_runs, (unsigned long long)g_b2b_cuts, g_b2b_bytes / 1048576.0, g_b2b_over ? ", range list overflowed (merged)" : "");
+     g_b2b_n = 0; g_b2b_over = 0;
++    g_b2b_notes_pend = 1;   // notify bindless pool tables outside g_rmu at the next command boundary in mtl_exec
+ }
+ void mtl_exec(const uint8_t *p) {
+     g_tess_nrun = 0;
+@@ -40646,11 +40694,12 @@ void mtl_exec(const uint8_t *p) {
+             { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
+         }
+         const void *a = p + 8;
+-        if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_ndraw_copy) != 0, 0)) {
++        if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_b2b_notes_pend | g_ndraw_copy) != 0, 0)) {
+             if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
+             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
+             if (g_mrun.n && !geo_mesh_keeps(h.op) && !(h.op == OP_END && g_ret_n)) geo_mesh_flush();   // see geo_mesh_keeps
+             if (g_b2b_n && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) b2b_flush();
++            if (g_b2b_notes_pend && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) { g_b2b_notes_pend = 0; treg_sparse_notes(); treg_sampled_pkg_notes(0); }
+             if (g_ndraw_copy && h.op != OP_COPY_B2B && h.op != OP_DRAW_IDX) {
+                 int keep = draw_binding_op(h.op);
+                 if (h.op == OP_UPDATE_UB) { uint64_t range[2]; memcpy(range, a, sizeof range); keep = !draw_copy_hit(range[0], range[1], 1); }
+@@ -40902,11 +40951,12 @@ int mtl_sub_can_coalesce(int has_write) {
+     // Only coalesce consecutive NQ_COMMANDS nodes when no compute/blit/TF encoder, tracked GPU write
+     // outside an open render pass, shader write, dirty bindless alias, or pending mtl_sub_begin()
+     // CPU->GPU sync requires a submission boundary.
+-    if (g_blit || g_tf_enc || g_b2b_n || g_pass_swrite || g_nua_bdirty || g_pkg_kept || g_nmovie_kept) return 0;
++    if (g_blit || g_tf_enc || g_b2b_n || g_b2b_notes_pend || g_pass_swrite || g_nua_bdirty || g_pkg_kept || g_nmovie_kept) return 0;
+     if (has_write && !g_enc) return 0;
+     if (atomic_load_explicit(&g_wt_pending, memory_order_acquire)) return 0;
+     if (atomic_load_explicit(&g_big_retire_n, memory_order_acquire)) return 0;
+-    if (nvn_sparse_gen() != g_sp_noted || atomic_load_explicit(&g_prun_gen, memory_order_acquire) != g_prun_noted) return 0;
++    if (nvn_sparse_gen() != g_sp_noted || atomic_load_explicit(&g_prun_gen, memory_order_acquire) != g_prun_noted ||
++        nvn_sparse_shadow_gen() != g_sp_sh_noted || nvn_dirty_sparse_phys_writes() != g_sp_phys_noted) return 0;
+     { int nvn_shadow_pending(void); if (nvn_shadow_pending()) return 0; }
+     return 1;
+ }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -183,7 +183,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     free(g_treg); g_treg = NULL; g_ntreg = 0;
+     free(g_treg_transient); g_treg_transient = NULL; g_ntreg_transient = g_treg_transient_cap = 0;
+     g_retired_used_sub = 0;
+-    free(g_treg_sp); g_treg_sp = NULL; g_ntreg_sp = g_treg_sp_cap = 0; g_sp_noted = 0;
++    free(g_treg_sp); g_treg_sp = NULL; g_ntreg_sp = g_treg_sp_cap = 0; g_sp_noted = 0; g_sp_sh_noted = 0; g_sp_phys_noted = 0; g_b2b_notes_pend = 0;
+     memset(g_seen_done, 0, sizeof g_seen_done); g_seen_sub = ~0ull;
+     memset(g_seen_todo, 0, sizeof g_seen_todo);
+     memset(g_seen_typed, 0, sizeof g_seen_typed);
+@@ -397,6 +397,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     free(g_sp_ph); g_sp_ph = NULL; g_sp_phcap = g_sp_phn = 0;
+     free(g_sp_notes_r); g_sp_notes_r = NULL;
+     free(g_sp_notes_pr); g_sp_notes_pr = NULL;
++    free(g_sp_notes_shr); g_sp_notes_shr = NULL;
+     free(g_sp_notes_ser); g_sp_notes_ser = NULL; g_sp_notes_ser_cap = 0;
+     free(g_gmem_slots); g_gmem_slots = NULL; g_gmem_nslots = g_gmem_cslots = 0;
+     free(g_cbs); g_cbs = NULL; g_cbs_n = g_cbs_cap = 0;
+diff --git a/dm/gfx/tests/t_dirty_slots.c b/dm/gfx/tests/t_dirty_slots.c
+--- a/dm/gfx/tests/t_dirty_slots.c
++++ b/dm/gfx/tests/t_dirty_slots.c
+@@ -304,23 +304,30 @@ static void test_watch_shadow_and_dlog(void) {
+     nvn_dirty_protect_sparse(p1 + pg, pg);
+     nvn_dirty_protect_shadow(p2, pg);
+     uint64_t stamp = nvn_dirty_now();
+-    uint64_t sp0 = nvn_dirty_sparse_writes(), sh0 = nvn_dirty_shadow_writes();
++    uint64_t sp0 = nvn_dirty_sparse_writes(), spp0 = nvn_dirty_sparse_phys_writes(), sh0 = nvn_dirty_shadow_writes();
+     uint64_t cur = nvn_dirty_log_now();
+ 
+     p1[0] = 1;
+     EXPECT("plain protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
+     EXPECT("plain protected write leaves sparse_writes unchanged", 0, (long long)(nvn_dirty_sparse_writes() - sp0));
++    EXPECT("plain protected write leaves sparse_phys_writes unchanged", 0, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
+     EXPECT("max_gen fast-skip keeps untouched pool p2 clean", 0, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
+ 
+     p1[pg] = 2;
+     EXPECT("sparse-protected write bumps sparse_writes only", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
++    EXPECT("sparse-protected write bumps sparse_phys_writes", 1, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
+     EXPECT("sparse-protected write leaves shadow_writes unchanged", 0, (long long)(nvn_dirty_shadow_writes() - sh0));
+ 
+     p2[0] = 3;
+     EXPECT("shadow-protected write bumps shadow_writes", 1, (long long)(nvn_dirty_shadow_writes() - sh0));
+     EXPECT("shadow-protected write leaves sparse_writes unchanged", 1, (long long)(nvn_dirty_sparse_writes() - sp0));
++    EXPECT("shadow-protected write leaves sparse_phys_writes unchanged", 1, (long long)(nvn_dirty_sparse_phys_writes() - spp0));
+     EXPECT("shadow-protected write marks p2 dirty via span", 1, nvn_dirty_since_span(s2, p2, 4 * pg, stamp));
+ 
++    nvn_dirty_note_sparse_write();
++    EXPECT("nvn_dirty_note_sparse_write bumps sparse_writes without bumping sparse_phys_writes", 1,
++           nvn_dirty_sparse_writes() - sp0 == 2 && nvn_dirty_sparse_phys_writes() - spp0 == 1);
++
+     uintptr_t pgs[16];
+     int n = nvn_dirty_log_take(&cur, pgs, 16);
+     EXPECT("dlog captured exact 3 dirtied host pages", 3, n);
+diff --git a/dm/gfx/tests/t_pool_notes.m b/dm/gfx/tests/t_pool_notes.m
+--- a/dm/gfx/tests/t_pool_notes.m
++++ b/dm/gfx/tests/t_pool_notes.m
+@@ -512,6 +512,39 @@ int main(void) { @autoreleasepool {
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&npool);
+         munmap(nm, LEN);
+ 
++        // Intra-submission OP_COPY_B2B into a bindless sampled packaged texture must notify pool_gpu before later draws in the same submission
++        {
++            uint8_t *src_mem = pages();
++            memset(src_mem, 0x66, LEN);
++            pool_t spool = {0};
++            pool_builder_t spb = {.mem = src_mem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++            CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&spool, (const NVNmemoryPoolBuilder *)&spb), "b2b source pool initialized");
++            mtl_sub_begin();
++            id<MTLBuffer> before_b2b = table_current();
++            uint64_t e1_before = entry(before_b2b, 1);
++            uint64_t reups_before = g_pkg_reuploads;
++            uint64_t cuts_before = g_b2b_cuts;
++            uint8_t cmd[40];
++            op_hdr h0 = {.op = OP_COPY_B2B, .size = 32}, h1 = {.op = OP_END, .size = 8};
++            uint64_t copy_src = (uint64_t)(uintptr_t)src_mem, copy_dst = (uint64_t)(uintptr_t)pm, copy_len = 4096;
++            memcpy(cmd, &h0, 8);
++            memcpy(cmd + 8, &copy_src, 8);
++            memcpy(cmd + 16, &copy_dst, 8);
++            memcpy(cmd + 24, &copy_len, 8);
++            memcpy(cmd + 32, &h1, 8);
++            mtl_exec(cmd);
++            id<MTLBuffer> after_b2b = table_current();
++            CHECK(after_b2b != before_b2b && entry(after_b2b, 1) != e1_before,
++                  "intra-submission OP_COPY_B2B updates bindless pool table in the same submission");
++            CHECK(entry(after_b2b, 2) == entry(before_b2b, 2),
++                  "intra-submission OP_COPY_B2B leaves untouched bindless texture IDs unchanged");
++            CHECK(g_pkg_reuploads == reups_before + 1 && g_b2b_cuts > cuts_before,
++                  "intra-submission OP_COPY_B2B triggers dependent upload prefix cut and re-upload");
++            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "b2b submission completed");
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&spool);
++            munmap(src_mem, LEN);
++        }
++
+         // Unregistering cleans up cell and large-list tracking completely
+         mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(3, NULL, NULL);
+         CHECK(g_sampled_pkg_n == 0 && g_sampled_pkg_large_n == 0 && g_sampled_pkg_cells.n == 0,
+diff --git a/dm/gfx/tests/t_sparse_pool_cache.m b/dm/gfx/tests/t_sparse_pool_cache.m
+--- a/dm/gfx/tests/t_sparse_pool_cache.m
++++ b/dm/gfx/tests/t_sparse_pool_cache.m
+@@ -433,6 +433,139 @@ int main(void) { @autoreleasepool {
+         h_nvnTextureFinalize(&btx);
+     }
+ 
++    // Bindless pool_gpu coherence for sparse-pool writes without MapVirtual:
++    // 1) In-place CPU write to an already-mapped aligned physical page
++    // 2) CPU write synced through nvn_shadow_sync() on a misaligned sparse shadow mapping (and no spurious note on unrelated shadow write)
++    // 3) Intra-submission OP_COPY_B2B into both aligned and shadowed sparse textures
++    // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
++    {
++        const uint32_t H = 0xff224488, S1 = 0xff119933, S2 = 0xff8833aa, K1 = 0xffccaa11, K2 = 0xff33ddff, P1 = 0xff102030, P2 = 0xff405060, P3 = 0xff708090;
++        // 1) Aligned physical CPU write -> pool_gpu (no tex_fast, no MapVirtual)
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        uint64_t b0 = g_stat_pool_builds;
++        dm_guest_write_prepare(mem + 0x10000, 0x1000);
++        for (unsigned i = 0; i < 0x1000 / 4; i++) ((uint32_t *)(mem + 0x10000))[i] = H;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(g_stat_pool_builds == b0, "aligned sparse CPU write patches pool table without full rebuild");
++        CHECK(gpu_read(table, 1) == H, "bindless pool_gpu reads in-place CPU write to aligned sparse page");
++
++        // 2) Misaligned sparse shadow copy: nvn_shadow_sync() -> treg_sparse_notes() on the same submission
++        const uint64_t sv = 0x400000, sv_other = 0x500000;
++        const uint64_t sp_off = 0x91000, sp_other = 0x99000;   // 16 KB spans at 4 KB misaligned physical offsets (disjoint host pages) -> per-run shadow copies
++        dm_guest_write_prepare(mem + sp_off, 0x4000);
++        dm_guest_write_prepare(mem + sp_other, 0x4000);
++        for (unsigned i = 0; i < 0x4000 / 4; i++) {
++            ((uint32_t *)(mem + sp_off))[i] = S1;
++            ((uint32_t *)(mem + sp_other))[i] = 0xdeadbeef;
++        }
++        CHECK(map(&virt, &phys, sv, sp_off, 0x4000), "misaligned shadow texture mapping");
++        CHECK(map(&virt, &phys, sv_other, sp_other, 0x4000), "unrelated misaligned shadow mapping");
++        CHECK(virt.vp && virt.vp->nsh >= 2, "misaligned 16 KB mappings created per-run shadow copies");
++        NVNtexture stx;
++        h_nvnTextureBuilderSetDefaults(&tb);
++        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
++        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
++        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
++        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, sv);
++        CHECK(h_nvnTextureInitialize(&stx, &tb), "shadow-backed sparse texture initialized");
++        mtl_reg_tex(9, (const tex_t *)&stx, NULL);
++        g_seen_done[0] |= 1u << 9; g_seen_typed[0][0] |= 1u << 9;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 9) == S1, "bindless pool_gpu reads initial shadowed sparse texture");
++        // Unrelated shadow write must NOT spuriously note ID 9
++        uint64_t sg_sh0 = atomic_load(&g_ser_gen);
++        dm_guest_write_prepare(mem + sp_other, 0x4000);
++        ((uint32_t *)(mem + sp_other))[0] = 0x12345678;
++        next_sub();
++        CHECK(atomic_load(&g_ser_gen) == sg_sh0, "unrelated shadow copy CPU write notes no sparse texture");
++        // Now write ID 9's physical backing page (no MapVirtual): next submission must sync shadow AND note ID 9
++        dm_guest_write_prepare(mem + sp_off, 0x4000);
++        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + sp_off))[i] = S2;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 9) == S2, "bindless pool_gpu reads nvn_shadow_sync CPU write on first submission");
++
++        // 3) Intra-submission OP_COPY_B2B into aligned (16 KB vm_remapped, ID 11) and shadowed (ID 9) sparse textures
++        const uint64_t av = 0x600000, ap = 0xb0000;   // 16 KB aligned physical mapping -> true vm_remap alias
++        const uint64_t src_k1 = 0xa0000, src_k2 = 0xa4000;
++        dm_guest_write_prepare(mem + ap, 0x4000);
++        dm_guest_write_prepare(mem + src_k1, 0x4000);
++        dm_guest_write_prepare(mem + src_k2, 0x4000);
++        for (unsigned i = 0; i < 0x4000 / 4; i++) ((uint32_t *)(mem + ap))[i] = H;
++        for (unsigned i = 0; i < 0x1000 / 4; i++) {
++            ((uint32_t *)(mem + src_k1))[i] = K1;
++            ((uint32_t *)(mem + src_k2))[i] = K2;
++        }
++        CHECK(map(&virt, &phys, av, ap, 0x4000), "aligned 16 KB sparse texture mapping");
++        NVNtexture atx;
++        h_nvnTextureBuilderSetDefaults(&tb);
++        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
++        h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
++        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
++        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, av);
++        CHECK(h_nvnTextureInitialize(&atx, &tb), "aligned sparse texture initialized");
++        mtl_reg_tex(11, (const tex_t *)&atx, NULL);
++        g_seen_done[0] |= 1u << 11; g_seen_typed[0][0] |= 1u << 11;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 11) == H, "bindless pool_gpu reads initial aligned 16 KB sparse texture");
++        uint8_t cmd[72];
++        op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
++        uint64_t s_a = (uint64_t)(uintptr_t)(mem + src_k1), d_a = virtual_base + av, len_a = 0x1000;
++        uint64_t s_s = (uint64_t)(uintptr_t)(mem + src_k2), d_s = virtual_base + sv, len_s = 0x1000;
++        memcpy(cmd, &hc, 8); memcpy(cmd + 8, &s_a, 8); memcpy(cmd + 16, &d_a, 8); memcpy(cmd + 24, &len_a, 8);
++        memcpy(cmd + 32, &hc, 8); memcpy(cmd + 40, &s_s, 8); memcpy(cmd + 48, &d_s, 8); memcpy(cmd + 56, &len_s, 8);
++        memcpy(cmd + 64, &he, 8);
++        mtl_exec(cmd);
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 11) == K1, "intra-submission OP_COPY_B2B updates aligned bindless sparse texture");
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 9) == K2, "intra-submission OP_COPY_B2B updates shadowed bindless sparse texture");
++        mtl_reg_tex(11, NULL, NULL);
++        h_nvnTextureFinalize(&atx);
++
++        // 4) Placement-sparse (pk->ps) bindless rewrites on consecutive frames (< 60 frames apart)
++        const uint64_t pv = 0x1000000;   // 16 MB offset; 4096x4096 RGBA8 = 64 MB >= SP_MIN -> placement sparse
++        const uint64_t pp = 0xc0000;     // 64 KB aligned physical tile inside 1 MB mem
++        dm_guest_write_prepare(mem + pp, 0x10000);
++        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P1;
++        CHECK(map(&virt, &phys, pv, pp, 0x10000), "placement-sparse tile 0 mapped");
++        NVNtexture ptx;
++        h_nvnTextureBuilderSetDefaults(&tb);
++        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
++        h_nvnTextureBuilderSetWidth(&tb, 4096); h_nvnTextureBuilderSetHeight(&tb, 4096);
++        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
++        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, pv);
++        CHECK(h_nvnTextureInitialize(&ptx, &tb), "placement-sparse 4096x4096 texture initialized");
++        mtl_reg_tex(10, (const tex_t *)&ptx, NULL);
++        g_seen_done[0] |= 1u << 10; g_seen_typed[0][0] |= 1u << 10;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        id p_obj = tex_get(((const tex_t *)&ptx)->serial);
++        CHECK([p_obj isKindOfClass:[NvPkg class]] && ((NvPkg *)p_obj)->ps != nil, "4096x4096 sparse texture uses placement sparse (pk->ps)");
++        CHECK(gpu_read(table, 10) == P1, "bindless placement-sparse texture reads initial tile P1");
++        atomic_fetch_add(&g_cur_frame, 1);
++        dm_guest_write_prepare(mem + pp, 0x10000);
++        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P2;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 10) == P2, "bindless placement-sparse texture reads rewrite P2 on next frame");
++        atomic_fetch_add(&g_cur_frame, 1);
++        dm_guest_write_prepare(mem + pp, 0x10000);
++        for (unsigned i = 0; i < 0x10000 / 4; i++) ((uint32_t *)(mem + pp))[i] = P3;
++        next_sub();
++        pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
++        CHECK(gpu_read(table, 10) == P3, "bindless placement-sparse texture reads second consecutive rewrite P3 (< 60 frames)");
++
++        mtl_reg_tex(9, NULL, NULL); mtl_reg_tex(10, NULL, NULL);
++        h_nvnTextureFinalize(&stx); h_nvnTextureFinalize(&ptx);
++    }
++
+     h_nvnTextureFinalize(&tx);
+     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
+     mtl_sub_commit(); mtl_drain(); free(mem);

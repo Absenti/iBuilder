@@ -17,11 +17,23 @@ use std::path::{Path, PathBuf};
 /// identical to those of commit fb490115 with the option off, with AIR and without.
 ///
 /// 2026-12-23, 0.2.7: those sources as `cargo fmt` lays them out (two expressions of `rt_build.rs`): the same program.
+///
+/// 2026-12-24: those sources and `first_sample.rs`, which a game's `shader_first_sample_kill` row alone runs (that row is in the digests of the game that has it). Plants vs. Zombies: Battle for
+/// Neighborville's 22,863 shaders (68,945 files) are identical to those of commit e7d95b3a without the row, with AIR and without, and that commit's cache serves every one of them.
+///
+/// 2026-12-24: those sources and the library's text files stored compressed (`ibuilder-libpack`), which is how the image holds them, not what a shader is. The same game's 68,945 files and its
+/// digests are identical to those of the sources before, with AIR and without; with the option on (and AIR), every file reads back the same.
+///
+/// 2026-12-24, second review: those sources, and what only a minified build runs (its digests now say `minify=2`), a truncated SPIR-V instruction refused instead of read past, the records of a
+/// build that keeps no cache compressed when room is short, and the header of a raw record read alone. The same game's 68,945 files are identical, with AIR and without.
 const SAME_OUTPUT: &[(&str, &str)] = &[
     ("bc04e4a22eea72e4", "5ba1b5834951a8df"),
     ("26edf11591ad3cee", "5ba1b5834951a8df"),
     ("07e787d4d0e3bd52", "5ba1b5834951a8df"),
     ("053988e2db3e0195", "5ba1b5834951a8df"),
+    ("b5bc60a6a9cdadaa", "5ba1b5834951a8df"),
+    ("393dda212f357ce1", "5ba1b5834951a8df"),
+    ("900e03933ed66bce", "5ba1b5834951a8df"),
 ];
 
 fn collect(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) {

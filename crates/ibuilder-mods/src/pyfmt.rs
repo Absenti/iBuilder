@@ -2,6 +2,7 @@
 //! text in the logs and take the same branches on odd input. Every function here says which Python it stands for.
 
 use crate::pytables::{NON_PRINTABLE, PY_SPACE};
+pub use hc_core::text::splitlines;
 use std::io;
 use std::path::Path;
 
@@ -46,43 +47,6 @@ pub fn split_ws_once(s: &str) -> Vec<&str> {
             }
         }
     }
-}
-
-/// `s.splitlines()`: line boundaries are \n \r \r\n \v \f \x1c \x1d \x1e \x85    .
-pub fn splitlines(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut it = s.char_indices().peekable();
-    while let Some((i, c)) = it.next() {
-        let brk = matches!(
-            c,
-            '\n' | '\r'
-                | '\x0b'
-                | '\x0c'
-                | '\x1c'
-                | '\x1d'
-                | '\x1e'
-                | '\u{85}'
-                | '\u{2028}'
-                | '\u{2029}'
-        );
-        if !brk {
-            continue;
-        }
-        out.push(&s[start..i]);
-        let mut end = i + c.len_utf8();
-        if c == '\r'
-            && let Some(&(j, '\n')) = it.peek()
-        {
-            it.next();
-            end = j + 1;
-        }
-        start = end;
-    }
-    if start < s.len() {
-        out.push(&s[start..]);
-    }
-    out
 }
 
 /// What reading a file in Python's text mode does with line ends (`newline=None`): `\r\n` and a lone `\r` become `\n`.

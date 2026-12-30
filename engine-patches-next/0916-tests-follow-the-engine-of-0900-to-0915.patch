@@ -1,0 +1,129 @@
+# 0916-tests-follow-the-engine-of-0900-to-0915
+#
+# Test fixtures only, no engine change.
+#
+# Upstream: seedds/nxnative (MIT)
+# - 8b62991de (gfx/tests: clear has_layout on unwritten COMPRESSIBLE target in
+#   t_pool_chunks): follow-up of f1f3af7f1 (0912) that was missed. The fixture's
+#   render target copied has_layout from a packaged texture, so 0912 rightly made
+#   it: 2 failed since 0912.
+# - 8890cb566 (nvn/tests: bring nine GPU tests in line with today's host), in
+#   part: t_cpu_tex (a submission in flight before a retirement that waits for it,
+#   since 913f7ca49 / 0906), t_geometry (2 passes: the waiting clears stay queued),
+#   t_sparse_pool_cache (next_sub waits for the release it checks). Its other files
+#   are outside this part.
+# Ours:
+# - t_tbuf_live: row_case() copies saved->rf into two shaders and edits b[0]. Since
+#   0908 rf.b is on the heap, so the edit reached the saved shader and the sparse
+#   remap cases after it read through the wrong binding: 4 failed since 0908. The
+#   binding is put back. No engine code copies an nvn_refl that way.
+#
+# Review of 0910 to 0913 against their upstream commits: no missing function, no
+# guard doubled with 0862, 0863, 0867, 0868 or 0871, no engine fix needed.
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1 MTL_DEBUG_LAYER=1):
+# - BEFORE: t_pool_chunks 289 checks, 2 failed; t_cpu_tex 356, 1 failed; t_geometry
+#   1930, 2 failed (already at 5ae5a23); t_tbuf_live 224, 4 failed.
+# - AFTER: the four and t_sparse_pool_cache (182): 0 failed.
+
+diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
+--- a/dm/gfx/tests/t_cpu_tex.m
++++ b/dm/gfx/tests/t_cpu_tex.m
+@@ -451,7 +451,7 @@ static void excluded_and_large_dlog(void) {
+     defer_drain(); munmap(mem, len);
+ }
+ static int resident(id o) { os_unfair_lock_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; os_unfair_lock_unlock(&g_res_mu); return r; }
+-static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); } }   // the GPU passed every fence
++static void settle(void) { for (int i = 0; i < 2; i++) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain_wait(); } }   // the GPU passed every fence, and no completion handler's drain is still releasing
+ // The GPU's first write over a texture taken from its storage (cpu_unc_drop): every serial that held the package now holds its texture, the package goes, and the serials go one by
+ // one, the last through the ghost table. The texture stays resident while any serial entry, live or finalized, holds it, and leaves the residency set with the last. Ocarina of Time's
+ // 260x260 terrain tiles handed over this way left the set with the package, or with the first holder a ghost eviction dropped, while still drawn: GPU address faults (#1326)
+@@ -496,19 +496,22 @@ static void handover_holders(void) {
+ // Retirement's two conditions, one after the other: the queue waits for the fence of the submission in flight at the retirement (completion), then asks the owner (eligibility,
+ // own_retire_locked). An object an entry holds waits in the owner; its last count going hands it back behind the submission then in flight, so the entry's last encodings complete
+ // before it leaves the residency set. The entry here holds a view of the texture (an sRGB / linear twin's): the entry's own drop retires the view, and only the owner's hand-back
+-// retires the texture. One step of the GPU: fence() passes one fence
++// retires the texture. commit_one() puts a submission in flight (without one the retirement waits for nothing: defer_fence_now); one step of the GPU, fence(), completes all committed
++static void commit_one(void) { g_fence++; }
+ static void fence(void) { g_fence++; pthread_mutex_lock(&g_done_mu); g_done = g_fence; pthread_mutex_unlock(&g_done_mu); defer_drain(); }
+ static void retire_after_completion(void) {
+     id<MTLTexture> x = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
+     res_add(x); res_commit();
+     uint64_t k = (1ull << 62) + 990001; tex_put(k, [x newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]);   // a serial's entry holds a view of it
+     os_unfair_lock_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
++    commit_one();
+     defer_obj_release(x);   // retired: behind the submission now in flight
+     defer_drain();
+     CHECK(resident(x), "retire: before its fence passes, a retired texture stays resident (the queue does not ask the owner yet)");
+     fence();
+     os_unfair_lock_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     CHECK(resident(x) && w1 == w0 + 1, "retire: its fence passed, an entry still holds it: it stays resident and waits in the owner");
++    commit_one();
+     serial_del(k);   // the last entry goes: handed back behind the submission in flight
+     os_unfair_lock_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     defer_drain();
+@@ -546,7 +549,7 @@ static void retire_across_threads(void) {
+     CHECK(!atomic_load(&g_lost_residency) && resident(x), "across threads: held by a live entry's view, the texture never left the residency set");
+     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // idle, the ghost entry goes as newer ones come
+     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + 1000 + i, [NSObject new]);
+-    serial_del(hold); defer_drain(); fence(); fence(); res_commit();
++    serial_del(hold); settle(); res_commit();
+     os_unfair_lock_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+     CHECK(!resident(x) && !waiting, "across threads: its last entry gone, it is handed back and leaves the residency set");
+     if (!ok) fprintf(stderr, "owner: %s\n", why);
+diff --git a/dm/gfx/tests/t_geometry.m b/dm/gfx/tests/t_geometry.m
+--- a/dm/gfx/tests/t_geometry.m
++++ b/dm/gfx/tests/t_geometry.m
+@@ -601,7 +601,7 @@ static void replay_local(int mode) {
+     mtl_sub_begin();mtl_exec(commands);
+     if(mode==0||mode==6){int use_small=mode==0;EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
+     if(mode>=11)EXPECT("only bounded masked geometry omits color",mode>=16?2:mode==11||mode==12?1:0,g_geo_color_omits-omits);
+-    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",3,g_stat_pass-passes); } }
++    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass, which takes the clears, before cover pass",2,g_stat_pass-passes); } }   // the waiting clears stay queued across the run's dispatches (DM_NVN_LAZY_CLEAR)
+     if((mode>=1&&mode<=3)||mode>=9) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); EXPECT("static index reads avoid GPU drain",policy&&!strcmp(policy,"always")?(mode>=16?2:1):0,g_mdi_waits-waits); }
+     if(mode==7) EXPECT("GPU-copied indices retain drain",1,g_mdi_waits-waits);
+     id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(b);
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -174,7 +174,7 @@ int main(void) { @autoreleasepool {
+         rd.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA8, .width = 2048, .height = 2048, .depth = 1, .levels = 1, .samples = 1}; nvn_tex_layout(&rd.d, &rd.L);
+         rd.pool = &pool; rd.mem = mem + 100 * MB; rd.off = 100 * MB;
+         un = rd; un.serial = 99802; un.mem = mem + 110 * MB; un.off = 110 * MB;
+-        rt = rd; rt.serial = 99803; rt.mem = mem + 120 * MB; rt.off = 120 * MB; rt.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
++        rt = rd; rt.has_layout = 0; rt.serial = 99803; rt.mem = mem + 120 * MB; rt.off = 120 * MB; rt.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+         mtl_reg_tex(301, &rd, NULL); mtl_reg_tex(302, &un, NULL); mtl_reg_tex(303, &rt, NULL);
+         // Past the budget, so the walk makes none of them
+         id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate]; CHECK("over the budget", hog && pool_budget_full());
+diff --git a/dm/gfx/tests/t_sparse_pool_cache.m b/dm/gfx/tests/t_sparse_pool_cache.m
+--- a/dm/gfx/tests/t_sparse_pool_cache.m
++++ b/dm/gfx/tests/t_sparse_pool_cache.m
+@@ -16,7 +16,7 @@ void svc_thread_dump(void) {}
+ _Static_assert(DMSH_POOL_HEAD == 16, "the reader below takes the table head as 16 bytes");
+ static int checks, failed;
+ #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
+-static void next_sub(void) { mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); }
++static void next_sub(void) { uint64_t f = mtl_sub_commit(); mtl_drain(); mtl_wait(f, 5000000000ull); defer_drain_wait(); mtl_sub_begin(); }   // what the submission retired is released, also by a completion handler still at it
+ // The pixel at (0, 0) of element `slot` of a resource-ID table, read on the GPU; then the next submission
+ static uint32_t gpu_read_at(uint64_t table_gpu, unsigned slot) {
+     static id<MTLComputePipelineState> ps;
+diff --git a/dm/gfx/tests/t_tbuf_live.m b/dm/gfx/tests/t_tbuf_live.m
+--- a/dm/gfx/tests/t_tbuf_live.m
++++ b/dm/gfx/tests/t_tbuf_live.m
+@@ -96,6 +96,7 @@ static void offset_case(unsigned offset) {
+ static void row_case(id<MTLLibrary> library) {
+     NvProg *compiled = (NvProg *)serial_get(((prog_t *)&program)->serial);
+     NvShader *saved = compiled->sh[5], *shader = [NvShader new]; shader->stage = 5;
++    const nvn_rbind direct = saved->rf.b[0];   // the copies of saved->rf below share its binding array: put back at the end
+     [fixture_shaders addObject:shader];
+     shader->fn = [library newFunctionWithName:@"sample_rows"];
+     require(shader->fn != nil, "row shader exists");
+@@ -173,7 +174,7 @@ static void row_case(id<MTLLibrary> library) {
+         CHECK(good, "private row sources read live GPU bytes without querying CPU contents");
+     }
+     P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&private_pool);
+-    compiled->sh[5] = saved;
++    compiled->sh[5] = saved; saved->rf.b[0] = direct;
+ }
+ static void virtual_remap_case(void) {
+     // Map one host-sized page of a larger virtual pool, so the first request

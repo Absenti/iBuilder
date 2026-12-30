@@ -24,10 +24,8 @@ struct SettingsView: View {
     @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
     @State private var signStatus = SigningInspector.current.summary
     @State private var copiedDiagnostic = false
-    @State private var storage: [Storage.Item] = []
     @State private var saves: [Saves.Entry] = []
     @State private var savesGeneration = 0
-    @State private var exports: [URL] = []
     /// What the last storage or save action did (`ok` false: it failed or was refused), said under « Optimiser le stockage ».
     @State private var freed: (text: String, ok: Bool)?
     /// Newest first, all of them: the card shows the three latest and counts the rest.
@@ -125,6 +123,8 @@ struct SettingsView: View {
 
                     EngineHostCard().settingsAnchor("moteur")
 
+                    FormatReadersCard().settingsAnchor("lecteurs")
+
                     ExportSigningCard().settingsAnchor("export")
 
                     AccessibilityCard().settingsAnchor("accessibilite")
@@ -194,7 +194,7 @@ struct SettingsView: View {
                                     guard !measuringExports else { return }
                                     measuringExports = true
                                     Task {
-                                        let bytes = await Task.detached(priority: .userInitiated) { Storage.size(of: Saves.exportsDir) }.value
+                                        let bytes = await Task.detached(priority: .userInitiated) { Storage.exclusiveExportsBytes() }.value
                                         measuringExports = false
                                         guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
                                         clearingExports = bytes
@@ -598,12 +598,13 @@ struct SettingsView: View {
             } message: { snap in
                 Text("Celle du \(Saves.humanStamp.string(from: snap.date)) remplacera la sauvegarde actuelle. L'état actuel sera d'abord conservé en « avant-restauration ».")
             }
-            .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
+            .alert(SaveProfilesLogic.deleteQuestion(profile: deleteCandidate?.profileName, date: "").title,
+                   isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
                    presenting: deleteCandidate) { snap in
                 Button("Supprimer", role: .destructive) { deleteSnapshot(snap) }
                 Button("Annuler", role: .cancel) {}
             } message: { snap in
-                Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
+                Text(SaveProfilesLogic.deleteQuestion(profile: snap.profileName, date: Saves.humanStampPrecise.string(from: snap.date)).message)
             }
             .safeFileImporter(isPresented: $jksvPicking, allowedContentTypes: JKSV.zipTypes, allowsMultipleSelection: false) { result in
                 guard case .success(let urls) = result, let url = urls.first, let save = jksvTarget else { return }
@@ -618,8 +619,8 @@ struct SettingsView: View {
                     guard !exportsBusy else { freed = (Self.exportsBusyText, false); return }
                     // off the main thread, the size the alert announced (not walked again)
                     Task {
-                        let n = await Storage.clearExports(bytes: bytes)
-                        freed = (String(localized: "Exports supprimés : \(fileByteText(n))"), true)
+                        let r = await Storage.clearExportsOutcome(bytes: bytes)
+                        freed = r.error.map { (String(localized: "Suppression impossible : \($0)"), false) } ?? (String(localized: "Exports supprimés : \(fileByteText(r.freed))"), true)
                         reloadSaves()
                     }
                 }
@@ -894,7 +895,7 @@ struct SettingsView: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(Saves.humanStampPrecise.string(from: snap.date))
                     .font(.hyper(10.5, .medium)).foregroundStyle(Theme.text)
-                Text(snap.origin.label)
+                Text(SaveProfilesLogic.rowText(snap.origin.label, profile: snap.profileName))
                     .font(.hyper(9, .semibold))
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(Capsule().fill(originTint(snap.origin).opacity(0.16)))
@@ -903,7 +904,7 @@ struct SettingsView: View {
                 Text("\(sizeText(snap.bytes)) · \(snap.fileCount) f.")
                     .font(.hyper(9)).foregroundStyle(Theme.dim)
             }
-            HStack(spacing: 6) {
+            FlowLayout(spacing: 6) {
                 Button { restoreCandidate = snap } label: { smallPill("Restaurer") }
                     .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
                 Button { exportSnapshot(snap) } label: { smallPill("Exporter") }
@@ -913,7 +914,6 @@ struct SettingsView: View {
                 SendToSourceMenu(file: snap.payload, kind: .save, title: snap.folder, components: UploadStore.components(for: snap)) { smallPill("Envoyer") }
                 Button { deleteCandidate = snap } label: { smallPill("Supprimer", tint: Theme.error) }
                     .disabled(saveBusy).opacity(saveBusy ? 0.4 : 1)
-                Spacer(minLength: 0)
             }
             .buttonStyle(.plain)
             Text(snap.isDeduplicated ? "dédupliquée (contenu partagé entre copies)" : snap.method == "clonefile" ? "clone APFS" : "copie (clonefile indisponible)")
@@ -964,7 +964,6 @@ struct SettingsView: View {
             saveBusy = false
             if let url = r.url {
                 freed = (String(localized: "Sauvegarde exportée : \(url.lastPathComponent)"), true)
-                reloadSaves()   // exports and the storage totals, off the main thread
                 shareURL = url
             } else {
                 freed = (r.message, false)
@@ -981,7 +980,6 @@ struct SettingsView: View {
             saveBusy = false
             if let url = r.url {
                 freed = (String(localized: "Snapshot exporté : \(url.lastPathComponent)"), true)
-                reloadSaves()   // exports and the storage totals, off the main thread
                 shareURL = url
             } else {
                 freed = (r.message, false)
@@ -1060,7 +1058,7 @@ struct SettingsView: View {
             saveBusy = false
             freed = (r.message, r.ok)
             if r.ok {
-                SaveSyncCheck.shared.clear(titleID: saveID)
+                if saveUser == 1 { SaveSyncCheck.shared.clear(titleID: saveID) }   // the NAS's newer save it offers is account 1's
                 CloudSavesBookmark.clearBlankStart(titleID: saveID, user: saveUser)
             }
             reloadSaves()
@@ -1094,7 +1092,7 @@ struct SettingsView: View {
             }
             Text(verbatim: usage.plan.isEmpty
                  ? String(localized: "Rien à optimiser : aucun dossier de travail abandonné, aucun reste de copie, les snapshots automatiques suivent déjà la règle de conservation.")
-                 : String(localized: "Libère \(sizeText(usage.plan.bytes)) : \(usage.plan.folders.count + usage.plan.files.count) reste(s) de travail ou de copie abandonnés, \(usage.plan.oldSnapshots.count) snapshot(s) automatique(s) hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché."))
+                 : optimizeMessage)
                 .font(.hyper(11)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
         } else {
             Text("Mesure en cours…").font(.hyper(11)).foregroundStyle(Theme.dim)
@@ -1161,7 +1159,7 @@ struct SettingsView: View {
 
     private var optimizeMessage: String {
         guard let plan = usage?.plan else { return "" }
-        return String(localized: "Libère \(sizeText(plan.bytes)) : \(plan.folders.count + plan.files.count) reste(s) de travail ou de copie abandonnés, \(plan.oldSnapshots.count) snapshot(s) automatique(s) hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché.")
+        return String(localized: "Libère \(sizeText(plan.bytes)). Restes de travail ou de copie abandonnés : \(plan.folders.count + plan.files.count). Snapshots automatiques hors de la règle de conservation (tout sur 24 h, un par jour sur 2 semaines, un par semaine ensuite) : \(plan.oldSnapshots.count). Aucun fichier de jeu, aucune sauvegarde, aucun snapshot manuel ou épinglé n'est touché.")
     }
 
     private func runOptimization() {
@@ -1185,7 +1183,7 @@ struct SettingsView: View {
         confirmOptimize = true
     }
 
-    /// The one reload the card needs: saves, their snapshots, exports and the storage totals (computed off main thread).
+    /// The one reload the card needs: saves, their snapshots and the space per game (computed off main thread).
     private func reloadSaves() {
         Task { await reloadSavesAsync() }
     }
@@ -1195,17 +1193,13 @@ struct SettingsView: View {
         let generation = savesGeneration
         let loaded = await Task.detached(priority: .userInitiated) {
             let s = Saves.all(includeWithoutSave: true, allUsers: true)
-            let ex = Saves.exports()
             var map: [String: [Saves.Snapshot]] = [:]
             for save in s { map[save.rowID] = Saves.snapshots(for: save.id, user: save.user) }
-            let st = Storage.breakdown()
-            return (s, ex, map, st)
+            return (s, map)
         }.value
         guard generation == savesGeneration else { return }   // a newer reload started meanwhile: its result is the one shown
         saves = loaded.0
-        exports = loaded.1
-        snapshots = loaded.2
-        storage = loaded.3
+        snapshots = loaded.1
         measureUsage()
     }
 
@@ -1231,15 +1225,6 @@ struct SettingsView: View {
             .foregroundStyle(tint)
     }
 
-    private func pill(_ text: LocalizedStringKey) -> some View {
-        Text(text)
-            .font(.hyper(11, .semibold))
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(Theme.text)
-    }
-
     private func readFacts() {
         var info = ibuilder_address_space()
         if ibuilder_address_space_info(&info) == 0 {
@@ -1254,7 +1239,7 @@ struct SettingsView: View {
         var len: Int = 0
         let st = gameapp_identity_status(&len)
         // 0 = no identity, 1 = holding one (its size in len), < 0 = error.
-        let eval = CertTeamCheck.evaluate(identityPresent: st == 1, metadata: CertTeamCheck.loadMetadata())
+        let eval = CertTeamCheck.evaluate(identityPresent: st == 1, metadata: CertTeamCheck.loadMetadata(), inProfile: CertProfileCheck.current)
         playInApp = CertTeamCheck.playInApp(health: st < 0 ? .presentUnknown : eval.health, relaxedEnv: String(cString: gameapp_relaxed_signing_env()))
         if st < 0 {
             identityStatus = String(localized: "illisible")
@@ -1352,7 +1337,7 @@ struct SettingsView: View {
                         if let why = r.refusal { failures.append(why) } else { copied += 1 }
                     }
                     return failures.isEmpty
-                        ? String(localized: "\(copied) archive(s) sysdata importée(s) dans Documents/system/sysdata.")
+                        ? (copied == 1 ? String(localized: "1 archive sysdata importée dans Documents/system/sysdata.") : String(localized: "\(copied) archives sysdata importées dans Documents/system/sysdata."))
                         : String(localized: "Import sysdata impossible : \(failures.joined(separator: ", "))")
                 } catch {
                     return String(localized: "Import sysdata impossible : \(error.localizedDescription)")

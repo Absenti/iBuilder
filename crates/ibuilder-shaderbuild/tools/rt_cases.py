@@ -92,6 +92,48 @@ for n in range(60):
         mods.append(record(rng.getrandbits(64), entries=tuple(entries), resources=(r1, r2) if layout[2] else (r2, r1))[0])
     add(f'random-{n}', mods)
 
+# The two other forms RTCore writes, appended after the cases above so that these stay as recorded: a u32 tag of 2 before the inner fingerprint (Stellar Blade), and an outer
+# header without the table of region selectors (SDK 19: Persona 3 Reload), one word shorter before h[13]. `record()` puts the metadata at control + 0xe0, its inner block at +56.
+def versioned(r, tag=2, extra=0):
+    control = bytearray(r['control'])
+    meta = bytearray(control[0xe0:])
+    h = list(struct.unpack_from('<14I', meta))
+    # the field behind the 16-byte fingerprint is a u64: with the 4-byte tag in front, 4 bytes of padding follow the fingerprint and everything after them keeps its alignment
+    inner = struct.pack('<I', tag) + meta[56:72] + bytes(4) + meta[72:56 + h[2]]
+    grow = len(inner) - h[2]
+    grow += -grow & 15         # the outer tables keep their alignment
+    meta[56:56 + h[2]] = inner + bytes(grow - (len(inner) - h[2]))
+    h[2] = len(inner) + extra
+    for i in (5, 6, 7, 8, 10, 12):
+        h[i] += grow
+    struct.pack_into('<14I', meta, 0, *h)
+    names = struct.unpack_from('<%dI' % h[4], meta, h[7])
+    struct.pack_into('<%dI' % h[4], meta, h[7], *(n + grow for n in names))
+    control[0xe0:] = meta
+    struct.pack_into('<I', control, 0x5c, len(meta))
+    return dict(r, control=bytes(control))
+
+
+def sdk19(r, flag=0, pad=0):
+    control = bytearray(r['control'])
+    h = list(struct.unpack_from('<14I', control, 0xe0))
+    struct.pack_into('<14I', control, 0xe0, *(h[:8] + h[9:13] + [flag, pad]))
+    return dict(r, control=bytes(control))
+
+
+two = record(1, entries=((('a', 'b'), 0, 32), (('c',), 7, 64)))[0]
+add('versioned', [versioned(two)])
+add('sdk19', [sdk19(two)])
+add('versioned-sdk19', [sdk19(versioned(two))])
+add('mixed-forms', [ray, sdk19(record(3, entries=((('m',), 8, 16),))[0]), versioned(record(9, entries=((('h',), 7, 64),))[0])])
+add('versioned-other-tag', [versioned(two, tag=3)])
+add('versioned-truncated', [versioned(two, extra=-4)])
+add('sdk19-outer-flag', [sdk19(two, flag=9)])
+add('sdk19-padding', [sdk19(two, pad=1)])
+h = struct.unpack_from('<14I', item['control'], 0xe0)
+add('selectors-before-inner', [dict(item, control=replace(item['control'], 0xe0 + 32, 'I', 0))])
+add('entry-counts-before-inner', [dict(item, control=replace(item['control'], 0xe0 + 48, 'I', h[3] - 4))])
+
 Path(sys.argv[2]).write_text(json.dumps(cases, separators=(',', ':')))
 ok = sum(1 for c in cases if 'ok' in c)
 print(f'{len(cases)} cases: {ok} answers, {len(cases) - ok} errors; {Path(sys.argv[2]).stat().st_size} bytes')

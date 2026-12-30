@@ -6,7 +6,7 @@ Les 72 fichiers que `dmsh_chain.py` hache (`FILES`) y sont **octet pour octet ce
 aucun fichier de la chaîne) : l'identifiant `ce42b3f44d72` est celui de l'amont, et l'oracle de ce portage est le Python de l'amont à ce commit. De même, les fichiers de chaîne de l'hôte
 livré (`target/host-work/engine`) sont exactement ceux de 033793f0 (`6c53446391cc`).
 
-> **Mise à jour.** La chaîne courante de l'étape 3 est maintenant `bfe61e92d46e` (nxnative **9f59267e**, voir `docs/ENGINE-UPSTREAM-SYNC.md` §14). Les sections 1 à 10 décrivent le portage initial
+> **Mise à jour.** La chaîne courante de l'étape 3 est maintenant `e2490ba328fe` : nxnative **9f59267e** (`bfe61e92d46e`, voir `docs/ENGINE-UPSTREAM-SYNC.md` §14) avec nos patchs `engine-patches-next/0950` à `0993`. Ce n'est l'identifiant d'aucune version de l'amont. Les sections 1 à 10 décrivent le portage initial
 > 033793f0 → 34a7b06 (`ce42b3f44d72`) ; le portage 34a7b06 → 2b67b381 (`da51882ee408`, NX2Apple v1.5.3) est au **§11**.
 
 ## 1. Résumé
@@ -16,7 +16,7 @@ livré (`target/host-work/engine`) sont exactement ceux de 033793f0 (`6c53446391
 | Commits de chaîne `033793f0..34a7b06` | **41** (`git log` sur l'union des `FILES` de `dmsh_chain.py` aux deux bouts : 71 + `dmsh_metalwa.py`), aucune fusion |
 | Classement | 21 lecteurs du split seuls ; 12 finisseur / réécritures / ABI seuls ; 2 finisseur + split ; 4 traducteur C# seul ; 2 traducteur + finisseur (dont 1 aussi split) |
 | Porté | **tout** ce qui change la sortie d'une bibliothèque faite par le pilote du téléphone (`shader_device.build`, mode source) ; 4 commits sans effet sur cette sortie sont notés « — » (§3), et 410f0c9e, hors des 41, est porté |
-| Chaîne par défaut | **la nouvelle** : `ibuilder_shader::CHAIN` (alors `"ce42b3f44d72"`, aujourd'hui `"bfe61e92d46e"`) ; l'étape estampille ses bibliothèques avec SA chaîne et refuse, par son nom, une construction pour une autre (celle de l'hôte, `shader_chain` lu dans le dylib) ; `scripts/rust-shader-chain.txt` suit la même valeur (un test vérifie l'accord) |
+| Chaîne par défaut | **la nouvelle** : `ibuilder_shader::CHAIN` (alors `"ce42b3f44d72"`, aujourd'hui `"e2490ba328fe"`) ; l'étape estampille ses bibliothèques avec SA chaîne et refuse, par son nom, une construction pour une autre (celle de l'hôte, `shader_chain` lu dans le dylib) ; `scripts/rust-shader-chain.txt` suit la même valeur (un test vérifie l'accord) |
 | Ancienne chaîne | **non conservée** (pas « bon marché » : deux ABI, deux gabarits, deux jeux de réécritures). Conséquence : avec l'hôte livré (`6c53446391cc`), l'étape 3 de cette app refuse de construire, par nom (§6) |
 | Traducteur | `shader-bridge/` recompilé depuis les sources Ryujinx et `Program.cs` de l'arbre neuf (`scripts/build-shader-bridge.sh both` : OK, appareil + simulateur) ; son `--source-sha` est `f1523485f5de798c`, celui de l'amont (`dmsh_chain.lock xlate_source`) |
 | Preuve | §7 : oracles committés refaits par le Python 34a7b06 et tests verts ; 31 000 cas différentiels identiques ; **Grizzy** (21 990 shaders) : split identique (à une ligne de commentaire documentée près), image **sha256-identique** au Python (`8720355838da96f9…`), avec le `dmsh_xlate` de l'amont comme avec le traducteur du pont ; **Ocarina** (sous-ensemble, 3 889 shaders dont 500 mesh / 20 task) : image sha256-identique (`240f91c20702c745…`) ; **le code du nouvel hôte charge toutes ces bibliothèques** (21 990 + 3 889 shaders, 0 refus, 0 échec de compilation) et refuse par nom un json d'une autre chaîne |
@@ -240,7 +240,7 @@ bibliothèque du téléphone).
 | `pso_manifest.tsv.gz` préféré à `pso_manifest.tsv`, lu dégzippé (`dmsh_chain.manifest_path`, `table_pairs`) | F | `game.rs` (`Game::manifest_path`, `table_pairs` via `flate2::MultiGzDecoder` ; dépendance `flate2` dans `ibuilder-shaderbuild`) |
 | `shader_map.tsv.conflicts.tsv` facultatif (`dmsh_build.py` l.457-469) ; toutes les tables de paires (pas seulement `pso_pairs.tsv`) retombent sur la copie du split à côté du paquet (`load_pairs`) | F | `game.rs` (`load_pairs` : repli sur `package_dir.parent()/table`, table absente ignorée) ; la carte des conflits était déjà tolérante (commentaire mis à jour) |
 | `dmsh_live.py` ne crée plus `shader_map.tsv.conflicts.tsv` vide | — | rien : `live.rs` ne touche pas ce fichier |
-| `dmsh_chain.FILES` += `shader_binary.py`, `visual_concepts.py`, `spelunky_assets.py` ; `import gzip` | — | l'identifiant `da51882ee408` est une constante (`lib.rs`, `KNOWN_CHAINS`) ; les lecteurs du split ne sont pas de ce portage |
+| `dmsh_chain.FILES` += `shader_binary.py`, `visual_concepts.py`, `spelunky_assets.py` ; `import gzip` | — | l'identifiant `da51882ee408` est une constante (historique) ; les lecteurs du split ne sont pas de ce portage |
 | `dmsh_chain.lock` : `xlate_source` `f1523485f5de798c` → `d13a72c72c62c2ce`, `dmsh_xlate` `93d25d05083e17cd` → `3b7237e41457b46e` | T | non fait ici (§11.3) |
 
 ### 11.2 Preuve

@@ -276,6 +276,32 @@ fn facts_and_rules_on_a_tiny_game() {
     assert_eq!(g2.get("modules").unwrap().0, "main subsdk0 sdk");
 }
 
+/// nnSdk may ship as a subsdk<N> with no sdk module (Hogwarts Legacy Switch 2): its `spec: Ounce` counts there too (profile_guess.py)
+#[test]
+fn a_switch2_sdk_in_a_subsdk_is_seen() {
+    for (module, ounce) in [
+        ("sdk", true),
+        ("subsdk0", true),
+        ("subsdk12", true),
+        ("main", false),
+        ("subsdk", false),
+        ("subsdk0x", false),
+    ] {
+        let d = tmp(&format!("ounce-{module}"));
+        let ex = d.join("ExeFS");
+        let marked = nso(&spec(&[("f", true, 1)], b"spec: Ounce"));
+        let plain = nso(&spec(&[("nnMain", true, 1)], b""));
+        let mut files = vec![(module, marked), ("main.npdm", npdm(0, 0x0100AAAA00000000))];
+        if module != "main" {
+            files.push(("main", plain));
+        }
+        exefs(&ex, &files);
+        let rom = manifest(&d, &["/a\t1\t00"]);
+        let f = facts_of(&ex, &rom).unwrap();
+        assert_eq!(f.ounce, ounce, "{module}");
+    }
+}
+
 #[test]
 fn derive_writes_the_provisional_profile_and_reuses_it() {
     let d = tmp("derive");
@@ -558,6 +584,38 @@ fn nacp_name_and_version() {
     // an unprintable first title makes the name empty (the Python: the first non-empty entry is not printable)
     b[0x300] = 0x01;
     fs::write(&p, &b).unwrap();
+    assert_eq!(nacp::name(&p).unwrap(), "");
+}
+
+#[test]
+fn nacp_format1_compressed_and_fail_closed() {
+    use flate2::{Compression, write::DeflateEncoder};
+    use ibuilder_profile::nacp;
+    use std::io::Write;
+    let d = tmp("nacp-format1");
+    let p = d.join("control.nacp");
+    let mut table = vec![0u8; 0x6000];
+    let en = "Sample Adventure";
+    let zh = "范例冒险";
+    table[0..en.len()].copy_from_slice(en.as_bytes());
+    table[14 * 0x300..14 * 0x300 + zh.len()].copy_from_slice(zh.as_bytes());
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&table).unwrap();
+    let z = enc.finish().unwrap();
+    let mut b = vec![0u8; 0x4000];
+    b[0..2].copy_from_slice(&(z.len() as u16).to_le_bytes());
+    b[2..2 + z.len()].copy_from_slice(&z);
+    b[0x3215] = 1;
+    fs::write(&p, &b).unwrap();
+    assert_eq!(nacp::name(&p).unwrap(), en);
+    assert_eq!(nacp::titles(&p).unwrap()[14].as_deref(), Some(zh));
+
+    // Corrupt payload with TitlesDataFormat = 1 must return empty, never raw deflate bytes.
+    let mut bad = vec![0u8; 0x4000];
+    bad[0..2].copy_from_slice(&20u16.to_le_bytes());
+    bad[2..22].copy_from_slice(b"NotCompressedAscii!!");
+    bad[0x3215] = 1;
+    fs::write(&p, &bad).unwrap();
     assert_eq!(nacp::name(&p).unwrap(), "");
 }
 
@@ -1893,4 +1951,330 @@ fn a_32_bit_program_with_arch_32_profile_passes_derive() {
     derive(&cfg, &mut |_| {}).unwrap();
     let text64 = fs::read_to_string(d.join("profile-derived/0100E5600D446000/game.tsv")).unwrap();
     assert!(!text64.contains("\narch\t32\n"), "{text64}");
+}
+
+/// A registered game's version that its table was not brought up on: the list of modules drops what this version does not ship and takes what `main`
+/// imports from that the list leaves out, never a GPU driver.  A version the table registers keeps the table's list.
+#[test]
+fn a_version_with_other_modules_gets_its_own_list() {
+    let d = tmp("fitted");
+    let ex = d.join("extract");
+    let module = |syms: &[(&str, bool, u8)], extra: &[u8]| nso(&spec(syms, extra));
+    exefs(
+        &ex.join("ExeFS"),
+        &[
+            (
+                "main",
+                module(
+                    &[
+                        ("movie", false, 1),
+                        ("draw", false, 1),
+                        ("hooked", false, 1),
+                        ("own", false, 1),
+                    ],
+                    b"",
+                ),
+            ),
+            // the movie module moved from subsdk2 to subsdk0
+            (
+                "subsdk0",
+                module(&[("movie", true, 1)], b"NintendoSDK_movie-1_0_0"),
+            ),
+            (
+                "subsdk1",
+                module(&[("draw", true, 1)], b"NintendoSDK_Vulkan-1_0_0"),
+            ),
+            (
+                "subsdk3",
+                module(&[("hooked", true, 1), ("own", true, 1)], b""),
+            ),
+            ("sdk", module(&[("own", true, 1)], b"")),
+            ("main.npdm", npdm(0, 0x0100CCCC00000000)),
+        ],
+    );
+    let rom = manifest(&ex, &["/Data/b.dat\t1\t00"]);
+    let bundle = d.join("bundle");
+    let reg = bundle.join("dm/games/0100CCCC00000000");
+    fs::create_dir_all(&reg).unwrap();
+    let table = |build: &str| {
+        format!(
+            "title_id\t0100CCCC00000000\nprogram_id\t0100CCCC00000000\nname\tReg\nromfs_marker\tx\nmodules\tmain subsdk2 sdk\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv1\t1.1.2\tmain={build}\n"
+        )
+    };
+    fs::write(reg.join("game.tsv"), table("beef")).unwrap();
+    let mut cfg = DeriveConfig::new(&ex, &bundle);
+    cfg.romfs = Some(rom);
+    cfg.profile = Some(d.join("out/profile.tsv"));
+    cfg.hooks = Some(HookSet::from_names(["hooked".to_string()]));
+    let mut log = Vec::new();
+    derive(&cfg, &mut |m| log.push(m.to_string())).unwrap();
+    let out = fs::read_to_string(d.join("out/profile.tsv")).unwrap();
+    assert!(
+        out.contains("\nmodules\tmain subsdk0 sdk\n"),
+        "{out}\n{log:?}"
+    );
+    assert!(
+        out.contains("\n# the modules of this version, not the table's list:\nmodules\t"),
+        "{out}"
+    );
+
+    // the chain and the boot read the list there, in the ExeFS as in flat/, where the table's row alone would name subsdk2
+    let docs = d.join("docs");
+    fs::create_dir_all(&docs).unwrap();
+    let mut ctx = ibuilder_pipeline::ctx::Ctx::builder(&docs)
+        .bundle(&bundle)
+        .build();
+    ctx.cfg
+        .set("profile", d.join("out/profile.tsv").to_string_lossy());
+    let in_exefs = ibuilder_pipeline::profile::profile_modules_in(&ctx, &ex.join("ExeFS"));
+    assert_eq!(in_exefs.as_deref(), Some("main subsdk0 sdk"));
+
+    // the version the table registers: its list, as before
+    fs::write(reg.join("game.tsv"), table(&"07".repeat(16))).unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let out = fs::read_to_string(d.join("out/profile.tsv")).unwrap();
+    assert!(
+        out.contains("\nmodules\tmain subsdk2 sdk\n") && !out.contains("not the table's list"),
+        "{out}"
+    );
+}
+
+fn game_tables() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/game-tables")
+}
+
+/// G2-12-1: RenderDragon looks its Vulkan functions up by name, so only the profile can say the game draws through the Vulkan layer.
+#[test]
+fn minecraft_switch_2_names_the_vulkan_layer() {
+    let g =
+        ibuilder_profile::game::Game::load_dir(&game_tables().join("04008A90274EC000")).unwrap();
+    assert_eq!(g.get_or("graphics", ""), "vulkan");
+}
+
+/// G2-24-3, G2-23-5: the upstream profiles added after the last import, and the one that must stay out.
+#[test]
+fn the_ten_late_upstream_profiles_are_bundled() {
+    for id in [
+        "010002401AE94000",
+        "01005A901EE3E000",
+        "01004240237F6000",
+        "010053B0117F8000",
+        "010052002641E000",
+        "0100BAB01113A000",
+        "01006A300BA2C000",
+        "040010002804A000",
+        "0400DBB02626E000",
+        "0100E2D015DEA000",
+    ] {
+        assert!(game_tables().join(id).join("game.tsv").is_file(), "{id}");
+    }
+    for id in ["010002401AE94000", "0100E2D015DEA000"] {
+        assert!(
+            game_tables().join(id).join("gl_capture.tsv").is_file(),
+            "{id}"
+        );
+    }
+    assert!(!game_tables().join("0400C11023B5A000").exists());
+}
+
+/// C2-27-1: `apple9.txt`, the titles whose geometry needs an Apple9 GPU, one title ID per line; the app's bundle takes it.
+#[test]
+fn every_apple9_line_is_a_known_title_and_the_bundle_takes_the_file() {
+    // registered by the engine's dm/games, with no folder here
+    const ENGINE_ONLY: [&str; 1] = ["0400C76024710000"];
+    let text = fs::read_to_string(game_tables().join("apple9.txt")).unwrap();
+    let ids: Vec<&str> = text
+        .lines()
+        .map(|l| l.split('#').next().unwrap().trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    for id in &ids {
+        let table = game_tables().join(id).join("game.tsv");
+        let known = ENGINE_ONLY.contains(id)
+            || ibuilder_profile::game::Game::load_dir(table.parent().unwrap())
+                .is_ok_and(|g| g.get_or("title_id", "") == *id);
+        assert!(known, "apple9.txt: {id} is no known title ID");
+    }
+    assert_eq!(
+        ids,
+        ["0400A58024718000", "0400BB80271AE000", "0400C76024710000"]
+    );
+    let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/bundle-data.sh");
+    assert!(
+        fs::read_to_string(bundle)
+            .unwrap()
+            .contains("app/game-tables/apple9.txt")
+    );
+}
+
+/// G2-14-1: a regional release of a registered build takes that profile under its own title ID, and says whose it is for the rewriter.
+#[test]
+fn a_registered_build_under_another_title_id_takes_that_profile() {
+    let d = tmp("same-build");
+    let ex = d.join("extract");
+    exefs(
+        &ex.join("ExeFS"),
+        &[
+            (
+                "main",
+                nso(&spec(&[("nnMain", true, 1)], b"NintendoSDK_nnSdk-12_0_0")),
+            ),
+            ("sdk", nso(&spec(&[("f", true, 1)], b""))),
+            ("main.npdm", npdm(0x1000000, 0x0100CCCC00000000)),
+        ],
+    );
+    let rom = manifest(&ex, &["/Data/a.resS\t9000000\t00"]);
+    let bundle = d.join("bundle");
+    fs::create_dir_all(bundle.join("dm/host")).unwrap();
+    fs::create_dir_all(bundle.join("dm/gfx")).unwrap();
+    let parent = bundle.join("dm/games/0100BBBB00000000");
+    fs::create_dir_all(&parent).unwrap();
+    let build = "07".repeat(16);
+    fs::write(parent.join("game.tsv"), format!("title_id\t0100BBBB00000000\nprogram_id\t0100BBBB00000000\nname\tReg\nromfs_marker\tx\nmodules\tmain sdk\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nstdalloc_cap\t0x80000000\npad_layout\tfull\nbuild\tv0\t1.0.0\tmain={build}\n")).unwrap();
+    fs::write(parent.join("shader_seen.tsv"), "seen\n").unwrap();
+    let mut cfg = DeriveConfig::new(&ex, &bundle);
+    cfg.romfs = Some(rom);
+    cfg.profile = Some(d.join("out/profile.tsv"));
+    let pdir = d.join("derived/0100CCCC00000000");
+    cfg.profile_out = Some(pdir.clone());
+    // a provisional table an earlier build of the app derived goes
+    fs::create_dir_all(&pdir).unwrap();
+    fs::write(
+        pdir.join("game.tsv"),
+        format!("# Provisional game profile\nbuild\tv0\t?\tmain={build}\n"),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut log = Vec::new();
+        let out = derive(&cfg, &mut |m| log.push(m.to_string())).unwrap();
+        let prof = fs::read_to_string(&out).unwrap();
+        for row in [
+            "\n# same_build\t0100BBBB00000000\n",
+            "\nprogram_id\t0x0100CCCC00000000\n",
+            "\nname\tReg\n",
+            "\nstdalloc_cap\t0x80000000\n",
+        ] {
+            assert!(prof.contains(row), "{row:?}: {prof}\n{log:?}");
+        }
+        // the stages after this one read the derived table of the local title ID
+        let table = fs::read_to_string(pdir.join("game.tsv")).unwrap();
+        assert!(
+            table.contains("\ntitle_id\t0100CCCC00000000\n") && table.contains("pad_layout\tfull"),
+            "{table}"
+        );
+        assert_eq!(
+            fs::read_to_string(pdir.join("shader_seen.tsv")).unwrap(),
+            "seen\n"
+        );
+    }
+    // this device's heap check stays over the parent's table
+    let table = fs::read_to_string(pdir.join("game.tsv")).unwrap();
+    fs::write(
+        pdir.join("game.tsv"),
+        table.replace(
+            "app_pool\t0xCD500000",
+            "# heap check (this device): app_pool 0x40000000: test\napp_pool\t0x40000000",
+        ),
+    )
+    .unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let prof = fs::read_to_string(d.join("out/profile.tsv")).unwrap();
+    assert!(
+        prof.contains("\napp_pool\t0x40000000\n")
+            && prof.contains("\n# same_build\t0100BBBB00000000\n"),
+        "{prof}"
+    );
+    // another build of the game: no parent, a provisional profile
+    let mut other = spec(&[("nnMain", true, 1)], b"NintendoSDK_nnSdk-12_0_0");
+    other.bid = [9; 0x20];
+    fs::write(ex.join("ExeFS/main"), nso(&other)).unwrap();
+    derive(&cfg, &mut |_| {}).unwrap();
+    let prof = fs::read_to_string(d.join("out/profile.tsv")).unwrap();
+    assert!(!prof.contains("same_build"), "{prof}");
+}
+
+#[test]
+fn a_frostbite_game_without_a_table_leaves_the_control_compile_bytes_out_of_its_keys() {
+    let d = tmp("frostbite");
+    let ex = d.join("extract");
+    let main = nso(&spec(&[("nnMain", true, 1)], b"NintendoSDK_nnSdk-15_3_2"));
+    exefs(
+        &ex.join("ExeFS"),
+        &[
+            ("main", main),
+            ("sdk", nso(&spec(&[("f", true, 1)], b""))),
+            ("main.npdm", npdm(0, 0x0100BBBB00000000)),
+        ],
+    );
+    let bundle = d.join("bundle");
+    for f in ["dm/games", "dm/host", "dm/gfx"] {
+        fs::create_dir_all(bundle.join(f)).unwrap();
+    }
+    let mut cfg = DeriveConfig::new(&ex, &bundle);
+    cfg.romfs = Some(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ibuilder-shadersplit/tests/data/games/sync-frostbite/RomFS"),
+    );
+    cfg.profile = Some(d.join("out/profile.tsv"));
+    cfg.profile_out = Some(d.join("profile-derived/0100BBBB00000000"));
+    let gtsv = d.join("profile-derived/0100BBBB00000000/game.tsv");
+    let run = |cfg: &DeriveConfig| {
+        derive(cfg, &mut |_| {}).unwrap();
+        fs::read_to_string(d.join("out/profile.tsv")).unwrap()
+    };
+    let row = "\nshader_key_skip\t0x7d0+0x18\n";
+    let profile = run(&cfg);
+    assert!(profile.contains(row), "{profile}");
+    let fresh = fs::read_to_string(&gtsv).unwrap();
+    assert!(fresh.contains(row), "{fresh}");
+
+    // a table derived before the rule gets the row once
+    let old: String = fresh
+        .lines()
+        .filter(|l| !l.contains("shader_key_skip") && !l.starts_with("# Frostbite"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&gtsv, &old).unwrap();
+    assert!(run(&cfg).contains(row));
+    let upgraded = fs::read_to_string(&gtsv).unwrap();
+    assert!(upgraded.starts_with(&old), "{upgraded}");
+    run(&cfg);
+    assert_eq!(fs::read_to_string(&gtsv).unwrap(), upgraded);
+
+    // ... but not beside a library made on a computer, whose keys are not made again here
+    fs::create_dir_all(d.join("shaders/0100BBBB00000000")).unwrap();
+    let pack = d.join("shaders/0100BBBB00000000/pack.txt");
+    fs::write(&pack, "made\ton the Mac\n").unwrap();
+    fs::write(&gtsv, &old).unwrap();
+    run(&cfg);
+    assert_eq!(fs::read_to_string(&gtsv).unwrap(), old);
+    fs::write(&pack, "made\ton this device by the app\n").unwrap();
+    assert!(run(&cfg).contains(row));
+
+    // a game that is not Frostbite: no row
+    let other = manifest(
+        &ex,
+        &[
+            "/Data/layout.toc\t8\t0000000000000000",
+            "/Data/a.dat\t1\t00",
+        ],
+    );
+    cfg.romfs = Some(other);
+    fs::remove_file(&gtsv).unwrap();
+    assert!(!run(&cfg).contains("shader_key_skip\t0x7d0"));
+    assert!(
+        !fs::read_to_string(&gtsv)
+            .unwrap()
+            .contains("shader_key_skip")
+    );
+
+    // the game's own table wins
+    let reg = bundle.join("dm/games/0100BBBB00000000");
+    fs::create_dir_all(&reg).unwrap();
+    fs::write(reg.join("game.tsv"), "title_id\t0100BBBB00000000\nprogram_id\t0100BBBB00000000\nname\tReg\nromfs_marker\tx\nmodules\tmain\nmem_reserve\t0x40000000\nmem_alias\t0x10000000\nmem_stack\t0x10000000\napp_pool\t0xCD500000\nbuild\tv1\t9.9\tmain=beef\n").unwrap();
+    cfg.romfs = Some(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ibuilder-shadersplit/tests/data/games/sync-frostbite/RomFS"),
+    );
+    assert!(!run(&cfg).contains("shader_key_skip\t0x7d0"));
 }

@@ -146,9 +146,9 @@ pub struct Request<'a> {
     /// The OTA engine host the game was assembled with (its sha and a label), or `None` for the bundled host: written to the manifest.
     pub host_sha: Option<&'a str>,
     pub host_label: Option<&'a str>,
-    /// Ship the shader library (`ExportedGame/pack`). `false`: the export is « sans les shaders »: the library (11 GB for Ocarina of Time, which pushes the IPA past
-    /// 4 GB) stays out, only its small tables travel under `ExportedGame/shader-tables/`, and the manifest says `shaders\tabsent`: the player must get the library
-    /// from a `<id>.shaders.tar` the main app made (its Documents), it cannot make the whole library by itself (no `ExeFS/main` in the IPA).
+    /// Ship the shader library (`ExportedGame/pack`). `false`, « sans les shaders »: the library (11 GB for Ocarina of Time) stays out, only its small tables
+    /// travel under `ExportedGame/shader-tables/`, and the manifest says `shaders\tabsent`: the player must get the library from a `<id>.shaders.tar` the main
+    /// app made (no `ExeFS/main` in the IPA to make it from).
     pub include_shaders: bool,
     /// Ship `RomFS.img` (or its DirectArchive descriptor). `false`: « sans RomFS.img » omits `RomFS.img` from the IPA and sets `romfs\tabsent` in `manifest.tsv`.
     pub include_romfs: bool,
@@ -175,6 +175,8 @@ pub const SHADER_PACK_INPUT_TABLES: [&str; 9] = [
     "bench.tsv",
     "bc3_keep_rgba8.tsv",
 ];
+/// The names a game's seed list has beside the shader map, in the order the engine looks for them
+const SEED_LISTS: [&str; 2] = ["pso_manifest.tsv.gz", "pso_manifest.tsv"];
 pub const SHADER_TABLE_EXTRA: [&str; 2] = ["shader_map.tsv", "pack.txt"];
 pub const SHADER_TABLE_MAX_BYTES: u64 = 32 << 20;
 /// Where the small tables of a library travel when the library does not (inside `ExportedGame/`).
@@ -200,6 +202,8 @@ pub struct Sizes {
     pub shaders_omitted: u64,
     /// The bytes of the library's small tables when the library travels whole (they are in `shaders`; an export without shaders keeps exactly these).
     pub shader_tables: u64,
+    /// Bytes of the device's pipeline archive kept when shaders travel (0 without shaders; counted separately from `game` and `shaders`).
+    pub pipeline_archive: u64,
     /// What travels of the game's files: the full image, or the index of a descriptor.
     pub romfs: u64,
     /// The `RomFS.img` bytes omitted when `include_romfs` is `false`.
@@ -300,10 +304,158 @@ impl Plan {
         self.sizes.total + self.sizes.shaders_omitted
     }
 
-    /// The IPA's size WITHOUT the library (its small tables stay), before deflate.
+    /// The IPA's size WITHOUT the library and device pipeline archive (the library's small tables stay), before deflate.
     pub fn total_without_shaders(&self) -> u64 {
-        self.sizes.total - self.sizes.shaders + self.sizes.shader_tables
+        self.sizes.total - self.sizes.shaders - self.sizes.pipeline_archive
+            + self.sizes.shader_tables
     }
+}
+
+fn read_u16(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(b.get(at..at + 2)?.try_into().ok()?))
+}
+fn read_u32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+fn read_u64(b: &[u8], at: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(b.get(at..at + 8)?.try_into().ok()?))
+}
+
+/// Reads `title_id` from `Payload/*.app/ExportedGame/manifest.tsv` inside an existing IPA (ZIP32 or ZIP64).
+fn read_ipa_title_id(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len < 22 {
+        return None;
+    }
+    let tail_len = file_len.min(65557);
+    let tail_start = file_len - tail_len;
+    f.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    f.read_exact(&mut tail).ok()?;
+    let mut eocd_pos = None;
+    for i in (0..=tail.len().saturating_sub(22)).rev() {
+        if read_u32(&tail, i) == Some(0x0605_4b50) {
+            let clen = read_u16(&tail, i + 20)? as usize;
+            if i + 22 + clen == tail.len() {
+                eocd_pos = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos?;
+    let mut count = read_u16(&tail, eocd + 10)? as u64;
+    let mut cd_size = read_u32(&tail, eocd + 12)? as u64;
+    let mut cd_off = read_u32(&tail, eocd + 16)? as u64;
+    if count == 0xFFFF || cd_size == u32::MAX as u64 || cd_off == u32::MAX as u64 {
+        let loc_off = tail_start.checked_add(eocd as u64)?.checked_sub(20)?;
+        f.seek(SeekFrom::Start(loc_off)).ok()?;
+        let mut loc = [0u8; 20];
+        f.read_exact(&mut loc).ok()?;
+        if read_u32(&loc, 0) != Some(0x0706_4b50) {
+            return None;
+        }
+        let eocd64_off = read_u64(&loc, 8)?;
+        f.seek(SeekFrom::Start(eocd64_off)).ok()?;
+        let mut e64 = [0u8; 56];
+        f.read_exact(&mut e64).ok()?;
+        if read_u32(&e64, 0) != Some(0x0606_4b50) {
+            return None;
+        }
+        count = read_u64(&e64, 32)?;
+        cd_size = read_u64(&e64, 40)?;
+        cd_off = read_u64(&e64, 48)?;
+    }
+    if cd_size > 64 << 20 || cd_off.checked_add(cd_size)? > file_len {
+        return None;
+    }
+    f.seek(SeekFrom::Start(cd_off)).ok()?;
+    let mut cd = vec![0u8; cd_size as usize];
+    f.read_exact(&mut cd).ok()?;
+    let mut pos = 0usize;
+    for _ in 0..count {
+        if read_u32(&cd, pos) != Some(0x0201_4b50) {
+            break;
+        }
+        let method = read_u16(&cd, pos + 10)?;
+        let mut csize = read_u32(&cd, pos + 20)? as u64;
+        let usize_ = read_u32(&cd, pos + 24)? as u64;
+        let nlen = read_u16(&cd, pos + 28)? as usize;
+        let elen = read_u16(&cd, pos + 30)? as usize;
+        let clen = read_u16(&cd, pos + 32)? as usize;
+        let mut lhead = read_u32(&cd, pos + 42)? as u64;
+        let name_start = pos + 46;
+        let name = std::str::from_utf8(cd.get(name_start..name_start + nlen)?).ok()?;
+        let extra = cd.get(name_start + nlen..name_start + nlen + elen)?;
+        pos = name_start + nlen + elen + clen;
+        if usize_ == u32::MAX as u64 || csize == u32::MAX as u64 || lhead == u32::MAX as u64 {
+            let mut ep = 0usize;
+            while ep + 4 <= extra.len() {
+                let id = read_u16(extra, ep)?;
+                let sz = read_u16(extra, ep + 2)? as usize;
+                let body = extra.get(ep + 4..ep + 4 + sz)?;
+                if id == 0x0001 {
+                    let mut bp = 0usize;
+                    if usize_ == u32::MAX as u64 {
+                        read_u64(body, bp)?;
+                        bp += 8;
+                    }
+                    if csize == u32::MAX as u64 {
+                        csize = read_u64(body, bp)?;
+                        bp += 8;
+                    }
+                    if lhead == u32::MAX as u64 {
+                        lhead = read_u64(body, bp)?;
+                    }
+                    break;
+                }
+                ep += 4 + sz;
+            }
+        }
+        if !name.ends_with("/ExportedGame/manifest.tsv") || csize > 1 << 20 {
+            continue;
+        }
+        f.seek(SeekFrom::Start(lhead)).ok()?;
+        let mut lh = [0u8; 30];
+        f.read_exact(&mut lh).ok()?;
+        if read_u32(&lh, 0) != Some(0x0403_4b50) {
+            return None;
+        }
+        let skip = (read_u16(&lh, 26)? as i64) + (read_u16(&lh, 28)? as i64);
+        f.seek(SeekFrom::Current(skip)).ok()?;
+        let mut raw = vec![0u8; csize as usize];
+        f.read_exact(&mut raw).ok()?;
+        let text = match method {
+            0 => String::from_utf8(raw).ok()?,
+            8 => {
+                let mut out = String::new();
+                flate2::read::DeflateDecoder::new(&raw[..])
+                    .take(1 << 20)
+                    .read_to_string(&mut out)
+                    .ok()?;
+                out
+            }
+            _ => return None,
+        };
+        return text
+            .lines()
+            .find_map(|l| l.strip_prefix("title_id\t"))
+            .map(|v| v.trim().to_ascii_uppercase());
+    }
+    None
+}
+
+/// Avoids overwriting another game's IPA when two titles share the same sanitized display name (e.g. Switch 1 vs Switch 2 editions).
+/// Only disambiguates when `primary` is a readable IPA belonging to a different `title_id` (a directory or corrupt file keeps the original rename error).
+fn unique_ipa_path(out_dir: &Path, name: &str, tid: &str) -> PathBuf {
+    let primary = out_dir.join(format!("{name}.ipa"));
+    if let Some(other) = read_ipa_title_id(&primary)
+        && !other.eq_ignore_ascii_case(tid)
+    {
+        return out_dir.join(format!("{name} ({}).ipa", tid.to_ascii_uppercase()));
+    }
+    primary
 }
 
 /// The title id of the game the build left in `docs` (the `title_id` row of `profile.tsv`): the one game an export can ship, since
@@ -318,7 +470,7 @@ pub fn current_title_id(docs: &Path) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
-/// A name that is safe as a file and as an `.app` folder: no separators, no control characters, bounded.
+/// A name that is safe as a file and as an `.app` folder: no separators, no XML/URL-hostile characters (`&`, `#`, `%`), no control characters, bounded.
 pub fn safe_name(name: &str, fallback: &str) -> String {
     let cleaned: String = name
         .chars()
@@ -326,7 +478,7 @@ pub fn safe_name(name: &str, fallback: &str) -> String {
             if c.is_control()
                 || matches!(
                     c,
-                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0'
+                    '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '&' | '#' | '%' | '\0'
                 )
             {
                 ' '
@@ -347,6 +499,28 @@ pub fn safe_name(name: &str, fallback: &str) -> String {
         fallback.to_string()
     } else {
         trimmed
+    }
+}
+
+/// A display name safe for `Info.plist`, `InfoPlist.strings`, and OTA install manifests (`Install.plist`):
+/// removes XML/URL-breaking characters (`&`, `<`, `>`, `#`, `%`) so installers that interpolate the display name
+/// into an XML manifest (such as FlareStore) never produce an invalid plist.
+pub fn safe_display_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '&' | '<' | '>' | '#' | '%' | '\0') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        fallback.to_string()
+    } else {
+        collapsed
     }
 }
 
@@ -386,6 +560,36 @@ fn mtime_of(md: &fs::Metadata) -> i64 {
         .unwrap_or_else(now_unix)
 }
 
+/// Files that belong to the device's compiled pipeline archive and follow it when omitted.
+fn is_pipeline_archive_file(rel: &str) -> bool {
+    let first = rel.split('/').next().unwrap_or("");
+    if first == "pso_archive" || rel == "pso_tail.tsv" {
+        return true;
+    }
+    !rel.contains('/')
+        && (rel.starts_with("pipelines-") || rel.starts_with("layer-pipelines-"))
+        && rel.contains(".mtlarchive")
+}
+
+/// Pipeline archive scratch/local-inode files that are stale or harmful in any exported IPA.
+fn is_always_excluded_pipeline_file(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    (rel.starts_with("pso_archive/")
+        && (base == "compact-in-progress" || base == "warm_keys.bin" || base.ends_with(".tmp")))
+        || base.ends_with(".mtl4a.tmp")
+        || base.ends_with(".mtlarchive.tmp")
+}
+
+fn game_file_exported_for(rel: &str, md: &fs::Metadata, include_shaders: bool) -> bool {
+    if is_always_excluded_pipeline_file(rel) {
+        return false;
+    }
+    if !include_shaders && (is_pipeline_archive_file(rel) || rel.starts_with("pso/")) {
+        return false;
+    }
+    game_file_exported(rel, md)
+}
+
 /// Whether a file of the game's folder (`games/<tid>/<rel>`) goes into the export: the player's own saves stay on their device, the caches are rebuilt, a link is never followed
 fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
     let first = rel.split('/').next().unwrap_or("");
@@ -394,6 +598,11 @@ fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
         // (`save.users`), the copy it writes in while a game runs (`save.work`: the whole save)
         || first.starts_with("save_")
         || first.starts_with("save.")
+        // `save-backups`: the engine's copies of the save (one at each start, and those of a sync: save_sync.c), whole saves of the player like the live one
+        || first.starts_with("save-")
+        // what this app's preparation of the shaders did (`prepare.tsv`, its done markers: `ibuilder_pipeline::prepare`): the libraries are in this app's Metal cache, not in the
+        // exported one's, which would say « Shaders prêts » with an empty cache and offer no preparation
+        || first.starts_with("prepare.")
         || matches!(
             first,
             "save" | "saves" | "snapshots" | "captures" | "rewrite-cache" | "temp" | "sessions.json"
@@ -405,7 +614,13 @@ fn game_file_exported(rel: &str, md: &fs::Metadata) -> bool {
         || rel.starts_with("learned_shaders/work/")
         // exported from where the boot reads it (`extract/`), see `plan`
         || first == ROMFS_DEFAULTS
+        // the patched modules of a build that did not finish: every build makes them again, nothing in the exported app reads them
+        || first == "mods-exefs"
+        // what a mod import that was killed, or is running, leaves beside the mods (`.import-…`, up to 4 GiB): no mod's name starts with a dot
+        || rel.starts_with("mods/.")
         || rel == "env.txt.part"
+        // whose name `name.txt` is, for the library of this app: the exported one has the name it was exported with
+        || rel == "name.auto"
         || md.file_type().is_symlink())
 }
 
@@ -438,6 +653,22 @@ pub fn sparse_aoc_images(docs: &Path, tid: &str) -> Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for (rel, path, md) in walk(&game_dir)? {
         if game_file_exported(&rel, &md) && is_sparse_aoc(&rel, &path, &md)? {
+            out.push(path);
+        }
+    }
+    Ok(out)
+}
+
+/// The images of `docs/extract/romfs_programs` that [`plan`] packs sparse (the other programs of a Switch 2 Edition, left in their container), in the plan's order: the
+/// exported app needs their containers as it needs a sparse add-on's, whatever it takes for the base game. Each one's descriptor is `<image>.img.src`.
+pub fn sparse_program_images(docs: &Path) -> Result<Vec<PathBuf>> {
+    let dir = docs.join("extract").join(ROMFS_PROGRAMS);
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (rel, path, md) in walk(&dir)? {
+        if md.is_file() && !rel.contains('/') && is_sparse_image(&rel, &path, &md)? {
             out.push(path);
         }
     }
@@ -487,6 +718,39 @@ fn is_shader_table(rel: &str, md: &fs::Metadata) -> bool {
         && md.len() <= SHADER_TABLE_MAX_BYTES
 }
 
+/// Adds the file `path` as `name`, and returns its size.
+fn add_file(entries: &mut Vec<Entry>, name: String, path: PathBuf, md: &fs::Metadata) -> u64 {
+    entries.push(Entry {
+        name,
+        mode: 0o100644,
+        mtime: mtime_of(md),
+        src: Src::File(path),
+        size: md.len(),
+    });
+    md.len()
+}
+
+/// The same, and a link stays one (it counts for nothing).
+fn add_file_or_link(
+    entries: &mut Vec<Entry>,
+    name: String,
+    path: PathBuf,
+    md: &fs::Metadata,
+) -> Result<u64> {
+    if !md.file_type().is_symlink() {
+        return Ok(add_file(entries, name, path, md));
+    }
+    let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
+    entries.push(Entry {
+        name,
+        mode: 0o120755,
+        mtime: mtime_of(md),
+        src: Src::Link(t.to_string_lossy().into_owned()),
+        size: 0,
+    });
+    Ok(0)
+}
+
 /// Adds every regular file of `dir` that `keep` takes (its path in `dir`) under `at` in the archive, and returns their bytes. A folder that is not there adds nothing.
 fn add_tree(
     entries: &mut Vec<Entry>,
@@ -502,16 +766,22 @@ fn add_tree(
         if !md.is_file() || rel.ends_with(".DS_Store") || !keep(&rel) {
             continue;
         }
-        bytes += md.len();
-        entries.push(Entry {
-            name: format!("{at}{rel}"),
-            mode: 0o100644,
-            mtime: mtime_of(&md),
-            src: Src::File(path),
-            size: md.len(),
-        });
+        bytes += add_file(entries, format!("{at}{rel}"), path, &md);
     }
     Ok(bytes)
+}
+
+/// The seed list the app downloaded for the game (`ibuilder_pipeline::seedstore`), when the pack does not hold one a start compiles from yet: the player reads its library from
+/// its bundle, where no top-up writes, and downloads nothing itself.
+fn downloaded_list(docs: &Path, tid: &str, pack: &Path) -> Option<(PathBuf, fs::Metadata)> {
+    let starts = |l: &str| !l.is_empty() && !l.starts_with('#') && !l.starts_with("G\t");
+    let own = fs::read_to_string(pack.join(SEED_LISTS[1])).unwrap_or_default();
+    if pack.join(SEED_LISTS[0]).is_file() || own.lines().any(starts) {
+        return None;
+    }
+    let list = docs.join("seed-lists").join(tid).join(SEED_LISTS[0]);
+    let md = fs::metadata(&list).ok().filter(|m| m.is_file())?;
+    Some((list, md))
 }
 
 /// The value of a `key<TAB>value` row.
@@ -637,10 +907,9 @@ fn player_info_plist(src: &Value, id: &str, name: &str, tid: &str, icons: bool) 
         "UTImportedTypeDeclarations",
         "BGTaskSchedulerPermittedIdentifiers",
         "UIBackgroundModes",
-        // Never expose the exported game's Documents folder or the maintainer report email. `NSBonjourServices` stays: local multiplayer's discovery
-        // (lan_discovery.m) needs it, and it only runs when the player turns « Multijoueur local » on (off by default).
+        // Never expose the exported game's Documents folder. `NSBonjourServices` stays: local multiplayer's discovery (lan_discovery.m) needs it, and it only runs
+        // when the player turns « Multijoueur local » on (off by default). `IBNXReportEmail` stays too: the player's log mail is addressed to it.
         "UIFileSharingEnabled",
-        "IBNXReportEmail",
         // LiveContainer's own notes about the guest (see is_live_container_file)
         "LCDataUUID",
         "LCContainers",
@@ -705,24 +974,27 @@ fn framework_info_plist(original: Option<Value>, app: &Value, id: &str) -> Value
     d
 }
 
+/// Reads the trimmed value (comments stripped) of `key<TAB>value` from `gameapp.settings.tsv` (last matching row wins).
+fn app_setting_value(path: &Path, key: &str) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut found = None;
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once('\t') else {
+            continue;
+        };
+        if k.trim() == key {
+            let val = v.split('#').next().unwrap_or("").trim().to_lowercase();
+            if !val.is_empty() {
+                found = Some(val);
+            }
+        }
+    }
+    found
+}
+
 /// A `key<TAB>value` row of the app's `gameapp.settings.tsv` that says on (`1`, `on`, `yes`, `true`; a `#` comment after the value is not read)
 fn app_setting_on(path: &Path, key: &str) -> bool {
-    fs::read_to_string(path).is_ok_and(|t| {
-        t.lines().any(|l| {
-            l.split_once('\t').is_some_and(|(k, v)| {
-                k.trim() == key
-                    && matches!(
-                        v.split('#')
-                            .next()
-                            .unwrap_or("")
-                            .trim()
-                            .to_lowercase()
-                            .as_str(),
-                        "1" | "on" | "yes" | "true"
-                    )
-            })
-        })
-    })
+    app_setting_value(path, key).is_some_and(|v| matches!(v.as_str(), "1" | "on" | "yes" | "true"))
 }
 
 fn text_kv(text: &str, key: &str) -> String {
@@ -733,8 +1005,102 @@ fn text_kv(text: &str, key: &str) -> String {
         .to_string()
 }
 
+/// Whether a `DMROMFS1` shader image stores LZ4 records (`ENTRY_FLAG = 4` in `ibuilder-libpack`).
+fn dmromfs1_holds_lz4_records(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    const HEADER: u64 = 32;
+    const ENTRY: usize = 24;
+    const MAX_INDEX: u64 = 128 << 20;
+    const ENTRY_FLAG_LZ4: u8 = 4;
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let Ok(size) = f.metadata().map(|m| m.len()) else {
+        return false;
+    };
+    if size < HEADER {
+        return false;
+    }
+    let mut head = [0u8; 32];
+    if f.read_exact(&mut head).is_err() || &head[..8] != b"DMROMFS1" {
+        return false;
+    }
+    let (Some(ioff), Some(isz), Some(n)) =
+        (read_u64(&head, 8), read_u64(&head, 16), read_u64(&head, 24))
+    else {
+        return false;
+    };
+    if ioff < HEADER
+        || isz > MAX_INDEX
+        || ioff.checked_add(isz) != Some(size)
+        || n.checked_mul(ENTRY as u64).is_none_or(|b| b > isz)
+    {
+        return false;
+    }
+    if f.seek(SeekFrom::Start(ioff)).is_err() {
+        return false;
+    }
+    let mut index = vec![0u8; isz as usize];
+    if f.read_exact(&mut index).is_err() {
+        return false;
+    }
+    index[..n as usize * ENTRY]
+        .as_chunks::<ENTRY>()
+        .0
+        .iter()
+        .any(|e| e[23] & ENTRY_FLAG_LZ4 != 0)
+}
+
+fn pack_holds_lz4_records(pack: &Path) -> bool {
+    fs::read_dir(pack).is_ok_and(|rd| {
+        rd.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("b-")
+                && name.ends_with(".img")
+                && dmromfs1_holds_lz4_records(&e.path())
+        })
+    })
+}
+
+fn pack_has_none_marker(pack: &Path) -> bool {
+    let mut s = pack.as_os_str().to_os_string();
+    s.push(".none");
+    Path::new(&s).is_file()
+}
+
+/// Only suggest « Réassembler le moteur » when `reassemble_only` can succeed and the host can read the existing shader library.
+fn can_reassemble_instead(
+    stamp: &str,
+    want_chain: &str,
+    docs: &Path,
+    shader_pack: &Path,
+    host_supports_libpack: bool,
+) -> bool {
+    let flat = docs.join("extract").join("flat");
+    let flat_ok = fs::read_dir(&flat).is_ok_and(|mut rd| rd.next().is_some());
+    if !flat_ok {
+        return false;
+    }
+    let have_chain = text_kv(stamp, "shader_chain");
+    let chain_ok = (!want_chain.is_empty() && !have_chain.is_empty() && want_chain == have_chain)
+        || shader_pack.join("gl").join("gl_shaders.tsv").is_file()
+        || shader_pack.join("vk").join("vk_shaders.tsv").is_file()
+        || pack_has_none_marker(shader_pack);
+    if !chain_ok {
+        return false;
+    }
+    host_supports_libpack || !pack_holds_lz4_records(shader_pack)
+}
+
 /// `framework_matches` of the pipeline: the framework was built by this app's host.
-fn stamp_matches(stamp: &str, bundle: &Path, expected: Option<&str>) -> Result<()> {
+fn stamp_matches(
+    stamp: &str,
+    bundle: &Path,
+    expected: Option<&str>,
+    docs: &Path,
+    shader_pack: &Path,
+    host_sha: Option<&str>,
+) -> Result<()> {
     let bp = bundle.join("HyperBuild.plist");
     let Ok(raw) = fs::read(&bp) else {
         return Ok(());
@@ -766,8 +1132,20 @@ fn stamp_matches(stamp: &str, bundle: &Path, expected: Option<&str>) -> Result<(
                 format!("framework {fw}")
             }
         };
+        let host_supports_libpack = s("shader_lib_pack") != "0" && host_sha.is_none();
+        let action = if can_reassemble_instead(
+            stamp,
+            &s("shader_chain"),
+            docs,
+            shader_pack,
+            host_supports_libpack,
+        ) {
+            "touche « Réassembler le moteur » sur sa fiche avant de l'exporter"
+        } else {
+            "reconstruis-le avant de l'exporter"
+        };
         Err(Error::Stale(format!(
-            "le jeu a été construit par une autre version de l'app ({}, cette app : {}) : reconstruis-le avant de l'exporter",
+            "le jeu a été construit par une autre version de l'app ({}, cette app : {}) : {action}",
             id(&have_fw, &have_build),
             id(&want_fw, &want_build)
         )))
@@ -852,7 +1230,8 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         .and_then(Value::as_str)
         .ok_or_else(|| Error::Plist("l'Info.plist de l'app n'a pas de CFBundleExecutable".into()))?
         .to_string();
-    let name = safe_name(req.game_name, tid);
+    let display = safe_display_name(req.game_name, tid);
+    let name = safe_name(&display, tid);
     let bundle_id = req
         .bundle_id
         .map(str::to_string)
@@ -896,7 +1275,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         }
         if rel.ends_with(".lproj/InfoPlist.strings")
             && let Ok(raw) = fs::read(&path)
-            && let Some(bytes) = player_info_plist_strings(&raw, req.game_name)
+            && let Some(bytes) = player_info_plist_strings(&raw, &display)
         {
             sizes.app += bytes.len() as u64;
             add_bytes(&mut entries, name, bytes);
@@ -1013,25 +1392,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         if rel == "DmGameProbe" || rel == "Info.plist" || rel.starts_with("_CodeSignature/") {
             continue;
         }
-        if md.file_type().is_symlink() {
-            let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
-            entries.push(Entry {
-                name: format!("{fw_name}{rel}"),
-                mode: 0o120755,
-                mtime: mtime_of(&md),
-                src: Src::Link(t.to_string_lossy().into_owned()),
-                size: 0,
-            });
-            continue;
-        }
-        sizes.game += md.len();
-        entries.push(Entry {
-            name: format!("{fw_name}{rel}"),
-            mode: 0o100644,
-            mtime: mtime_of(&md),
-            src: Src::File(path),
-            size: md.len(),
-        });
+        sizes.game += add_file_or_link(&mut entries, format!("{fw_name}{rel}"), path, &md)?;
     }
 
     // -- the framework stamp: this app built it, and it is signed for a player (no more "export only")
@@ -1040,7 +1401,14 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         "le tampon du framework (gameapp.framework)",
     )?;
     let stamp = fs::read_to_string(&stamp_path).map_err(io_err("gameapp.framework"))?;
-    stamp_matches(&stamp, req.app_bundle, req.expected_framework_id)?;
+    stamp_matches(
+        &stamp,
+        req.app_bundle,
+        req.expected_framework_id,
+        docs,
+        req.shader_pack,
+        req.host_sha,
+    )?;
     // The player compares its framework with the identity of its own bundle: that bundle must carry the one the game was assembled
     // under (the active OTA host folded in), or an exported game would be called stale by the very app that carries it.
     let stamp_fw = text_kv(&stamp, "framework_id");
@@ -1058,7 +1426,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         if !stamp_fw.is_empty()
             && hb.get("framework_id").and_then(Value::as_str) != Some(stamp_fw.as_str())
         {
-            hb.set("framework_id", Value::String(stamp_fw.clone()));
+            hb.set("framework_id", Value::String(stamp_fw));
             let bytes = hb.to_xml();
             sizes.app = sizes.app - entries[i].size + bytes.len() as u64;
             entries[i] = Entry {
@@ -1086,36 +1454,21 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     // -- small files seeded into Documents
     let profile = need(docs.join("profile.tsv"), "le profil du jeu (profile.tsv)")?;
     let md = fs::metadata(&profile).map_err(io_err("profile.tsv"))?;
-    sizes.game += md.len();
-    entries.push(Entry {
-        name: format!("{g}documents/profile.tsv"),
-        mode: 0o100644,
-        mtime: mtime_of(&md),
-        src: Src::File(profile),
-        size: md.len(),
-    });
+    sizes.game += add_file(
+        &mut entries,
+        format!("{g}documents/profile.tsv"),
+        profile,
+        &md,
+    );
     let derived = docs.join("profile-derived").join(tid);
     if derived.is_dir() {
         for (rel, path, md) in walk(&derived)? {
-            if md.file_type().is_symlink() {
-                let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
-                entries.push(Entry {
-                    name: format!("{g}documents/profile-derived/{tid}/{rel}"),
-                    mode: 0o120755,
-                    mtime: mtime_of(&md),
-                    src: Src::Link(t.to_string_lossy().into_owned()),
-                    size: 0,
-                });
-                continue;
-            }
-            sizes.game += md.len();
-            entries.push(Entry {
-                name: format!("{g}documents/profile-derived/{tid}/{rel}"),
-                mode: 0o100644,
-                mtime: mtime_of(&md),
-                src: Src::File(path),
-                size: md.len(),
-            });
+            sizes.game += add_file_or_link(
+                &mut entries,
+                format!("{g}documents/profile-derived/{tid}/{rel}"),
+                path,
+                &md,
+            )?;
         }
     }
     // the table fetched online for a game the app does not know, with the tables beside it, and the pack the derived one was made from: where the boot looks for them
@@ -1139,14 +1492,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             continue;
         };
         if md.is_file() {
-            sizes.game += md.len();
-            entries.push(Entry {
-                name: format!("{g}documents/{name}"),
-                mode: 0o100644,
-                mtime: mtime_of(&md),
-                src: Src::File(file),
-                size: md.len(),
-            });
+            sizes.game += add_file(&mut entries, format!("{g}documents/{name}"), file, &md);
         }
     }
     let mut system = Vec::new();
@@ -1165,7 +1511,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     let mut aoc_sparse: Vec<String> = Vec::new();
     if game_dir.is_dir() {
         for (rel, path, md) in walk(&game_dir)? {
-            if !game_file_exported(&rel, &md) {
+            if !game_file_exported_for(&rel, &md, req.include_shaders) {
                 continue;
             }
             // a full add-on image needs no descriptor: the one beside its sparse image stays home
@@ -1178,14 +1524,12 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             if is_sparse_aoc(&rel, &path, &md)? {
                 if let Some((_, full)) = req.aoc_full.iter().find(|(r, _)| *r == rel) {
                     let fmd = fs::metadata(full).map_err(io_err(format!("{}", full.display())))?;
-                    sizes.game += fmd.len();
-                    entries.push(Entry {
-                        name: format!("{g}documents/games/{tid}/{rel}"),
-                        mode: 0o100644,
-                        mtime: mtime_of(&fmd),
-                        src: Src::File(full.clone()),
-                        size: fmd.len(),
-                    });
+                    sizes.game += add_file(
+                        &mut entries,
+                        format!("{g}documents/games/{tid}/{rel}"),
+                        full.clone(),
+                        &fmd,
+                    );
                     continue;
                 }
                 let (piece, total_len, idx_off) = pack_sparse_dmromfs2(&path, md.len())?;
@@ -1200,19 +1544,24 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             }
             have_name |= rel == "name.txt";
             have_icon |= rel == "icon.jpg";
-            sizes.game += md.len();
-            entries.push(Entry {
-                name: format!("{g}documents/games/{tid}/{rel}"),
-                mode: 0o100644,
-                mtime: mtime_of(&md),
-                src: Src::File(path),
-                size: md.len(),
-            });
+            let n = add_file(
+                &mut entries,
+                format!("{g}documents/games/{tid}/{rel}"),
+                path,
+                &md,
+            );
+            if req.include_shaders && is_pipeline_archive_file(&rel) {
+                sizes.pipeline_archive += n;
+            } else if req.include_shaders && rel.starts_with("pso/") {
+                sizes.shaders += n;
+            } else {
+                sizes.game += n;
+            }
         }
     }
     // the player's library lists a game by its folder: a name, and the cover the build extracted when the folder has none
     if !have_name {
-        let n = format!("{}\n", req.game_name);
+        let n = format!("{display}\n");
         sizes.game += n.len() as u64;
         add_bytes(
             &mut entries,
@@ -1223,14 +1572,12 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     let extracted_icon = docs.join("extract").join("icon.jpg");
     if !have_icon && extracted_icon.is_file() {
         let md = fs::metadata(&extracted_icon).map_err(io_err("extract/icon.jpg"))?;
-        sizes.game += md.len();
-        entries.push(Entry {
-            name: format!("{g}documents/games/{tid}/icon.jpg"),
-            mode: 0o100644,
-            mtime: mtime_of(&md),
-            src: Src::File(extracted_icon),
-            size: md.len(),
-        });
+        sizes.game += add_file(
+            &mut entries,
+            format!("{g}documents/games/{tid}/icon.jpg"),
+            extracted_icon,
+            &md,
+        );
     }
 
     // -- the rewritten modules
@@ -1239,37 +1586,17 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         "les modules réécrits (extract/flat)",
     )?;
     for (rel, path, md) in walk(&flat)? {
-        if md.file_type().is_symlink() {
-            let t = fs::read_link(&path).map_err(io_err(format!("lien {}", path.display())))?;
-            entries.push(Entry {
-                name: format!("{g}extract/flat/{rel}"),
-                mode: 0o120755,
-                mtime: mtime_of(&md),
-                src: Src::Link(t.to_string_lossy().into_owned()),
-                size: 0,
-            });
-            continue;
-        }
-        sizes.game += md.len();
-        entries.push(Entry {
-            name: format!("{g}extract/flat/{rel}"),
-            mode: 0o100644,
-            mtime: mtime_of(&md),
-            src: Src::File(path),
-            size: md.len(),
-        });
+        sizes.game += add_file_or_link(&mut entries, format!("{g}extract/flat/{rel}"), path, &md)?;
     }
     let extracted_nacp = docs.join("extract").join("control.nacp");
     if extracted_nacp.is_file() {
         let md = fs::metadata(&extracted_nacp).map_err(io_err("extract/control.nacp"))?;
-        sizes.game += md.len();
-        entries.push(Entry {
-            name: format!("{g}extract/control.nacp"),
-            mode: 0o100644,
-            mtime: mtime_of(&md),
-            src: Src::File(extracted_nacp),
-            size: md.len(),
-        });
+        sizes.game += add_file(
+            &mut entries,
+            format!("{g}extract/control.nacp"),
+            extracted_nacp,
+            &md,
+        );
     }
 
     // -- the offline pages (`DM_HTML`): BioShock stops on its legal notice without them
@@ -1316,14 +1643,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                 programs_sparse = true;
                 continue;
             }
-            sizes.game += md.len();
-            entries.push(Entry {
-                name: format!("{g}documents/{as_docs}"),
-                mode: 0o100644,
-                mtime: mtime_of(&md),
-                src: Src::File(path),
-                size: md.len(),
-            });
+            sizes.game += add_file(&mut entries, format!("{g}documents/{as_docs}"), path, &md);
         }
     }
     if programs_sparse {
@@ -1375,24 +1695,31 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
         pack_rel = pack_relative(&pack, docs)?;
         let mut pack_files = 0usize;
         for (rel, path, md) in walk(&pack)? {
+            // a link would be followed when the archive is written, with the link's own size: a broken archive
+            if !md.is_file() {
+                continue;
+            }
             sizes.shaders += md.len();
             if is_shader_table(&rel, &md) {
                 sizes.shader_tables += md.len();
             }
             pack_files += 1;
-            entries.push(Entry {
-                name: format!("{g}pack/{rel}"),
-                mode: 0o100644,
-                mtime: mtime_of(&md),
-                src: Src::File(path),
-                size: md.len(),
-            });
+            add_file(&mut entries, format!("{g}pack/{rel}"), path, &md);
         }
         if pack_files == 0 {
             return Err(Error::Missing(format!(
                 "la bibliothèque de shaders {} est vide : construis le jeu",
                 pack.display()
             )));
+        }
+        if let Some((list, md)) = downloaded_list(docs, tid, &pack) {
+            sizes.shaders += md.len();
+            sizes.shader_tables += add_file(
+                &mut entries,
+                format!("{g}pack/{}", SEED_LISTS[0]),
+                list,
+                &md,
+            );
         }
     } else {
         // « sans les shaders »: the library stays out, its small tables and the stamps go beside the manifest. A library that is not there is not an error
@@ -1417,14 +1744,20 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                             .unwrap_or(0),
                     );
                 }
-                sizes.game += md.len();
-                entries.push(Entry {
-                    name: format!("{g}{SHADER_TABLES_DIR}/{rel}"),
-                    mode: 0o100644,
-                    mtime: mtime_of(&md),
-                    src: Src::File(path),
-                    size: md.len(),
-                });
+                sizes.game += add_file(
+                    &mut entries,
+                    format!("{g}{SHADER_TABLES_DIR}/{rel}"),
+                    path,
+                    &md,
+                );
+            }
+            if let Some((list, md)) = downloaded_list(docs, tid, pack) {
+                sizes.game += add_file(
+                    &mut entries,
+                    format!("{g}{SHADER_TABLES_DIR}/{}", SEED_LISTS[0]),
+                    list,
+                    &md,
+                );
             }
         }
         warnings.push("export sans les shaders : la bibliothèque de shaders n'est pas dans l'IPA ; l'app exportée a besoin du fichier <identifiant>.shaders.tar fait par iBuilderNX (Fichiers › Sur mon iPhone › cette app) avant de jouer".into());
@@ -1443,29 +1776,28 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             .and_then(|mut f| f.read_exact(&mut magic))
             .map_err(io_err("RomFS.img"))?;
     }
+    let full_image_meta = |full: &Path| -> Result<fs::Metadata> {
+        let mut m = [0u8; 8];
+        {
+            use std::io::Read;
+            File::open(full)
+                .and_then(|mut f| f.read_exact(&mut m))
+                .map_err(io_err("image complète"))?;
+        }
+        if &m != b"DMROMFS1" {
+            return Err(Error::Unsupported(format!(
+                "{} n'est pas une image DMROMFS1 complète",
+                full.display()
+            )));
+        }
+        fs::metadata(full).map_err(io_err(format!("image complète {}", full.display())))
+    };
     let mut romfs_kv: Vec<(String, String)> = Vec::new();
     // « sans RomFS.img » of a DirectArchive game: the caller wrote its full image beside the IPA (the one file the player imports), so nothing of the game travels
     // and neither the container nor prod.keys is asked for
     let omitted_full = match (&magic, &req.romfs) {
         (b"DMROMFS2", Romfs::Full(full)) if !req.include_romfs => {
-            let mut m = [0u8; 8];
-            {
-                use std::io::Read;
-                File::open(full)
-                    .and_then(|mut f| f.read_exact(&mut m))
-                    .map_err(io_err("image complète"))?;
-            }
-            if &m != b"DMROMFS1" {
-                return Err(Error::Unsupported(format!(
-                    "{} n'est pas une image DMROMFS1 complète",
-                    full.display()
-                )));
-            }
-            Some(
-                fs::metadata(full)
-                    .map_err(io_err(format!("image complète {}", full.display())))?
-                    .len(),
-            )
+            Some(full_image_meta(full)?.len())
         }
         _ => None,
     };
@@ -1486,39 +1818,18 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
             (b"DMROMFS1", _) => {
                 sizes.romfs = img_md.len();
                 romfs_kv.push(("romfs".into(), "full".into()));
-                entries.push(Entry {
-                    name: format!("{g}extract/RomFS.img"),
-                    mode: 0o100644,
-                    mtime: mtime_of(&img_md),
-                    src: Src::File(img),
-                    size: img_md.len(),
-                });
+                add_file(&mut entries, format!("{g}extract/RomFS.img"), img, &img_md);
             }
             (b"DMROMFS2", Romfs::Full(full)) => {
-                let fm = fs::metadata(full)
-                    .map_err(io_err(format!("image complète {}", full.display())))?;
-                let mut m = [0u8; 8];
-                {
-                    use std::io::Read;
-                    File::open(full)
-                        .and_then(|mut f| f.read_exact(&mut m))
-                        .map_err(io_err("image complète"))?;
-                }
-                if &m != b"DMROMFS1" {
-                    return Err(Error::Unsupported(format!(
-                        "{} n'est pas une image DMROMFS1 complète",
-                        full.display()
-                    )));
-                }
+                let fm = full_image_meta(full)?;
                 sizes.romfs = fm.len();
                 romfs_kv.push(("romfs".into(), "full".into()));
-                entries.push(Entry {
-                    name: format!("{g}extract/RomFS.img"),
-                    mode: 0o100644,
-                    mtime: mtime_of(&fm),
-                    src: Src::File(full.clone()),
-                    size: fm.len(),
-                });
+                add_file(
+                    &mut entries,
+                    format!("{g}extract/RomFS.img"),
+                    full.clone(),
+                    &fm,
+                );
             }
             (b"DMROMFS2", Romfs::Reference) => {
                 let sidecar = need(
@@ -1533,13 +1844,12 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
                 let smd = fs::metadata(&sidecar).map_err(io_err("RomFS.img.src"))?;
                 sizes.romfs += smd.len();
                 add_bytes(&mut entries, format!("{g}extract/RomFS.img.sparse"), piece);
-                entries.push(Entry {
-                    name: format!("{g}extract/RomFS.img.src"),
-                    mode: 0o100644,
-                    mtime: mtime_of(&smd),
-                    src: Src::File(sidecar),
-                    size: smd.len(),
-                });
+                add_file(
+                    &mut entries,
+                    format!("{g}extract/RomFS.img.src"),
+                    sidecar,
+                    &smd,
+                );
                 if !req.containers.is_empty() {
                     warnings.push(format!(
                         "le jeu n'est pas dans l'IPA : importe {}{} dans l'app exportée avec ses boutons d'import",
@@ -1582,7 +1892,7 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     };
     kv("format", "1");
     kv("title_id", tid);
-    kv("name", req.game_name);
+    kv("name", &display);
     kv("bundle_id", &bundle_id);
     kv("exported", &iso_now());
     kv("app_build", &text_kv(&stamp, "app_build"));
@@ -1603,6 +1913,13 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     // Réglages › Expérimental › « Shaders OpenGL gardés d'une session à l'autre » of the app: the player turns it on at its first launch (`ExportedGame.installIfNeeded`)
     if app_setting_on(&docs.join("gameapp.settings.tsv"), "shader_gl_capture") {
         kv("gl_capture", "on");
+    }
+    // Réglages › Build › « Préparation des pipelines » (`pipeline_prepare_mode`): carried into the exported app
+    if let Some(prep) =
+        app_setting_value(&docs.join("gameapp.settings.tsv"), "pipeline_prepare_mode")
+        && matches!(prep.as_str(), "none" | "base" | "all")
+    {
+        kv("pipeline_prepare", &prep);
     }
     kv(
         "app_version",
@@ -1638,14 +1955,8 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
     );
 
     // -- the Info.plist, last: it needs to know whether icons came
-    let info = player_info_plist(
-        &src_info,
-        &bundle_id,
-        req.game_name,
-        tid,
-        !req.icons.is_empty(),
-    )
-    .to_xml();
+    let info =
+        player_info_plist(&src_info, &bundle_id, &display, tid, !req.icons.is_empty()).to_xml();
     entries.push(Entry {
         name: format!("{prefix}Info.plist"),
         mode: 0o100644,
@@ -1657,12 +1968,12 @@ pub fn plan(req: &Request<'_>) -> Result<Plan> {
 
     sizes.files = entries.len();
     sizes.total = entries.iter().map(|e| e.size).sum();
-    let ipa = req.out_dir.join(format!("{name}.ipa"));
+    let ipa = unique_ipa_path(req.out_dir, &name, tid);
     Ok(Plan {
         entries,
         app_dir,
         bundle_id,
-        display_name: req.game_name.to_string(),
+        display_name: display,
         sizes,
         warnings,
         shaders_partial,
@@ -1921,6 +2232,20 @@ fn sign_one(
             ))
         }
         Signing::Identity(signer) => {
+            let target = SignTarget {
+                framework: Some(dir),
+                executable: path,
+                identifier: ident.as_deref(),
+            };
+            let sign = || {
+                signer.sign(&target).map_err(|er| {
+                    if cancelled() {
+                        Error::Cancelled
+                    } else {
+                        fail(er.to_string())
+                    }
+                })
+            };
             if *role == Role::Main {
                 // Stage every bundle entry (via hard links for large files) so identity signers (codesign / zsign) generate and bind the bundle's CodeResources in a single pass, without hashing the multi-GB bundle twice.
                 for (idx, entry) in plan.entries.iter().enumerate() {
@@ -1950,19 +2275,7 @@ fn sign_one(
                 if cancelled() {
                     return Err(Error::Cancelled);
                 }
-                let rep = signer
-                    .sign(&SignTarget {
-                        framework: Some(dir),
-                        executable: path,
-                        identifier: ident.as_deref(),
-                    })
-                    .map_err(|er| {
-                        if cancelled() {
-                            Error::Cancelled
-                        } else {
-                            fail(er.to_string())
-                        }
-                    })?;
+                let rep = sign()?;
                 // The signer must have written _CodeSignature/CodeResources over the staged bundle and bound it into the main executable's signature; never synthesize a post-hoc seal the signature does not cover.
                 let seal_path = dir.join("_CodeSignature").join("CodeResources");
                 let final_seal = match fs::read(&seal_path) {
@@ -2009,19 +2322,7 @@ fn sign_one(
                             .map_err(io_err("Info.plist du framework"))?;
                     }
                 }
-                let rep = signer
-                    .sign(&SignTarget {
-                        framework: Some(dir),
-                        executable: path,
-                        identifier: ident.as_deref(),
-                    })
-                    .map_err(|er| {
-                        if cancelled() {
-                            Error::Cancelled
-                        } else {
-                            fail(er.to_string())
-                        }
-                    })?;
+                let rep = sign()?;
                 if !fw_prefix.is_empty()
                     && let Ok(b) = fs::read(dir.join("_CodeSignature").join("CodeResources"))
                 {
@@ -2029,19 +2330,7 @@ fn sign_one(
                 }
                 return Ok((rep.identifier, rep.mode));
             }
-            let rep = signer
-                .sign(&SignTarget {
-                    framework: Some(dir),
-                    executable: path,
-                    identifier: ident.as_deref(),
-                })
-                .map_err(|er| {
-                    if cancelled() {
-                        Error::Cancelled
-                    } else {
-                        fail(er.to_string())
-                    }
-                })?;
+            let rep = sign()?;
             Ok((rep.identifier, rep.mode))
         }
     }
@@ -2397,6 +2686,17 @@ mod tests {
             "Grizzy and the Lemmings - Crazy Party"
         );
         assert_eq!(safe_name("a/b:c*d?", "x"), "a b c d");
+        assert_eq!(
+            safe_name("Astérix & Obélix - Mission Babylone", "x"),
+            "Astérix Obélix - Mission Babylone"
+        );
+        assert_eq!(safe_name("A & B #1 100%", "x"), "A B 1 100");
+        assert_eq!(
+            safe_display_name("Astérix & Obélix - Mission Babylone", "0100"),
+            "Astérix Obélix - Mission Babylone"
+        );
+        assert_eq!(safe_display_name("A <B> & C #1%", "0100"), "A B C 1");
+        assert_eq!(safe_display_name("  &<>  ", "0100"), "0100");
         assert_eq!(safe_name("..", "0100"), "0100");
         assert_eq!(safe_name("   ", "0100"), "0100");
         assert!(safe_name(&"é".repeat(200), "x").chars().count() <= 60);
@@ -2469,9 +2769,38 @@ mod tests {
         // the save as the engine writes it while the game runs
         assert!(!game_file_exported("save.work/GameData.bin", &md));
         assert!(!game_file_exported("save.lock", &md));
+        // its copies: at each start of the game, and both sides of a sync
+        assert!(!game_file_exported(
+            "save-backups/2026-12-24 18.00.00 start/save/slot0",
+            &md
+        ));
+        assert!(!game_file_exported(
+            "save-backups/2026-12-24 18.00.00 cloud/save/slot0",
+            &md
+        ));
+        assert!(!game_file_exported(
+            "save_user2-backups/2026-12-24 18.00.00 start/save/slot0",
+            &md
+        ));
         assert!(game_file_exported("settings.tsv", &md));
         // the game sheet's language and HDR rows read it in the exported app
         assert!(game_file_exported("launcher.json", &md));
+        // what a killed mod import leaves, and the patched modules of a build that did not finish
+        assert!(!game_file_exported("mods/.import-12-0/Big/romfs/a", &md));
+        assert!(!game_file_exported(
+            "mods/.import-12-0.old/Big/romfs/a",
+            &md
+        ));
+        assert!(!game_file_exported("mods-exefs/main", &md));
+        assert!(game_file_exported("mods/Big/romfs/a", &md));
+        assert!(game_file_exported("mods.tsv", &md));
+        assert!(game_file_exported("mods-ref/main", &md));
+        // what this device's Metal cache holds: the exported app has its own, empty, and would say « Shaders prêts » with nothing to offer
+        assert!(!game_file_exported("prepare.tsv", &md));
+        assert!(!game_file_exported("prepare.pack", &md));
+        assert!(!game_file_exported("prepare.done", &md));
+        assert!(!game_file_exported("prepare.start.done", &md));
+        assert!(game_file_exported("mods/prepare.more/romfs/a", &md));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2505,7 +2834,9 @@ mod tests {
         assert!(out.get("UIFileSharingEnabled").is_none());
         // local multiplayer stays the player's choice: the discovery's declaration travels
         assert!(out.get("NSBonjourServices").is_some());
-        assert!(out.get("IBNXReportEmail").is_none());
+        // the log mail of the exported game goes to the app's own report address
+        assert_eq!(out.get("IBNXReportEmail"), src.get("IBNXReportEmail"));
+        assert!(out.get("IBNXReportEmail").is_some());
     }
 
     #[test]
@@ -2744,6 +3075,252 @@ mod tests {
                 .any(|e| e.name == "Payload/Game.app/GameIcon60x60@2x.png")
         );
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unique_ipa_path_disambiguates_homonyms_and_replaces_same_title() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-export-g2-12-3-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let tid1 = "01002D601ADBA000";
+        let tid2 = "04003FB022F4E000";
+        let primary = root.join("RAIDOU Remastered.ipa");
+        assert_eq!(unique_ipa_path(&root, "RAIDOU Remastered", tid1), primary);
+
+        let f = File::create(&primary).unwrap();
+        let mut z = zip::ZipWriter::new(f);
+        let manifest = format!("format\t1\ntitle_id\t{tid1}\n");
+        z.add(
+            "Payload/RAIDOU Remastered.app/ExportedGame/manifest.tsv",
+            0o100644,
+            0,
+            zip::Content::Bytes(manifest.as_bytes()),
+            &mut |_| {},
+        )
+        .unwrap();
+        z.finish().unwrap();
+
+        assert_eq!(
+            read_ipa_title_id(&primary).as_deref(),
+            Some(tid1),
+            "reads title_id back from manifest"
+        );
+        assert_eq!(
+            unique_ipa_path(&root, "RAIDOU Remastered", tid1),
+            primary,
+            "same title_id replaces its own IPA"
+        );
+        assert_eq!(
+            unique_ipa_path(&root, "RAIDOU Remastered", tid2),
+            root.join(format!("RAIDOU Remastered ({tid2}).ipa")),
+            "different title_id gets a distinct filename"
+        );
+        // A directory or non-IPA at primary keeps the primary path so rename fails cleanly
+        let blocker = root.join("Blocked.ipa");
+        fs::create_dir_all(&blocker).unwrap();
+        assert_eq!(unique_ipa_path(&root, "Blocked", tid1), blocker);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pipeline_archive_follows_shaders_and_always_drops_stale_files() {
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-export-c2-24-5-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("dummy");
+        fs::write(&f, b"x").unwrap();
+        let md = fs::symlink_metadata(&f).unwrap();
+
+        for rel in [
+            "pso_archive/a.mtl4a",
+            "pso_archive/a.keys",
+            "pso_archive/chain.tsv",
+            "pso_archive/prebuilt.tsv",
+            "pso_archive/prebuild_at.tsv",
+            "pso_archive/prebuild_failed.tsv",
+            "pso_archive/arch_compat.tsv",
+            "pso_archive/compact-cuts",
+            "pso_tail.tsv",
+            "pipelines-abc.mtlarchive",
+            "pipelines-abc.mtlarchive.hdr",
+            "pipelines-abc.mtlarchive.fail",
+            "layer-pipelines-abc.mtlarchive",
+            "layer-pipelines-abc.mtlarchive.hdr",
+        ] {
+            assert!(
+                !game_file_exported_for(rel, &md, false),
+                "must exclude {rel} without shaders"
+            );
+            assert!(
+                game_file_exported_for(rel, &md, true),
+                "must keep {rel} with shaders"
+            );
+            assert!(
+                is_pipeline_archive_file(rel),
+                "must count {rel} in pipeline_archive"
+            );
+        }
+
+        // Offline pso/ excluded without shaders, kept with shaders (not pipeline_archive)
+        assert!(!game_file_exported_for("pso/offline.bin", &md, false));
+        assert!(game_file_exported_for("pso/offline.bin", &md, true));
+        assert!(!is_pipeline_archive_file("pso/offline.bin"));
+
+        // Portable user list always kept
+        assert!(game_file_exported_for("pso_user.tsv", &md, false));
+        assert!(game_file_exported_for("pso_user.tsv", &md, true));
+        assert!(!is_pipeline_archive_file("pso_user.tsv"));
+
+        // Scratch/local-inode files always excluded even with shaders
+        for rel in [
+            "pso_archive/a.mtl4a.tmp",
+            "pso_archive/compact-in-progress",
+            "pso_archive/warm_keys.bin",
+            "pipelines-abc.mtlarchive.tmp",
+            "layer-pipelines-abc.mtlarchive.tmp",
+        ] {
+            assert!(
+                !game_file_exported_for(rel, &md, false),
+                "must always exclude {rel}"
+            );
+            assert!(
+                !game_file_exported_for(rel, &md, true),
+                "must always exclude {rel}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_stamp_suggests_reassemble_only_when_safe() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-export-c2-20-2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("App.app");
+        let docs = root.join("docs");
+        let flat = docs.join("extract/flat");
+        let pack = docs.join("shaders/0100");
+        fs::create_dir_all(&app).unwrap();
+        fs::create_dir_all(&flat).unwrap();
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(flat.join("main"), b"m").unwrap();
+
+        let mut hb = Value::dict();
+        hb.set("app_build", Value::String("B2".into()));
+        hb.set("framework_id", Value::String("FW2".into()));
+        hb.set("shader_chain", Value::String("chainA".into()));
+        fs::write(app.join("HyperBuild.plist"), hb.to_xml()).unwrap();
+
+        // Matching chain + non-empty flat -> reassemble
+        let same_chain = "app_build=B1\nframework_id=FW1\nshader_chain=chainA\n";
+        let err = stamp_matches(same_chain, &app, None, &docs, &pack, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Réassembler le moteur"), "{err}");
+
+        // Different chain or missing chain -> rebuild
+        let other_chain = "app_build=B1\nframework_id=FW1\nshader_chain=chainB\n";
+        assert!(
+            stamp_matches(other_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("reconstruis-le")
+        );
+        let no_chain = "app_build=B1\nframework_id=FW1\n";
+        assert!(
+            stamp_matches(no_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("reconstruis-le")
+        );
+
+        // GL/VK pack or .none marker allows reassemble even with old/missing chain
+        fs::create_dir_all(pack.join("vk")).unwrap();
+        fs::write(pack.join("vk/vk_shaders.tsv"), "#\n").unwrap();
+        assert!(
+            stamp_matches(no_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("Réassembler le moteur")
+        );
+        fs::remove_dir_all(pack.join("vk")).unwrap();
+
+        let mut none_marker = pack.as_os_str().to_os_string();
+        none_marker.push(".none");
+        fs::write(&none_marker, "1\n").unwrap();
+        assert!(
+            stamp_matches(no_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("Réassembler le moteur")
+        );
+        fs::remove_file(&none_marker).unwrap();
+
+        // Packed DMROMFS1 library (entry flag 4) with OTA host -> rebuild
+        let mut img = b"DMROMFS1".to_vec();
+        img.extend_from_slice(&32u64.to_le_bytes()); // ioff
+        img.extend_from_slice(&24u64.to_le_bytes()); // isz
+        img.extend_from_slice(&1u64.to_le_bytes()); // n
+        let mut ent = [0u8; 24];
+        ent[22] = 1;
+        ent[23] = 4; // ENTRY_FLAG_LZ4
+        img.extend_from_slice(&ent);
+        fs::write(pack.join("b-chainA.img"), &img).unwrap();
+        assert!(pack_holds_lz4_records(&pack));
+        assert!(
+            stamp_matches(same_chain, &app, None, &docs, &pack, Some("deadbeef"))
+                .unwrap_err()
+                .to_string()
+                .contains("reconstruis-le")
+        );
+        assert!(
+            stamp_matches(same_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("Réassembler le moteur")
+        );
+
+        // Empty extract/flat -> rebuild
+        fs::remove_file(flat.join("main")).unwrap();
+        assert!(
+            stamp_matches(same_chain, &app, None, &docs, &pack, None)
+                .unwrap_err()
+                .to_string()
+                .contains("reconstruis-le")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn app_setting_value_reads_pipeline_prepare_mode_from_gameapp_settings() {
+        let root =
+            std::env::temp_dir().join(format!("ibuilder-export-prep-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let p = root.join("gameapp.settings.tsv");
+        assert_eq!(app_setting_value(&p, "pipeline_prepare_mode"), None);
+
+        fs::write(
+            &p,
+            "# settings\npipeline_prepare_mode\tbase\nother\t1\npipeline_prepare_mode\tall # comment\n",
+        )
+        .unwrap();
+        assert_eq!(
+            app_setting_value(&p, "pipeline_prepare_mode").as_deref(),
+            Some("all"),
+            "last matching row wins"
+        );
+
+        fs::write(&p, "pipeline_prepare_mode\tnone\n").unwrap();
+        assert_eq!(
+            app_setting_value(&p, "pipeline_prepare_mode").as_deref(),
+            Some("none")
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,10 +1,9 @@
 //! The NRO modules a game loads at run time (`nn::ro::LoadModule`): port of `dm/tools/nro_collect.py`.
 //!
-//! The game's NRR files (RomFS `.nrr/*.nrr`) list the SHA-256 of every NRO it may load. The engine (loader.c `load_modules`, hle_ro.c `LoadModule`) maps
-//! the NROs `nro.tsv` lists in the module folder, rewritten like the ExeFS modules, and finds the one a `LoadModule` call hands it by the SHA-256 and size of
-//! its bytes. This module finds the registered NROs in the RomFS — loose `.nro` files, `.nrolz` (NERD Hagi LZ4), `.nro.zs`/`.nro.zst` (Zstandard, including
-//! frames using dictionaries from `Pack/ZsDic.pack.zs`), `.snro`/`.nro.szs` (Yaz0), and `.dtz` (zlib Hovercraft archives) — and writes `<dir>/nro<i>.nro`
-//! plus `<dir>/nro.tsv` (`# name\tsha256\tsize\tnrr\twhere`, rows in hash order, as `nro_collect.py` writes them).
+//! The game's NRR files (RomFS `.nrr/*.nrr`) list the SHA-256 of every NRO it may load; the engine maps the NROs `nro.tsv` lists and finds the one a
+//! `LoadModule` call hands it by its SHA-256 and size. This module finds them in the RomFS — loose `.nro` files, `.nrolz` (NERD Hagi LZ4),
+//! `.nro.zs`/`.nro.zst` (Zstandard, dictionaries from `Pack/ZsDic.pack.zs` included), `.snro`/`.nro.szs` (Yaz0), and `.dtz` (zlib Hovercraft archives) — and
+//! writes `<dir>/nro<i>.nro` plus `<dir>/nro.tsv` (`# name\tsha256\tsize\tnrr\twhere`, rows in hash order).
 
 use crate::adapters::RomfsFile;
 use flate2::read::ZlibDecoder;
@@ -907,6 +906,8 @@ pub struct Collected {
     pub optional_missing: Vec<(String, String)>,
     /// RomFS files that could not be decoded (e.g. `.nro.zs`/`.nro.zst` when no zstd decoder is wired)
     pub skipped: Vec<String>,
+    /// why an indexed archive, or one of its `.nro` entries, could not be read
+    pub unreadable: Vec<String>,
 }
 
 /// Parse `nro_optional` SHA-256 hashes from a `game.tsv` text (space/tab-separated hex tokens, ignoring `#` comments).
@@ -1242,6 +1243,7 @@ pub fn collect_with_zstd(
             match smash_arc_files_inner(f, zstd, false) {
                 Ok(Some(entries)) => {
                     let mut any_skipped = false;
+                    let unreadable = c.unreadable.len();
                     for e in &entries {
                         if e.ext != nro_ext {
                             continue;
@@ -1262,13 +1264,16 @@ pub fn collect_with_zstd(
                             Err(SmashArcErr::NeedsZstd) => {
                                 any_skipped = true;
                             }
-                            Err(SmashArcErr::Invalid(_)) => {}
+                            Err(SmashArcErr::Invalid(why)) => {
+                                c.unreadable
+                                    .push(format!("{}#{:010x}: {why}", f.path, e.path));
+                            }
                             Err(SmashArcErr::Io(err)) => return Err(err),
                         }
                     }
                     if any_skipped {
                         c.skipped.push(f.path.clone());
-                    } else {
+                    } else if c.unreadable.len() == unreadable {
                         indexed += 1;
                     }
                 }
@@ -1276,7 +1281,9 @@ pub fn collect_with_zstd(
                 Err(SmashArcErr::NeedsZstd) => {
                     c.skipped.push(f.path.clone());
                 }
-                Err(SmashArcErr::Invalid(_)) => {}
+                Err(SmashArcErr::Invalid(why)) => {
+                    c.unreadable.push(format!("{}: {why}", f.path));
+                }
                 Err(SmashArcErr::Io(err)) => return Err(err),
             }
         } else if !head.starts_with(b"CRA.") {
@@ -1285,9 +1292,10 @@ pub fn collect_with_zstd(
         }
     }
 
-    if indexed > 0 {
+    if indexed > 0 && c.unreadable.is_empty() {
         // The NROs a game loads are the current files of its indexed archives:
         // registered hashes not among them belong to superseded copies and are left out.
+        // Not when something of an index could not be read: a hash it may have held stays missing.
         want.retain(|h, _| found.contains_key(h));
     }
 
@@ -2124,6 +2132,75 @@ mod tests {
             format!("index data.arc#{:010x}", hash40("a.nro"))
         );
         assert_eq!(fs::read(out.join("nro0.nro")).unwrap(), body);
+    }
+
+    /// An entry of the index that cannot be read is listed with its reason, and the hashes not
+    /// found stay missing: they are not taken for copies of an older release.
+    #[test]
+    fn an_unreadable_smash_arc_entry_stays_missing_with_its_reason() {
+        let n_stored = nro(0x80, 0x31);
+        let n_zstd = nro(0x90, 0x42);
+        let mut n_zstd_frame = Vec::from(*ZSTD_MAGIC);
+        n_zstd_frame.push(0x20);
+        n_zstd_frame.extend_from_slice(&n_zstd);
+        let table = smash_v2_table(n_stored.len(), n_zstd_frame.len(), n_zstd.len());
+        let arc = file(
+            "data.arc",
+            build_smash_arc(&table, &n_stored, &n_zstd_frame, &[], true),
+        );
+        let (h_stored, h_zstd, h_old) = (sha(&n_stored), sha(&n_zstd), [0xAAu8; 32]);
+        let nrr_file = file(".nrr/a.nrr", nrr(0, &[h_stored, h_zstd, h_old]));
+        // the table decodes, the frame of the second NRO does not
+        let zstd =
+            |frame: &[u8], _: Option<&[u8]>| -> std::result::Result<Option<Vec<u8>>, String> {
+                if frame[5..] == n_zstd[..] {
+                    return Err("bad frame".into());
+                }
+                Ok(Some(frame[5..].to_vec()))
+            };
+        let d = TempDir::new("nro-smash-bad");
+        let out = d.join("nro");
+        let files = vec![nrr_file, arc];
+        let c = collect_with_zstd(&files, &out, Some(&zstd)).unwrap();
+        assert_eq!(c.rows.len(), 1);
+        let missing: Vec<&str> = c.missing.iter().map(|m| m.0.as_str()).collect();
+        let mut want = [hex(&h_zstd), hex(&h_old)];
+        want.sort();
+        assert_eq!(missing, want);
+        assert_eq!(
+            c.unreadable,
+            [format!(
+                "data.arc#{:010x}: bad frame",
+                hash40("lua2cpp_link.nro")
+            )]
+        );
+
+        // a big file that does hold it: the scan finds it there
+        let mut pack = vec![0u8; 0x40];
+        pack.extend_from_slice(&n_zstd);
+        let files = [files, vec![file("other.pack", pack)]].concat();
+        let c = collect_with_zstd(&files, &out, Some(&zstd)).unwrap();
+        assert_eq!((c.rows.len(), c.missing.len()), (2, 1));
+
+        // a table that cannot be read is listed too
+        let body = nro(0x80, 0x77);
+        let (mut fs_bad, _) = smash_launch_table(false, 2, body.len());
+        let data = fs_bad.len() - 4 * 16;
+        write_u32(&mut fs_bad, data + 4, 0x10_0000);
+        let files = vec![
+            file(".nrr/a.nrr", nrr(0, &[sha(&body)])),
+            file(
+                "data.arc",
+                build_smash_arc(&fs_bad, &body, b"one!", &body, false),
+            ),
+        ];
+        let c = collect(&files, &out).unwrap();
+        assert_eq!((c.rows.len(), c.missing.len()), (0, 1));
+        assert!(
+            c.unreadable.len() == 1 && c.unreadable[0].starts_with("data.arc: "),
+            "{:?}",
+            c.unreadable
+        );
     }
 
     #[test]

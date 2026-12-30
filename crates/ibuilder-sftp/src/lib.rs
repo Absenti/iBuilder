@@ -1,26 +1,23 @@
 //! # ibuilder-sftp
 //!
-//! A NAS reached over SFTP, for « Réglages › Sources › NAS (SFTP) ». What the reference app does with SSH.NET (`GameAppNas.cs`: one server, host key pinned,
-//! games listed one level down, a `.part` file renamed when whole), in Rust, with `russh` and `russh-sftp` (Apache-2.0, pure Rust, the `ring` backend: no
-//! system SSH library, so the crate builds for `aarch64-apple-ios` and its simulator).
-//!
-//! What it contacts: the one `host:port` it is given, and nothing else. No discovery, no name lookup but the system's for that host.
+//! A NAS reached over SFTP, for « Réglages › Sources › NAS (SFTP) », with `russh` and `russh-sftp` (pure Rust, the `ring` backend: the crate builds for iOS).
+//! It contacts the one `host:port` it is given, and nothing else.
 //!
 //! The host key is **pinned before anything secret is sent**:
 //!
-//! * [`host_key`] connects, reads the server's key during the key exchange and disconnects *without authenticating*: the app shows the fingerprint and the
-//!   user decides to trust it.
-//! * Every other call takes the pinned fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf` prints it) and refuses a server that shows another key *before*
-//!   the password or the key is used ([`Error::HostKeyChanged`] carries both fingerprints).
+//! * [`host_key`] reads the server's key during the key exchange and disconnects *without authenticating*: the user decides to trust its fingerprint.
+//! * Every other call takes the pinned fingerprint (`SHA256:<base64>`, as `ssh-keygen -lf` prints it) and refuses a server that shows another key *before* the
+//!   password or the key is used ([`Error::HostKeyChanged`]).
 //!
 //! The password, the private key and its passphrase are wiped from memory when dropped, are never part of a `Debug` text, and appear in no error.
 //!
-//! Every function blocks (a current-thread runtime lives for the call): run them on a worker thread. A cancel flag stops a download or a listing at any step, the connection included.
+//! Every function blocks (a current-thread runtime lives for the call): run them on a worker thread. A cancel flag stops a download or a listing at any step,
+//! the connection included.
 
 #![forbid(unsafe_code)]
 
 mod transfer;
-pub use transfer::{Connection, RemoteReader, never_leaves, upload};
+pub use transfer::{Connection, RemoteReader, never_leaves, part_name, upload};
 
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -71,6 +68,10 @@ pub enum Error {
     BadKey(String),
     Ssh(String),
     Sftp(String),
+    /// The remote file does not exist (`SSH_FX_NO_SUCH_FILE`): retrying will not help.
+    NotFound(String),
+    /// The local disk is full or over quota while writing a downloaded file.
+    LocalNoSpace(String),
     Io(String),
     Cancelled,
     /// The server refuses to write there (a read-only share, a folder the user may not change).
@@ -101,6 +102,8 @@ impl fmt::Display for Error {
             Error::BadKey(m) => write!(f, "clé privée illisible : {m}"),
             Error::Ssh(m) => write!(f, "SSH : {m}"),
             Error::Sftp(m) => write!(f, "SFTP : {m}"),
+            Error::NotFound(m) => write!(f, "fichier introuvable sur la NAS : {m}"),
+            Error::LocalNoSpace(m) => write!(f, "disque local plein : {m}"),
             Error::Io(m) => write!(f, "fichier : {m}"),
             Error::Cancelled => f.write_str("annulé"),
             Error::Permission(p) => write!(
@@ -290,6 +293,11 @@ async fn open(
                 pinned: p.to_string(),
             }),
             (None, _) if matches!(e, russh::Error::UnknownKey) => Err(Error::HostKeyUnsupported),
+            _ if matches!(&e, russh::Error::IO(io) if io.kind() == std::io::ErrorKind::ConnectionRefused) => {
+                Err(Error::Ssh(format!(
+                    "connexion refusée sur le port {port} : vérifie ce port, et que le SFTP (SSH) de la NAS est activé"
+                )))
+            }
             _ => Err(ssh_err(e)),
         },
     }
@@ -456,7 +464,33 @@ async fn session_with(
 }
 
 fn sftp_err(e: russh_sftp::client::error::Error) -> Error {
+    use russh_sftp::protocol::StatusCode;
+    if matches!(
+        &e,
+        russh_sftp::client::error::Error::Status(s) if s.status_code == StatusCode::NoSuchFile
+    ) {
+        return Error::NotFound(e.to_string());
+    }
     Error::Sftp(e.to_string())
+}
+
+fn is_no_space(e: &std::io::Error) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const EDQUOT: i32 = 69;
+    #[cfg(target_os = "linux")]
+    const EDQUOT: i32 = 122;
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+    const EDQUOT: i32 = -1;
+    e.kind() == std::io::ErrorKind::StorageFull
+        || matches!(e.raw_os_error(), Some(28) | Some(EDQUOT))
+}
+
+fn write_io_err(e: std::io::Error) -> Error {
+    if is_no_space(&e) {
+        Error::LocalNoSpace(e.to_string())
+    } else {
+        Error::Io(format!("écriture impossible : {e}"))
+    }
 }
 
 fn is_permission_denied_text(text: &str) -> bool {
@@ -717,9 +751,8 @@ pub fn list_dirs(login: &Login<'_>, folder: &str) -> Result<(Vec<String>, String
 
 // ---- download --------------------------------------------------------------------------------------------------------------------------------------
 
-/// SFTP read requests kept in flight during a download. `russh-sftp`'s `File` already pipelines its reads (it sends this many `SSH_FXP_READ` before the first
-/// reply is back, consumes the replies in order, and re-requests the gap after a reply shorter than asked), so what follows is written in order and the part
-/// on disk is always a prefix of the remote file. 16 x 256 KiB = 4 MiB in flight covers a bandwidth-delay product of 400 Mbit/s at 80 ms.
+/// SFTP read requests kept in flight during a download (`russh-sftp`'s `File` pipelines them and gives the replies in order, so the part on disk is always a
+/// prefix of the remote file). 16 x 256 KiB = 4 MiB in flight covers a bandwidth-delay product of 400 Mbit/s at 80 ms.
 const READ_WINDOW: usize = 16;
 /// Largest SFTP packet asked for (256 KiB is what OpenSSH's `sftp-server` accepts; more would only be cut short).
 const READ_PACKET: u32 = 256 * 1024;
@@ -896,8 +929,7 @@ pub fn download_with_stats(
                 break;
             }
             let wrote = Instant::now();
-            out.write_all(&buf[..n])
-                .map_err(|e| Error::Io(format!("écriture impossible : {e}")))?;
+            out.write_all(&buf[..n]).map_err(write_io_err)?;
             write += wrote.elapsed();
             done += n as u64;
             stats.write_ms = write.as_millis() as u64;
@@ -925,7 +957,7 @@ pub fn download_with_stats(
                 progress(done, total);
             }
         }
-        out.flush().map_err(|e| Error::Io(e.to_string()))?;
+        out.flush().map_err(write_io_err)?;
         progress(done, total);
         drop(file);
         close_session(&h, &sftp).await;
@@ -1369,5 +1401,44 @@ mod cancellable_tests {
             assert_eq!(list_until(&login, "", &cancel), Err(Error::Cancelled));
         });
         assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn no_such_file_and_local_enospc_are_not_generic_io_errors() {
+        use russh_sftp::client::error::Error as E;
+        use russh_sftp::protocol::{Status, StatusCode};
+        let status = |status_code| {
+            E::Status(Status {
+                id: 1,
+                status_code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        assert!(matches!(
+            sftp_err(status(StatusCode::NoSuchFile)),
+            Error::NotFound(_)
+        ));
+        assert!(matches!(
+            sftp_err(status(StatusCode::ConnectionLost)),
+            Error::Sftp(_)
+        ));
+        assert!(matches!(
+            write_io_err(std::io::Error::from_raw_os_error(28)),
+            Error::LocalNoSpace(_)
+        ));
+        assert!(matches!(
+            write_io_err(std::io::Error::from(std::io::ErrorKind::StorageFull)),
+            Error::LocalNoSpace(_)
+        ));
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        assert!(matches!(
+            write_io_err(std::io::Error::from_raw_os_error(69)),
+            Error::LocalNoSpace(_)
+        ));
+        assert!(matches!(
+            write_io_err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            Error::Io(_)
+        ));
     }
 }

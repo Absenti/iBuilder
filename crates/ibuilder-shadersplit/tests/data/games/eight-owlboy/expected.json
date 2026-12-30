@@ -1,0 +1,21 @@
+{
+ "dlc": [],
+ "files": {
+  "pkg/ps_content.bin": "d5ddb2fc7d3258ee3950f17fb2b88e52ed1c87b806f0fe9bf7056a9838eba11e",
+  "pkg/vs_content.bin": "927ab43fc4515f20fda3ef01e4500bd1a508f6c83f568f7f0ad2b46791c237a1",
+  "tables/geo_pairs.tsv": "b4989992f12bee31a87641cb7a67c9b8797eac2416099e04537fed339ccdb5ff",
+  "tables/mesh_pairs.tsv": "83289a9d391fc2b28868ab508dd2a0349a3a4a3243df99d9f4c522d4b4159598",
+  "tables/pso_pairs.tsv": "f7ff7877621c87f2aad2cfbdd8d307f55c6b02161dd3e80adb19a3eb2f668d57",
+  "tables/shader_facts.tsv": "f2ba7b14c9b0912d59d94603955272d90ab8f1b5b538d5f541340e5c62f089cb",
+  "tables/shader_map.tsv": "a2a99cd479051b959ba4cc2a38ab8516a6721e71eed2de9ca69987fab78a0da8",
+  "tables/shader_pairs.tsv": "5aa0373962553e0efbf27dc253b41c266a952c062b997b4f07f05d24b0e3e7a8"
+ },
+ "log": [
+  "[RED] /Content/Effects/cut.xnz: truncated DEFLATE stream (its shaders are left out)",
+  "[RED] /Content/Effects/wrong.xnz: XNZ declares 4993 bytes, decoded 4992 (its shaders are left out)",
+  "[RED] 2 file(s) could not be read, their shaders are left out (first: /Content/Effects/cut.xnz: truncated DEFLATE stream)",
+  "shaders: 2 (pixel 1, vertex 1); sources content 2; compute shader answers 0 rows; variation pairs 0"
+ ],
+ "shaders": 2,
+ "updates": []
+}

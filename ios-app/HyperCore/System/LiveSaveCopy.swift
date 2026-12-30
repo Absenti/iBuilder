@@ -42,18 +42,71 @@ enum LiveSaveCopy {
     }
 
     nonisolated static func snapshot(titleID: String, thumbnailJPEG: Data? = nil) -> (ok: Bool, message: String) {
-        let fm = FileManager.default
-        let slot = Saves.activeUser(for: titleID)
-        let source = Saves.liveSave(titleID, user: slot)
-        guard fm.fileExists(atPath: source.path) else { return (false, String(localized: "Pas encore de sauvegarde pour ce jeu.")) }
+        let slots = Saves.liveSaveSlots(for: titleID)
+        guard !slots.isEmpty else { return (false, String(localized: "Pas encore de sauvegarde pour ce jeu.")) }
         flushHostSaves(timeoutMs: 5_000)
+
+        let targets: [Int]
+        if slots.count == 1 {
+            targets = slots
+        } else {
+            let modified = slots.filter { slot in
+                guard let liveDate = Saves.liveSaveDate(titleID, user: slot) else { return false }
+                guard let snapDate = Saves.newest(for: titleID, user: slot)?.date else { return true }
+                return liveDate > snapDate
+            }
+            if !modified.isEmpty {
+                targets = modified
+            } else {
+                let active = Saves.activeUser(for: titleID)
+                let fallback = slots.max { a, b in
+                    let da = Saves.liveSaveDate(titleID, user: a) ?? .distantPast
+                    let db = Saves.liveSaveDate(titleID, user: b) ?? .distantPast
+                    if da != db { return da < db }
+                    return a != active && b == active
+                } ?? slots[0]
+                targets = [fallback]
+            }
+        }
+
+        let now = Date()
+        var copied: [Int] = []
+        var lastError: String?
+        for slot in targets {
+            switch snapshotSlot(titleID: titleID, slot: slot, now: now, thumbnailJPEG: thumbnailJPEG) {
+            case .ok:
+                copied.append(slot)
+            case .failed(let why):
+                lastError = why
+            }
+        }
+        guard !copied.isEmpty else {
+            return (false, lastError ?? String(localized: "Pas encore de sauvegarde pour ce jeu."))
+        }
+        if copied.count == 1 {
+            let gameDir = Engine.gamesDir.appendingPathComponent(titleID, isDirectory: true)
+            let registry = AccountUsersLogic.readRegistry(gameDir: gameDir) ?? .defaultSingle
+            let accountName = AccountUsersLogic.displayName(for: copied[0], in: registry)
+            return (true, String(localized: "Sauvegarde copiée (\(accountName))."))
+        }
+        return (true, String(localized: "Sauvegardes copiées (\(copied.count) comptes)."))
+    }
+
+    private enum SlotOutcome { case ok(bytes: Int64), failed(String) }
+
+    nonisolated private static func snapshotSlot(titleID: String, slot: Int, now: Date, thumbnailJPEG: Data?) -> SlotOutcome {
+        let fm = FileManager.default
+        let source = Saves.liveSave(titleID, user: slot)
+        let hasLive = fm.fileExists(atPath: source.path)
+        let devSource = slot == 1 ? Saves.deviceSave(titleID) : nil
+        let hasDevice = devSource.map { fm.fileExists(atPath: $0.path) } ?? false
+        guard hasLive || hasDevice else { return .failed(String(localized: "Pas encore de sauvegarde pour ce jeu.")) }
         let stampFormat = DateFormatter()
         stampFormat.locale = Locale(identifier: "en_US_POSIX")
         stampFormat.dateFormat = "yyyy-MM-dd_HH-mm-ss"
-        let now = Date()
         let root = Saves.snapshotsDir(for: titleID, user: slot)
         do { try fm.createDirectory(at: root, withIntermediateDirectories: true) } catch {
-            return (false, String(localized: "Copie impossible : \(error.localizedDescription)"))
+            return .failed(String(localized: "Copie impossible : \(error.localizedDescription)"))
         }
         // Staged in a hidden `.pending-<UUID>` directory (skipped by `SaveVault.list` / `migrateAll`) and published by a rename, all under
         // the store's lock: `SaveVault.gc` removes every `.pending-*` it finds (an interrupted operation's), so a GC run by another
@@ -68,10 +121,12 @@ enum LiveSaveCopy {
             do { try fm.createDirectory(at: staging, withIntermediateDirectories: false) } catch {
                 return .failed(String(localized: "Copie impossible : \(error.localizedDescription)"))
             }
-            let payload = staging.appendingPathComponent("save", isDirectory: true)
-            let rc = source.path.withCString { s in payload.path.withCString { d in hc_clonefile(s, d) } }
-            guard rc == 0 else {
-                return .failed(String(localized: "Copie impossible pendant la partie (\(String(cString: hc_clonefile_error(rc)))). Fais-la depuis la page du jeu, après avoir quitté."))
+            if hasLive {
+                let payload = staging.appendingPathComponent("save", isDirectory: true)
+                let rc = source.path.withCString { s in payload.path.withCString { d in hc_clonefile(s, d) } }
+                guard rc == 0 else {
+                    return .failed(String(localized: "Copie impossible pendant la partie (\(String(cString: hc_clonefile_error(rc)))). Fais-la depuis la page du jeu, après avoir quitté."))
+                }
             }
             // account 1's copy carries the console's own save and the capacity records too, beside `save`, where `SaveVault.migrate` takes them
             if slot == 1 {
@@ -86,7 +141,7 @@ enum LiveSaveCopy {
                     }
                 }
             }
-            let bytes = Storage.sizeOffMain(staging)
+            let bytes = Storage.size(of: staging)
             if let thumbnailJPEG, !thumbnailJPEG.isEmpty {
                 try? thumbnailJPEG.write(to: staging.appendingPathComponent(thumbnailFileName), options: .atomic)
             }
@@ -117,7 +172,7 @@ enum LiveSaveCopy {
         }
         let finalFolder: String, bytes: Int64
         switch staged {
-        case .failed(let why): return (false, why)
+        case .failed(let why): return .failed(why)
         case .done(let f, let b): (finalFolder, bytes) = (f, b)
         }
 
@@ -125,7 +180,7 @@ enum LiveSaveCopy {
         if let stored = SaveVault.list(store).first(where: { $0.folder == finalFolder }) {
             _ = SaveVault.migrate(stored, store: store)
         }
-        RunJournal.app("copie de la sauvegarde pendant la partie : \(titleID) (\(bytes) octets)")
-        return (true, String(localized: "Point de sauvegarde enregistré (\(byteText(bytes)))."))
+        RunJournal.app("copie de la sauvegarde pendant la partie : \(titleID) (compte \(slot), \(bytes) octets)")
+        return .ok(bytes: bytes)
     }
 }

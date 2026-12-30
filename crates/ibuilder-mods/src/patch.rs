@@ -2,7 +2,7 @@
 
 use crate::error::{ModsError, Result};
 use crate::pyfmt::{self, int_base0, int_base16, repr};
-use crate::store::{ModState, enabled_mods, files, game_dir, mods_dir, read_state};
+use crate::store::{enabled_mods, files, game_dir, mods_dir, read_state};
 use crate::{NSO_HEADER, STATE_NAME};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -372,21 +372,10 @@ pub fn stem_bid(filename: &str) -> Option<String> {
 /// A file that cannot be used: `(mod, file, why)`.
 pub type Unusable = (String, String, String);
 
-/// `exefs_patches(docs, tid, state)`: every patch of the ENABLED mods, in a fixed order (mod name, file name, block order), with the player's block choices
+/// `exefs_patches(docs, tid)`: every patch of the ENABLED mods, in a fixed order (mod name, file name, block order), with the player's block choices
 /// applied: the groups to apply, and `[(mod, file, why)]` for files that cannot be used.
-pub fn exefs_patches(
-    docs: &Path,
-    tid: &str,
-    state: Option<&ModState>,
-) -> Result<(Vec<Patch>, Vec<Unusable>)> {
-    let owned;
-    let state = match state {
-        Some(s) => s,
-        None => {
-            owned = read_state(&game_dir(docs, tid).join(STATE_NAME))?;
-            &owned
-        }
-    };
+pub fn exefs_patches(docs: &Path, tid: &str) -> Result<(Vec<Patch>, Vec<Unusable>)> {
+    let state = read_state(&game_dir(docs, tid).join(STATE_NAME))?;
     let (mut out, mut skipped) = (Vec::new(), Vec::new());
     for m in enabled_mods(docs, tid)? {
         let base = mods_dir(docs, tid).join(&m).join("exefs");
@@ -428,7 +417,7 @@ pub fn exefs_patches(
             })();
             match result {
                 Ok(()) => {}
-                Err(ModsError::Mod(why)) => skipped.push((m.clone(), rel.clone(), why)),
+                Err(ModsError::Mod(why)) => skipped.push((m.clone(), rel, why)),
                 Err(e) => return Err(e),
             }
         }

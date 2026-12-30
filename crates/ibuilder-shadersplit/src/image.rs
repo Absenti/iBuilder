@@ -121,6 +121,11 @@ pub fn forget_image_data(image: &Path) -> bool {
     r.len() != n
 }
 
+/// [`forget_image_data`] for every image (the game's, its other programs', its DLC's), once the chain is over; how many there were.
+pub fn clear_image_data() -> usize {
+    std::mem::take(&mut *REGISTERED.lock().unwrap_or_else(|p| p.into_inner())).len()
+}
+
 /// The refusal of a DirectArchive image whose data nobody registered (or registered for an earlier file at that path)
 pub fn unregistered(path: &Path) -> String {
     format!(
@@ -536,6 +541,15 @@ mod tests {
         assert_eq!(read_x(&img).unwrap(), b"GAME");
         assert!(forget_image_data(&img));
         assert!(read_x(&img).is_err());
+
+        let dlc = d.join("dlc0.img");
+        tiny(&dlc, MAGIC_SOURCE, &[0; 4]);
+        register_image_data(&img, Arc::new(Game)).unwrap();
+        register_image_data(&dlc, Arc::new(Game)).unwrap();
+        assert_eq!(clear_image_data(), 2);
+        assert_eq!(clear_image_data(), 0);
+        assert!(image_data(&img).is_none() && image_data(&dlc).is_none());
+        assert!(read_x(&img).is_err() && read_x(&dlc).is_err());
         std::fs::remove_dir_all(&d).ok();
     }
 }

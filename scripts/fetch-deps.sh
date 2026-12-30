@@ -8,15 +8,14 @@
 # What this prepares:
 #   1. zsign v1.1.3 (MIT, zhlynn/zsign) + app/patches/zsign-inapp.patch       -> target/deps/zsign/
 #   2. OpenSSL 3.6.5000 XCFramework (krzyzanowskim/OpenSSL)                  -> target/deps/OpenSSL.xcframework/
-#   3. zstd v1.5.7 (BSD-3-Clause, facebook/zstd)                             -> target/deps/zstd/
-#   4. SPIRV-Cross f11ba9f (Apache-2.0, KhronosGroup/SPIRV-Cross)            -> target/spvc/ (scripts/build-spvc.sh)
-#   5. glslang 16.6.0 (KhronosGroup/glslang)                                 -> target/glslang/ (scripts/build-glslang.sh)
-#   6. Engine source tree (LNPANDY/NX2Apple + seedds/nxnative at the pin in  -> target/deps/engine/
+#   3. SPIRV-Cross 41c2648c (Apache-2.0, KhronosGroup/SPIRV-Cross)           -> target/spvc/ (scripts/build-spvc.sh)
+#   4. glslang 16.6.0 (KhronosGroup/glslang)                                 -> target/glslang/ (scripts/build-glslang.sh)
+#   5. Engine source tree (LNPANDY/NX2Apple + seedds/nxnative at the pin in  -> target/deps/engine/
 #      sidestore/engine-pin.env): game tables, host sources, Ryujinx shader translator
-#   7. Prebuilt engine host + freely licensed shared fonts (from the latest  -> dist/host/host-prebuilt-loadable-ios.dylib
+#   6. Prebuilt engine host + freely licensed shared fonts (from the latest  -> dist/host/host-prebuilt-loadable-ios.dylib
 #      GitHub release IPA, or a local/remote --ipa <path-or-url>)               dist/font/*.ttf
 #
-# --app-only stops after step 5: the engine half (host, engine data, fonts) comes from scripts/fetch-engine-inputs.sh instead (.github/workflows/build-ipa.yml).
+# --app-only stops after step 4: the engine half (host, engine data, fonts) comes from scripts/fetch-engine-inputs.sh instead (.github/workflows/build-ipa.yml).
 #
 # Environment overrides:
 #   DEPS_DIR      destination for downloaded sources (default <repo>/target/deps)
@@ -41,7 +40,7 @@ while [ $# -gt 0 ]; do
       [ $# -gt 0 ] || { echo "usage: $0 [device|simulator|all] [--app-only] [--ipa <path-or-url>]" >&2; exit 2; }
       HOST_IPA="$1" ;;
     -h|--help)
-      sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
       exit 0 ;;
     *) echo "usage: $0 [device|simulator|all] [--app-only] [--ipa <path-or-url>]" >&2; exit 2 ;;
   esac
@@ -106,38 +105,23 @@ else
   rm -rf "$DEPS/ossl.tmp"
 fi
 
-# ---- 3. zstd v1.5.7
-ZSTD_TAG="v1.5.7"
-ZSTD_SHA="37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3"
-if [ -f "$DEPS/zstd/lib/zstd.h" ] && { [ ! -f "$DEPS/zstd/.version" ] || [ "$(cat "$DEPS/zstd/.version" 2>/dev/null)" = "$ZSTD_TAG" ]; }; then
-  [ -f "$DEPS/zstd/.version" ] || printf '%s\n' "$ZSTD_TAG" > "$DEPS/zstd/.version"
-  say "3. zstd $ZSTD_TAG (already present)"
-else
-  say "3. zstd $ZSTD_TAG"
-  fetch_pinned "zstd-$ZSTD_TAG.tar.gz" "https://github.com/facebook/zstd/archive/refs/tags/$ZSTD_TAG.tar.gz" "$ZSTD_SHA"
-  rm -rf "$DEPS/zstd.tmp"; mkdir -p "$DEPS/zstd.tmp"
-  tar -xzf "$DL/zstd-$ZSTD_TAG.tar.gz" -C "$DEPS/zstd.tmp"
-  printf '%s\n' "$ZSTD_TAG" > "$DEPS/zstd.tmp/zstd-${ZSTD_TAG#v}/.version"
-  rm -rf "$DEPS/zstd"; mv "$DEPS/zstd.tmp/zstd-${ZSTD_TAG#v}" "$DEPS/zstd"; rm -rf "$DEPS/zstd.tmp"
-fi
-
-# ---- 4 & 5. SPIRV-Cross + glslang static libraries
+# ---- 3 & 4. SPIRV-Cross + glslang static libraries
 case "$KIND" in
   device)    LIB_KINDS=(ios) ;;
   simulator) LIB_KINDS=(sim) ;;
   all)       LIB_KINDS=(ios sim) ;;
 esac
-say "4. SPIRV-Cross (${LIB_KINDS[*]})"
+say "3. SPIRV-Cross (${LIB_KINDS[*]})"
 "$ROOT/scripts/build-spvc.sh" "${LIB_KINDS[@]}"
-say "5. glslang (${LIB_KINDS[*]})"
+say "4. glslang (${LIB_KINDS[*]})"
 "$ROOT/scripts/build-glslang.sh" "${LIB_KINDS[@]}"
 
 if [ "$APP_ONLY" = 1 ]; then
-  say "done (--app-only: steps 6-7 skipped; install the engine half with scripts/fetch-engine-inputs.sh)"
+  say "done (--app-only: steps 5-6 skipped; install the engine half with scripts/fetch-engine-inputs.sh)"
   exit 0
 fi
 
-# ---- 6. Engine tree (NX2Apple + nxnative at sidestore/engine-pin.env)
+# ---- 5. Engine tree (NX2Apple + nxnative at sidestore/engine-pin.env)
 PIN_ENV="$ROOT/sidestore/engine-pin.env"
 NX2APPLE_REF="e39f6123f7ead678acda9c3cc7fa04cd7e5205de"
 if [ -f "$PIN_ENV" ]; then
@@ -146,7 +130,7 @@ if [ -f "$PIN_ENV" ]; then
 fi
 ENGINE_DIR="$DEPS/engine"
 if [ ! -d "$ENGINE_DIR/dm/games" ] || [ ! -d "$ENGINE_DIR/dm/third_party/ryujinx/src" ]; then
-  say "6. engine tree (NX2Apple ${NX2APPLE_REF:0:8} + nxnative)"
+  say "5. engine tree (NX2Apple ${NX2APPLE_REF:0:8} + nxnative)"
   NX_DIR="$DEPS/nx2apple"
   if [ ! -d "$NX_DIR/.git" ]; then
     git clone --filter=blob:none --no-checkout https://github.com/LNPANDY/NX2Apple "$NX_DIR"
@@ -158,17 +142,17 @@ if [ ! -d "$ENGINE_DIR/dm/games" ] || [ ! -d "$ENGINE_DIR/dm/third_party/ryujinx
   cp -cR "$NX_DIR/engine" "$ENGINE_DIR" 2>/dev/null || cp -R "$NX_DIR/engine" "$ENGINE_DIR"
   rm -rf "$ENGINE_DIR/.git"
 else
-  say "6. engine tree (already present)"
+  say "5. engine tree (already present)"
 fi
 
-# ---- 7. Prebuilt engine host + freely licensed shared fonts (from release IPA)
+# ---- 6. Prebuilt engine host + freely licensed shared fonts (from release IPA)
 NEED_HOST=0
 NEED_FONT=0
 [ "$KIND" != simulator ] && [ ! -f "$ROOT/dist/host/host-prebuilt-loadable-ios.dylib" ] && NEED_HOST=1
 { [ ! -d "$ROOT/dist/font" ] || ! ls "$ROOT/dist/font"/*.ttf >/dev/null 2>&1; } && NEED_FONT=1
 
 if [ "$NEED_HOST" = 1 ] || [ "$NEED_FONT" = 1 ]; then
-  say "7. prebuilt engine host & shared fonts"
+  say "6. prebuilt engine host & shared fonts"
   if [ "$NEED_HOST" = 1 ] && [ -n "${HOST_DYLIB_URL:-}" ]; then
     HOST_DL="$DL/host-prebuilt-loadable-ios.dylib"
     say "   downloading pinned host dylib from $HOST_DYLIB_URL"
@@ -262,7 +246,7 @@ for rel in json.load(sys.stdin):
   fi
 
   if [ "$NEED_HOST" = 1 ]; then
-    die "host-prebuilt.dylib not found (pass --ipa <path-or-url> with a 0.2.0+ IPA, or set HOST_DYLIB_URL + HOST_DYLIB_SHA256, or --skip-host)"
+    die "host-prebuilt.dylib not found (pass --ipa <path-or-url> with a 0.2.0+ IPA, or set HOST_DYLIB_URL + HOST_DYLIB_SHA256, or --app-only and scripts/fetch-engine-inputs.sh)"
   fi
   if [ "$NEED_FONT" = 1 ] && [ "${ALLOW_NO_FONTS:-0}" != 1 ]; then
     die "shared fonts not found in release IPA (generate them with scripts/make-free-fonts.py, pass --ipa <0.2.0+.ipa>, or set ALLOW_NO_FONTS=1)"

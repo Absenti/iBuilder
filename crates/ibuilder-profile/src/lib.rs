@@ -3,7 +3,7 @@
 //!
 //! | Python | module |
 //! |---|---|
-//! | `gameapp/profile_derive.py` (`derive`, `title_id`, `write_provisional_profile`, `ipa_name`, `EMPTY_TABLES`) | [`derive`] |
+//! | `gameapp/profile_derive.py` (`derive`, `title_id`, `write_provisional`, `ipa_name`, `EMPTY_TABLES`) | [`derive`] |
 //! | `dm/games/profile_guess.py` (`facts_of`, `guess`, `engine`, `kind`, CLI) | [`facts`], [`guess`] |
 //! | `dm/tools/nso.py` (`load`) | [`nso`] |
 //! | `dm/tools/nso_syms.py` (`dynsyms`, `area`, `host_hooks`) | [`syms`] |

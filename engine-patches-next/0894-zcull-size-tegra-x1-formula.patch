@@ -1,0 +1,119 @@
+# iBuilderNX (Gemini) 2026-12-27: upstream seedds/nxnative 1bc7444253 (MIT): compute NVN ZCull storage size with Tegra X1's non-adaptive formula.
+# Since 0864 (f9a072ab9) aligned compressible block-linear textures to 64 KiB, Unity games like SULFUR (01007A101AD02000) crashed on frame 1 in tex_init_fill with offset -1
+# because the old 8-byte/tile placeholder returned 0x4000 for 1920x1080 instead of 0xffe0, undersizing the swapchain pool by one 64 KiB alignment gap.
+# Changes: zcull_size() in dm/gfx/nvn/hle_nvn.c returns ceil(w/32)*ceil(h/32)*layers*32 + 224 for depth formats (DEPTH16..DEPTH32F_STENCIL8) and STENCIL8 with ZCULL_SUPPORT_STENCIL, and 0 otherwise;
+# adds unit tests in dm/gfx/tests/t_nvn.c and updates docs/agents/symptoms.md and docs/reference/nvn-objects.md. Applied verbatim from upstream.
+# Tests: t_nvn (before: 8 failed on ZCull checks; after: 729/729 passed).
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1197,15 +1197,21 @@
+     }
+     return o->pool ? (NVNtextureAddress)(o->pool->mem + o->off) : 0;
+ }
+-// The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools, and NVN
+-// does not report 0. Cuphead (Unity 2017.4) allocates one per depth target (main+0x1948060) from its pool allocator, which gives a zero-size request the offset of a live block; its
+-// map of allocations then loses that block (the zero-size one's size overwrites it, and freeing the zero-size one deletes it), and the block's own free later pushes a garbage-sized
+-// range onto the free list (main+0x1945b10). Buffers allocated after that overlap live ones: copies read staging bytes other copies had overwritten, and sprites broke into slivers,
+-// went missing, or flickered every fourth frame (the upload ring's period). The hardware's formula is not known; this one grows with the texture: 8 bytes per 32x32 tile and layer,
+-// at least 256
++// The size of a texture's ZCull save area (SaveZCullData / RestoreZCullData). The host does no ZCull and never touches the area, but games allocate it from their own pools.
++// Matches NVN's non-adaptive ZCull calculation (Switch 1 SDK 17.5.9 sdk+0x468fa0 / 0x49a010, Switch 2 SDK 21 sdk+0x5ec120) with Tegra X1 GM20B parameters
++// (width_align=32, height_align=32, pixel_squares_by_aliquots=1024, region_byte_multiplier=32, region_header_size=32, subregion_header_size=192):
++//   aliquots = ceil(align32(w) * align32(h) / 1024) * layers = ceil(w / 32) * ceil(h / 32) * layers
++//   size     = aliquots * 32 + 224   (0 for non-depth/stencil formats; STENCIL8 requires NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL)
++// Cuphead (Unity 2017.4) broke when this returned 0 (its pool allocator gave a zero-size block the offset of a live block). SULFUR (Unity, SDK 22.2.13) broke when the
++// previous 8-byte/tile placeholder returned 0x4000 for 1920x1080 instead of 0xffe0: Unity sized its swapchain pool to 4 * 0x870000 + align_4k(zcull) = 0x21c4000, then
++// allocated depth (+0), ZCull (+0x870000..0x874000), and three 64 KiB-aligned compressible color targets (+0x880000, +0x10f0000, third overflows -> offset -1). With 0xffe0
++// Unity sizes the pool to 0x21d0000 and all three color targets fit exactly.
+ static size_t zcull_size(const nvn_texdesc *d) {
+-    uint64_t tiles = (uint64_t)((d->width + 31) / 32) * ((d->height + 31) / 32) * (d->depth ? d->depth : 1);
+-    return tiles ? (size_t)((tiles * 8 + 0xff) & ~0xffull) : 0x100;
++    int has_depth = d->format >= NVN_FORMAT_DEPTH16 && d->format <= NVN_FORMAT_DEPTH32F_STENCIL8;
++    int has_stencil = d->format == NVN_FORMAT_STENCIL8 && (d->flags & NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL);
++    if (!has_depth && !has_stencil) return 0;
++    uint64_t aliquots = (((uint64_t)d->width + 31) / 32) * (((uint64_t)d->height + 31) / 32) * (d->depth ? d->depth : 1);
++    return (size_t)(aliquots * 32 + 32 + 192);
+ }
+ NVN(nvnTextureGetZCullStorageSize, size_t, const NVNtexture *t) { return zcull_size(&CTX(t)->d); }
+ static unsigned tex_swz(const tex_t *t) { return t->set_swz ? t->swz : 2u | 3u << 3 | 4u << 6 | 5u << 9; }   // the channel mapping: identity R G B A when TextureBuilderSetSwizzle was not called
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -2092,6 +2092,45 @@
+         P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
+     }
+ 
++    // ZCull storage size follows Tegra X1's non-adaptive formula (aliquots * 32 + 224) for depth/stencil targets and 0 for color.
++    // Unity sizes its 1920x1080 swapchain pool as 4 * 0x870000 + align_4k(zcull), then allocates depth, ZCull, and three 64 KiB-aligned color targets.
++    {
++        NVNtextureBuilder b; NVNtexture depth_tex;
++        static uint8_t storage[65536] __attribute__((aligned(16384)));
++        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
++        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, sizeof storage);
++        P(nvnMemoryPoolInitialize)(&pool, &pb);
++        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
++        P(nvnTextureBuilderSetSize2D)(&b, 1920, 1080); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
++        P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
++        size_t color_sz = P(nvnTextureBuilderGetStorageSize)(&b);
++        size_t color_al = P(nvnTextureBuilderGetStorageAlignment)(&b);
++        EXPECT("color target reports 0 ZCull storage", 0, P(nvnTextureBuilderGetZCullStorageSize)(&b));
++        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_DEPTH24_STENCIL8);
++        P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
++        size_t depth_sz = P(nvnTextureBuilderGetStorageSize)(&b);
++        size_t depth_al = P(nvnTextureBuilderGetStorageAlignment)(&b);
++        size_t zcull_sz = P(nvnTextureBuilderGetZCullStorageSize)(&b);
++        EXPECT("1920x1080 depth ZCull size matches Tegra X1 (0xffe0)", 0xffe0, zcull_sz);
++        size_t pool_sz = (((((3 * ((color_sz + color_al - 1) & ~(color_al - 1)) + depth_al - 1) & ~(depth_al - 1)) + depth_sz + 0xfff) & ~(size_t)0xfff) + zcull_sz + 0xfff) & ~(size_t)0xfff;
++        size_t color0 = (depth_sz + zcull_sz + color_al - 1) & ~(color_al - 1);
++        EXPECT("Unity 1920x1080 swapchain pool sizes to 0x21d0000", 0x21d0000, pool_sz);
++        EXPECT("all three 64 KiB-aligned color targets fit after depth + ZCull", 1, color0 + 3 * color_sz <= pool_sz);
++        P(nvnTextureBuilderSetSize2D)(&b, 64, 64); P(nvnTextureBuilderSetStorage)(&b, &pool, 0);
++        P(nvnTextureInitialize)(&depth_tex, &b);
++        EXPECT("64x64 depth texture ZCull matches builder (352)", 352, P(nvnTextureGetZCullStorageSize)(&depth_tex));
++        P(nvnTextureFinalize)(&depth_tex);
++        P(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D_ARRAY); P(nvnTextureBuilderSetSize3D)(&b, 64, 64, 3);
++        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_DEPTH32F);
++        EXPECT("layered 64x64x3 depth ZCull scales with layers (608)", 608, P(nvnTextureBuilderGetZCullStorageSize)(&b));
++        P(nvnTextureBuilderSetTarget)(&b, NVN_TEXTURE_TARGET_2D); P(nvnTextureBuilderSetSize2D)(&b, 64, 64);
++        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_STENCIL8); P(nvnTextureBuilderSetFlags)(&b, 0);
++        EXPECT("STENCIL8 without ZCULL_SUPPORT_STENCIL reports 0", 0, P(nvnTextureBuilderGetZCullStorageSize)(&b));
++        P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL);
++        EXPECT("STENCIL8 with ZCULL_SUPPORT_STENCIL reports 352", 352, P(nvnTextureBuilderGetZCullStorageSize)(&b));
++        P(nvnMemoryPoolFinalize)(&pool);
++    }
++
+     // An untracked texture can reuse its upload until an ordered write or the next submission.
+     {
+         enum { bytes = 16 * 8 * 4 };
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1098,7 +1098,7 @@
+ - out-of-range vertices, NaN, a black band and flicker; seen on the iPhone, while Mac runs of the same scene looked clean. → [Inlined SDK code writes into `NVNcommandBuffer` +0x10](../reference/nvn-objects.md#inlined-sdk-code-writes-into-nvncommandbuffer-0x10)
+ - a running game with sound draws a black screen; every uniform buffer returns the same initialized address, with its allocation offset reported as its size. → [Guest ring allocators write `NVNbuffer` offset and size directly](../reference/nvn-objects.md#guest-ring-allocators-write-nvnbuffer-offset-and-size-directly)
+ - a game registers the same few sampler states into its sampler pool again and again: Super Mario Odyssey made 3,368 to 5,737 `nvnSamplerPoolRegisterSampler` calls for 168 distinct states in two runs of about 110 s from the regress route's save, against 168 for 168 after the fix. Each re-registration rewrites a pool ID that recorded draws may still use. Its picture on that route (frames 4,500 to 6,300) was the same either way, apart from the hint video's corner, which also varies between runs of one host. → [Games hash a sampler's bytes from 8 on](../reference/nvn-objects.md#games-hash-a-samplers-bytes-from-8-on)
+-- sprites broke apart in some runs only, depending on the allocation order; buffers overlapped. → [Sizes the hardware never reports as 0 (ZCull save area)](../reference/nvn-objects.md#sizes-the-hardware-never-reports-as-0-zcull-save-area)
++- sprites broke apart in some runs only, depending on the allocation order, with overlapping buffers (Cuphead); or a first-frame crash in `tex_init_fill` (`CRASH sig=10`) one byte before a swapchain memory pool when a Unity game's allocator returns offset `−1` for the third 1920×1080 compressible swapchain color target (SULFUR). → [Sizes the hardware never reports as 0 (ZCull save area)](../reference/nvn-objects.md#sizes-the-hardware-never-reports-as-0-zcull-save-area)
+ - `[RED] NVN unimplemented function called: nvnDeviceSetDebugLabel` at graphics initialization. → [Device debug labels](../reference/nvn-objects.md#device-debug-labels)
+ - `[RED] NVN unimplemented function called: nvnCommandBufferInsertDebugMarkerGraphics` and similar reports for compute markers and debug groups. → [NVN2 graphics and compute debug annotations](../reference/nvn-objects.md#nvn2-graphics-and-compute-debug-annotations)
+ - a default sampler selects mipmaps unexpectedly; builder reset loses the assigned device or reports different initial state from native NVN. → [Native NVN defaults](../reference/nvn-objects.md#native-nvn-defaults)
+diff --git a/docs/reference/nvn-objects.md b/docs/reference/nvn-objects.md
+--- a/docs/reference/nvn-objects.md
++++ b/docs/reference/nvn-objects.md
+@@ -47,10 +47,11 @@
+ 
+ ### Sizes the hardware never reports as 0 (ZCull save area)
+ 
+-- **Symptom:** sprites broke apart in some runs only, depending on the allocation order; buffers overlapped.
+-- **Cause:** host answers that size the game's own allocations count too. A size the hardware never reports as 0 must not be 0 on the host, even where the host needs no memory: Cuphead (Unity 2017.4) allocates each depth target's ZCull save area from its NVN pool allocator, which gives a zero-size request the offset of a live block. Its map of allocations then lost that block, and freeing it later released a garbage-sized range.
+-- **Fix:** the host never reports a ZCull storage size of 0 (`hle_nvn.c` `zcull_size`).
+-- **Found on:** [Cuphead](../../dm/games/0100A5C00D162000/README.md). Found by tracking the allocator from observation gates (`OBS` in its `patches.py`) on its free-list push and after its map insert, checking at every event that each block allocated so far was still in the game's map.
++- **Symptom:** sprites broke apart in some runs only, depending on the allocation order, with overlapping buffers (Cuphead); or a first-frame crash in `tex_init_fill` (`CRASH sig=10`) one byte before a swapchain memory pool when a Unity game's allocator returns offset `−1` for the third 1920×1080 compressible swapchain color target (SULFUR).
++- **Cause:** host answers that size the game's own allocations count even where the host never touches the memory. Cuphead (Unity 2017.4) allocates each depth target's ZCull save area from its NVN pool allocator, which gave a zero-size request the offset of a live block and corrupted its allocation map. The placeholder 8 bytes per 32×32 tile returned `0x4000` (16 KiB) for a 1920×1080 depth buffer instead of Tegra X1's `0xffe0`: Unity sizes its swapchain pool as `4 × 0x870000 + align_4k(zcull)` (`0x21c4000`) and then allocates depth (`+0`), ZCull (`+0x870000..0x874000`), and three 64 KiB-aligned compressible color targets (`+0x880000`, `+0x10f0000`, third overflows `0x21c4000` → offset `−1`). Disassembling Switch 1's native NVN1 driver (`0100B04011742000` SDK 11 and `0100965017338000` SDK 17.5.9) confirms compressible alignment is 64 KiB (`NVN_DEVICE_INFO_MEMORY_POOL_PAGE_SIZE`) on NVN1 as well as NVN2, and gives the exact non-adaptive ZCull formula (`sdk+0x468fa0` / `0x49a010`, identical on NVN2 `sdk+0x5ec120`): `ceil(w / 32) × ceil(h / 32) × layers × 32 + 224` (`0xffe0` for 1920×1080, which rounds to `0x10000` so Unity sizes the pool to `0x21d0000` and all three color targets fit to the exact byte).
++- **Fix:** `zcull_size` (`dm/gfx/nvn/hle_nvn.c`) computes NVN's Tegra X1 non-adaptive ZCull formula (`aliquots * 32 + 224`) for depth formats (`DEPTH16..DEPTH32F_STENCIL8`) and `STENCIL8` with `NVN_TEXTURE_FLAGS_ZCULL_SUPPORT_STENCIL`, and `0` for other formats.
++- **Check:** `t_nvn` checks `GetZCullStorageSize` on builder and texture for 1920×1080 depth (`0xffe0`), Unity's exact 1920×1080 swapchain pool fit with 64 KiB compressible alignment, layered depth, `STENCIL8` with and without `ZCULL_SUPPORT_STENCIL`, and color (`0`).
++- **Found on:** [Cuphead](../../dm/games/0100A5C00D162000/README.md) (tracked via `OBS` in its `patches.py`); SULFUR (`01007A101AD02000`, SDK 22.2.13, provisional profile, reported in [PR #4528](https://github.com/seedds/nxnative/pull/4528)). Open: live retest on SULFUR; adaptive ZCull (`NVN_TEXTURE_FLAGS_ADAPTIVE_ZCULL`) still uses the non-adaptive formula.
+ 
+ ## Builder and state defaults
+ 

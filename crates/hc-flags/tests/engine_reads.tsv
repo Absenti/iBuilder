@@ -20,6 +20,7 @@ DM_FPS_TARGET	engine	dm/host/loader.c
 DM_FRAMEGEN	engine	dm/gfx/nvn/nvn_fg.inc
 DM_FRAMEGEN_ENGINE	patch	0700 dm/gfx/nvn/nvn_fga.inc
 DM_FRAMEGEN_SCALE	engine	dm/gfx/nvn/nvn_fg.inc
+DM_GUEST_FILE	engine	dm/host/hle_svc.c
 DM_HEAT_GEARS	patch	0711 dm/gfx/nvn/hle_nvn.c
 DM_FX_DYNIN	patch	0547 dm/gfx/nvn/nvn_mtl.m
 DM_GFX_SCALE	engine	dm/host/hle_oe.c
@@ -51,6 +52,7 @@ DM_NVN_SKIP_CUBEMAP	patch	0564 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_SKIP_GEO	patch	0564 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_SKIP_SHADOWS	patch	0563 dm/gfx/nvn/nvn_mtl.m
 DM_NVN_SKIP_TESS	patch	0564 dm/gfx/nvn/nvn_mtl.m
+DM_NVN_TEX_EVICT_IDLE	engine	dm/gfx/nvn/nvn_mtl.m
 DM_NVN_TEX_MIP_SKIP	engine	dm/gfx/nvn/nvn_mip_skip.h
 DM_OPMODE	engine	dm/host/hle_oe.c
 DM_PAD_MAP	engine	dm/ios/Sources/DmGamepad.m
@@ -61,6 +63,7 @@ DM_PICTURE_FIT	host	load/front_pad.m
 DM_PRESENT_AA	patch	0601 dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_COLOR	patch	0602 dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_DITHER	patch	0644 dm/gfx/nvn/nvn_mtl.m
+DM_PRESENT_DIRECT	patch	0770 dm/gfx/nvn/nvn_direct.inc
 DM_PRESENT_DRAIN	engine	dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_DRAWABLES	patch	0606 dm/gfx/nvn/nvn_mtl.m
 DM_PRESENT_FILTER	patch	0603 dm/gfx/nvn/nvn_mtl.m

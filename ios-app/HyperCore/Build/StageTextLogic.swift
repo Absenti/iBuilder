@@ -37,6 +37,31 @@ enum StageTextLogic {
         return raw
     }
 
+    /// Why the shader preparation has nothing to do (`Plan::nothing`, prepare.rs): French in every language, so only what is shown is translated, and in French it reads
+    /// as written.  Any other text is shown as it is.
+    static func nothingToPrepare(_ raw: String, bundle: Bundle = .main) -> String {
+        switch raw {
+        case "aucun paquet de shaders pour ce jeu : construis-le d'abord": return String(localized: "aucun paquet de shaders pour ce jeu : construis-le d'abord", bundle: bundle)
+        case "la bibliothèque de shaders de ce jeu est illisible : reconstruis-le": return String(localized: "la bibliothèque de shaders de ce jeu est illisible : reconstruis-le", bundle: bundle)
+        case "rien à compiler : ce paquet est déjà en .metallib, pas de sources Metal": return String(localized: "rien à compiler : ce paquet est déjà en .metallib, pas de sources Metal", bundle: bundle)
+        case "rien à compiler : pas de sources Metal": return String(localized: "rien à compiler : pas de sources Metal", bundle: bundle)
+        default: break
+        }
+        if let g = numbers(#"^ce jeu n'est plus dans la bibliothèque \(pas de dossier games/(.+)\) : rien à préparer$"#, raw) {
+            return String(localized: "ce jeu n'est plus dans la bibliothèque (pas de dossier games/\(g[0])) : rien à préparer", bundle: bundle)
+        }
+        if let g = numbers(#"^rien à préparer : ce jeu utilise la couche (.+) \((.+)\), pas de bibliothèque Metal$"#, raw) {
+            return String(localized: "rien à préparer : ce jeu utilise la couche \(g[0]) (\(g[1])), pas de bibliothèque Metal", bundle: bundle)
+        }
+        if let g = numbers(#"^ce paquet n'a pas de bibliothèque pour la chaîne (.+) : reconstruis le jeu avec cette version de l'app$"#, raw) {
+            return String(localized: "ce paquet n'a pas de bibliothèque pour la chaîne \(g[0]) : reconstruis le jeu avec cette version de l'app", bundle: bundle)
+        }
+        if let g = numbers(#"^rien à compiler : ce paquet est déjà en \.metallib \(AIR\) ; ses (\d+) variantes \.metal restantes sont compilées à la demande pendant le jeu$"#, raw) {
+            return String(localized: "rien à compiler : ce paquet est déjà en .metallib (AIR) ; ses \(g[0]) variantes .metal restantes sont compilées à la demande pendant le jeu", bundle: bundle)
+        }
+        return raw
+    }
+
     /// `reading the Switch 2 package (Game.nup): unpacking 3.4 of 12.1 GB`
     private static func switch2(_ raw: String, _ locale: Locale) -> String {
         guard let n = numbers(#"\): (.*) (\d+\.\d) of (\d+\.\d) GB$"#, raw), n.count == 3, let a = Double(n[1]), let b = Double(n[2]) else {

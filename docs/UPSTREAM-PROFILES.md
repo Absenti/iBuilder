@@ -104,7 +104,7 @@ heap-checked copy of a registered or upstream table stays, as for a registered g
 ## The switch, and its default
 
 Réglages › **Profils en ligne**: "L'ID du titre est envoyé à GitHub pour récupérer son profil ; rien d'autre ne part."
-**Off by default.** The app made no network request at all before this switch: a title ID says which game a player is
+**Off by default.** A title ID says which game a player is
 building, and GitHub sees it with the player's address. The usefulness is real (114 games get an engine-tuned profile
 instead of a guess), so the provisional path says it in the Build log when the switch is off ("Réglages › Profils en ligne
 pourrait en trouver un"), and the player decides. When on, `ChainRunner` passes `upstreamFetch` as `ibuilder_options.fetch`
@@ -181,7 +181,7 @@ The stage-3 build itself still reads the bundle's tables: a rebuild of a library
 
 The check is on the keys, not on the chain id alone. A seed row names a shader by its control-section key (`S`/`C` rows, `<16 hex>_<suffix>`), which is
 column 4 of the library's `shader_map.tsv`; an `R` row names two of them inside its `pso_skey`, whose size stayed 512 bytes (see "Version coupling"). Against
-upstream tables at a commit whose chain (`DMSH_CHAIN`) differs from the app's (`scripts/rust-shader-chain.txt`, `bfe61e92d46e`):
+upstream tables at a commit whose chain (`DMSH_CHAIN`) differs from the app's (`scripts/rust-shader-chain.txt`, `e2490ba328fe`):
 
 * the pass **reads the chain at the index's commit and logs a mismatch** (Réglages shows it too); the tables are taken all the same, because most seed keys name the same game shaders;
 * a row the host cannot parse (a `pso_skey` layout outside 864/880/1008/1024 hex, a row of an unknown kind) is **counted when downloaded** (`pso_manifest.tsv: n of m pipeline rows ...`, in the record's notes and the log), as `validate_dir` does for a cached table;
@@ -205,6 +205,31 @@ For each game: title, title ID, source (**Embarqué** / **En ligne seulement**),
 **No status is shown, because none is carried.** Of the 179 bundled `game.tsv`, no key says compatibility or status (the keys are the schema above plus `shader_note`, which is
 "<title> shaders"); six headers say the measured status is in the repository's `README.md`, which the app does not bundle (`bundle-data.sh` takes `game.tsv` and the small tables). The row then
 links to the game's folder on the repository's site (`status_in_readme`), a link the player opens, not a request the app makes. An online-only game's quick-start line is unknown offline (its tables are not on the phone).
+
+## The seed lists the app downloads
+
+This one has nothing to do with the switch above: it asks nothing of nxnative and names no game. The seed lists of the bundled games (`dm/games/<id>/pso_manifest.tsv.gz`, 1,546 lists, 71 MB) are no
+longer in the IPA. They are one file on this project's own releases, named after its SHA-256, and the bundle keeps its index, `dm/games/pso_lists.tsv` (how it is made and published:
+[RELEASE-PIPELINE.md](RELEASE-PIPELINE.md), « Les listes de départ »).
+
+* **The request**: one `Range` GET of one fixed URL, HTTPS only, on an ephemeral session with no cookie and no cache. The URL holds neither the name nor the ID of the game. GitHub sees the phone's address and which bytes were asked;
+  the index is public, so whoever reads both could tell the game. « Tout télécharger » (Réglages › Moteur de Build) asks for everything, which tells nothing.
+* **The check**: status 206, the exact `Content-Range`, not a byte more than asked, then the SHA-256 of each list. Anything else keeps nothing.
+* **The place**: `Documents/seed-lists/<id>/pso_manifest.tsv.gz`, written aside then renamed, left out of the iCloud backup. It is a table source of the core like the bundle, ranked just after it (`tsv::game_table_sources`): the
+  top-up puts it beside the shader map, where the engine has always read it. An app update keeps the folder; a list the new index describes with another SHA-256 is downloaded again.
+* **When**: before a build (it waits 10 seconds at most, then goes on while the list arrives), when a built game that lacks its list starts, when the « Préparer les shaders » page of a game opens, before an export. None of them ever
+  fails for a list.
+* **Without it**: the build makes the same shader library (the `G` rows, which it reads, are in the index); « Essentiels », the shader counts and the order of the build have no list to follow; the game compiles more
+  during its first session. The log says why in one line, and the next build, start or export tries again.
+* « Démarrage rapide » and the row counts of « Jeux compatibles », and « Tessellation » / « Géométrie » of a game page, are read in the index: they need no list.
+* An exported game carries its own list and never downloads anything.
+
+| piece | file |
+|---|---|
+| cutting the lists out, the index, the check of an app and of the published file | `scripts/seed-lists.py` |
+| the rules (index, ranges, what is refused), the store and the request | `ios-app/HyperCore/Engine/SeedListsLogic.swift`, `SeedListStore.swift` |
+| when it asks, « Tout télécharger » | `ios-app/HyperCore/Engine/SeedLists.swift`, `Settings/SeedListsRow.swift` |
+| the core's side: the store, the index's `G` rows and counts | `crates/ibuilder-pipeline/src/seedstore.rs` |
 
 ## Where the refresh lives
 

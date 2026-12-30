@@ -1,0 +1,62 @@
+# iBuilderNX (Claude) 2026-12-25: an OpenGL game that reads back a smaller level of a compressed texture now gets that level, not the full-size picture.
+diff --git a/dm/gfx/msl/gl_util.metal b/dm/gfx/msl/gl_util.metal
+index cfc51fc..6131edd 100644
+--- a/dm/gfx/msl/gl_util.metal
++++ b/dm/gfx/msl/gl_util.metal
+@@ -11,7 +11,7 @@ kernel void read_bc_rgba8(texture2d<float> image [[texture(0)]], device uchar4 *
+                          constant uint4 &region [[buffer(1)]], constant uint &lv [[buffer(2)]],
+                          uint2 p [[thread_position_in_grid]]) {
+     if (any(p >= region.zw)) return;
+-    constexpr sampler nearest(filter::nearest);
++    constexpr sampler nearest(filter::nearest, mip_filter::nearest);   // with no mip filter a sampler reads level 0 whatever level it is given
+     float2 uv = (float2(p + region.xy) + 0.5f) / float2(image.get_width(lv), image.get_height(lv));
+     float4 c = image.sample(nearest, uv, level(lv));
+     out[p.y * region.z + p.x] = uchar4(rint(saturate(c) * 255.0f));
+diff --git a/dm/gfx/tests/t_gl_bc.m b/dm/gfx/tests/t_gl_bc.m
+index bf5031e..f77a92e 100644
+--- a/dm/gfx/tests/t_gl_bc.m
++++ b/dm/gfx/tests/t_gl_bc.m
+@@ -139,8 +139,8 @@ static void read_blocks(const char *what, int f, GLenum target, int levels, int
+         free(got);
+     }
+ }
+-// glGetTexImage as RGBA8 (the layer decodes BC1-3 and BC4). Level 0 is compared with the run with BC (there the layer's kernel reads level 0 whatever level is asked for);
+-// without BC every level is compared with what it samples
++// glGetTexImage as RGBA8 (the layer decodes BC1-3 and BC4): every level is compared with the run with BC and with what that level samples (not once transcoded to ASTC:
++// the readback is then of the blocks as given)
+ static void read_rgba(const char *what, int f, GLuint n, int levels) {
+     if (!(F_[f].kind == K_UNORM && F_[f].cls != 7) || !strcmp(F_[f].name, "bc5")) return;
+     for (int lv = 0; lv < levels; lv++) {
+@@ -148,8 +148,9 @@ static void read_rgba(const char *what, int f, GLuint n, int levels) {
+         h_glGetTexLevelParameteriv(GL_TEXTURE_2D, lv, 0x1000, &w); h_glGetTexLevelParameteriv(GL_TEXTURE_2D, lv, 0x1001, &h);
+         uint8_t *got = calloc(4, (size_t)w * h);
+         h_glGetTexImage(GL_TEXTURE_2D, lv, GL_RGBA, GL_UNSIGNED_BYTE, got);
+-        if (!lv) { char name[64]; snprintf(name, sizeof name, "%s rgba lv0", what); record(name, f, K_RGBA8, got, (uint32_t)(4 * w * h)); }
+-        if (mtl_no_bc() && !mtl_no_bc_astc_mode()) {
++        char name[64]; snprintf(name, sizeof name, "%s rgba lv%d", what, lv);
++        record(name, f, K_RGBA8, got, (uint32_t)(4 * w * h));
++        if (!(mtl_no_bc() && mtl_no_bc_astc_mode())) {
+             id<MTLBuffer> out = [g_dev newBufferWithLength:(size_t)w * h * 16 options:MTLResourceStorageModeShared];
+             id<MTLCommandBuffer> cb = [g_tq commandBuffer];
+             id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+@@ -158,7 +159,10 @@ static void read_rgba(const char *what, int f, GLuint n, int levels) {
+             [c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+             [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
+             const float *px = out.contents;
+-            for (int i = 0; i < 4 * w * h; i++) assert(abs((int)got[i] - (int)lrintf(px[i] * 255)) <= 1);
++            for (int i = 0; i < 4 * w * h; i++) if (abs((int)got[i] - (int)lrintf(px[i] * 255)) > 1) {
++                fprintf(stderr, "t_gl_bc: %s %s %s: glGetTexImage gives %d where level %d samples %ld\n", mtl_no_bc() ? "without BC," : "with BC,", F_[f].name, name, got[i], lv, lrintf(px[i] * 255));
++                exit(1);
++            }
+         }
+         free(got);
+     }
+@@ -182,7 +186,7 @@ static void case_levels(int f) {
+     sub_random(f, GL_TEXTURE_2D, 0, 0, 0, 8, 4);
+     sample("levels-sub", f, n);
+     read_blocks("levels", f, GL_TEXTURE_2D, 5, 1);
+-    read_rgba("levels", f, n, 3);
++    read_rgba("levels", f, n, 5);
+     h_glDeleteTextures(1, &n);
+ }
+ // glTexStorage2D: levels 1 and 3 are never given

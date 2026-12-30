@@ -12,9 +12,11 @@
 //! `docs/shaders/SHADERBUILD-RUST.md` has the design, the verification and the numbers.
 #![forbid(unsafe_code)]
 
+pub mod air_opt;
 pub mod build;
 pub mod cache;
 pub mod finish;
+pub mod first_sample;
 pub mod game;
 pub mod jobs;
 pub mod key;
@@ -22,14 +24,12 @@ pub mod library;
 pub mod live;
 pub mod order;
 pub mod packcas;
-pub mod pcomp;
-pub mod prewarm_share;
+pub mod pvmesh;
 pub mod pyjson;
 pub mod records;
 pub mod rt_build;
 pub mod rt_compile;
 mod share;
-pub mod shared_cache;
 pub mod tablerows;
 pub mod toolmemo;
 pub mod tools;

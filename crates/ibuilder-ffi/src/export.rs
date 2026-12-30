@@ -1,18 +1,13 @@
-//! `ibuilder_export_*`: a built game as an IPA (docs/EXPORT-LIVECONTAINER.md). Additive: nothing here changes an existing entry point.
-//!
-//! * `ibuilder_export_plan`: what an export would hold and weigh (sizes, the way the game's files travel, the warnings), nothing written.
-//! * `ibuilder_export_full_image`: writes the game's files as a full `DMROMFS1` image from the container (the keys of
-//!   `ibuilder_direct_set_keys`), for an export that must not depend on `prod.keys` and the container being at the other end.
-//! * `ibuilder_export_ipa`: writes `<out_dir>/<Name>.ipa`. Ad hoc by default; with `IBUILDER_EXPORT_IDENTITY` every Mach-O is signed by
-//!   the callback `sign` (the app's zsign + Keychain `.p12`: this library never sees a certificate or a passphrase).
-//! * `ibuilder_export_cancel`: ends the running full image or export at its next step.
+//! `ibuilder_export_*`: a built game as an IPA (docs/EXPORT-LIVECONTAINER.md; contract: `ibuilder.h`). Ad hoc by default; with
+//! `IBUILDER_EXPORT_IDENTITY` every Mach-O is signed by the callback `sign` (the app's zsign + Keychain `.p12`: this library never sees a
+//! certificate or a passphrase).
 use crate::{
-    E_BAD_ARG, E_IO, E_PANIC, LogFn, ProgressFn, SignCFn, UserPtr, c_string, cstr, fill, guard,
-    set_error, with_c_line,
+    E_BAD_ARG, E_IO, E_PANIC, LogFn, ProgressFn, SignCFn, UserPtr, c_string, call_sign, cstr, fill,
+    guard, set_error, with_c_line,
 };
 use ibuilder_export::{CodeSigner, Request, Romfs, SignError, SignReport, SignTarget, Signing};
 use ibuilder_nup::romfs_nca::{self, ImageOptions};
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -105,52 +100,25 @@ impl CodeSigner for CSigner {
             .executable
             .strip_prefix(dir)
             .map_err(|_| SignError::Format("the executable is not inside its folder".into()))?;
-        let (fd, ex) = (
-            c_string(&dir.to_string_lossy()),
-            c_string(&exe.to_string_lossy()),
+        let identifier = t.identifier.unwrap_or_default();
+        if identifier.len() > 255 {
+            return Err(SignError::Format(
+                "signing identifier exceeds 255 bytes".into(),
+            ));
+        }
+        let r = call_sign(
+            self.f,
+            self.user.get(),
+            dir,
+            &exe.to_string_lossy(),
+            identifier,
         );
-        let (mut mode, mut ident, mut err) =
-            ([0 as c_char; 256], [0 as c_char; 256], [0 as c_char; 1024]);
-        if let Some(target_id) = t.identifier.filter(|s| !s.is_empty()) {
-            if target_id.len() >= ident.len() {
-                return Err(SignError::Format(
-                    "signing identifier exceeds 255 bytes".into(),
-                ));
-            }
-            // SAFETY: `ident` is a valid writable buffer of `ident.len()` bytes.
-            unsafe { fill(ident.as_mut_ptr(), ident.len() as c_int, target_id) };
-        }
-        // SAFETY: the caller's sign callback with valid NUL-terminated inputs and writable output buffers of the stated sizes.
-        let rc = unsafe {
-            (self.f)(
-                self.user.get(),
-                fd.as_ptr(),
-                ex.as_ptr(),
-                mode.as_mut_ptr(),
-                256,
-                ident.as_mut_ptr(),
-                256,
-                err.as_mut_ptr(),
-                1024,
-            )
-        };
-        for b in [&mut mode[..], &mut ident[..], &mut err[..]] {
-            if let Some(last) = b.last_mut() {
-                *last = 0;
-            }
-        }
-        // SAFETY: the buffers were NUL-terminated just above.
-        let s = |b: &[c_char]| {
-            unsafe { CStr::from_ptr(b.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        if rc != 0 {
-            return Err(SignError::Format(sign_failure(rc, &s(&err))));
+        if r.rc != 0 {
+            return Err(SignError::Format(sign_failure(r.rc, &r.err)));
         }
         Ok(SignReport {
-            mode: s(&mode),
-            identifier: s(&ident),
+            mode: r.mode,
+            identifier: r.identifier,
             info: None,
         })
     }
@@ -190,15 +158,19 @@ fn romfs_info(docs: &Path) -> Result<RomfsInfo, String> {
     })
 }
 
-/// What a DirectArchive descriptor (`<image>.src`) names: its kind (`descriptor2`: `DMSRC002`, a .nsp/.xci and maybe its update; `descriptor1`: `DMSRC001`, a .nup) and its
-/// containers, Documents-relative. One reader for the base game's RomFS and for the add-ons', so both are named the same way.
+/// What a DirectArchive descriptor (`<image>.src`) names: its kind (`descriptor2`: `DMSRC002`, a .nsp/.xci and maybe its update; `descriptor1`: a .nup, whose files are all raw,
+/// `DMSRC001`, or not, `romfs_nup`) and its containers, Documents-relative. One reader for the base game's RomFS and for the add-ons', so both are named the same way.
 fn sidecar_containers(docs: &Path, src: &Path) -> Result<(&'static str, Vec<String>), String> {
     use std::io::Read;
     let mut m = [0u8; 8];
     std::fs::File::open(src)
         .and_then(|mut f| f.read_exact(&mut m))
         .map_err(|e| format!("{}: {e}", src.display()))?;
-    if &m == romfs_nca::SRC2_MAGIC {
+    if ibuilder_nup::romfs_nup::is_sidecar(src) {
+        let (_, stored) =
+            ibuilder_nup::romfs_nup::container_of(docs, src).map_err(|e| e.to_string())?;
+        Ok(("descriptor1", vec![stored]))
+    } else if &m == romfs_nca::SRC2_MAGIC {
         let sc = romfs_nca::read_sidecar(src).map_err(|e| e.to_string())?;
         let mut c = vec![sc.container];
         if let Some(u) = sc.update_container.filter(|u| !c.contains(u)) {
@@ -223,6 +195,64 @@ fn sidecar_containers(docs: &Path, src: &Path) -> Result<(&'static str, Vec<Stri
     }
 }
 
+/// The game files a DirectArchive image reads while the game runs, from its descriptor `src` (`<image>.src`): one path a line, relative to Documents. With one
+/// of them gone the built game cannot start: the app says it before it deletes one and before a launch.
+///
+/// # Safety
+/// The strings are NULL or NUL-terminated; `buf` is NULL or valid for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_image_containers(
+    documents_dir: *const c_char,
+    src: *const c_char,
+    buf: *mut c_char,
+    cap: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: the contract above.
+        let (Some(docs), Some(src)) = (unsafe { (cstr(documents_dir), cstr(src)) }) else {
+            set_error("ibuilder_image_containers: NULL path");
+            return E_BAD_ARG;
+        };
+        match sidecar_containers(Path::new(&docs), Path::new(&src)) {
+            Ok((_, names)) => {
+                let text: String = names.iter().map(|n| format!("{n}\n")).collect();
+                // SAFETY: the caller's buffer contract.
+                unsafe { fill(buf, cap, &text) }
+            }
+            Err(e) => {
+                set_error(format!("ibuilder_image_containers: {e}"));
+                E_IO
+            }
+        }
+    })
+}
+
+/// `ibuilder_nup_fits(documents_dir, src)`: whether the `.nup` in the place the DirectArchive descriptor `src` names is the one its image was written for
+/// (`ibuilder_nup::romfs_nup::fits`; no keys). 0: it is. `IBUILDER_E_NUP`: it is another one, or none is there (`ibuilder_last_error()`); `IBUILDER_E_BAD_ARG` (NULL).
+///
+/// # Safety
+/// The strings are NULL or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_nup_fits(
+    documents_dir: *const c_char,
+    src: *const c_char,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: the contract above.
+        let (Some(docs), Some(src)) = (unsafe { (cstr(documents_dir), cstr(src)) }) else {
+            set_error("ibuilder_nup_fits: NULL path");
+            return E_BAD_ARG;
+        };
+        match ibuilder_nup::romfs_nup::fits(Path::new(&docs), Path::new(&src)) {
+            Ok(()) => 0,
+            Err(e) => {
+                set_error(format!("ibuilder_nup_fits: {e}"));
+                crate::E_NUP
+            }
+        }
+    })
+}
+
 /// The containers of the add-on images the plan packs SPARSE (`ibuilder_export::sparse_aoc_images`: a DMROMFS2 `aoc/...img` with its `.img.src`), Documents-relative, each once.
 /// An add-on copied whole into the IPA (a DMROMFS1 image, a descriptor without its image) needs nothing beside the app and is not named.  A descriptor that cannot be read
 /// is an error: the plan still packs that image sparse, and an exported app without its container could not read the add-on.
@@ -233,14 +263,24 @@ fn aoc_containers(docs: &Path, tid: &str) -> Result<Vec<String>, String> {
 
 /// `aoc_containers` but for the images in `skip` (the add-ons the export writes whole).
 fn aoc_containers_except(docs: &Path, tid: &str, skip: &[&Path]) -> Result<Vec<String>, String> {
+    let mut images = ibuilder_export::sparse_aoc_images(docs, tid).map_err(|e| e.to_string())?;
+    images.retain(|img| !skip.contains(&img.as_path()));
     let mut out = Vec::new();
-    for img in ibuilder_export::sparse_aoc_images(docs, tid).map_err(|e| e.to_string())? {
-        if skip.contains(&img.as_path()) {
-            continue;
-        }
+    add_image_containers(docs, &images, "add-on", &mut out)?;
+    Ok(out)
+}
+
+/// Adds to `out`, each once, the containers the descriptors of the sparse `images` name (`what`: what they are, for the message).
+fn add_image_containers(
+    docs: &Path,
+    images: &[PathBuf],
+    what: &str,
+    out: &mut Vec<String>,
+) -> Result<(), String> {
+    for img in images {
         let (_, cs) = sidecar_containers(docs, &img.with_extension("img.src")).map_err(|e| {
             format!(
-                "add-on {} : descripteur illisible ({e}) : l'app exportée ne saurait pas où lire ce contenu",
+                "{what} {} : descripteur illisible ({e}) : l'app exportée ne saurait pas où lire ce contenu",
                 img.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
             )
         })?;
@@ -250,7 +290,7 @@ fn aoc_containers_except(docs: &Path, tid: &str, skip: &[&Path]) -> Result<Vec<S
             }
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Whether `extract/RomFS.img` is a DMROMFS2 image (a DirectArchive reference), read from its magic alone: what decides, when its descriptor cannot be read, that the
@@ -264,10 +304,6 @@ fn base_is_dmromfs2(docs: &Path) -> bool {
         && &magic == b"DMROMFS2"
 }
 
-/// The containers the exported app needs beside it (Documents-relative, each once), as `ibuilder_export::plan` packs: the base game's (`romfs_info`) when its RomFS goes as a
-/// DirectArchive reference (a `DMROMFS2` image with no `full_image`), then those of the add-ons packed sparse. A `DMROMFS1` image (embedded, or left out with
-/// `EXPORT_NO_ROMFS`) and a full image (embedded, or written beside the IPA for « sans RomFS.img »: the player imports that one file) need no container. The ONE computation `ibuilder_export_plan` and `ibuilder_export_ipa` use.
-/// An error when a needed container cannot be named (a reference RomFS or a sparse add-on whose descriptor is unreadable): the plan would pack it, the app could not read it.
 #[cfg(test)]
 fn required_containers(
     docs: &Path,
@@ -292,9 +328,12 @@ struct Needs {
     aoc_full: Vec<AocFull>,
 }
 
-/// `required_containers`, and with `keys` (prod.keys loaded): when the base game needs no container (a full image, embedded or imported as RomFS.img), each sparse add-on of a
-/// .nsp/.xci (a `DMSRC002` descriptor) is written whole instead, so the app needs only RomFS.img, not the container and prod.keys for its DLC.  A descriptor that does
-/// not read as `DMSRC002` (a .nup's) keeps the sparse way and its container.
+/// The containers the exported app needs beside it (Documents-relative, each once): the base game's (`romfs_info`) when its RomFS goes as a DirectArchive reference (a `DMROMFS2`
+/// image with no `full_image`), then those of the add-ons and of the other programs (`extract/romfs_programs`) packed sparse. The ONE computation of `ibuilder_export_plan` and
+/// `ibuilder_export_ipa`. An error when a needed container cannot be named: the plan would pack what the app could not read.
+///
+/// `keys` (prod.keys loaded): when the base game needs no container, each sparse add-on of a .nsp/.xci (a `DMSRC002` descriptor) is written whole instead, so the app needs only
+/// RomFS.img, not the container and prod.keys for its DLC. A descriptor that does not read as `DMSRC002` (a .nup's) keeps the sparse way and its container.
 fn export_needs(
     docs: &Path,
     tid: &str,
@@ -343,6 +382,9 @@ fn export_needs(
             out.push(c);
         }
     }
+    // the other programs' RomFS (a Switch 2 Edition's) stays in its container whatever becomes of the base game's: named with a full image too
+    let programs = ibuilder_export::sparse_program_images(docs).map_err(|e| e.to_string())?;
+    add_image_containers(docs, &programs, "autre programme du jeu", &mut out)?;
     Ok(Needs {
         containers: out,
         aoc_full,
@@ -475,8 +517,8 @@ fn say(o: &ExportOptions, line: &str) {
     }
 }
 
-/// `ibuilder_export_plan(o, buf, cap)`: `key=value` lines (ipa, bundle_id, app, game, shaders, romfs, total, needed, files, system_bytes, `shaders_partial=<built>/<total>` when the
-/// library is not finished, `translator=1` when the IPA carries the shader translator, romfs_kind, romfs_image_len, containers, then one `warning: ...` per warning), or the reason in `buf` and `IBUILDER_E_IO`. Returns the length the whole text needs (the usual buf/cap protocol).
+/// `key=value` lines, then one `warning: ...` per warning (contract: `ibuilder.h`), or the reason in `buf` and `IBUILDER_E_IO`. Returns the length the whole
+/// text needs.
 ///
 /// # Safety
 /// `o` is NULL or valid with NUL-terminated strings; `buf` is NULL or valid for `cap` bytes.
@@ -545,12 +587,13 @@ pub unsafe extern "C" fn ibuilder_export_plan(
         match ibuilder_export::plan(&request(&opts)) {
             Ok(p) => {
                 let mut t = format!(
-                    "ipa={}\nbundle_id={}\napp={}\ngame={}\nshaders={}\nromfs={}\nromfs_omitted={}\ntotal={}\nneeded={}\nfiles={}\nshaders_omitted={}\ntotal_with_shaders={}\ntotal_without_shaders={}\nsystem_bytes={}\n",
+                    "ipa={}\nbundle_id={}\napp={}\ngame={}\nshaders={}\npipeline_archive={}\nromfs={}\nromfs_omitted={}\ntotal={}\nneeded={}\nfiles={}\nshaders_omitted={}\ntotal_with_shaders={}\ntotal_without_shaders={}\nsystem_bytes={}\n",
                     p.ipa.display(),
                     p.bundle_id,
                     p.sizes.app,
                     p.sizes.game,
                     p.sizes.shaders,
+                    p.sizes.pipeline_archive,
                     p.sizes.romfs,
                     p.sizes.romfs_omitted,
                     p.sizes.total,
@@ -776,9 +819,8 @@ pub unsafe extern "C" fn ibuilder_export_ipa(
     })
 }
 
-/// `ibuilder_export_full_image(documents_dir, image, log, log_user, progress, progress_user, buf, cap)`: writes the game's files as a full `DMROMFS1` image at `image` (absolute), read
-/// through the container the DirectArchive descriptor of `Documents/extract/RomFS.img.src` names, with the keys of `ibuilder_direct_set_keys`. 0 and a report line in `buf`; `IBUILDER_E_IO`
-/// otherwise (no keys, a container that is not there, a descriptor that is not a DMSRC002, a cancel).
+/// Writes the game's files as a full `DMROMFS1` image at `image` (absolute), read through the container that the descriptor `Documents/extract/RomFS.img.src`
+/// names, with the keys of `ibuilder_direct_set_keys`. 0 and a report line in `buf`, else `IBUILDER_E_IO`.
 ///
 /// # Safety
 /// Strings NUL-terminated; `buf` NULL or valid for `cap` bytes.
@@ -989,6 +1031,56 @@ mod tests {
         std::fs::write(p, v).unwrap();
     }
 
+    /// A Switch 2 Edition's other programs stay in their container whatever becomes of the base game's RomFS: the manifest has to name it, or the exported app offers no
+    /// button to import it.
+    #[test]
+    fn the_other_programs_of_a_switch_2_edition_name_their_container() {
+        const TID: &str = "0100DFA027504002";
+        let dir =
+            std::env::temp_dir().join(format!("ibuilder-ffi-programs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let extract = dir.join("extract");
+        let progs = extract.join("romfs_programs");
+        dmromfs2(&progs.join("1.img"));
+        std::fs::write(progs.join("1.img.src"), sidecar2("games/base.nsp")).unwrap();
+        // a whole image needs no other file, whatever was left beside it
+        std::fs::write(
+            progs.join("2.img"),
+            b"DMROMFS100000000000000000000000000000000",
+        )
+        .unwrap();
+        std::fs::write(progs.join("2.img.src"), sidecar2("games/other.nsp")).unwrap();
+        let want = vec!["games/base.nsp".to_string()];
+        let none: Result<RomfsInfo, String> = Err("no RomFS".into());
+        for (full_image, flags) in [(false, 0), (true, 0), (true, EXPORT_NO_ROMFS)] {
+            assert_eq!(
+                required_containers(&dir, TID, full_image, flags, &none).unwrap(),
+                want,
+                "full image {full_image}, flags {flags}"
+            );
+        }
+        // the base game's RomFS by reference: its container first, each file once
+        std::fs::write(extract.join("RomFS.img"), b"DMROMFS200000000").unwrap();
+        std::fs::write(extract.join("RomFS.img.src"), sidecar2("games/base.nsp")).unwrap();
+        assert_eq!(
+            required_containers(&dir, TID, false, 0, &romfs_info(&dir)).unwrap(),
+            want
+        );
+        std::fs::write(progs.join("1.img.src"), sidecar2("games/upgrade.nsp")).unwrap();
+        assert_eq!(
+            required_containers(&dir, TID, false, 0, &romfs_info(&dir)).unwrap(),
+            ["games/base.nsp", "games/upgrade.nsp"]
+        );
+        // a descriptor nobody can read: the image goes sparse all the same, so the export is refused
+        std::fs::write(progs.join("1.img.src"), b"garbage!").unwrap();
+        let err = required_containers(&dir, TID, true, 0, &none).unwrap_err();
+        assert!(
+            err.contains("1.img") && err.contains("descripteur illisible"),
+            "{err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn required_containers_refuse_a_needed_container_they_cannot_name() {
         const TID: &str = "0100DFA027504001";
@@ -1168,7 +1260,7 @@ mod tests {
         ) -> c_int {
             unsafe { fill(mode, mode_cap, "test-mode") };
             // Keep caller-supplied identifier if present, else use default
-            let got = unsafe { CStr::from_ptr(ident) }
+            let got = unsafe { std::ffi::CStr::from_ptr(ident) }
                 .to_string_lossy()
                 .into_owned();
             if got.is_empty() {

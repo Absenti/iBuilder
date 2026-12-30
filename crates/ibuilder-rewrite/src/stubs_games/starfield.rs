@@ -1,10 +1,11 @@
 //! The Elder Scrolls V: Skyrim Anniversary Edition (04008C6024BB4000): `MATCH_STUBS` of `dm/games/04008C6024BB4000/patches.py` (image-anchored `locate` rule).
 
 use crate::Res;
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_add_target};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::GamePort;
+use crate::stubs_games::{GamePort, u32_at};
 use ibuilder_a64::asm::b;
+use ibuilder_a64::bits::branch_target;
 use ibuilder_a64::cs;
 use std::collections::{HashMap, HashSet};
 
@@ -25,52 +26,6 @@ pub static PORT: GamePort = GamePort {
 };
 
 const SETTING: &[u8] = b"uVisualFidelity:Display\0";
-
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn relative(w: u32) -> Option<(u32, i64)> {
-    if w & 0x7c000000 == 0x14000000 {
-        return Some((0x03ffffff, signed((w & 0x3ffffff) as i64, 26) * 4));
-    }
-    if w & 0xff000010 == 0x54000000 || w & 0x7e000000 == 0x34000000 {
-        return Some((0x00ffffe0, signed(((w >> 5) & 0x7ffff) as i64, 19) * 4));
-    }
-    if w & 0x7e000000 == 0x36000000 {
-        return Some((0x0007ffe0, signed(((w >> 5) & 0x3fff) as i64, 14) * 4));
-    }
-    None
-}
-
-fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
-    let w0 = u32_at(img, at)?;
-    let w1 = u32_at(img, at + 4)?;
-    if (w0 & 0x9f000000) != 0x90000000 || (w1 & 0xff800000) != 0x91000000 {
-        return None;
-    }
-    let rd = w0 & 0x1f;
-    if (w1 & 0x1f) != rd || ((w1 >> 5) & 0x1f) != rd {
-        return None;
-    }
-    let imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3);
-    let page = (at & !0xfff) + (signed(imm as i64, 21) << 12);
-    let mut off = ((w1 >> 10) & 0xfff) as i64;
-    if (w1 >> 22) & 1 != 0 {
-        off <<= 12;
-    }
-    Some(page + off)
-}
 
 fn x10_dead_from(
     ins_list: &[cs::Ins],
@@ -108,8 +63,8 @@ fn x10_dead_from(
                 break;
             }
             let w = words[idx];
-            if let Some((_, disp)) = relative(w) {
-                let Some(&tgt) = addr_to_idx.get(&(op.address + disp)) else {
+            if let Some(to) = branch_target(w, op.address) {
+                let Some(&tgt) = addr_to_idx.get(&to) else {
                     return Ok(false);
                 };
                 if (w & 0xfc000000) == 0x14000000 {
@@ -130,8 +85,6 @@ fn x10_dead_from(
 fn locate_performance_default(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
     let text_end = module.text_end;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
 
     let mut str_offs = Vec::new();
     let mut pos = (text_end.max(0) as usize).min(img.len());
@@ -168,13 +121,11 @@ fn locate_performance_default(module: &mut Image) -> Result<(i64, Found), MatchE
 
     let mut fn_start = None;
     for &pc in &refs {
-        let fi = starts.partition_point(|&s| s <= pc);
-        if fi == 0 || pc + 8 > module.functions[&starts[fi - 1]] {
+        let Some((s, _)) = module.fn_of(pc).filter(|&(_, e)| pc + 8 <= e) else {
             return Err(MatchError(format!(
                 "Skyrim: uVisualFidelity:Display reference at {pc:#x} is outside unwind functions"
             )));
-        }
-        let s = starts[fi - 1];
+        };
         match fn_start {
             None => fn_start = Some(s),
             Some(prev) if prev != s => {

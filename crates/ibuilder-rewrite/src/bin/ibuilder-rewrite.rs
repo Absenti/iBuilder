@@ -56,6 +56,14 @@ fn run() -> Result<(), String> {
             }
             "--spin-list" => opts.spin_list = true,
             "--no-relayout" => opts.no_relayout = true,
+            // « Format large » of the app: the picture's width / height
+            "--aspect" => {
+                opts.target_aspect = Some(
+                    it.next()
+                        .and_then(|v| v.parse().ok())
+                        .ok_or("--aspect needs a number, width / height")?,
+                )
+            }
             // what this build can rewrite, in the format of `tools/gen_patch_tables.py --coverage` (scripts/check-patch-coverage.sh compares the two)
             "--list-ported" => {
                 let mut so = std::io::stdout().lock();
@@ -71,7 +79,7 @@ fn run() -> Result<(), String> {
     }
     opts.games_dirs = games_dirs;
     if pos.len() != 3 {
-        return Err("usage: ibuilder-rewrite [--threads N] [--game ID] [--games-dir DIR] [--py-tools DIR] [--spin-list] [--no-relayout] <module file> <output dir> <module name> | ibuilder-rewrite --list-ported".into());
+        return Err("usage: ibuilder-rewrite [--threads N] [--game ID] [--games-dir DIR] [--py-tools DIR] [--spin-list] [--no-relayout] [--aspect R] <module file> <output dir> <module name> | ibuilder-rewrite --list-ported".into());
     }
     let (src, outdir, name) = (&pos[0], PathBuf::from(&pos[1]), &pos[2]);
     let n = if opts.workers == 0 {

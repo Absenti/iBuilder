@@ -1,41 +1,13 @@
 //! Offsets and sizes read from a corrupt archive must be refused, never wrapped (debug: overflow panic, release: a loop or a bypassed bound).
 
+use crate::common::with_cx;
 use ibuilder_shadersplit::archive::{bea_members, heaps_pak_files, idrk_entries};
-use ibuilder_shadersplit::ctl::KeyRules;
 use ibuilder_shadersplit::glslc::raw_shaders;
 use ibuilder_shadersplit::jobs::zip_entries;
 use ibuilder_shadersplit::rt::parse_module;
-use ibuilder_shadersplit::scan_types::Ctx;
 use ibuilder_shadersplit::source::{MemSource, Source};
-use ibuilder_shadersplit::split::FileIndex;
-use ibuilder_shadersplit::unity::Trees;
 use ibuilder_shadersplit::unity_bundle::Bundle;
-use ibuilder_shadersplit::zstd::Ruzstd;
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-
-fn with_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
-    let rules = KeyRules::default();
-    let (trees, dicts, files, log) = (
-        Trees::new(),
-        HashMap::new(),
-        FileIndex::empty(),
-        |_: &str| {},
-    );
-    let cx = Ctx {
-        rules: &rules,
-        zstd: &Ruzstd,
-        common: None,
-        borrowed: &trees,
-        zdicts: &dicts,
-        log: &log,
-        files: &files,
-        oodle: None,
-        bahs_var: RefCell::new(HashMap::new()),
-        target_nvn2: None,
-    };
-    f(&cx)
-}
+use std::collections::HashSet;
 
 fn put(b: &mut [u8], at: usize, v: &[u8]) {
     b[at..at + v.len()].copy_from_slice(v);
@@ -232,18 +204,38 @@ fn module(patch_offset: u64) -> (Vec<u8>, Vec<u8>) {
     w.zeros(1);
     w.u32(0);
     w.u64(0);
+    let inner = (w.0.len() - 128) as u32;
+    // the outer tables behind the inner module, as RTCore lays them out: region start, size, name, selector, the entry's region count, then the relocation
+    w.align(8);
+    let t = w.0.len() as u32;
+    for v in [0x10, 0x10, 120, 0xffff_ffff, 1] {
+        w.u32(v);
+    }
+    w.align(8);
+    let reloc = w.0.len();
+    w.zeros(40);
     let mut m = w.0;
-    let inner = (m.len() - 128) as u32;
-    let h: [u32; 14] = [0, 0, inner, 128, 1, 56, 60, 64, 68, 1, 80, 1, 72, 0];
+    let h: [u32; 14] = [
+        0,
+        0,
+        inner,
+        128,
+        1,
+        t,
+        t + 4,
+        t + 8,
+        t + 12,
+        1,
+        reloc as u32,
+        1,
+        t + 16,
+        0,
+    ];
     for (i, v) in h.iter().enumerate() {
         m[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
     }
-    m[56..60].copy_from_slice(&0x10u32.to_le_bytes()); // region start
-    m[60..64].copy_from_slice(&0x10u32.to_le_bytes()); // region size
-    m[64..68].copy_from_slice(&120u32.to_le_bytes()); // region name
-    m[72..76].copy_from_slice(&1u32.to_le_bytes()); // entry region count
-    m[80..88].copy_from_slice(&patch_offset.to_le_bytes());
-    m[108..112].copy_from_slice(&0x10u32.to_le_bytes()); // region_base
+    m[reloc..reloc + 8].copy_from_slice(&patch_offset.to_le_bytes());
+    m[reloc + 28..reloc + 32].copy_from_slice(&0x10u32.to_le_bytes()); // region_base
     (m, vec![0u8; 0x20])
 }
 

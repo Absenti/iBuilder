@@ -1,0 +1,317 @@
+# iBuilderNX (Claude) 2026-12-24: camera frame generation gives its memory back without pulling it from under the GPU, a wide picture survives a late screen, game quality in a game that keeps 30 by itself, no 32-bit float filtering on iPhones
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -4339,7 +4339,9 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+     win_t *o = (win_t *)w; o->presents++;
+     if (o->offscreen) return;   // dropped (nvnWindowInitialize)
+     dm_ue_cvar_tick();
+-    if (dm_wide_on) dm_wide_present(o->crop[2], o->crop[3]);
++    if (dm_wide_on && idx >= 0 && idx < o->ntex && o->tex[idx]) {   // the part a present shows: a window without a crop shows its whole texture, as wide as the build made it
++        const tex_t *wt = CTX(o->tex[idx]); int wl[4]; const int *wc = present_crop(o->crop, (int)wt->d.width, (int)wt->d.height, wl);
++        dm_wide_present(wc[2] > 0 ? wc[2] : (int)wt->d.width, wc[3] > 0 ? wc[3] : (int)wt->d.height); }
+     dm_movie_present(++g_movie_presents, dm_fps_state ? (int)nvn_fstep_target(dm_fps_state) : fps_high() ? 120 : 0);
+     if (fps_high()) high_cap_tick();
+     int movie = dm_movie_hz();
+diff --git a/dm/gfx/nvn/nvn_fgcam.inc b/dm/gfx/nvn/nvn_fgcam.inc
+--- a/dm/gfx/nvn/nvn_fgcam.inc
++++ b/dm/gfx/nvn/nvn_fgcam.inc
+@@ -107,10 +107,19 @@ static int fgc_samples(__unsafe_unretained NvProg *pr, const fgc_rt *own, fgc_rt
+     os_unfair_lock_unlock(&g_rmu); return n;
+ }
+ static int fgc_window(const tex_t *t) { for (int i = 0; i < FGC_WINS; i++) if (g_fgc.win_pool[i] == t->pool && g_fgc.win_off[i] == t->off && t->pool) return 1; return 0; }
++// What this file gives back leaves the residency set once the next snapshot has run. The frame's own command buffer writes some of it, and so may the snapshot's that is being encoded (fgc_drop from
++// fga_encode), while the event fgw_retire waits for is the last snapshot's, the frame before: a texture gone under a command buffer is a page fault, after which the system ignores the process's GPU work
++static void fgc_retire(NSMutableArray<id<MTLAllocation>> *old) {
++    if (!old.count) return;
++    os_unfair_lock_lock(&g_fgw_retire_lk);
++    if (g_fgw_retire_n == g_fgw_retire_cap) { g_fgw_retire_cap = g_fgw_retire_cap ? g_fgw_retire_cap * 2 : 4; g_fgw_retire = realloc_or_die(g_fgw_retire, g_fgw_retire_cap * sizeof *g_fgw_retire, "frame generation retirements"); }
++    g_fgw_retire[g_fgw_retire_n++] = (fgw_retire_ent){.ev = g_snap_v + 1, .objs = (void *)CFBridgingRetain(old)};
++    os_unfair_lock_unlock(&g_fgw_retire_lk);
++}
+ // A host texture like t for this file's own copies; the one it replaces leaves with the snapshots that may still read it
+ static id<MTLTexture> fgc_tex(id<MTLTexture> old, MTLPixelFormat f, NSUInteger w, NSUInteger h, MTLTextureUsage u) {
+     if (old && old.width == w && old.height == h && old.pixelFormat == f && (old.usage & u) == u) return old;
+-    if (old) fgw_retire([NSMutableArray arrayWithObject:old]);
++    if (old) fgc_retire([NSMutableArray arrayWithObject:old]);
+     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:MAX(w, 1ul) height:MAX(h, 1ul) mipmapped:NO]; d.storageMode = MTLStorageModePrivate; d.usage = u;
+     id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; if (t) snap_res_add(t); return t;
+ }
+@@ -130,9 +139,10 @@ static void fgc_hide(void) {   // draw_body, for the draw that brings the HUD: i
+     if (!t || g_fb_n >= 4) { g_fgc.hid = -1; return; }
+     if (g_fgc.comp.on == 1) {
+         if (!g_fgc.blank || memcmp(g_fgc.blank_cc, g_fgc.comp.cc, sizeof g_fgc.blank_cc)) {
+-            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:1 height:1 mipmapped:NO]; d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
++            __fp16 px[4]; for (int i = 0; i < 4; i++) px[i] = (__fp16)g_fgc.comp.cc[i];   // half floats: the game's sampler is linear, and not every iPhone's GPU filters 32-bit ones (supports32BitFloatFiltering), as this Mac's does
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:1 height:1 mipmapped:NO]; d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+             id<MTLTexture> b = [g_dev newTextureWithDescriptor:d]; if (!b) { g_fgc.hid = -1; return; }
+-            [b replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:g_fgc.comp.cc bytesPerRow:16]; memcpy(g_fgc.blank_cc, g_fgc.comp.cc, sizeof g_fgc.blank_cc);
++            [b replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:px bytesPerRow:8]; memcpy(g_fgc.blank_cc, g_fgc.comp.cc, sizeof g_fgc.blank_cc);
+             if (g_fgc.blank) defer_obj_release(g_fgc.blank); g_fgc.blank = b; res_add(b); }
+         use = g_fgc.blank;
+     } else if (!use || use.pixelFormat != (t.parentTexture ? t.parentTexture : t).pixelFormat) { g_fgc.hid = -1; return; }
+@@ -229,10 +239,15 @@ static void fgc_frame(const tex_t *t) {
+ }
+ 
+ // ---------- The snapshot's command buffer (the thread that takes the snapshots) ----------
++static void fgc_drop(void);
++static int fgc_idle(void) {   // nobody makes pictures: stopped for a time (late, or the system is short of memory), or left to the GPU's own search for good
++    int lv = mp_act_level(); return fga_paused() || atomic_load(&g_fga_state) != FGA_ON || (lv && atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= lv);
++}
+ // Beside ring slot k's copy (dst) of the window's texture (raw; cr, scaled, sub as snap_take made it): the picture without the HUD, cut and scaled the same, and the depth
+ static void fgc_slot(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> raw, id<MTLTexture> dst, const NSUInteger cr[4], int scaled, int sub, double period) {
+     typeof(&g_fgc_s[0]) s = &g_fgc_s[k]; s->pic = nil; s->seq = g_snap[k].seq; s->r = g_fgc.next; g_fgc.next = (fgc_rec){.why = FGC_NO_SCENE};
+-    g_fgc.live = period > 0.025 && atomic_load(&g_fga_state) == FGA_ON && fgc_init();   // two ticks a frame and a search that works: the next frame's pictures are kept
++    if (fgc_idle()) { fgc_drop(); return; }   // for as long as it lasts, not only at the present that stops the pictures (fga_encode): the next one would make it all again
++    g_fgc.live = period > 0.025 && fgc_init();   // two ticks a frame and a search that works: the next frame's pictures are kept
+     if (!g_fgc.live || s->r.why == FGC_NO_SCENE) return;
+     id<MTLTexture> kp = g_fgc.kept_pic;
+     if (s->r.pic == FGC_HUD_FREE) s->pic = dst;
+@@ -354,10 +369,11 @@ static void fgc_menu(fga_ses *s, int c, int p, NvFgcJob *j, double gpu) {   // t
+     if (!(n++ & 7)) { id<MTLCommandBuffer> cb = [g_fga_cq commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; j->why = FGC_MENU; int ok = ce && fgc_score_put(ce, s, c, p, j); [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; if (ok && cb.status == MTLCommandBufferStatusCompleted) fgc_scored(j, &why); }
+     fgc_count(fgc_step(&g_fgc_j.st, FGC_MENU), gpu);
+ }
+-static void fgc_drop(void) {   // the thread that takes the snapshots, short of memory: what this engine keeps goes back
++static void fgc_drop(void) {   // the thread that takes the snapshots, which is the replay thread, while nobody makes pictures: what this engine keeps goes back
+     NSMutableArray<id<MTLAllocation>> *old = [NSMutableArray array];
++    if (g_fgc.kept_pic) [old addObject:g_fgc.kept_pic]; if (g_fgc.kept_z) [old addObject:g_fgc.kept_z]; if (g_fgc.mix) [old addObject:g_fgc.mix]; g_fgc.kept_pic = g_fgc.kept_z = g_fgc.mix = nil;
+     for (int i = 0; i < SNAP_MAX; i++) { if (g_fgc_s[i].clean) [old addObject:g_fgc_s[i].clean]; if (g_fgc_s[i].depth) [old addObject:g_fgc_s[i].depth]; g_fgc_s[i].clean = g_fgc_s[i].depth = g_fgc_s[i].pic = nil; }
+-    fgw_retire(old); g_fgc.live = 0;
++    fgc_retire(old); g_fgc.live = 0;
+ }
+ static void fgc_teardown(void) {   // from fga_teardown, behind the jobs
+     for (int i = 0; i < SNAP_MAX; i++) g_fgc_s[i] = (typeof(g_fgc_s[0])){0};
+diff --git a/dm/gfx/nvn/nvn_scenehdr.inc b/dm/gfx/nvn/nvn_scenehdr.inc
+--- a/dm/gfx/nvn/nvn_scenehdr.inc
++++ b/dm/gfx/nvn/nvn_scenehdr.inc
+@@ -32,7 +32,7 @@ static _Thread_local uint64_t t_sh_frame;   // present_now: the frame it shows +
+ enum { SH_UNIFORMS_F = 8 + 3 * SH_SB };     // floats of msl/present.metal Scene
+ _Static_assert(SH_UNIFORMS_F <= SH_UNIFORMS, "nvn_mtl.m SH_UNIFORMS");
+ 
+-static int sh_fmt(MTLPixelFormat f) { return f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGB9E5Float || f == MTLPixelFormatRGBA32Float; }
++static int sh_fmt(MTLPixelFormat f) { return f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGB9E5Float || (f == MTLPixelFormatRGBA32Float && g_dev.supports32BitFloatFiltering); }   // the shaders filter it, and not every iPhone's GPU does that with 32-bit floats
+ static void sh_close(void) {   // the draws of the pass that was open are its surface's
+     if (g_sh_open < 0) return;
+     sh_surf *s = &g_sh_surf[g_sh_open]; uint64_t n = g_stat_draw - g_sh_open_draws; g_sh_open = -1;
+diff --git a/dm/gfx/tests/t_fgcam_mtl.m b/dm/gfx/tests/t_fgcam_mtl.m
+--- a/dm/gfx/tests/t_fgcam_mtl.m
++++ b/dm/gfx/tests/t_fgcam_mtl.m
+@@ -154,6 +154,30 @@ static result walk(int engine, const scene *o) {
+     r.all /= n; r.own /= n; r.hud /= n; for (int w = 1; w < FGC_REASONS; w++) if (g_fgc_j.by[w] > g_fgc_j.by[r.why] || !r.why) r.why = w;
+     free(t); free(m); free(h); shot_free(s, WALK); return r;
+ }
++// One present through the engine's own fgc_slot. The frame gave a picture without its HUD (kept), which the present's command buffer draws to the size it is shown at. late: the system runs short of
++// memory once that is encoded. -> that second picture, nil when the engine keeps none; *in: it is still in the residency set as the command buffer leaves
++static id<MTLTexture> kept_present(const fgshot *s, int late, int *in) {
++    int k = g_at, pk = (g_at + g_snap_n - 1) % g_snap_n; g_at = (g_at + 1) % g_snap_n; static id<MTL4CommandAllocator> al[SNAP_MAX]; static id<MTL4CommandBuffer> cbs[SNAP_MAX]; if (!al[k]) { al[k] = [g_dev newCommandAllocator]; cbs[k] = [g_dev newCommandBuffer]; }
++    fgw_retire_drain(); [al[k] reset]; id<MTL4CommandBuffer> cb = cbs[k]; [cb beginCommandBufferWithAllocator:al[k]]; atomic_fetch_add(&g_snap[k].take, 1); g_snap[k].tex = s->shown; g_snap[k].seq = ++g_seq; g_snap[k].gen_ok = 0;
++    if (g_fgc.live) { uint8_t *px = calloc(SW * SH, 4); g_fgc.kept_pic = tex_of(MTLPixelFormatRGBA8Unorm, SW, SH, px); free(px); }   // fgc_keep's, in a frame whose pictures are wanted
++    g_fgc_watch = 1; g_fgc.next = (fgc_rec){.why = FGC_NO_DEPTH, .pic = FGC_HUD_KEPT}; const NSUInteger cr[4] = {0, 0, SW, SH}; fgc_slot(cb, k, s->shown, s->shown, cr, 1, 0, 1 / 30.0);
++    id<MTLTexture> used = g_fgc_s[k].pic; if (late) atomic_store(&g_mp_cur, 2);
++    fg_snap_encode(cb, k, pk, 1 / 30.0); *in = used && [g_snap_res containsAllocation:used]; cb_end(cb, nil);
++    id<MTL4CommandBuffer> a[1] = {cb}; res_commit(); [g_q4 commit:a count:1 options:[MTL4CommitOptions new]]; uint64_t v = ++g_snap_v; [g_q4 signalEvent:g_snap_ev value:v]; g_snap[k].ev = v; atomic_store(&g_snap_cmt, v); fga_kick(v);
++    if (![g_snap_ev waitUntilSignaledValue:v timeoutMS:10000]) { printf("FAIL: the GPU did not finish within 10 s\n"); _exit(3); }
++    fga_drain(); return used;
++}
++static void short_of_memory(void) {
++    const scene plain = {0}; eye e = step_of(0, 1); fgshot s = present_of(&e, &e, &e, &plain); int in; g_seq += 10; g_fgc = (typeof(g_fgc)){0}; g_fgc.live = 1;
++    id<MTLTexture> u = kept_present(&s, 0, &in); CHECK("a present keeps its picture without the HUD", u && in);
++    u = kept_present(&s, 1, &in); CHECK("memory runs short: what the present's command buffer draws into stays resident until it has run", u && in);
++    u = kept_present(&s, 0, &in); CHECK("then nothing is kept", !u && !g_fgc.live && !g_fgc.kept_pic);
++    atomic_store(&g_mp_cur, 0); u = kept_present(&s, 0, &in); CHECK("nor for as long as the pictures are paused", fga_paused() && !u && !g_fgc.live && !g_fgc.kept_pic);
++    fgw_retire_drain(); int left = 0; for (int i = 0; i < SNAP_MAX; i++) left += g_fgc_s[i].clean != nil; CHECK("and all of it has left the residency set", !left && g_fgw_retire_n == 0);
++    atomic_store(&g_fga_pause_until, 0); kept_present(&s, 0, &in); u = kept_present(&s, 0, &in); CHECK("after the pause it is kept again", u && in && g_fgc.live);
++    { id<MTLTexture> t = g_fgc.kept_pic, n = fgc_tex(t, MTLPixelFormatRGBA8Unorm, 64, 64, MTLTextureUsageShaderRead); CHECK("a texture replaced in the middle of a frame stays until that frame's snapshot has run", n != t && [g_snap_res containsAllocation:t]); g_fgc.kept_pic = nil; }
++    kept_present(&s, 0, &in); shot_free(&s, 1);
++}
+ static void fresh(int engine) { g_fg_engine = engine; g_fgc_any = 0; g_fgc_j.st = (fgc_state){0}; atomic_store(&g_fgc_lock, 0); atomic_store(&g_fgc_menu, 0); g_fgc_j.votes = 0; g_fgc_watch = 0; }
+ static int world(void) {
+     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_LINK", "0", 1); mtl_init(); mtl_snap_on(); g_snap_n = 3; g_fg_engine = FG_ENGINE_CAMERA; eye e0 = step_of(0, 1), e1 = step_of(1, 1); const scene plain = {0};
+@@ -171,6 +195,7 @@ static int world(void) {
+     fresh(FG_ENGINE_AUTO); o = (scene){.page = 1}; s = walk(FG_ENGINE_AUTO, &o); fresh(FG_ENGINE_CAMERA); h = walk(FG_ENGINE_CAMERA, &o); SHOW("a page over the scene", h); CHECK("under a page the pictures shown are the ones looked at", !h.cam && h.why == FGC_MENU && atomic_load(&g_fgc_menu) && h.all > s.all - 0.1);
+     { fgshot a[WALK]; int first = 0; for (int i = 0; i < WALK; i++) { eye e = step_of(i, 1), b = step_of(i - 1, 1); a[i] = present_of(&e, &b, &e, &plain); } g_seq += 10; for (int r = 0; r < 3; r++) for (int i = 0; i < WALK && !first; i++) { uint64_t was = g_fgc_j.by[0]; give(&a[i]); if (g_fgc_j.by[0] != was) first = r * WALK + i; } CHECK("and the camera is back soon after it", first > 0 && !atomic_load(&g_fgc_menu)); shot_free(a, WALK); }
+     { tex_t t = {0}; int pool; t.pool = (void *)&pool; t.off = 4096; g_fgc.dpool = &pool; g_fgc.doff = 4096; int k = fgc_keeps(&t); t.off = 8192; t.serial = ~0ull; CHECK("the scene's depth target keeps its contents, another does not", k && !fgc_keeps(&t)); g_fgc.dpool = NULL; }
++    fresh(FG_ENGINE_CAMERA); short_of_memory();
+     for (int i = 0; i < SNAP_MAX; i++) g_fgc_s[i].clean = tex_of(MTLPixelFormatRGBA8Unorm, 16, 16, (uint8_t[1024]){0}); fgc_drop(); int left = 0; for (int i = 0; i < SNAP_MAX; i++) left += g_fgc_s[i].clean || g_fgc_s[i].depth || g_fgc_s[i].pic; CHECK("short of memory it gives back what it keeps", !left);
+     return 0;
+ }
+diff --git a/dm/host/game_quality.h b/dm/host/game_quality.h
+--- a/dm/host/game_quality.h
++++ b/dm/host/game_quality.h
+@@ -54,8 +54,8 @@ static const gq_row GQ_URP[] = {
+ #define GQ_N(a) ((int)(sizeof(a) / sizeof *(a)))
+ 
+ typedef struct { uint64_t now; double gpu_ms, frame_ms, gap_ms, period_ms; int frames, thermal; long room_mb; } gq_in;   // one second of play: gpu_ms < 0 not measured, thermal < 0 and room_mb < 0 unknown
+-enum { GQ_WHY_NONE = 0, GQ_WHY_GPU, GQ_WHY_FRAME, GQ_WHY_HEAT, GQ_WHY_MEMORY, GQ_WHY_ROOM };   // why the level changed, for the log (ROOM: the frame has room again)
+-typedef struct { int level, want, over, good, falls, stopped, started, why; uint64_t until; double was_gpu, was_frame; } gq_gov;
++enum { GQ_WHY_NONE = 0, GQ_WHY_GPU, GQ_WHY_FRAME, GQ_WHY_HEAT, GQ_WHY_MEMORY, GQ_WHY_ROOM, GQ_WHY_PACE };   // why the level changed, for the log (ROOM: the frame has room again; PACE: the level was not what made the frames long)
++typedef struct { int level, want, over, good, falls, stopped, started, why; uint64_t until; double was_gpu, was_frame, slow, pace; } gq_gov;   // slow: the frame, ms, at the last level given back for its length; pace: what the game takes by itself, 0 the screen's period
+ #define GQ_SEC 1000000000ull
+ #define GQ_OVER_S 3         // seconds over the budget before a level is given back
+ #define GQ_GOOD_S 15        // seconds with room before one is taken again
+@@ -63,8 +63,10 @@ typedef struct { int level, want, over, good, falls, stopped, started, why; uint
+ #define GQ_FALLS 4          // after that many, the game keeps the level it holds
+ #define GQ_ROOM_LOW 350     // MB the process may still take: under it the game's own values, for good
+ #define GQ_ROOM_UP 700      // MB wanted before anything is raised
++// The whole number of the screen's periods a frame lasts, in ms; 0 when it is one or none. A game that keeps 30 a second by itself in a window of 60 makes such frames at every level
++static inline double gq_whole(double frame_ms, double p) { double n = round(frame_ms / p); return n >= 2 && n <= 4 && fabs(frame_ms - n * p) < 0.05 * p ? n * p : 0; }
+ static inline void gq_down(gq_gov *s, const gq_in *in, int to, int why, uint64_t wait_s) {
+-    s->level = to; s->why = why; s->over = s->good = 0; s->until = in->now + wait_s * GQ_SEC; s->was_gpu = in->gpu_ms; s->was_frame = in->frame_ms;
++    s->level = to; s->why = why; s->over = s->good = 0; s->until = in->now + wait_s * GQ_SEC; s->was_gpu = in->gpu_ms; s->was_frame = in->frame_ms; s->slow = why == GQ_WHY_FRAME ? in->frame_ms : 0;
+ }
+ static inline int gq_gov_step(gq_gov *s, int want, const gq_in *in) {   // returns the level to run at; s->why says what changed it, GQ_WHY_NONE when nothing did
+     double p = in->period_ms > 1 ? in->period_ms : 1000.0 / 60;
+@@ -77,6 +79,7 @@ static inline int gq_gov_step(gq_gov *s, int want, const gq_in *in) {   // retur
+     if (in->room_mb >= 0 && in->room_mb < GQ_ROOM_LOW) { s->stopped = 1; if (s->level) gq_down(s, in, GQ_GAME, GQ_WHY_MEMORY, 0); return s->level; }
+     if (in->thermal >= 2) { if (s->level) gq_down(s, in, GQ_GAME, GQ_WHY_HEAT, 60); else if (s->until < in->now + 60 * GQ_SEC) s->until = in->now + 60 * GQ_SEC; s->good = 0; return s->level; }
+     if (in->frames < 5 || in->gap_ms > 400) { s->over = s->good = 0; return s->level; }   // it loads, or it was held
++    const double tick = p; if (s->pace && fabs(in->frame_ms - s->pace) < 0.05 * tick) p = s->pace;
+     int gpu = in->gpu_ms > 0.92 * p, slow = in->frame_ms > 1.12 * p;
+     if (gpu || slow) {
+         s->good = 0; s->over += in->gpu_ms > 1.25 * p ? 2 : 1;
+@@ -84,6 +87,8 @@ static inline int gq_gov_step(gq_gov *s, int want, const gq_in *in) {   // retur
+             uint64_t w = (uint64_t)GQ_WAIT_S << (s->falls < 5 ? s->falls : 5);
+             if (++s->falls >= GQ_FALLS) s->stopped = 1;
+             gq_down(s, in, s->level - 1, gpu ? GQ_WHY_GPU : GQ_WHY_FRAME, w);
++        } else if (s->over >= GQ_OVER_S && !gpu && !s->pace && !s->stopped && room && s->slow && gq_whole(in->frame_ms, tick) && gq_whole(in->frame_ms, tick) == gq_whole(s->slow, tick)) {   // as long at the game's own values
++            s->pace = gq_whole(in->frame_ms, tick); s->level = want; s->why = GQ_WHY_PACE; s->over = s->falls = 0; s->slow = 0; s->until = 0;
+         }
+         return s->level;
+     }
+diff --git a/dm/host/hle_gamequality.c b/dm/host/hle_gamequality.c
+--- a/dm/host/hle_gamequality.c
++++ b/dm/host/hle_gamequality.c
+@@ -129,14 +129,15 @@ static void start(void) {   // first present of the game: the switch, then what
+     LOG("[quality] DM_GAME_QUALITY=%d (%s): %s, %d settings found by name%s", w, w == GQ_MAX ? "maximum" : "high", g_unity ? "Unity" : "Unreal", g_nrow, g_sink ? ", and the engine's cache of them" : "");
+     atomic_store(&g_st, 1);
+ }
++static _Atomic int g_named;   // the game has a GameThread
+ // Whether this thread is the one the engine's settings belong to: Unity's main thread, Unreal's GameThread (the first thread itself in a game that makes none)
+ static int game_thread(void) {
+     static __thread int8_t is; if (is) return is > 0;
+     char n[64] = ""; pthread_getname_np(pthread_self(), n, sizeof n);
+-    static _Atomic int named; int ue = strstr(n, "GameThread") != NULL; if (ue) atomic_store(&named, 1);
++    int ue = strstr(n, "GameThread") != NULL; if (ue) atomic_store(&g_named, 1);
+     if (!ue && !strstr(n, "main thread")) { is = -1; return 0; }
+     if (ue || g_unity) is = 1;
+-    return is > 0 || !atomic_load(&named);
++    return is > 0 || !atomic_load(&g_named);
+ }
+ __attribute__((weak)) void dm_wide_poll(void) {}   // hle_widescreen.c, on the same thread
+ void dm_game_quality_poll(void) {
+@@ -176,6 +177,7 @@ void dm_game_quality_present(double gpu_ms, double period_ms) {   // the present
+     case GQ_WHY_HEAT: snprintf(why, sizeof why, "the game's own values: the device is hot (%s)", next); break;
+     case GQ_WHY_MEMORY: snprintf(why, sizeof why, "the game's own values: only %ld MB of memory left (%s)", in.room_mb, next); break;
+     case GQ_WHY_ROOM: snprintf(why, sizeof why, "a step up again: the GPU takes %.1f ms of %.1f", in.gpu_ms, p); break;
++    case GQ_WHY_PACE: snprintf(why, sizeof why, "as chosen again: the game takes %.1f ms a frame by itself, with its own values too", in.frame_ms); break;
+     default: strcpy(why, "as chosen");
+     }
+     atomic_store(&g_reason, why); atomic_store(&g_level, l); atomic_fetch_add(&g_gen, 1);
+@@ -183,7 +185,7 @@ void dm_game_quality_present(double gpu_ms, double period_ms) {   // the present
+ void dm_game_quality_arm(void) { const char *e = getenv("DM_GAME_QUALITY"); dm_game_quality_on = e && atoi(e) > 0; }   // before the game runs (main.c): off, no present asks
+ // The next game in the same process reads its own switch and its own main
+ void dm_game_quality_teardown(void) {
+-    dm_game_quality_on = 0; atomic_store(&g_st, -1); atomic_store(&g_level, 0); atomic_store(&g_gen, 0); atomic_store(&g_reason, NULL);
++    dm_game_quality_on = 0; atomic_store(&g_named, 0); atomic_store(&g_st, -1); atomic_store(&g_level, 0); atomic_store(&g_gen, 0); atomic_store(&g_reason, NULL);
+     memset(&g_gov, 0, sizeof g_gov); memset(g_ue, 0, sizeof g_ue); memset(g_urp, 0, sizeof g_urp); memset(&g_lod, 0, sizeof g_lod); memset(&g_fxaa, 0, sizeof g_fxaa);
+     memset(g_urp_off, 0, sizeof g_urp_off); g_urp_class = g_sink = g_poll_next = g_t0 = g_last = 0; g_poll_gen = -1; g_n = 0; g_gap = 0; g_nrow = g_nlog = g_unity = 0; g_base = NULL;
+ }
+diff --git a/dm/host/hle_widescreen.c b/dm/host/hle_widescreen.c
+--- a/dm/host/hle_widescreen.c
++++ b/dm/host/hle_widescreen.c
+@@ -21,6 +21,7 @@ static struct { const char *key; uint64_t off; } g_ws_row[] = { {"set_resolution
+ enum { R_SET, R_SET_HZ, R_WIDTH, R_CAMERA, R_CAMERA_HANDLE, R_PROJECTION, R_CANVAS, R_N };
+ static uint8_t *g_ws_base; static int g_ws_max;
+ static ws_state g_ws; static _Atomic int g_ws_lost; static uint64_t g_ws_next; static int g_ws_nlog, g_ws_shown;   // lost: Unity's sizes are not where they are looked for
++static int g_ws_miss;                 // looks in a row that did not find them
+ static int g_ws_frame;                // the picture's place on the phone is ours (dm_wide_frame_set), not a frame the player chose
+ static void (*g_canvas_size)(void *, float *);
+ void mtl_present_layer(uint32_t w, uint32_t h);
+@@ -104,6 +105,8 @@ void dm_wide_poll(void) {
+     if (!dm_wide_on || atomic_load_explicit(&g_ws_lost, memory_order_relaxed) || !ws_main_thread()) return;
+     uint64_t now = now_ns(); if (now < g_ws_next) return; g_ws_next = now + WS_SEC;
+     int32_t *v = screen_size();
++    if (!v && ++g_ws_miss < WS_MISS_S) return;   // Unity's main thread reads messages and controllers before its screen exists, or has a size
++    if (v) g_ws_miss = 0;
+     if (!v) { if (g_ws_nlog++ < 1) LOG("[RED] [wide] Unity's screen sizes are not where they were expected: the picture keeps the shape chosen at the build"); atomic_store(&g_ws_lost, 1); return; }
+     double aspect = atomic_load(&g_ws_aspect); raise_limits(v);
+     ws_in in = { .now = now, .w = v[4], .h = v[5], .max_w = (int)((int64_t)v[5] * g_ws_max / 1080), .camera = camera_shape() };
+@@ -124,6 +127,6 @@ void dm_wide_present(int w, int h) {
+ void dm_wide_teardown(void) {
+     if (g_ws_shown) mtl_present_layer(0, 0);
+     if (g_ws_frame) { unsetenv("DM_VIEWPORT_CUSTOM"); unsetenv("DM_VIEWPORT_SCALE"); unsetenv("DM_VIEWPORT_X"); unsetenv("DM_VIEWPORT_Y"); }   // the next game has its own
+-    dm_wide_on = g_ws_frame = 0; atomic_store(&g_ws_aspect, 0); atomic_store(&g_ws_lost, 0); g_ws_base = NULL; g_ws_max = g_ws_nlog = g_ws_shown = 0; g_ws_next = 0; memset(&g_ws, 0, sizeof g_ws); g_canvas_size = NULL;
++    dm_wide_on = g_ws_frame = 0; atomic_store(&g_ws_aspect, 0); atomic_store(&g_ws_lost, 0); g_ws_base = NULL; g_ws_max = g_ws_nlog = g_ws_shown = g_ws_miss = 0; g_ws_next = 0; memset(&g_ws, 0, sizeof g_ws); g_canvas_size = NULL;
+     for (int i = 0; i < R_N; i++) g_ws_row[i].off = 0;
+ }
+diff --git a/dm/host/tests/t_gamequality.c b/dm/host/tests/t_gamequality.c
+--- a/dm/host/tests/t_gamequality.c
++++ b/dm/host/tests/t_gamequality.c
+@@ -49,6 +49,16 @@ static void governor(void) {
+     assert(g.level == GQ_GAME && g.why == GQ_WHY_FRAME);
+     // a game at 30: its budget is 33 ms
+     g = (gq_gov){0}; for (int i = 0; i < 60; i++) { in = second(&t, 25, 33.4); in.period_ms = 33.333; assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }
++    // a game that keeps 30 a second by itself in a window of 60: its frames are as long at its own values, so the level is not what holds them back
++    g = (gq_gov){0}; in = second(&t, 9, 33.3); gq_gov_step(&g, GQ_MAX, &in); changes = 0; was = g.level;
++    for (int i = 0; i < 600; i++) { in = second(&t, 9, i % 2 ? 33.2 : 33.5); gq_gov_step(&g, GQ_MAX, &in); changes += g.level != was; was = g.level; }
++    assert(g.level == GQ_MAX && changes == 3 && g.pace > 33 && g.pace < 34);
++    for (int i = 0; i < 60; i++) { in = second(&t, 9, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }     // its menus at 60
++    for (int i = 0; i < 3; i++) { in = second(&t, 32, 33.3); gq_gov_step(&g, GQ_MAX, &in); } assert(g.level == GQ_HIGH && g.why == GQ_WHY_GPU);   // and 33 ms are its budget
++    g = (gq_gov){0}; in = second(&t, 9, 33.3); gq_gov_step(&g, GQ_MAX, &in);                                       // the same game short of memory: what was given back is not taken again
++    for (int i = 0; i < 60; i++) { in = second(&t, 9, 33.3); in.room_mb = 450; gq_gov_step(&g, GQ_MAX, &in); } assert(g.level == GQ_GAME && !g.pace);
++    // one the level does hold back stays without it: 30 with it, 60 or 40 without; and one whose own frames are too long by any other number
++    for (int k = 0; k < 3; k++) { double without = k == 0 ? 16.7 : k == 1 ? 25 : 22, with = k == 2 ? 22 : 33.3; g = (gq_gov){0}; for (int i = 0; i < 25; i++) { in = second(&t, 5, g.level ? with : without); gq_gov_step(&g, GQ_HIGH, &in); } assert(g.level == GQ_GAME && !g.pace); }
+     // heat gives the game's values back at once, and holds them a minute after it
+     g = (gq_gov){0}; in = second(&t, 5, 16.7); gq_gov_step(&g, GQ_HIGH, &in); in = second(&t, 5, 16.7); in.thermal = 2; assert(gq_gov_step(&g, GQ_HIGH, &in) == GQ_GAME && g.why == GQ_WHY_HEAT);
+     n = 0; while (!g.level) { in = second(&t, 5, 16.7); gq_gov_step(&g, GQ_HIGH, &in); n++; } assert(n >= 59 && n <= 61);
+diff --git a/dm/host/tests/t_widescreen.c b/dm/host/tests/t_widescreen.c
+--- a/dm/host/tests/t_widescreen.c
++++ b/dm/host/tests/t_widescreen.c
+@@ -73,8 +73,10 @@ static void game(int which, const char *dir) {
+     pthread_setname_np("0x1003 Job.Worker 1"); play(9); assert(!writes && !sets && shown_w == 2340 && shown_h == 1080 && shows == 1);   // not the game's thread; the shape of its picture is told all the same
+ }
+ static void *main_thread(void *a) {
+-    int which = *(int *)a; pthread_setname_np("0x1001 main thread"); play(3);
+-    if (which == 3) { assert(!sets && !writes && dm_wide_on); return NULL; }                                 // sizes not found: the game keeps what it has
++    int which = *(int *)a; pthread_setname_np("0x1001 main thread");
++    if (which == 1) { int32_t h = scr.v[5]; t_scr = NULL; play(5); t_scr = &scr; scr.v[5] = 0; play(2); scr.v[5] = h; assert(!sets && !writes); }   // the thread is there before Unity's screen, and that before its size
++    play(3);
++    if (which == 3) { play(WS_MISS_S); assert(!sets && !writes && dm_wide_on && g_ws_lost); return NULL; }                                 // sizes not found: the game keeps what it has
+     if (which == 2) { dm_wide_frame_set(0.5); assert(env_is("DM_VIEWPORT_CUSTOM", "1") && env_is("DM_VIEWPORT_X", "0.2"));   // a frame of the player's own is not touched
+         assert(sets == 1 && set_mode == 1 && scr.v[4] == 1920 && !shown_w && canvas_w() == 1920); return NULL; }   // no screen told: 16:9
+     assert(!sets && scr.v[0] == 1560 && scr.v[2] == 2340);
+diff --git a/dm/host/widescreen.h b/dm/host/widescreen.h
+--- a/dm/host/widescreen.h
++++ b/dm/host/widescreen.h
+@@ -17,6 +17,7 @@ typedef struct { double aspect; int refused, tries, flat, ours; uint64_t at; } w
+ #define WS_SEC 1000000000ull
+ #define WS_WAIT_S 2      // the game applies a new size at its next frame; its textures follow
+ #define WS_TRIES 4
++#define WS_MISS_S 20     // seconds without Unity's sizes before the picture is left as it is
+ #define WS_FLAT_S 5      // seconds a camera may show a 16:9 view: a cutscene's camera, a change of scene
+ static inline int ws_step(ws_state *s, double aspect, const ws_in *in) {   // the width to ask for, 0 nothing to ask
+     if (aspect != s->aspect) { s->aspect = aspect; s->tries = 0; s->at = 0; }   // another screen
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1690,7 +1690,7 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+   | Asterix & Obelix, a level seen from the side (9) | 28.4 dB | 28.4 dB | 30.9 dB |
+   | Refused and left to the search: aboard a plane, two still views (3) | 36.2 dB | 35.8 dB | 35.8 dB |
+ 
+-  In play at 30 presents a second: 100 % of the pictures of a race, 74 % of a level of Asterix (the camera stood still for most of the rest) and 71 % of the flight were made with the camera, 5 to 34 changes between the two ways in two minutes. A picture took 1.3 ms of GPU at the median in Plants vs. Zombies and 2.2 to 3.7 in the other two, at the low clock of a Mac that waits for the screen, against 7.2 ms for `gpu` and 1.3 to 2.2 for `media` alone. What it keeps costs the game's own frames 0.6 ms of GPU more (Horizon Chase 2, five phases of 300 frames of each kind in one run: the copy, one more pass, the depth), the matrix 12 microseconds of processor a frame (0.6 ms once in eight frames while it is looked for), and the pictures and depths about 48 MB at 1080p, 21 MB at 720p. As many pictures were late as with `auto` in the same race.
++  In play at 30 presents a second: 100 % of the pictures of a race, 74 % of a level of Asterix (the camera stood still for most of the rest) and 71 % of the flight were made with the camera, 5 to 34 changes between the two ways in two minutes. A picture took 1.3 ms of GPU at the median in Plants vs. Zombies and 2.2 to 3.7 in the other two, at the low clock of a Mac that waits for the screen, against 7.2 ms for `gpu` and 1.3 to 2.2 for `media` alone. What it keeps costs the game's own frames 0.6 ms of GPU more (Horizon Chase 2, five phases of 300 frames of each kind in one run: the copy, one more pass, the depth), the matrix 12 microseconds of processor a frame (0.6 ms once in eight frames while it is looked for), and the pictures and depths about 48 MB at 1080p, 21 MB at 720p, given back while the pictures are paused (late, or the system short of memory). As many pictures were late as with `auto` in the same race.
+ - **Several pictures between two presents (120 Hz screens):** not made. The camera halfway takes any instant (`fgc_mid`), so the maker could give two or three pictures for one search, but a ring slot holds one generated picture (`g_snap[].gen`), the display link owes one snapshot after it (`g_fg_owe`), and `fga_gate` waits for one job. It would take a picture and a finish time for each instant in the slot, an owed count that the link works down one tick at a time, a hold of 4 ticks of 1/120 s that keeps the presents' order when one of them is late, and an age rule for the HUD that no longer assumes two pictures a frame.
+ - **Limits:** NVN games only. What moves on its own is as good as the search. Shadows, smoke and reflections move with neither the camera nor the depth; where the two pictures disagree along the camera's way the search's motion is blended in, and specks stay at the edge of the player's car and in its shadow. A game that draws with positions counted from the camera and has no matrix with its position is refused as soon as it moves.
+ - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_fgcam check_t_fgcam_mtl` (the rules without Metal; then a small world drawn for two cameras: the picture between them against the one the camera halfway sees, a thing that moves on its own, a HUD, a still camera, a wrong matrix, a menu, the way back). By hand: `t_fgcam_mtl truth <folder of consecutive presents>` compares the engines with the real picture between two presents.
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -491,7 +491,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+ - **Cause:** not the host: the Switch release sets the engine's own quality settings low, and the engine still has them. Horizon Chase 2 (Unreal 4.27): `r.StaticMeshLODDistanceScale` 3 (1 on a PC; larger is coarser), `r.Shadow.MaxCSMResolution` 1024, `r.PostProcessAAQuality` 0. Asterix (Unity 6000.1, Universal Render Pipeline): `lodBias` 1, main light shadow map 1024, MSAA 1.
+ - **Fix (an improvement over the Switch):** `DM_GAME_QUALITY` `1` or `2` (off by default). The rewriter finds the settings by name in any build (`game_quality.rs`: the rows `GAME_QUALITY`, `UE_Q:`, `UE_Q_SINK`, `UNITY_Q:` of main's fixups; the module itself is unchanged), and `hle_gamequality.c` raises them from the game's own main thread, at the head of the controller and system message calls it makes every frame. Unreal keeps some variables in a cache (`GCachedScalabilityCVars`) that its scalability sink fills, so a written shadow map size does nothing until that function runs: the host calls it after a write. Unity's `lodBias` goes through the engine's getter and setter; the pipeline's settings are fields of a managed object, found by name in its `Il2CppClass`.
+ - **The values** (`game_quality.h`): never worse than the game's, and kept to what showed on a capture. A value the game writes later is the new base; one it saved and restores is recognised as raised (Asterix plays its cutscenes at `lodBias` 100 and puts back what it had read, which would otherwise be raised again each time).
+-- **The budget:** once a second, from the presents: three seconds over 92% of the frame's time on the GPU, or with frames 12% too long, give one level back; the wait before the next try starts at 30 s and doubles, and after four falls the level stays. Heat (serious) or under 350 MB of memory left give the game's own values back at once. A second with a hold over 400 ms (a load) does not count.
++- **The budget:** once a second, from the presents: three seconds over 92% of the frame's time on the GPU, or with frames 12% too long, give one level back; the wait before the next try starts at 30 s and doubles, and after four falls the level stays. A game that keeps 30 or 20 frames a second by itself in a window of 60 (its frames last a whole number of the screen's, and as long at its own values) has those frames as its budget. Heat (serious) or under 350 MB of memory left give the game's own values back at once. A second with a hold over 400 ms (a load) does not count.
+ - **Cost** (M1 Pro at its high clock, 1080p): Horizon Chase 2 3.0 → 3.9 ms at both levels; Asterix 2.9 → 3.0 ms at high, 4.6 ms at maximum (MSAA 4x is nearly all of it).
+ - **Not raised:** the material quality level and the number of cascades (their shader variants may have been stripped from the release), Unreal's SSR and ambient occlusion (nothing appeared), foliage density and Unity's texture mip limit (no visible change).
+ - **Check:** `t_gamequality`; the detector's tests in `game_quality.rs`. On a Mac run, `DM_CTL` `env DM_GAME_QUALITY=0` / `=2` changes the level of a game started with it on.

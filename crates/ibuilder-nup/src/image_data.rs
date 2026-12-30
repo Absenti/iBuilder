@@ -1,17 +1,18 @@
-//! The data of a DirectArchive image (`DMROMFS2`) for the chain's own readers: the profile's RomFS listing, the shader split, the
-//! GL/Vulkan layer.  The host reads such an image through its sidecar at the boot (`engine-patches/0539`, `0550`); stage 0 and
-//! stage 3 read it on the Mac or in the app the same way, through **one** reader per image registered in
-//! `ibuilder_shadersplit::image` ([`register`]), which every reader of a RomFS image in the chain goes through.
+//! The data of a DirectArchive image (`DMROMFS2`) for the chain's own readers (the profile's RomFS listing, the shader split, the
+//! GL/Vulkan layer), as the host reads it at the boot: **one** reader per image, registered in `ibuilder_shadersplit::image`
+//! ([`register`]).
 //!
 //! * `DMSRC001` (a `.nup`, [`crate::romfs_src`]): a member is a raw extent of the container, read with `pread` ([`NupExtents`]).
 //! * `DMSRC002` (an NCA's RomFS, [`crate::romfs_nca`]): a member is a range of the logical RomFS, decoded by [`Mount`] (keys needed).
+//! * `DMSRC002` of a `.nup` with compressed files ([`crate::romfs_nup`]): a member is a file of the container, decoded by [`NupFiles`].
 //!
-//! Never zeros: a read that starts in no range the sidecar maps is an error, a container shorter than its sidecar says is refused
-//! when opened, and so is an image listing a file the sidecar does not cover.  A missing or refused sidecar is an error by name; the
-//! image is then not registered and its readers refuse it (`ibuilder_shadersplit::image::unregistered`).
+//! Never zeros: a read outside the ranges the sidecar maps, a container shorter than its sidecar says, or an image listing a file the
+//! sidecar does not cover is an error. With a missing or refused sidecar the image is not registered and its readers refuse it
+//! (`ibuilder_shadersplit::image::unregistered`).
 
 use crate::error::{Error, Result, bail};
 use crate::romfs_nca::{self, Mount, SRC2_MAGIC};
+use crate::romfs_nup::{self, NupFiles};
 use crate::romfs_src::{self, SRC_MAGIC, Segment};
 pub use hc_keys::Keys;
 use ibuilder_shadersplit::source::ReadAt;
@@ -26,6 +27,8 @@ use std::sync::Arc;
 pub enum Sidecar {
     /// `DMSRC001`: raw extents of a `.nup`
     Nup,
+    /// `DMSRC002` of a `.nup` that stores some files compressed
+    NupFiles,
     /// `DMSRC002`: the logical RomFS of an NCA (keys needed)
     Nca,
 }
@@ -46,6 +49,7 @@ pub fn sidecar_of(image: &Path) -> Result<Option<Sidecar>> {
     let src = romfs_nca::sidecar_path(image);
     match magic8(&src) {
         Ok(m) if &m == SRC_MAGIC => Ok(Some(Sidecar::Nup)),
+        Ok(m) if &m == SRC2_MAGIC && romfs_nup::is_sidecar(&src) => Ok(Some(Sidecar::NupFiles)),
         Ok(m) if &m == SRC2_MAGIC => Ok(Some(Sidecar::Nca)),
         Ok(_) => bail!(
             "{}: the sidecar of the DirectArchive image {} is neither DMSRC001 nor DMSRC002: refused",
@@ -170,11 +174,16 @@ impl ReadAt for NcaMount {
     }
 }
 
-/// The data of the DirectArchive image `image`, opened (the sidecar read, the container opened, a `DMSRC002` mount checked against
-/// its identity and tables), and a line saying what it is.  `keys` is asked only for a `DMSRC002` sidecar.  `Ok(None)` when the
-/// image holds its own data.  Every file of the image's index is checked to be served by the sidecar before the reader is handed
-/// out: an image whose index names a range nobody maps is refused, not read as zeros later.  Paths in the sidecar are resolved
-/// against the Documents root ([`romfs_src::documents_root`]: `IBUILDER_DOCS_ROOT`, else `$HOME/Documents`), as the host does.
+impl ReadAt for NupFiles {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_image_at(off, buf)
+            .map_err(|e| io::Error::other(format!("DirectArchive: {e}")))
+    }
+}
+
+/// The data of the DirectArchive image `image`, opened and checked (every file of the image's index is served by the sidecar), and
+/// a line saying what it is. `keys` is asked only for a `DMSRC002` sidecar. `Ok(None)` when the image holds its own data. Paths in
+/// the sidecar are resolved against [`romfs_src::documents_root`], as the host does.
 pub fn open(
     image: &Path,
     keys: &dyn Fn() -> Result<Arc<Keys>>,
@@ -193,18 +202,29 @@ pub fn open_in(
     };
     let index = romfs_nca::image_index(image)?;
     let files = index.iter().filter(|(_, dir, ..)| !dir).count();
+    let all_covered = |covers: &dyn Fn(u64, u64) -> bool| match index
+        .iter()
+        .find(|(_, dir, a, b)| !dir && !covers(*a, *b))
+    {
+        Some((p, _, a, b)) => bail!(
+            "{}: {p} (image {a:#x}+{b:#x}) is in no extent of its sidecar: refused",
+            image.display()
+        ),
+        None => Ok(()),
+    };
     match kind {
+        Sidecar::NupFiles => {
+            let x = NupFiles::open(root, &romfs_nca::sidecar_path(image))?;
+            all_covered(&|a, b| x.covers(a, b))?;
+            let what = format!(
+                "DMSRC002, {files} files read in place from {}, some of them compressed",
+                x.container().display()
+            );
+            Ok(Some((Arc::new(x), what)))
+        }
         Sidecar::Nup => {
             let x = NupExtents::open(root, image)?;
-            if let Some((p, _, a, b)) = index
-                .iter()
-                .find(|(_, dir, a, b)| !dir && !x.covers(*a, *b))
-            {
-                bail!(
-                    "{}: {p} (image {a:#x}+{b:#x}) is in no extent of its sidecar: refused",
-                    image.display()
-                );
-            }
+            all_covered(&|a, b| x.covers(a, b))?;
             let what = format!(
                 "DMSRC001, {files} files read in place from {}",
                 x.container().display()
@@ -267,6 +287,8 @@ pub fn register_in(
         .map_err(|e| Error::Msg(format!("{}: {e}", image.display())))?;
     Ok(Some(what))
 }
+
+pub use ibuilder_shadersplit::image::clear_image_data;
 
 #[cfg(test)]
 mod tests {

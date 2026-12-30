@@ -1,0 +1,706 @@
+# 1038-nvn-kept-pipelines-follow-the-shader-library-not-the-app-build
+#
+# Ours. Points C2-24-4 and G2-35-1.
+#
+# C2-24-4. Defect. The pairs' stamp and position (prebuilt.tsv, prebuild_at.tsv) and the prewarm tail's place (pso_tail.tsv) named the shader chain and the lists, not the libraries: after an AIR
+# compiler change, AIR turned off, or a partial library completed, the device took its preparation for done and those pipelines were compiled at the draw, for good.
+# Change. lib_id(): the library by its content: its image's size, header and index, shader_map.tsv, and the lines air_emit, air_emit_fp and partial of pack.txt beside it. No date, no inode. At most 8 parts of
+# 32 KB of each file are read: 0.14 ms for an index of 300,000 files (M1 Pro). It is a line of the device's stamp (pre_device_stamp), of the position and of the tail's identity; pre_stamp itself, which
+# pso_offline.py and pso_bundle_covers compare, is as it was. A library that is a folder has none, and its files are as before.
+# Files from before: gone over once; what the archive holds is found in it, none is built again, no file goes (that walk ends with the plain sweep). DM_PSO_PREBUILD=0 looks at no library, or it
+# would have swept a good archive.
+#
+# G2-35-1. Defect. The .hdr of the MTLBinaryArchives (NVN without Metal 4, OpenGL, Vulkan) named the host's build date: each new version of the app threw them away.
+# Change. host= stays in the .hdr but only says which build began the files. NVN's names the library (lib=); one without it is taken, and named. OpenGL's and Vulkan's do not name their table: it grows each
+# time a game's captured shaders are added, which would have emptied the archive each time. What bounds dead entries now, in both: the caps as before (400 pipelines, 24 MB), and a mark: an archive that
+# another build began, that had no room for a pipeline of this run, and of which less than half served, starts again empty at the next launch; once a build at most, so never more often than before.
+#
+# Tests: t_pso_behind part 5d2, t_lib_pack, t_layer_pso_archive, t_pso_binary_archive (whose "another host build" is now another chain).
+
+diff --git a/dm/gfx/layer_pso_archive.h b/dm/gfx/layer_pso_archive.h
+--- a/dm/gfx/layer_pso_archive.h
++++ b/dm/gfx/layer_pso_archive.h
+@@ -2,7 +2,7 @@
+ // built, looked up before a pipeline is compiled. Without it, every launch of an OpenGL or Vulkan game compiled each pipeline again the first time it was drawn (a hitch each time);
+ // the NVN layer has had its own archive since engine-patches/0414 (nvn_mtl.m dva_*), which this follows, with what its device logs taught:
+ //  * the files: <game folder>/layer-pipelines-<api>-<gpu>.mtlarchive for render pipelines, ...-<gpu>-compute.mtlarchive for compute ones and ...-<gpu>-nofrag.mtlarchive for render
+-//    pipelines without a fragment stage (the folder of DM_SAVE, or DM_PSO_BINARY_DIR), a .hdr beside each naming the host build, the API, the OS build and the GPU, and the number of
++//    pipelines without a fragment stage (the folder of DM_SAVE, or DM_PSO_BINARY_DIR), a .hdr beside each naming the API, the OS build and the GPU, the host build that began the files, and the number of
+ //    pipelines. Three files, because an archive read back from a file that mixes kinds can no longer be written once a render pipeline is added ("Failed to generate machO ... expecting
+ //    'fragment' stage in pipeline no. N", macOS 27 on an M1 Pro, t_layer_pso_archive; a fresh archive with both kinds writes fine); another identity: the file is dropped (Metal would
+ //    refuse or ignore its binaries). The name never starts with "pipelines-", the prefix the NVN archive clears in the same folder, and the clean-up here only touches "layer-pipelines-<api>-" files;
+@@ -14,6 +14,9 @@
+ //    controls: going to the background (dm_gfx_suspend(1)), the graceful exit (dm_gfx_quit_begin / dm_gfx_quit), the layer's teardown and atexit (dm_gl_arch_save / dm_vk_arch_save);
+ //  * a write never runs beside a compile of the layer (Metal frees entries a compile reads while an archive is written, nvn_mtl.m ser_begin): the write waits for the compiles under way
+ //    (a timed write does not wait: it is put off) and new ones wait for the write;
++//  * kept from one version of the app to the next (1038): the host build is no part of the identity, nor is the layer's shader table, which grows each time a game's captured shaders are added; Metal
++//    finds a pipeline by its functions' code. What no lookup reaches any more is bounded by the caps, and an archive that another build began, that had no room for a pipeline of this run, and of
++//    which most did not serve, is marked worn: the next launch begins it again (once a build at most);
+ //  * a failed write goes on from the last written file; LPA_FAIL_MAX failures in a run turn it off for the run.
+ // It is a cache, never a condition of drawing: a miss, a busy archive or any failure is the compile made before. DM_PSO_BINARY_ARCHIVE=0 (or off) turns it off, as for NVN.
+ #ifndef DM_LAYER_PSO_ARCHIVE_H
+@@ -55,6 +58,7 @@ static dispatch_queue_t g_lpa_q; static NSMutableArray<NSArray *> *g_lpa_pend; s
+ static int g_lpa_tick_set, g_lpa_capped, g_lpa_fails, g_lpa_atexit;
+ static uint64_t g_lpa_cap, g_lpa_count_cap, g_lpa_guard, g_lpa_secs, g_lpa_last_write_ns;
+ static _Atomic uint64_t g_lpa_hits, g_lpa_miss, g_lpa_added, g_lpa_dropped, g_lpa_wr, g_lpa_last_compile_ns, g_lpa_nofrag, g_lpa_deferred;
++static NSString *g_lpa_began; static int g_lpa_worn; static _Atomic uint64_t g_lpa_full;   // 1038: the build that began the files (nil: this one); the mark; pipelines of this run there was no room for
+ static _Atomic int g_lpa_writing, g_lpa_compiling, g_lpa_ending;
+ static _Atomic int g_lpa_nofrag_opt = -1;
+ static int (*g_lpa_thermal)(void);      // tests: the thermal state (NSProcessInfoThermalState's values); NULL: the system's
+@@ -80,15 +84,24 @@ static uint64_t lpa_file_size(NSString *p) { struct stat st; return p && !stat(p
+ static void lpa_off(const char *why) { if (atomic_exchange(&g_lpa_state, 2) != 2) LPA_LOG("[RED] pipeline binary archive: off for this run (%s); pipelines are built as without it", why); }
+ static NSString *lpa_header(NSString *gpu) {   // what the binaries are valid for
+     char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0);
+-    return [NSString stringWithFormat:@"iBuilderLayerPSO1\nhost=%s %s\napi=%s\nos=%@ (%s)\ngpu=%@\n", __DATE__, __TIME__, g_lpa_api, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu];
++    return [NSString stringWithFormat:@"iBuilderLayerPSO1\napi=%s\nos=%@ (%s)\ngpu=%@\n", g_lpa_api, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu];
++}
++static NSString *lpa_build(void) { return @__DATE__ " " __TIME__; }
++static NSString *lpa_hdr_text(int k) {
++    return [g_lpa_hdr stringByAppendingFormat:@"host=%@\n%@pipelines=%llu\n", g_lpa_began ?: lpa_build(), g_lpa_worn ? @"worn=1\n" : @"", (unsigned long long)atomic_load(&g_lpa_f[k].count)];
+ }
+-static NSString *lpa_hdr_text(int k) { return [g_lpa_hdr stringByAppendingFormat:@"pipelines=%llu\n", (unsigned long long)atomic_load(&g_lpa_f[k].count)]; }
+ static uint64_t lpa_total(void) { uint64_t n = 0; for (int k = 0; k < LPA_KINDS; k++) n += atomic_load(&g_lpa_f[k].count); return n; }
+ static uint64_t lpa_total_size(void) { uint64_t s = 0; for (int k = 0; k < LPA_KINDS; k++) s += atomic_load(&g_lpa_f[k].size); return s; }
+ static int lpa_hdr_read(NSString *have, uint64_t *count) {   // 1 when the .hdr names this run's identity; *count: its pipelines= line (0 without one)
+-    *count = 0; if (!have) return 0; NSMutableString *ident = [NSMutableString string];
+-    for (NSString *l in [have componentsSeparatedByString:@"\n"]) { if (!l.length) continue; if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10); else [ident appendFormat:@"%@\n", l]; }
+-    return [ident isEqualToString:g_lpa_hdr];
++    *count = 0; if (!have) return 0; NSMutableString *ident = [NSMutableString string]; NSString *host = nil; int worn = 0;
++    for (NSString *l in [have componentsSeparatedByString:@"\n"]) {
++        if (!l.length) continue;
++        if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10);
++        else if ([l hasPrefix:@"host="]) host = [l substringFromIndex:5]; else if ([l isEqualToString:@"worn=1"]) worn = 1; else [ident appendFormat:@"%@\n", l];
++    }
++    if (!g_lpa_hdr || ![ident isEqualToString:g_lpa_hdr]) return 0;
++    if (host && ![host isEqualToString:lpa_build()]) g_lpa_began = host;
++    g_lpa_worn |= worn; return 1;
+ }
+ static void lpa_drop_file(int k) { NSFileManager *fm = NSFileManager.defaultManager; [fm removeItemAtPath:g_lpa_f[k].path error:nil]; [fm removeItemAtPath:g_lpa_f[k].hdr_path error:nil]; }
+ static void lpa_drop_files(void) { for (int k = 0; k < LPA_KINDS; k++) lpa_drop_file(k); }
+@@ -129,16 +142,20 @@ static int lpa_on(id<MTLDevice> dev, const char *api) {
+             for (NSString *f in [fm contentsOfDirectoryAtPath:dir error:nil] ?: @[])   // this layer's archives of another GPU in the game's folder are dead weight, a .tmp a write that never ended
+                 if ([f hasPrefix:prefix] && ([f hasSuffix:@".tmp"] || (([f hasSuffix:@".mtlarchive"] || [f hasSuffix:@".mtlarchive.hdr"]) && ![f hasPrefix:names[0]] && ![f hasPrefix:names[1]] && ![f hasPrefix:names[2]])))
+                     [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
+-            uint64_t had[LPA_KINDS] = {0, 0, 0}; int existed[LPA_KINDS];
++            uint64_t had[LPA_KINDS] = {0, 0, 0}; int existed[LPA_KINDS]; g_lpa_began = nil; g_lpa_worn = 0;
+             for (int k = 0; k < LPA_KINDS; k++) {
+                 NSString *have = [NSString stringWithContentsOfFile:g_lpa_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
+                 int ident_ok = lpa_hdr_read(have, &had[k]);
+                 if ([fm fileExistsAtPath:g_lpa_f[k].path] && !ident_ok) {
+-                    LPA_LOG("pipeline binary archive: %s was made for another host build, OS build or GPU: dropped", names[k].UTF8String); lpa_drop_file(k); had[k] = 0;
++                    LPA_LOG("pipeline binary archive: %s was made for another OS build or GPU: dropped", names[k].UTF8String); lpa_drop_file(k); had[k] = 0;
+                 } else if ([fm fileExistsAtPath:g_lpa_f[k].path] && !had[k]) {
+                     LPA_LOG("pipeline binary archive: %s is of unknown count: deleted unopened", names[k].UTF8String); lpa_drop_file(k);
+                 } else if (![fm fileExistsAtPath:g_lpa_f[k].path]) { [fm removeItemAtPath:g_lpa_f[k].hdr_path error:nil]; had[k] = 0; }
+             }
++            if (g_lpa_worn) {
++                LPA_LOG("pipeline binary archive: %s was full, and most of its pipelines no longer served: it starts again empty", names[0].UTF8String);
++                lpa_drop_files(); for (int k = 0; k < LPA_KINDS; k++) had[k] = 0; g_lpa_began = nil; g_lpa_worn = 0;
++            }
+             uint64_t bytes = 0, had_sum = 0;
+             for (int k = 0; k < LPA_KINDS; k++) { bytes += lpa_file_size(g_lpa_f[k].path); had_sum += had[k]; }
+             if (bytes > g_lpa_cap || had_sum > g_lpa_count_cap) {
+@@ -148,6 +165,7 @@ static int lpa_on(id<MTLDevice> dev, const char *api) {
+             }
+             NSError *err = nil; int ok = 1, any_existed = 0;
+             for (int k = 0; k < LPA_KINDS; k++) { existed[k] = [fm fileExistsAtPath:g_lpa_f[k].path]; any_existed |= existed[k]; }
++            if (!any_existed) g_lpa_began = nil;
+             uint64_t av0 = lpa_avail();
+             for (int k = 0; k < LPA_KINDS && ok; k++) {
+                 g_lpa_f[k].ar = lpa_open_file(g_lpa_f[k].path, &err);
+@@ -279,7 +297,7 @@ static int lpa_add(NSArray *it) {   // one descriptor into the archive, on g_lpa
+     os_unfair_lock_lock(&g_lpa_lk);
+     int fits = !g_lpa_capped && lpa_fits();
+     if (!fits && !g_lpa_capped) {
+-        g_lpa_capped = 1; atomic_fetch_add(&g_lpa_dropped, g_lpa_pend.count); [g_lpa_pend removeAllObjects];
++        g_lpa_capped = 1; atomic_fetch_add(&g_lpa_full, 1); atomic_fetch_add(&g_lpa_dropped, g_lpa_pend.count); [g_lpa_pend removeAllObjects];
+         LPA_LOG("pipeline binary archive: the cap is reached (%llu of %llu pipelines): nothing more is added, the archive stays in use", (unsigned long long)lpa_total(), (unsigned long long)g_lpa_count_cap);
+     }
+     os_unfair_lock_unlock(&g_lpa_lk);
+@@ -339,7 +357,8 @@ static void lpa_offer(int kind, id d) {
+     if (atomic_load(&g_lpa_state) != 1 || !lpa_storable(kind, d)) return;
+     NSArray *it = @[@(kind), [d copy]];
+     os_unfair_lock_lock(&g_lpa_lk);
+-    if (!g_lpa_capped && ![g_lpa_seen containsObject:it]) {
++    if (g_lpa_capped) atomic_fetch_add(&g_lpa_full, 1);
++    else if (![g_lpa_seen containsObject:it]) {
+         if (g_lpa_pend.count >= LPA_PENDING_MAX) atomic_fetch_add(&g_lpa_dropped, 1);
+         else { [g_lpa_seen addObject:it]; [g_lpa_pend addObject:it]; lpa_schedule(LPA_TICK_MS); }
+     }
+@@ -369,6 +388,12 @@ static id<MTLComputePipelineState> lpa_compute(id<MTLDevice> dev, const char *ap
+ }
+ // An end the host controls (the background, the graceful exit, the teardown, atexit): up to LPA_END_ADDS of what waits is added (none when hot or short of memory), then the archive is
+ // written, waiting up to wait_ms for it (0: not waited for); ending: no timed add or write after it
++static void lpa_worn_note(void) {   // 1038, on g_lpa_q: the mark, taken back when the run goes on and more of the archive serves. Not beside a file still to be written: the header would not have its count
++    os_unfair_lock_lock(&g_lpa_lk); int dirty = 0; for (int k = 0; k < LPA_KINDS; k++) dirty |= g_lpa_f[k].dirty; os_unfair_lock_unlock(&g_lpa_lk);
++    int worn = g_lpa_began && atomic_load(&g_lpa_full) && (atomic_load(&g_lpa_hits) + atomic_load(&g_lpa_added)) * 2 < lpa_total();
++    if (dirty || worn == g_lpa_worn) return;
++    g_lpa_worn = worn; for (int k = 0; k < LPA_KINDS; k++) if (lpa_file_size(g_lpa_f[k].path)) [lpa_hdr_text(k) writeToFile:g_lpa_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
+ static void lpa_save(int wait_ms, int ending) {
+     if (atomic_load(&g_lpa_state) != 1 || !g_lpa_q) return;
+     if (ending) atomic_store(&g_lpa_ending, 1);
+@@ -376,7 +401,7 @@ static void lpa_save(int wait_ms, int ending) {
+     dispatch_semaphore_t s = dispatch_semaphore_create(0);
+     dispatch_async(g_lpa_q, ^{ @autoreleasepool {
+         if (lpa_thermal() < 3 && lpa_avail() >= (400ull << 20)) lpa_add_waiting(LPA_END_ADDS);
+-        lpa_write(1, gate);
++        lpa_write(1, gate); if (atomic_load(&g_lpa_state) == 1) lpa_worn_note();
+         dispatch_semaphore_signal(s);
+     } });
+     if (wait_ms > 0 && dispatch_semaphore_wait(s, dispatch_time(DISPATCH_TIME_NOW, (int64_t)wait_ms * NSEC_PER_MSEC)))
+@@ -392,7 +417,7 @@ static void lpa_teardown(void) {
+     pthread_rwlock_unlock(&g_lpa_rw);
+     os_unfair_lock_lock(&g_lpa_lk); [g_lpa_pend removeAllObjects]; [g_lpa_seen removeAllObjects]; for (int k = 0; k < LPA_KINDS; k++) g_lpa_f[k].dirty = 0; g_lpa_capped = 0; os_unfair_lock_unlock(&g_lpa_lk);
+     for (int k = 0; k < LPA_KINDS; k++) { atomic_store(&g_lpa_f[k].count, 0); atomic_store(&g_lpa_f[k].since, 0); } atomic_store(&g_lpa_hits, 0); atomic_store(&g_lpa_miss, 0); atomic_store(&g_lpa_added, 0); atomic_store(&g_lpa_dropped, 0);
+-    atomic_store(&g_lpa_nofrag, 0); atomic_store(&g_lpa_deferred, 0); atomic_store(&g_lpa_last_compile_ns, 0); atomic_store(&g_lpa_ending, 0); atomic_store(&g_lpa_nofrag_opt, -1);
++    atomic_store(&g_lpa_nofrag, 0); atomic_store(&g_lpa_full, 0); atomic_store(&g_lpa_deferred, 0); atomic_store(&g_lpa_last_compile_ns, 0); atomic_store(&g_lpa_ending, 0); atomic_store(&g_lpa_nofrag_opt, -1);
+     os_unfair_lock_unlock(&g_lpa_init_lk);
+ }
+ #endif
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -322,11 +322,18 @@ static uint64_t dva_avail(void) {
+ #endif
+ }
+ static void dva_off(const char *why) { if (DVA_ST() != 2) { DVA_ST_SET(2); MLOG("[RED] pipeline binary archive: off for this run (%s); pipelines are built as without it", why); } }
+-static NSString *dva_header(NSString *gpu, int k) {   // what the binaries are valid for: another host build, chain, OS build, GPU or kind makes Metal refuse or ignore them
+-    char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0);
+-    return [NSString stringWithFormat:@"iBuilderPSO3\nhost=%s %s\nchain=%s\nos=%@ (%s)\ngpu=%@\nkind=%s\n",
+-            __DATE__, __TIME__, DMSH_CHAIN, NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu, k_dva_kind_name[k]];
+-}
++static NSString *lib_id(void);
++static NSString *dva_header(NSString *gpu, int k) {   // what the binaries are valid for: another chain, shader library, OS build, GPU or kind makes Metal refuse or ignore them
++    char b[64] = ""; size_t n = sizeof b; sysctlbyname("kern.osversion", b, &n, NULL, 0); NSString *lib = lib_id();
++    return [NSString stringWithFormat:@"iBuilderPSO3\nchain=%s\n%@os=%@ (%s)\ngpu=%@\nkind=%s\n", DMSH_CHAIN, lib.length ? [NSString stringWithFormat:@"lib=%@\n", lib] : @"",
++            NSProcessInfo.processInfo.operatingSystemVersionString, b, gpu, k_dva_kind_name[k]];
++}
++// 1038: the .hdr's host= line is the host build that began the files. It is no part of their identity (each new version of the app threw every pipeline away for it); what it did for good was to clear
++// entries no lookup reaches any more (a descriptor or a shader of the host's that changed). So an archive that another build began, that had no room for a pipeline of this run, and of which
++// most did not serve, is marked worn, and the next start begins it again: once a build at most, and never one that serves
++static NSString *g_dva_began;   // the build that began the files, nil: this one
++static int g_dva_worn; static _Atomic uint64_t g_dva_full;   // the mark; pipelines of this run the archive had no room for
++static NSString *dva_build(void) { return @__DATE__ " " __TIME__; }
+ static uint64_t dva_file_size(NSString *p) { struct stat st; return p && !stat(p.fileSystemRepresentation, &st) ? (uint64_t)st.st_size : 0; }
+ static uint64_t dva_total_count(void) { uint64_t s = 0; for (int k = 0; k < DVA_KINDS; k++) s += atomic_load(&g_dva_f[k].count); return s; }
+ static uint64_t dva_total_size(void) { uint64_t s = 0; for (int k = 0; k < DVA_KINDS; k++) s += atomic_load(&g_dva_f[k].size); return s; }
+@@ -336,11 +343,22 @@ static void dva_sync_totals(void) {
+     atomic_store(&g_dva_size, dva_total_size());
+     atomic_store(&g_dva_since_write, dva_total_since());
+ }
+-static NSString *dva_hdr_text(int k) { return [g_dva_f[k].hdr stringByAppendingFormat:@"pipelines=%llu\n", (unsigned long long)atomic_load(&g_dva_f[k].count)]; }   // the identity, then the pipeline count
+-static int dva_hdr_read(NSString *have, int k, uint64_t *count) {   // 1 when the .hdr's identity is this run's for kind k; *count: its pipelines= line (0 without one)
+-    if (!have) return 0; NSMutableString *id_ = [NSMutableString string]; *count = 0;
+-    for (NSString *l in [have componentsSeparatedByString:@"\n"]) { if (!l.length) continue; if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10); else [id_ appendFormat:@"%@\n", l]; }
+-    return [id_ isEqualToString:g_dva_f[k].hdr];
++static NSString *dva_hdr_text(int k) {   // the identity, then who began the files, the mark and the pipeline count
++    return [g_dva_f[k].hdr stringByAppendingFormat:@"host=%@\n%@pipelines=%llu\n", g_dva_began ?: dva_build(), g_dva_worn ? @"worn=1\n" : @"", (unsigned long long)atomic_load(&g_dva_f[k].count)];
++}
++static int dva_hdr_read(NSString *have, int k, uint64_t *count) {   // 1 when the .hdr's identity is this run's for kind k, 2: and it is from before the library was in it; *count: its pipelines= line (0 without one)
++    if (!have) return 0; NSMutableString *id_ = [NSMutableString string]; NSString *host = nil; int worn = 0, lib = 0; *count = 0;
++    for (NSString *l in [have componentsSeparatedByString:@"\n"]) {
++        if (!l.length) continue;
++        if ([l hasPrefix:@"pipelines="]) *count = strtoull([l substringFromIndex:10].UTF8String, NULL, 10);
++        else if ([l hasPrefix:@"host="]) host = [l substringFromIndex:5]; else if ([l isEqualToString:@"worn=1"]) worn = 1;
++        else { lib |= [l hasPrefix:@"lib="]; [id_ appendFormat:@"%@\n", l]; }
++    }
++    NSString *mine = g_dva_f[k].hdr, *at = [NSString stringWithFormat:@"chain=%s\n", DMSH_CHAIN]; int old = !lib && [mine containsString:@"\nlib="];
++    if (old) mine = [mine stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"%@lib=%@\n", at, lib_id()] withString:at];
++    if (![id_ isEqualToString:mine]) return 0;
++    if (host && ![host isEqualToString:dva_build()]) g_dva_began = host;
++    g_dva_worn |= worn; return 1 + old;
+ }
+ static NSString *dva_fail_path(void) { return [g_dva_path stringByAppendingString:@".fail"]; }
+ static NSString *warm_tail_state_path(void);
+@@ -407,17 +425,18 @@ static int dva_on(void) {
+                     for (int k = 0; k < DVA_KINDS; k++) if ([f hasPrefix:names[k]]) { keep = 1; break; }
+                     if (!keep) [fm removeItemAtPath:[dir stringByAppendingPathComponent:f] error:nil];
+                 }
+-                uint64_t had[DVA_KINDS] = {0};
++                uint64_t had[DVA_KINDS] = {0}; int old_hdr = 0; g_dva_began = nil; g_dva_worn = 0;
+                 g_dva_fail_runs = [[NSString stringWithContentsOfFile:dva_fail_path() encoding:NSUTF8StringEncoding error:nil] intValue];
+                 int any_file = 0;
+                 for (int k = 0; k < DVA_KINDS; k++) {
+                     if ([fm fileExistsAtPath:g_dva_f[k].path]) {
+                         NSString *have = [NSString stringWithContentsOfFile:g_dva_f[k].hdr_path encoding:NSUTF8StringEncoding error:nil];
+-                        if (!dva_hdr_read(have, k, &had[k])) {
++                        int ours = dva_hdr_read(have, k, &had[k]); old_hdr |= ours == 2;
++                        if (!ours) {
+                             if (have && [have hasPrefix:@"iBuilderPSO2\n"])
+                                 MLOG("pipeline binary archive: %s is an older mixed-kind archive (iBuilderPSO2): dropped to migrate to per-kind archives", names[k].UTF8String);
+                             else
+-                                MLOG("pipeline binary archive: %s was made for another host build, shader chain, OS build or GPU: dropped", names[k].UTF8String);
++                                MLOG("pipeline binary archive: %s was made for another shader library, shader chain, OS build or GPU: dropped", names[k].UTF8String);
+                             dva_drop_file(k); dva_drop_tail_state(); [fm removeItemAtPath:dva_fail_path() error:nil]; had[k] = 0; g_dva_fail_runs = 0;
+                         } else if (!had[k]) {
+                             MLOG("pipeline binary archive: %s is of unknown count: deleted unopened", names[k].UTF8String);
+@@ -429,6 +448,11 @@ static int dva_on(void) {
+                         [fm removeItemAtPath:g_dva_f[k].hdr_path error:nil]; had[k] = 0;
+                     }
+                 }
++                if (any_file && g_dva_worn) {
++                    MLOG("pipeline binary archive: %s was full, and most of its pipelines no longer served: it starts again empty", names[0].UTF8String);
++                    dva_drop_files(); for (int k = 0; k < DVA_KINDS; k++) had[k] = 0; g_dva_fail_runs = 0; any_file = 0; g_dva_began = nil;
++                }
++                g_dva_worn = 0;
+                 uint64_t total_had = 0, total_bytes = 0;
+                 for (int k = 0; k < DVA_KINDS; k++) { total_had += had[k]; total_bytes += dva_file_size(g_dva_f[k].path); }
+                 if (any_file && g_dva_fail_runs >= DVA_FAIL_SESSIONS) {   // M3: it keeps failing to be written
+@@ -454,6 +478,7 @@ static int dva_on(void) {
+                 uint64_t av1 = dva_avail(), cost = av0 != UINT64_MAX && av1 < av0 ? av0 - av1 : 0;
+                 any_existed = 0; total_had = 0; total_bytes = 0;
+                 for (int k = 0; k < DVA_KINDS; k++) { if (existed[k]) { any_existed = 1; total_had += had[k]; } total_bytes += dva_file_size(g_dva_f[k].path); }
++                if (!any_existed) g_dva_began = nil;
+                 if (any_existed && av0 != UINT64_MAX) MLOG("pipeline binary archive: opened %s (%llu pipelines, %.1f MB) in %.0f ms: available memory %.0f MB before, %.0f MB after", names[0].UTF8String,
+                                                            (unsigned long long)total_had, total_bytes / 1048576.0, (bp_now() - ot0) / 1e6, av0 / 1048576.0, av1 / 1048576.0);
+                 if (ok && any_existed && g_dva_guard && cost > g_dva_guard) {   // H1's guard: a cache must not cost the game
+@@ -473,6 +498,7 @@ static int dva_on(void) {
+                         atomic_store(&g_dva_f[k].since_write, 0);
+                     }
+                     dva_sync_totals();
++                    if (old_hdr) for (int k = 0; k < DVA_KINDS; k++) if (existed[k]) [dva_hdr_text(k) writeToFile:g_dva_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil];   // its library is named from here on
+                     g_dva_capped = atomic_load(&g_dva_size) >= g_dva_cap || atomic_load(&g_dva_count) >= g_dva_count_cap;
+                     g_dva_last_ser_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+                     atomic_store(&g_dva_ending, 0); atomic_store(&g_dva_saving, 0);
+@@ -612,7 +638,7 @@ static void dva_cap_reached(void) {   // g_dva_lk held: nothing more is added, t
+     if (!total_fits) dva_cap_reached();
+     int kind_fits = total_fits && (kind != 0 || atomic_load(&g_dva_count) < g_dva_count_cap - g_dva_reserve);
+     os_unfair_lock_unlock(&g_dva_lk);
+-    if (!kind_fits) return 0;
++    if (!kind_fits) { atomic_fetch_add(&g_dva_full, 1); return 0; }
+     pthread_rwlock_wrlock(&g_dva_rw);
+     if (DVA_ST() != 1 || !g_dva_f[slot].ar) { pthread_rwlock_unlock(&g_dva_rw); return 0; }
+     ser_compile_begin(); NSError *err = nil; BOOL ok = NO;
+@@ -706,7 +732,7 @@ static void dva_offer(int kind, id d) {
+     if (DVA_ST() != 1) return;
+     if (!dva_storable(kind, d)) return;
+     os_unfair_lock_lock(&g_dva_lk);
+-    if (g_dva_capped) { os_unfair_lock_unlock(&g_dva_lk); return; }
++    if (g_dva_capped) { atomic_fetch_add(&g_dva_full, 1); os_unfair_lock_unlock(&g_dva_lk); return; }
+     uint64_t cap = kind == 0 ? g_dva_count_cap - g_dva_reserve : g_dva_count_cap;
+     if (atomic_load(&g_dva_count) + g_dva_pend.count >= cap) {
+         if (kind != 0 && g_dva_pend.count && [g_dva_pend.lastObject[0] intValue] == 0) {
+@@ -715,7 +741,7 @@ static void dva_offer(int kind, id d) {
+             [g_dva_pend insertObject:@[@(kind), [d copy]] atIndex:0];
+             dva_schedule(DVA_TICK_MS);
+         } else {
+-            atomic_fetch_add(&g_dva_dropped, 1);   // no room for it under the count cap
++            atomic_fetch_add(&g_dva_dropped, 1); atomic_fetch_add(&g_dva_full, 1);   // no room for it under the count cap
+         }
+     } else if (g_dva_pend.count >= DVA_PENDING_MAX) {
+         if (kind != 0 && g_dva_pend.count && [g_dva_pend.lastObject[0] intValue] == 0) {
+@@ -736,6 +762,12 @@ static void dva_offer(int kind, id d) {
+ // mtl_arch_save's part (going to the background, the graceful exit, atexit). Going to the background (wait_ms <= 0, nothing waits for it): inside a background task, what is already
+ // added is written FIRST, then what waits is added within DVA_BG_FIRST_ADD_MS and written again (M2). An end (wait_ms > 0): what waits is added within half of wait_ms (whatever the
+ // heat: an end is short), then the write, and the caller waits for it (the timer's ticks are not waited for)
++static void dva_worn_note(void) {   // 1038, on g_dva_q: the mark, taken back when the run goes on and more of it serves. Not beside a file still to be written: the header would not have its count
++    os_unfair_lock_lock(&g_dva_lk); int dirty = 0; for (int k = 0; k < DVA_KINDS; k++) dirty |= g_dva_f[k].dirty; os_unfair_lock_unlock(&g_dva_lk);
++    int worn = g_dva_began && atomic_load(&g_dva_full) && (atomic_load(&g_dva_hits) + atomic_load(&g_dva_added)) * 2 < dva_total_count();
++    if (dirty || worn == g_dva_worn) return;
++    g_dva_worn = worn; for (int k = 0; k < DVA_KINDS; k++) if (dva_file_size(g_dva_f[k].path)) [dva_hdr_text(k) writeToFile:g_dva_f[k].hdr_path atomically:YES encoding:NSUTF8StringEncoding error:nil];
++}
+ static void dva_save(int wait_ms, int ending) {
+     if (DVA_ST() != 1) return;
+     if (ending) {
+@@ -758,6 +790,7 @@ static void dva_save(int wait_ms, int ending) {
+             dva_add(it);
+         }
+         if (ending || !atomic_load(&g_dva_ending)) dva_write(1);
++        if (DVA_ST() == 1) dva_worn_note();
+         if (bg) atomic_store(&g_dva_saving, 0);
+         dva_bg_end(task);
+     } });
+@@ -15430,6 +15463,42 @@ static void msl_image_reset(void) {
+     }
+     return nil;
+ }
++// 1038: the shader library by its content, for what this device keeps from one start to the next (prebuilt.tsv, prebuild_at.tsv, pso_tail.tsv, the .hdr of dva_*): its image's size, header and
++// index (the name, offset and size of every file), and beside it the shader map and what pack.txt says of its making. No date and no inode: a pack copied, synced, exported or restored is the same
++// library. A range longer than LIB_ID_PARTS parts is read in that many, spread from its first byte to its last (an offset adds up the sizes before it), so this takes under 1 ms whatever the game.
++// "": the library is no image (a folder, on the development Mac and in the tests): nothing is said of it, as before. The shaders learned in play are not in it: they come one by one
++enum { LIB_ID_PART = 32 << 10, LIB_ID_PARTS = 8 };
++static NSString *g_lib_id; static os_unfair_lock g_lib_id_lock = OS_UNFAIR_LOCK_INIT;
++static NSString *msl_dir_env(void);
++static int lib_id_add(CC_SHA256_CTX *c, int fd, uint64_t off, uint64_t len) {
++    const uint64_t part = LIB_ID_PART, whole = part * LIB_ID_PARTS, n = len > whole ? LIB_ID_PARTS : (len + part - 1) / part;
++    uint8_t *b = malloc(LIB_ID_PART); int ok = b != NULL; CC_SHA256_Update(c, &len, sizeof len);
++    for (uint64_t i = 0; i < n && ok; i++) {
++        uint64_t at = len <= whole ? i * part : i + 1 < n ? (len - part) / (n - 1) * i : len - part; size_t z = (size_t)MIN(part, len - at);
++        if ((ok = romfs_image_read(fd, b, z, (off_t)(off + at)))) CC_SHA256_Update(c, b, (CC_LONG)z);
++    }
++    free(b); return ok;
++}
++static NSString *lib_id(void) {
++    os_unfair_lock_lock(&g_lib_id_lock);
++    if (!g_lib_id) @autoreleasepool {
++        NSString *dir = g_msl_dir ?: msl_dir_env(), *beside = dir.stringByDeletingLastPathComponent; CC_SHA256_CTX c; CC_SHA256_Init(&c);
++        struct stat st; uint8_t h[32]; uint64_t at[2] = {0}; int fd = open([dir stringByAppendingString:@".img"].fileSystemRepresentation, O_RDONLY), ok = 0;
++        if (fd >= 0 && !fstat(fd, &st) && st.st_size >= (off_t)sizeof h && romfs_image_read(fd, h, sizeof h, 0)) {
++            uint64_t size = (uint64_t)st.st_size; memcpy(at, h + 8, sizeof at); CC_SHA256_Update(&c, &size, sizeof size); CC_SHA256_Update(&c, h, sizeof h);
++            ok = at[0] <= size && at[1] <= size - at[0] && lib_id_add(&c, fd, at[0], at[1]);
++        }
++        if (fd >= 0) close(fd);
++        if (ok && (fd = open([beside stringByAppendingPathComponent:@"shader_map.tsv"].fileSystemRepresentation, O_RDONLY)) >= 0) { ok = !fstat(fd, &st) && lib_id_add(&c, fd, 0, (uint64_t)st.st_size); close(fd); }
++        NSString *pack = ok ? [NSString stringWithContentsOfFile:[beside stringByAppendingPathComponent:@"pack.txt"] encoding:NSUTF8StringEncoding error:nil] : nil;
++        for (NSString *l in [pack componentsSeparatedByString:@"\n"])   // the AIR compiler can change what a shader does and no size; "made" is a date
++            if ([l hasPrefix:@"air_emit\t"] || [l hasPrefix:@"air_emit_fp\t"] || [l hasPrefix:@"partial\t"]) { const char *u = l.UTF8String; CC_SHA256_Update(&c, u, (CC_LONG)strlen(u) + 1); }
++        uint8_t d[CC_SHA256_DIGEST_LENGTH]; CC_SHA256_Final(d, &c); char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", d[i]);
++        g_lib_id = ok ? @(hex) : @"";
++    }
++    NSString *r = g_lib_id; os_unfair_lock_unlock(&g_lib_id_lock); return r;
++}
++static NSString *lib_line(void) { NSString *i = lib_id(); return i.length ? [NSString stringWithFormat:@"lib\t%@\n", i] : @""; }
+ static NSString *exe_rel(const char *rel) {
+     char buf[4096]; uint32_t n = sizeof buf;
+     if (_NSGetExecutablePath(buf, &n)) return nil;
+@@ -15589,6 +15658,11 @@ static void shmap_add_sibling_cb(int idx, const char *row, void *ctx) {
+     [g_sib_libs addObject:sib];
+     MLOG("sibling shader library (program %d): +%lu entries (%s), metallib directory %s", idx, (unsigned long)added, shpath.UTF8String, mdir.UTF8String);
+ }
++static NSString *msl_dir_env(void) {
++    const char *m = getenv("DM_MSL_DIR");
++    // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
++    return [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: (getenv("HOME") ?: ""), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
++}
+ static void shmap_read(void) {
+     if (g_shmap) return;
+     const char *e = getenv("DM_NVN_SHMAP");
+@@ -15599,9 +15673,7 @@ static void shmap_read(void) {
+     g_shmap = g_shmap_tbl_owner;
+     shmap_parse_bytes(raw.bytes, raw.length, 0);
+     g_shmap_path = path;
+-    const char *m = getenv("DM_MSL_DIR");
+-    // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
+-    g_msl_dir = [NSString stringWithFormat:@"%@/b-%s", m ? @(m) : [NSString stringWithFormat:@"%s%s/build/cache/metal_shader_cache", getenv("DM_ROOT") ?: (getenv("HOME") ?: ""), getenv("DM_ROOT") ? "" : "/dm-work"], DMSH_CHAIN];
++    g_msl_dir = msl_dir_env();
+     if (![NSFileManager.defaultManager fileExistsAtPath:g_msl_dir]) {
+         NSString *image = [g_msl_dir stringByAppendingString:@".img"];
+         if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", image.UTF8String);
+@@ -24803,12 +24875,18 @@ static int pre_pair(NSString *vk, NSString *fk, int zero, PreLater *l) {
+ }
+ // The device's own prebuilt.tsv: that stamp, then whether the run found every library file its pairs need: "libs all", or "libs missing <file>" naming one it lacked (pre_lib_absent).
+ // The stamp describes the pair lists, not the libraries the app carries, which a later package of the same chain can add (an IPA packed with the pulling libraries), so a stamp
+-// that names a file counts as done only while the library still lacks it. A stamp without this line was written before it existed and may hide pairs left out for an absent
++// that names a file counts as done only while the library still lacks it. 1038: between the two, the library it was made from (lib_line): the same pairs of other libraries (another AIR compiler, AIR
++// turned off, a partial library completed) are other bases, asked for again; those the archive holds are found in it. A stamp without this line was written before it existed and may hide pairs left out for an absent
+ // library, so it does not count as done; the bases already in the archive make that one more run short. The archive made offline keeps the stamp alone (pso_bundle_covers)
+-static NSString *pre_device_stamp(NSString *want) { return g_pre_nolib_file ? [want stringByAppendingFormat:@"libs\tmissing\t%@\n", g_pre_nolib_file] : [want stringByAppendingString:@"libs\tall\n"]; }
+-static int pre_stamp_done(NSString *have, NSString *want) {
+-    if (![have hasPrefix:want]) return 0;
+-    NSString *libs = [have substringFromIndex:want.length], *head = @"libs\tmissing\t";
++static NSString *pre_device_stamp(NSString *want) { return [want stringByAppendingFormat:g_pre_nolib_file ? @"%@libs\tmissing\t%@\n" : @"%@libs\tall\n", lib_line(), g_pre_nolib_file]; }
++// What a kept text says after want and its library's line; nil: it is not of want, or not of the library lib (nil: of any, or it names none)
++static NSString *pre_after_lib(NSString *text, NSString *want, NSString *lib) {
++    if (![text hasPrefix:want]) return nil;
++    NSString *t = [text substringFromIndex:want.length]; NSRange e = [t hasPrefix:@"lib\t"] ? [t rangeOfString:@"\n"] : NSMakeRange(0, 0); if (e.location == NSNotFound) return nil;
++    return !lib || [lib isEqualToString:[t substringToIndex:NSMaxRange(e)]] ? [t substringFromIndex:NSMaxRange(e)] : nil;
++}
++static int pre_stamp_done(NSString *have, NSString *want, NSString *lib) {
++    NSString *libs = pre_after_lib(have, want, lib), *head = @"libs\tmissing\t";
+     if ([libs isEqualToString:@"libs\tall\n"]) return 1;
+     if (![libs hasPrefix:head] || ![libs hasSuffix:@"\n"] || libs.length <= head.length + 1) return 0;
+     NSString *name = [libs substringWithRange:NSMakeRange(head.length, libs.length - head.length - 1)];
+@@ -24921,12 +24999,12 @@ static int compile_tasks(void) {
+ // 0995: how far the prebuild got (pso_archive/prebuild_at.tsv), so a start goes on where the last one stopped. What it belongs to: the stamp's pair lists, chain and depth mode, the order the
+ // pairs are taken in, the system build and the GPU (a pair whose base failed is tried again on another system build, and an archive opens on neither). next: the pairs before it, in
+ // pre_order's order, are in files written to the end or left to the draws; libs: a library file some of them needed and the app did not carry (pre_lib_absent). Beside the files, so the
+-// two go together. The prebuild tool, whose work folder starts empty, has none
++// two go together. The prebuild tool, whose work folder starts empty, has none. 1038: and the library (lib_line)
+ #define PRE_ORDER_ID @"order\tshared-vertex-1\n"
+-static NSString *pre_at_head(NSString *want) { return [NSString stringWithFormat:@"%@%@%@gpu\t%@\n", want, PRE_ORDER_ID, arch_os_build(), g_dev.architecture.name ?: @""]; }
+-static int pre_at_load(NSString *want, NSString **nolib) {
++static NSString *pre_at_head(void) { return [NSString stringWithFormat:@"%@%@gpu\t%@\n", PRE_ORDER_ID, arch_os_build(), g_dev.architecture.name ?: @""]; }   // after want and the library's line
++static int pre_at_load_lib(NSString *want, NSString *of, NSString **nolib) {
+     if (nolib) *nolib = nil;
+-    NSString *t = g_arch_dir && !g_pre_tool ? [NSString stringWithContentsOfFile:pre_at_path() encoding:NSUTF8StringEncoding error:nil] : nil, *head = pre_at_head(want);
++    NSString *t = g_arch_dir && !g_pre_tool ? pre_after_lib([NSString stringWithContentsOfFile:pre_at_path() encoding:NSUTF8StringEncoding error:nil], want, of) : nil, *head = pre_at_head();
+     if (![t hasPrefix:head]) return 0;
+     int next = 0; NSString *lib = nil;
+     for (NSString *l in [[t substringFromIndex:head.length] componentsSeparatedByString:@"\n"]) {
+@@ -24940,14 +25018,15 @@ static int pre_at_load(NSString *want, NSString **nolib) {
+     }
+     return next;
+ }
++static int pre_at_load(NSString *want, NSString **nolib) { return pre_at_load_lib(want, lib_line(), nolib); }
+ static void pre_at_save(NSString *want, int next) {   // a .tmp renamed over the file
+     if (g_pre_tool || next <= 0) return;
+-    NSString *t = [NSString stringWithFormat:@"%@next\t%d\n%@", pre_at_head(want), next, g_pre_nolib_file ? [NSString stringWithFormat:@"libs\tmissing\t%@\n", g_pre_nolib_file] : @""];
++    NSString *t = [NSString stringWithFormat:@"%@%@%@next\t%d\n%@", want, lib_line(), pre_at_head(), next, g_pre_nolib_file ? [NSString stringWithFormat:@"libs\tmissing\t%@\n", g_pre_nolib_file] : @""];
+     NSString *tmp = [pre_at_path() stringByAppendingString:@".tmp"];
+     if ([t writeToFile:tmp atomically:NO encoding:NSUTF8StringEncoding error:nil]) rename(tmp.fileSystemRepresentation, pre_at_path().fileSystemRepresentation);
+ }
+ // The pairs of one prebuild: ord: their order, made by the walk that takes them (pre_pairs_run, pre_behind_start); from: where it goes on; done: per rank (the pair's place in ord), set once the pair is built, found or left to the draws
+-@interface PrePairs : NSObject { @public NSArray<NSArray<NSString *> *> *pairs; NSArray<NSNumber *> *ord; NSString *want, *stamp, *failp, *files; int n, from, zero; uint64_t t0, disc0; _Atomic uint8_t *done; } @end
++@interface PrePairs : NSObject { @public NSArray<NSArray<NSString *> *> *pairs; NSArray<NSNumber *> *ord; NSString *want, *stamp, *failp, *files; int n, from, zero, unnamed; uint64_t t0, disc0; _Atomic uint8_t *done; } @end
+ @implementation PrePairs
+ - (void)dealloc { free(done); }
+ @end
+@@ -24993,10 +25072,14 @@ static void pre_fails_save(PrePairs *P) {   // the pairs that failed, on an earl
+     NSString *stamp = [g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"], *failp = [g_arch_dir stringByAppendingPathComponent:@"prebuild_failed.tsv"];
+     int other = 0; g_pre_known = pre_fail_load(failp, want, &other); g_pre_fails = [NSMutableArray array]; g_pre_known_n = 0;
+     // done, unless its failures were found on another system build: then they are tried again (the rest are taken from the archive)
+-    if (pre_stamp_done([NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil], want) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return nil; }
++    NSString *have = [NSString stringWithContentsOfFile:stamp encoding:NSUTF8StringEncoding error:nil];
++    if (pre_stamp_done(have, want, lib_line()) && !other) { g_pre_running = 0; atomic_store(&g_sweep_pairs, 2); arch_sweep(); return nil; }
+     PrePairs *P = [PrePairs new]; NSString *nolib = nil; g_pre_walks++;
+     P->pairs = pairs; P->want = want; P->stamp = stamp; P->failp = failp; P->n = (int)pairs.count; P->zero = zero; P->t0 = bp_now(); P->disc0 = atomic_load(&g_arch_discarded);
+     P->from = MIN(other ? 0 : pre_at_load(want, &nolib), P->n); g_pre_nolib = 0; g_pre_nolib_file = P->from ? nolib : nil;
++    // 1038: a stamp or a position from before the library's line: its files may hold more than the pairs (the bases draws made), which this start does not look for: the sweep leaves them, as it did
++    // while that stamp was good
++    P->unnamed = lib_line().length && (pre_after_lib(have, want, @"") || pre_at_load_lib(want, @"", NULL));
+     P->files = [NSString stringWithFormat:@"%@%@%@", pp, txt2 ? @" and " : @"", txt2 ? pp2 : @""];
+     if (!(P->done = calloc((size_t)P->n, sizeof *P->done))) abort();
+     if (P->from) MLOG("pipeline prebuild: earlier sessions got to pair %d of %d (prebuild_at.tsv): the rest is built", P->from, P->n);
+@@ -25018,7 +25101,7 @@ static void pre_pairs_end(PrePairs *P, int done0) {
+         else if (intact && at > P->from) pre_at_save(P->want, at);
+         MLOG("pipeline prebuild %s: %d pairs, %d bases built, %d already archived, %d left to the draws, %d failed, %.1f s; %d times a pair was put back while another capture had one of its shader functions (fn_claim)",
+              at >= n ? "done" : [NSString stringWithFormat:@"stopped at pair %d of %d", at, n].UTF8String, n, (int)g_pre_built, (int)g_pre_archived, (int)g_pre_skipped, (int)g_pre_failed, (bp_now() - P->t0) / 1e9, (int)g_pre_deferred);
+-        if (at >= n && g_pre_done - done0 == n - P->from && !atomic_load(&g_warm_stop)) { atomic_store(&g_sweep_pairs, P->from ? 2 : 1); arch_sweep(); }   // every pair's base was asked for; from a position, those before it were not
++        if (at >= n && g_pre_done - done0 == n - P->from && !atomic_load(&g_warm_stop)) { atomic_store(&g_sweep_pairs, P->from || P->unnamed ? 2 : 1); arch_sweep(); }   // every pair's base was asked for; from a position, those before it were not
+         if (g_pre_nolib) MLOG("[RED] pipeline prebuild: %d pairs need a library file this app does not carry (first: %s), left to the draws until a package with them is installed (the pulling libraries <key>_bp.metallib: an IPA packed with IOS_PULL=0 leaves them out)", (int)g_pre_nolib, g_pre_nolib_file.UTF8String);
+         unsigned long fails = g_pre_known.count + g_pre_fails.count;
+         if (fails) MLOG("pipeline prebuild: %lu pairs whose base failed are left to the draws (%s; %d of them failed on an earlier start of this system build, not built again); another system build tries them again",
+@@ -25088,6 +25171,7 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
+ static int prepare_on(void);
+ // Whether this device's pso_archive/prebuilt.tsv already matches the current chain, depth mode, pair lists and libraries (no Metal calls).
+ // Used when prebuild is skipped (DM_PSO_PREBUILD=0 / DM_PSO_HYBRID=0) so a completed current-chain prebuild keeps its p*.mtl4a files while aborted or stale ones are swept.
++// 1038: of whatever library: with no walk this start, nothing says which of their bases another library still has
+ static int pre_stamp_current(void) {
+     if (!g_arch_dir) return 0;
+     NSString *have = [NSString stringWithContentsOfFile:[g_arch_dir stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil];
+@@ -25102,10 +25186,10 @@ static int pre_stamp_current(void) {
+     NSString *txt2 = [NSString stringWithContentsOfFile:pp2 encoding:NSUTF8StringEncoding error:nil];
+     if (txt2) txt = [txt stringByAppendingString:txt2];
+     int zero = atomic_load(&g_depth_zero);
+-    if (pre_stamp_done(have, pre_stamp(txt, zero)) || pre_at_load(pre_stamp(txt, zero), NULL)) return 1;
++    if (pre_stamp_done(have, pre_stamp(txt, zero), nil) || pre_at_load_lib(pre_stamp(txt, zero), nil, NULL)) return 1;
+     if (g_arch_bundles.count && g_bundle_dir.length) {
+         NSString *rest = [NSString stringWithContentsOfFile:[g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+-        if (rest.length && (pre_stamp_done(have, pre_stamp(rest, zero)) || pre_at_load(pre_stamp(rest, zero), NULL))) return 1;
++        if (rest.length && (pre_stamp_done(have, pre_stamp(rest, zero), nil) || pre_at_load_lib(pre_stamp(rest, zero), nil, NULL))) return 1;
+     }
+     return 0;
+ }
+@@ -27585,9 +27669,9 @@ void mtl_warm_pause(int on) {
+ // engine-patches/0545: the seed's order when shader_seen.tsv reordered it (warm_seen_first: "\tseen-first\t<its size>\t<its time>"), nil in the seed's own order. Part of the position's
+ // identity: a position is a rank in the walked order, so one kept for the other order (or another shader_seen.tsv) starts the walk again
+ static NSString *g_warm_seed_order;
+-static NSString *warm_list_identity(void) {   // the seed list the position belongs to
+-    struct stat st; if (!g_warm_seed_path || stat(g_warm_seed_path.fileSystemRepresentation, &st)) return nil;
+-    return [NSString stringWithFormat:@"seed\t%lld\t%lld\t%s%@", (long long)st.st_size, (long long)st.st_mtimespec.tv_sec, DMSH_CHAIN, g_warm_seed_order ?: @""];
++static NSString *warm_list_identity(void) {   // the seed list the position belongs to; 1038: and the library its pipelines were built from
++    struct stat st; NSString *lib = lib_id(); if (!g_warm_seed_path || stat(g_warm_seed_path.fileSystemRepresentation, &st)) return nil;
++    return [NSString stringWithFormat:@"seed\t%lld\t%lld\t%s%@%@", (long long)st.st_size, (long long)st.st_mtimespec.tv_sec, DMSH_CHAIN, g_warm_seed_order ?: @"", lib.length ? [@"\tlib\t" stringByAppendingString:lib] : @""];
+ }
+ // The position says that the pipelines of the rows before it are kept on this device. After a major system update, or on another GPU (a backup restored on another phone), the archive that
+ // held them no longer opens and is removed (pso4_init): both are part of the identity, so the list is walked again then
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -448,6 +448,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     dm_msl_trailer_teardown();
+ 
+     g_shmap = nil; g_shmap_tbl_owner = nil; g_shmap_path = nil; g_msl_dir = nil;
++    os_unfair_lock_lock(&g_lib_id_lock); g_lib_id = nil; os_unfair_lock_unlock(&g_lib_id_lock);
+     free(g_shmap_tbl); g_shmap_tbl = NULL; g_shmap_tbl_cap = g_shmap_tbl_n = 0;
+     free(g_shmap_arena); g_shmap_arena = NULL; g_shmap_arena_len = g_shmap_arena_cap = 0;
+     g_shcache = nil; g_builtin = nil; g_builtin_lib = nil;
+diff --git a/dm/gfx/tests/t_layer_pso_archive.m b/dm/gfx/tests/t_layer_pso_archive.m
+--- a/dm/gfx/tests/t_layer_pso_archive.m
++++ b/dm/gfx/tests/t_layer_pso_archive.m
+@@ -5,6 +5,7 @@
+ //  - a render pipeline without a fragment stage is left out when DM_PSO_ARCHIVE_NOFRAG=1 (iOS's default), and still built;
+ //  - heat holds adds back: none at Critical, LPA_HOT_BATCH a tick at Serious, the rest once cool;
+ //  - a file made for another identity is dropped, one past DM_PSO_ARCHIVE_COUNT deleted unopened, another GPU's file of the layer deleted, the NVN archive's files left alone;
++//  - an archive another version of the app began is kept (1038); a full one of which most did not serve in a run that had no room for a new pipeline starts again empty, once a build;
+ //  - DM_PSO_BINARY_ARCHIVE=0 turns it off (no file, pipelines built as before).
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+@@ -98,6 +99,10 @@ static int step(const char *s) {
+     } else if (!strcmp(s, "count")) {   // how many the archive holds now
+         build_all(NFMT); int hits = (int)atomic_load(&g_lpa_hits); lpa_teardown();   // the teardown clears the counters
+         return hits;
++    } else if (!strcmp(s, "worn")) {   // a full archive: two of its pipelines asked for, and a new one there is no room for
++        NSError *e = nil; build_all(1); MTLRenderPipelineDescriptor *d = rpd(0); d.colorAttachments[0].blendingEnabled = YES; EXPECT("worn: the new one is built", 1, lpa_render(g_dev, "gl", d, &e) != nil); lpa_tick(); lpa_save(5000, 0);
++        if (getenv("T_MORE")) { build_all(NFMT); lpa_save(5000, 0); }
++        _exit(failed ? 1 : 0);
+     } else if (!strcmp(s, "size")) {   // 0664: what was added since the last write counts at the bytes a written pipeline takes
+         build_all(1); lpa_tick(); atomic_store(&g_lpa_f[1].count, 0); atomic_store(&g_lpa_f[1].since, 0);
+         atomic_store(&g_lpa_f[0].count, 10); atomic_store(&g_lpa_f[0].since, 0); atomic_store(&g_lpa_f[0].size, 1000); atomic_store(&g_lpa_f[1].size, 0); g_lpa_cap = 1500;
+@@ -153,6 +158,14 @@ int main(int argc, char **argv) {
+         EXPECT("identity: nothing taken", 0, run(argv[0], "count", @{}));
+         EXPECT("identity: started again", NFMT + 1, hdr_count());
+         EXPECT("caps: within, all taken", NFMT + 1, run(argv[0], "count", @{}));
++        // 1038: begun by another version of the app: kept. Full, and most of it of no use to a run that wanted room: it starts again, but not one this version began, nor one that went on to serve
++        NSDictionary *full = @{@"DM_PSO_ARCHIVE_COUNT": @(NFMT + 1).stringValue}; NSString *(^hdr)(void) = ^{ return [NSString stringWithContentsOfFile:[archives()[0] stringByAppendingString:@".hdr"] encoding:NSUTF8StringEncoding error:nil]; };
++        EXPECT("full: worn, by this version", 0, run(argv[0], "worn", full)); EXPECT("full: this version's is not marked", 0, [hdr() containsString:@"worn=1"]);
++        for (NSString *p in archives()) { NSString *hp = [p stringByAppendingString:@".hdr"], *h = [NSString stringWithContentsOfFile:hp encoding:NSUTF8StringEncoding error:nil]; NSRange a = [h rangeOfString:@"host="], e2 = [h rangeOfString:@"\n" options:0 range:NSMakeRange(a.location, h.length - a.location)];
++            [[h stringByReplacingCharactersInRange:NSMakeRange(a.location, e2.location - a.location) withString:@"host=Dec  1 2026 10:00:00"] writeToFile:hp atomically:YES encoding:NSUTF8StringEncoding error:nil]; }
++        EXPECT("another version's: all taken", NFMT + 1, run(argv[0], "count", full)); EXPECT("full: more of it served later", 0, run(argv[0], "worn", ^{ NSMutableDictionary *m = [full mutableCopy]; m[@"T_MORE"] = @"1"; return m; }())); EXPECT("full: the mark is taken back", 0, [hdr() containsString:@"worn=1"]);
++        EXPECT("full: worn", 0, run(argv[0], "worn", full)); EXPECT("full: marked", 1, [hdr() containsString:@"worn=1"]); EXPECT("full: every pipeline still counted", NFMT + 1, hdr_count());
++        EXPECT("worn: starts again", 0, run(argv[0], "count", full)); EXPECT("worn: and is filled", NFMT + 1, hdr_count()); EXPECT("worn: once: this version's now", 1, ![hdr() containsString:@"Dec  1 2026"] && ![hdr() containsString:@"worn=1"]);
+         EXPECT("caps: past the count, deleted unopened", 0, run(argv[0], "count", @{@"DM_PSO_ARCHIVE_COUNT": @"3"}));
+         EXPECT("caps: and the cap holds it at 3", 3, hdr_count());
+         clear();
+diff --git a/dm/gfx/tests/t_lib_pack.m b/dm/gfx/tests/t_lib_pack.m
+--- a/dm/gfx/tests/t_lib_pack.m
++++ b/dm/gfx/tests/t_lib_pack.m
+@@ -94,6 +94,24 @@ int main(void) { @autoreleasepool {
+     one o4[] = {{"a_b.json", json, 1}}; image(img, o4, 1); romfs_img *m4 = romfs_image_open(img.fileSystemRepresentation);
+     EXPECT("the damaged files of a game's image are counted as before", 1, m4 && m4->damaged == 1); romfs_image_close(m4);
+ 
++    {   // 1038: the library's identity, of a very large game's index too: by its content, in under a millisecond
++        NSString *big = [root stringByAppendingPathComponent:@"big"], *bimg = [big stringByAppendingString:@".img"], *bpack = [root stringByAppendingPathComponent:@"pack.txt"]; enum { N = 300000 };
++        void (^make)(int) = ^(int longer) {   // N files of 64 bytes, one of them longer: only where each lies, no data
++            NSMutableData *idx = [NSMutableData dataWithLength:(N + 1) * sizeof(img_ent)], *names = [NSMutableData dataWithCapacity:N * 25]; img_ent *e = idx.mutableBytes; e[0] = (img_ent){.a = 1, .b = N}; uint64_t at = 32;
++            for (int i = 0; i < N; i++) { char k[32]; int kl = snprintf(k, sizeof k, "%016x_b.metallib", i); uint64_t z = i == longer ? 80 : 64; e[i + 1] = (img_ent){.a = at, .b = z, .name = (uint32_t)names.length, .nlen = (uint16_t)kl, .type = 1}; at += z; [names appendBytes:k length:(NSUInteger)kl]; }
++            uint64_t h[3] = {at, idx.length + names.length, N + 1}; unlink(bimg.fileSystemRepresentation); int fd = open(bimg.fileSystemRepresentation, O_RDWR | O_CREAT, 0600);
++            (void)pwrite(fd, "DMROMFS1", 8, 0); (void)pwrite(fd, h, sizeof h, 8); (void)pwrite(fd, idx.bytes, idx.length, (off_t)at); (void)pwrite(fd, names.bytes, names.length, (off_t)(at + idx.length)); close(fd);
++        };
++        NSString *(^ident)(void) = ^{ g_lib_id = nil; return lib_id(); };
++        make(-1); g_msl_dir = big; NSString *a = ident(); romfs_img *m = romfs_image_open_library(bimg.fileSystemRepresentation); EXPECT("big: a library image", 1, m != NULL && a.length == 32); romfs_image_close(m);
++        uint64_t best = UINT64_MAX; for (int i = 0; i < 20; i++) { g_lib_id = nil; uint64_t t = bp_now(); (void)lib_id(); best = MIN(best, bp_now() - t); }
++        printf("the identity of a library of 300,000 files: %.2f ms\n", best / 1e6); EXPECT("big: under 1 ms", 1, best < NSEC_PER_MSEC);
++        make(-1); EXPECT("big: the same bytes in another file", 1, [ident() isEqualToString:a]); make(100000); EXPECT("big: one longer file", 0, [ident() isEqualToString:a]); make(-1);
++        [@"made\ta day\nair_emit\t1\nair_emit_fp\tx\n" writeToFile:bpack atomically:YES encoding:NSUTF8StringEncoding error:nil]; NSString *p = ident(); EXPECT("big: made as AIR", 0, [p isEqualToString:a]);
++        [@"made\tanother day\nair_emit\t1\nair_emit_fp\tx\n" writeToFile:bpack atomically:YES encoding:NSUTF8StringEncoding error:nil]; EXPECT("big: made another day", 1, [ident() isEqualToString:p]);
++        [@"made\ta day\nair_emit\t1\nair_emit_fp\ty\n" writeToFile:bpack atomically:YES encoding:NSUTF8StringEncoding error:nil]; EXPECT("big: by another AIR compiler", 0, [ident() isEqualToString:p]);
++        g_msl_dir = [root stringByAppendingPathComponent:@"none"]; EXPECT("no image: nothing is said", 0, ident().length); g_lib_id = nil;
++    }
+     [NSFileManager.defaultManager removeItemAtPath:root error:nil];
+     printf("t_lib_pack: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -15,6 +15,8 @@
+ //  - an archive that is not this shader chain's (another's name, or none) is emptied by the first start and kept by the next, also where chain.tsv cannot be written; this chain's is left whole;
+ //  - a game that never stops asking: one of its compiles waits for one write, never for two;
+ //  - the pairs' order (pre_order) is the one a sort of every pair gave, and it is made only by the walk that takes them (1030);
++//  - the same pairs of another shader library (1038: its image, or what pack.txt says of it) are asked for again: what the archive holds is found in it, the rest is built; the same library copied
++//    is the same; a stamp, a position and a tail's place from before the library was named are gone over once, nothing is built again and no file goes, also with DM_PSO_PREBUILD=0;
+ //  - DM_PSO_PREPARE_TAIL=0 / user: none is built beside the game; DM_PSO_PREBUILD=0: nothing at all, and a prebuild under way keeps its files; DM_PSO_PREBUILD_HEAD=all: all before the frame.
+ // With the host-level patches (HOST_SRC_TEARDOWN) the pulling libraries are Metal source, and the walk keeps few of those it compiled.
+ // Built against the engine before 0995 (no PRE_ORDER_ID there), the first part runs alone and fails
+@@ -135,7 +137,7 @@ static void restart(int fresh) {
+     if (fresh) [NSFileManager.defaultManager removeItemAtPath:g_arch error:nil];
+     nvn_hm_clear(&g_pbase, hm_rel); nvn_hm_clear(&g_pbase_miss, hm_rel); nvn_hm_clear(&g_arch_ix, NULL); g_arch4 = @[]; g_arch4p = @[]; g_arch_ixf = nil; g_arch_run = nil; g_arch_use = nil; g_arch_opened = nil;
+     g_compact_enabled = 0; g_compact_files = nil; free(g_compact_state); g_compact_state = NULL; g_compact_cuts = 0; atomic_store(&g_compacted, 0); atomic_store(&g_compact_periods, 0); atomic_store(&g_compact_closed, 0); atomic_store(&g_compact_bad, 0);
+-    g_warm_dict = nil; g_warm_loads = nil; g_warm_items = nil; g_shcache = nil; g_comp4 = nil; g_ep = nil; g_arch_cap = 0; g_arch_q = nil; g_arch_pending = nil; atomic_store(&g_arch_new, 0); atomic_store(&g_arch_new_vd, 0); g_arch_seq = 0;
++    g_lib_id = nil; g_warm_dict = nil; g_warm_loads = nil; g_warm_items = nil; g_shcache = nil; g_comp4 = nil; g_ep = nil; g_arch_cap = 0; g_arch_q = nil; g_arch_pending = nil; atomic_store(&g_arch_new, 0); atomic_store(&g_arch_new_vd, 0); g_arch_seq = 0;
+     g_pso4_done = 0; atomic_store(&g_pso4_state, 0); g_warm_started = 0; atomic_store(&g_warm_bg, 0); atomic_store(&g_warm_running, 0); atomic_store(&g_sweep_warm, 0); atomic_store(&g_sweep_pairs, 0);
+     g_warm_rps = g_warm_cps = g_warm_mps = 0; g_pre_done = g_pre_built = g_pre_archived = g_pre_skipped = g_pre_failed = 0;
+ #ifdef PRE_ORDER_ID
+@@ -153,6 +155,12 @@ static void restart(int fresh) {
+     [ord sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) { NSString *va = pairs[a.unsignedIntegerValue][0], *vb = pairs[b.unsignedIntegerValue][0]; int na = c[va].intValue, nb = c[vb].intValue; return na != nb ? (na > nb ? NSOrderedAscending : NSOrderedDescending) : [va compare:vb]; }];
+     return ord;
+ }
++static void library_image(NSString *path, int n, int size) {   // n files of size bytes each: an image as the app packs them (msl_image.h)
++    NSMutableData *f = [NSMutableData dataWithLength:32 + (NSUInteger)(n * ((size + 15) & ~15))], *idx = [NSMutableData data], *names = [NSMutableData data]; img_ent root = {.a = 1, .b = (uint64_t)n}; [idx appendBytes:&root length:sizeof root];
++    for (int i = 0; i < n; i++) { char k[32]; snprintf(k, sizeof k, "%016x_b.metallib", i); img_ent e = {.a = 32 + (uint64_t)i * (uint64_t)((size + 15) & ~15), .b = (uint64_t)size, .name = (uint32_t)names.length, .nlen = (uint16_t)strlen(k), .type = 1}; [idx appendBytes:&e length:sizeof e]; [names appendBytes:k length:e.nlen]; }
++    uint64_t h[3] = {f.length, idx.length + names.length, (uint64_t)n + 1}; memcpy(f.mutableBytes, "DMROMFS1", 8); memcpy((char *)f.mutableBytes + 8, h, sizeof h); [f appendData:idx]; [f appendData:names]; [f writeToFile:path atomically:YES];
++}
++static NSString *unnamed(NSString *t) { NSRange a = [t rangeOfString:@"lib\t"]; if (a.location == NSNotFound) return t; NSRange e = [t rangeOfString:@"\n" options:0 range:NSMakeRange(a.location, t.length - a.location)]; return [t stringByReplacingCharactersInRange:NSMakeRange(a.location, NSMaxRange(e) - a.location) withString:@""]; }   // a stamp or a position as the engine before 1038 wrote it
+ static double boot(void) { uint64_t t0 = bp_now(); pso4_init(); warm_start(); return (bp_now() - t0) / 1e9; }
+ 
+ int main(void) { uint64_t began = bp_now(); @autoreleasepool {
+@@ -363,6 +371,32 @@ static void restart(int fresh) {
+         restart(0); [fm removeItemAtPath:stamp error:nil]; atomic_store(&g_slow, 30000); (void)boot(); EXPECT_TRUE("chain: a position", until(^{ return (int)(slurp(@"prebuild_at.tsv") != nil); }, 60)); restart(0); atomic_store(&g_slow, 0); int kept = indexed(&(int){0}); EXPECT_TRUE("chain: cut short", kept > 0 && kept < NP); start("the start after one cut short", NP - kept, 0); [fm removeItemAtPath:name error:nil];
+     }
+ 
++    // ---- 5d2. the shader library: another one asks for its pairs again, the same one copied does not, and what an engine from before 1038 wrote costs one walk that builds nothing
++    {   NSString *img = [msl stringByAppendingString:@".img"], *pack = [g_root stringByAppendingPathComponent:@"pack.txt"], *stamp = [g_arch stringByAppendingPathComponent:@"prebuilt.tsv"], *posp = [g_arch stringByAppendingPathComponent:@"prebuild_at.tsv"]; __block int looked = 0; NSFileManager *fm = NSFileManager.defaultManager;
++        int (^start)(void) = ^{ int w = g_pre_walks; (void)boot(); looked = [log_since() containsString:@"shader pairs are not built yet"]; if (looked) EXPECT("library: the walk ends", 1, until(^{ return (int)(g_pre_walks >= w + 2 && !atomic_load(&g_pre_running)); }, 60)); return (int)atomic_load(&g_caps); };   // looked: the pairs are looked for, behind the first frame
++        setenv("DM_PSO_PREBUILD_HEAD", "8", 1); library_image(img, 50, 100); put(pack, @"made\ton this device, 2026-12-01\nair_emit\t1\nair_emit_fp\tone\n"); restart(1); EXPECT("library: built", NP, start());
++        NSString *named = slurp(@"prebuilt.tsv"); EXPECT("library: the stamp names it", 1, [named containsString:@"\nlib\t"]);
++        restart(0); [fm removeItemAtPath:img error:nil]; library_image(img, 50, 100); [fm setAttributes:@{NSFileModificationDate: [NSDate dateWithTimeIntervalSince1970:1e9]} ofItemAtPath:img error:nil]; put(pack, @"made\ton this device, 2026-12-28\nair_emit\t1\nair_emit_fp\tone\n");
++        EXPECT("library: the same one copied: none built", 0, start()); EXPECT("library: ... nor looked for", 0, looked); NSSet *was = [NSSet setWithArray:files(@".mtl4a")];
++        restart(0); library_image(img, 51, 100); EXPECT("library: one more file in it: none built", 0, start()); EXPECT("library: ... but every pair looked for", 1, looked && g_pre_archived == NP); EXPECT("library: ... and no file gone", 1, [was isSubsetOfSet:[NSSet setWithArray:files(@".mtl4a")]]);
++        restart(0); EXPECT("library: another compiler's vertex shader", 1, fixtures(msl, 0, 1, 5000)); put(pack, @"air_emit\t1\nair_emit_fp\ttwo\n"); EXPECT("library: another compiler's: the bases that changed are built", NF, start()); EXPECT("library: ... the others found", NP - NF, g_pre_archived);
++        // the files as the engine before 1038 wrote them, and a base that only a draw asked for in a file of its own
++        restart(0); pso4_init(); { NSError *ce = nil; int cap = 0; MTL4RenderPipelineDescriptor *d = pre_desc(vkey(0), fkey(0), 0); d.rasterSampleCount = 4; (void)arch_capture_sparse(d, &ce, 0, &cap); EXPECT("before 1038: a draw's base", 1, cap); arch_flush_wait(); }
++        was = [NSSet setWithArray:files(@".mtl4a")]; restart(0); put(stamp, unnamed(slurp(@"prebuilt.tsv"))); EXPECT("before 1038: its stamp names no library", 0, [slurp(@"prebuilt.tsv") containsString:@"lib\t"]);
++        EXPECT("before 1038: none built", 0, start()); EXPECT("before 1038: looked for once", 1, looked); EXPECT("before 1038: then its stamp names it", 1, [slurp(@"prebuilt.tsv") containsString:@"\nlib\t"]); atomic_store(&g_sweep_warm, 1); arch_sweep(); EXPECT("before 1038: every file stays, the draw's too", 1, [was isEqualToSet:[NSSet setWithArray:files(@".mtl4a")]]);
++        restart(0); EXPECT("the start after: none built", 0, start()); EXPECT("the start after: nor looked for", 0, looked);
++        restart(0); put(stamp, unnamed(slurp(@"prebuilt.tsv"))); setenv("DM_PSO_PREBUILD", "0", 1); (void)boot(); (void)idle(10); atomic_store(&g_sweep_warm, 1); arch_sweep(); EXPECT("before 1038, PREBUILD=0: every file stays", 1, [was isEqualToSet:[NSSet setWithArray:files(@".mtl4a")]]);
++        restart(0); library_image(img, 52, 100); (void)boot(); (void)idle(10); atomic_store(&g_sweep_warm, 1); arch_sweep(); EXPECT("another library, PREBUILD=0: every file stays", 1, [was isEqualToSet:[NSSet setWithArray:files(@".mtl4a")]]); unsetenv("DM_PSO_PREBUILD");
++        // a position: of the library, and one from before 1038
++        restart(1); atomic_store(&g_slow, 30000); (void)boot(); EXPECT_TRUE("position: kept", until(^{ return (int)(slurp(@"prebuild_at.tsv") != nil); }, 60)); restart(0); atomic_store(&g_slow, 0); int kept = indexed(&(int){0}); NSString *at = slurp(@"prebuild_at.tsv"); EXPECT("position: it names the library", 1, [at containsString:@"\nlib\t"]);
++        put(posp, unnamed(at)); EXPECT("position before 1038: only what is missing is built", NP - kept, start()); EXPECT("position before 1038: from the first pair", 1, g_pre_done == NP);
++        // the prewarm tail's place in the seed list
++        g_warm_seed_path = [g_tables stringByAppendingPathComponent:@"list.tsv"]; warm_tail_save(7); NSString *tail = [NSString stringWithContentsOfFile:warm_tail_state_path() encoding:NSUTF8StringEncoding error:nil]; EXPECT("tail: its place", 7, warm_tail_resume_line());
++        library_image(img, 53, 100); g_lib_id = nil; EXPECT("tail: of another library: from the first line", 0, warm_tail_resume_line()); library_image(img, 52, 100); g_lib_id = nil; EXPECT("tail: the first one again", 7, warm_tail_resume_line());
++        NSRange l = [tail rangeOfString:@"\tlib\t"]; if (l.location != NSNotFound) put(warm_tail_state_path(), [tail stringByReplacingCharactersInRange:NSMakeRange(l.location, 37) withString:@""]); EXPECT("tail: a place from before 1038: once from the first line", 0, warm_tail_resume_line());
++        g_warm_seed_path = nil; [fm removeItemAtPath:warm_tail_state_path() error:nil]; [fm removeItemAtPath:img error:nil]; [fm removeItemAtPath:pack error:nil]; restart(1);
++    }
++
+     // ---- 5e. the room of the device's files: beside the bundled ones; none is none
+     {   restart(1); (void)boot(); (void)stamped(60); NSString *one = [g_arch stringByAppendingPathComponent:files(@".mtl4a")[0]]; ArchPlan *p = [ArchPlan new]; (void)arch_admit(p, g_arch); uint64_t alone = g_arch_room, z = arch_file_size(one, NULL); p->dir = g_arch; p->prewarm = @[one.lastPathComponent]; (void)arch_admit(p, g_arch);
+         printf("-- room for the device's files: %.0f MB alone, %llu bytes less beside a bundled file of %llu\n", alone / 1048576.0, (unsigned long long)(alone - g_arch_room), (unsigned long long)z); EXPECT_TRUE("room: less by the bundled files", alone > g_arch_room && alone - g_arch_room >= z);
+diff --git a/dm/gfx/tests/t_pso_binary_archive.m b/dm/gfx/tests/t_pso_binary_archive.m
+--- a/dm/gfx/tests/t_pso_binary_archive.m
++++ b/dm/gfx/tests/t_pso_binary_archive.m
+@@ -5,7 +5,8 @@
+ //    one it never saw;
+ //  - heat holds adds back instead of dropping them: none at Critical or with little memory, DVA_HOT_BATCH a tick at Serious, the rest once cool; at most DVA_PENDING_MAX wait;
+ //  - a failed write does not turn the archive off: it goes on from its last written file (what was added since is lost, what was written is still found), off after DVA_FAIL_MAX;
+-//  - a file made for another host build / chain / OS / GPU is dropped, an unreadable one started again, and the Metal 4 path (DM_PSO_MTL4=1) does not use it.
++//  - 1038: a file another host build began is kept, and one of another shader library dropped; a full one of which most did not serve in a run that had no room for a pipeline starts again empty;
++//  - a file made for another chain / OS / GPU is dropped, an unreadable one started again, and the Metal 4 path (DM_PSO_MTL4=1) does not use it.
+ #include <stdio.h>
+ static int test_rename(const char *from, const char *to);   // 0670: the archive's rename, failing once when asked
+ #define rename test_rename
+@@ -388,6 +389,13 @@ static int s_migrate(const char *dir) {   // legacy mixed iBuilderPSO2 archive o
+     EXPECT("migrate: render header is iBuilderPSO3", 1, [[NSString stringWithContentsOfFile:g_dva_f[0].hdr_path encoding:NSUTF8StringEncoding error:nil] hasPrefix:@"iBuilderPSO3\n"]);
+     return finish("legacy mixed archive migration");
+ }
++static int s_worn(const char *dir, int more) {   // a full archive of five (DM_PSO_ARCHIVE_COUNT=5): one asked for, and two there is no room for; more: then the other four
++    if (!setup(dir, 0)) return 1;
++    EXPECT("worn: on", 1, dva_on()); NSError *e = nil; (void)dev_rps(rdesc(0), &e); (void)dev_rps(rdesc(2), &e); (void)dev_rps(rdesc(3), &e); EXPECT("worn: one taken", 1, atomic_load(&g_dva_hits)); mtl_arch_save(5000, 0);
++    if (more) { (void)build_five(); mtl_arch_save(5000, 0); }
++    EXPECT("worn: the mark", !more, [[NSString stringWithContentsOfFile:g_dva_f[0].hdr_path encoding:NSUTF8StringEncoding error:nil] containsString:@"worn=1\n"]); show(log_since());
++    return finish("a full archive that does not serve");
++}
+ static int s_dropped(const char *dir, const char *needle) {   // a file the start must not use
+     if (!setup(dir, 0)) return 1;
+     EXPECT("drop: on", 1, dva_on()); NSString *log = log_since(); show(log);
+@@ -418,6 +426,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     if (argc == 3 && !strcmp(argv[1], "--mixed-add")) return s_mixed_add(argv[2]);
+     if (argc == 3 && !strcmp(argv[1], "--mixed-verify")) return s_mixed_verify(argv[2]);
+     if (argc == 3 && !strcmp(argv[1], "--migrate")) return s_migrate(argv[2]);
++    if (argc == 4 && !strcmp(argv[1], "--worn")) return s_worn(argv[2], atoi(argv[3]));
+     if (argc == 4 && !strcmp(argv[1], "--dropped")) return s_dropped(argv[2], argv[3]);
+     char tmpl[1024]; snprintf(tmpl, sizeof tmpl, "%s/t_pso_binary_archive.XXXXXX", NSTemporaryDirectory().fileSystemRepresentation);
+     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 1; }
+@@ -430,7 +439,17 @@ int main(int argc, char **argv) { @autoreleasepool {
+     RUN(1, "--write", d1.UTF8String, "quit"); RUN(1, "--read", d1.UTF8String);                 // quit, then the next start takes them
+     RUN(1, "--write", d2.UTF8String, "term"); RUN(1, "--read", d2.UTF8String);                 // SIGTERM's graceful exit (_exit), then the next start
+     RUN(0, "--write", d3.UTF8String, "suspend-kill"); RUN(1, "--read", d3.UTF8String);         // background, then killed: the next start
+-    // a header that names another host build: dropped, and the start makes a new one; an unreadable file with the right header: started again
++    NSArray<NSString *> *(^headers)(NSString *) = ^(NSString *d) { NSMutableArray *a = [NSMutableArray array]; for (NSString *f in [fm contentsOfDirectoryAtPath:d error:nil]) if ([f hasSuffix:@".mtlarchive.hdr"]) [a addObject:[d stringByAppendingPathComponent:f]]; return a; };
++    void (^edit)(NSString *, NSString *, NSString *) = ^(NSString *d, NSString *from, NSString *to) { for (NSString *p in headers(d)) [[[NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] stringByReplacingOccurrencesOfString:from withString:to] writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil]; };
++    {   // 1038: the next version of the app takes them all the same; full, and most of them of no use: the next start begins again
++        NSString *g = dir(@"begun"); RUN(1, "--write", g.UTF8String, "quit"); edit(g, @"host=", @"host=another "); RUN(1, "--read", g.UTF8String);
++        NSString *w = dir(@"worn"); RUN(1, "--write", w.UTF8String, "quit"); edit(w, @"host=", @"host=another "); setenv("DM_PSO_ARCHIVE_COUNT", "5", 1); RUN(1, "--worn", w.UTF8String, "1"); RUN(1, "--worn", w.UTF8String, "0"); RUN(1, "--dropped", w.UTF8String, "most of its pipelines no longer served: it starts again empty"); unsetenv("DM_PSO_ARCHIVE_COUNT");
++        // the shader library: the headers from before it was in them are taken and name it from then on; another library's are not
++        NSString *l = dir(@"library"), *pack = dir(@"pack"); NSString *img = [pack stringByAppendingPathComponent:@"b-" DMSH_CHAIN ".img"]; uint64_t h[7] = {0, 32, 24, 1}; memcpy(h, "DMROMFS1", 8);
++        RUN(1, "--write", l.UTF8String, "quit"); [[NSData dataWithBytes:h length:56] writeToFile:img atomically:YES]; setenv("DM_MSL_DIR", pack.UTF8String, 1); RUN(1, "--read", l.UTF8String); int named = 0; for (NSString *p in headers(l)) named += [[NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil] containsString:@"\nlib="];
++        EXPECT("library: the four headers name it", 4, named); h[6] = 7; [[NSData dataWithBytes:h length:56] writeToFile:img atomically:YES]; RUN(1, "--dropped", l.UTF8String, "was made for another shader library, shader chain, OS build or GPU: dropped"); unsetenv("DM_MSL_DIR");
++    }
++    // a header that names another chain: dropped, and the start makes a new one; an unreadable file with the right header: started again
+     NSMutableArray<NSString *> *hdrs = [NSMutableArray array];
+     for (NSString *f in [fm contentsOfDirectoryAtPath:d1 error:nil]) if ([f hasSuffix:@".mtlarchive.hdr"]) [hdrs addObject:[d1 stringByAppendingPathComponent:f]];
+     EXPECT("orchestrator: the quit session left four headers", 4, (int)hdrs.count);
+@@ -439,9 +458,9 @@ int main(int argc, char **argv) { @autoreleasepool {
+         for (NSString *hdr in hdrs) {
+             NSString *h = [NSString stringWithContentsOfFile:hdr encoding:NSUTF8StringEncoding error:nil];
+             [orig addObject:h ?: @""];
+-            [[h stringByReplacingOccurrencesOfString:@"host=" withString:@"host=another "] writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
++            [[h stringByReplacingOccurrencesOfString:@"chain=" withString:@"chain=another "] writeToFile:hdr atomically:YES encoding:NSUTF8StringEncoding error:nil];
+         }
+-        RUN(1, "--dropped", d1.UTF8String, "was made for another host build, shader chain, OS build or GPU: dropped");
++        RUN(1, "--dropped", d1.UTF8String, "was made for another shader library, shader chain, OS build or GPU: dropped");
+         for (NSUInteger i = 0; i < hdrs.count; i++) {
+             NSString *hdr = hdrs[i], *arch = [hdr substringToIndex:hdr.length - 4];
+             [[NSData dataWithBytes:"not an archive, not an archive, not an archive" length:46] writeToFile:arch atomically:YES];

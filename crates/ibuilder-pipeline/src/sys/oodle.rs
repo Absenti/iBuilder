@@ -1,11 +1,9 @@
-//! In-process Oodle decoder session via `dlopen` of the signed `DmGameProbe.framework` (iOS / Simulator).
+//! In-process Oodle decoder session via `dlopen` of the signed `DmGameProbe.framework` (iOS / Simulator): `dm_oodle_open`, `dm_oodle_decode`, `dm_oodle_close`
+//! of engine-patches-next/0557.
 //!
-//! Calls `dm_oodle_open`, `dm_oodle_decode`, `dm_oodle_close` exported by `engine-patches-next/0557-host-oodle-inprocess-api.patch`.
-//! No processes are spawned (`ibuilder-pipeline` invariant).
-//!
-//! When another build of the framework is already loaded at its path in this process (a game played before this build, or the decoder of an earlier Oodle game), dyld would
-//! return that image: the decoder is then loaded from a copy of the framework at a path of its own (`<Documents>/.oodle-load/<digest>/`), so the build goes on without
-//! reopening the app. Only the boot of the game still needs a new process (`sys::fwload`, `ibuilder_boot_refused_reload`).
+//! When another build of the framework is already loaded at its path in this process, dyld would return that image: the decoder is then loaded from a copy at a
+//! path of its own (`<Documents>/.oodle-load/<digest>/`), so the build goes on. Only the boot of the game still needs a new process (`sys::fwload`,
+//! `ibuilder_boot_refused_reload`).
 
 use crate::adapters::{OodleDecodeFn, OodleProvider, OodleSession};
 use crate::error::{PipelineError, Result};
@@ -149,10 +147,9 @@ pub(crate) fn prune_unused_copies(framework: &Path) {
     }
 }
 
-/// Copies the framework bundle holding `framework` to `<Documents>/.oodle-load/<digest>/` and returns the copy's binary.
-/// Reuses an existing copy at that path when its length and SHA-256 already match (e.g. a second build/open of the same game
-/// in the same session), prunes stale copies from earlier sessions without unlinking copies mapped in this process, and stages
-/// new copies via a temporary directory renamed into place.
+/// Copies the framework bundle holding `framework` to `<Documents>/.oodle-load/<digest>/` (through a temporary folder renamed
+/// into place) and returns the copy's binary. A copy already there is reused when its length and SHA-256 match; stale copies
+/// of earlier sessions go, never one mapped in this process.
 pub fn load_copy(framework: &Path, digest: &[u8; 32]) -> std::io::Result<PathBuf> {
     use std::io::{Error, ErrorKind};
     let bundle = framework

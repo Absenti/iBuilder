@@ -3,7 +3,7 @@
 //! ```text
 //! shadersplit --romfs RomFS.img --main ExeFS/main --pkg out/pkg --tables out/tables --profile <folder with <title id>/game.tsv> --game <title id>
 //!             [--jobs 8] [--memo <folder>] [--dlc a.img,b.img] [--sibling-roms a.img,b.img] [--update-romfs RomFS2 --update-main main2] [--glslc-capture dir] [--nro-dir dir]
-//!             [--registered shader_map.tsv] [--record split.record] [--glslc-play captures.json] [--carve | --no-carve]
+//!             [--registered shader_map.tsv] [--record split.record] [--glslc-play captures.json] [--carve | --no-carve] [--readers a.ibr,b.ibr]
 //! ```
 
 use ibuilder_shadersplit::{Carve, CarveLimits, NoGate, OodleDecoder, Ruzstd, SplitOptions, split};
@@ -97,6 +97,7 @@ fn main() {
     let (mut registered, mut record, mut play) =
         (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let mut carve = Carve::from_env_or_fallback();
+    let mut readers = Vec::new();
     while let Some(k) = a.next() {
         let mut v = || {
             a.next()
@@ -154,6 +155,17 @@ fn main() {
             "--carve" => carve = Carve::On(CarveLimits::default()),
             "--carve-fallback" => carve = Carve::Fallback(CarveLimits::default()),
             "--no-carve" => carve = Carve::Off,
+            // format readers that are data (docs/OTA-READERS.md), from their texts: what the app gets in a signed pack
+            "--readers" => {
+                for p in v().split(',').filter(|s| !s.is_empty()) {
+                    let text =
+                        std::fs::read_to_string(p).unwrap_or_else(|e| usage(&format!("{p}: {e}")));
+                    match ibuilder_readers::Reader::parse(&text) {
+                        Ok(r) => readers.push(r),
+                        Err(e) => usage(&format!("{p}: {e}")),
+                    }
+                }
+            }
             _ => usage(&format!("unknown argument {k}")),
         }
     }
@@ -184,6 +196,8 @@ fn main() {
     o.glslc_play = play.as_deref();
     o.record = record.as_deref();
     o.carve = carve;
+    let readers = ibuilder_shadersplit::readers::Readers::new(readers);
+    o.readers = Some(&readers).filter(|r| !r.is_empty());
     let oodle_host = EnvOodleHost::from_env();
     o.oodle = oodle_host.as_ref().map(|h| h as &dyn OodleDecoder);
     let t0 = std::time::Instant::now();
@@ -208,7 +222,7 @@ fn main() {
 
 fn usage(why: &str) -> ! {
     eprintln!(
-        "shadersplit: {why}\nusage: shadersplit --romfs <RomFS.img|folder> --main <main NSO> --pkg <dir> --tables <dir> --profile <dir> --game <title id> [--jobs N] [--memo dir] [--dlc a,b] [--update-romfs R --update-main M] [--glslc-capture dir] [--nro-dir dir] [--registered shader_map.tsv] [--record split.record] [--glslc-play captures.json] [--carve | --no-carve]"
+        "shadersplit: {why}\nusage: shadersplit --romfs <RomFS.img|folder> --main <main NSO> --pkg <dir> --tables <dir> --profile <dir> --game <title id> [--jobs N] [--memo dir] [--dlc a,b] [--update-romfs R --update-main M] [--glslc-capture dir] [--nro-dir dir] [--registered shader_map.tsv] [--record split.record] [--glslc-play captures.json] [--carve | --no-carve] [--readers a.ibr,b.ibr]"
     );
     std::process::exit(2);
 }

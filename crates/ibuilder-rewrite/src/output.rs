@@ -203,6 +203,12 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
             "# CRITERION_MODE_OFF\t{mode_off:#x}\n# CRITERION_STEP_PTR\t{step_ptr:#x}\n# CRITERION_TICKS_OFF\t{ticks_off:#x}\n"
         ));
     }
+    if let Some((max_fps, period)) = rw.cryengine_fps {
+        f.push_str(&format!("# CRY_MAXFPS\t{max_fps:#x}\n"));
+        if let Some(period) = period {
+            f.push_str(&format!("# CRY_RENDER_PERIOD\t{period:#x}\n"));
+        }
+    }
     let timing_page = rw.key_page_off + 0x4000;
     if rw.level5_startup.is_some() {
         f.push_str(&format!("# FPS_STARTUP_INTERVAL\t{timing_page:#x}\n"));
@@ -247,6 +253,8 @@ pub(crate) fn finish(mut rw: Rw) -> Res<Rewritten> {
     for (n, o) in &rw.ue_cvars {
         f.push_str(&format!("# UE_CVAR:{n}\t{o:#x}\n"));
     }
+    f.push_str(&rw.quality.header());
+    f.push_str(&rw.wide);
     if rw.render_scale != 0 {
         if !(1..=9).contains(&rw.render_scale) {
             return Err(Fail::new(format!(

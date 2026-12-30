@@ -1,8 +1,6 @@
-//! Per-stage wall time and peak memory for a CLI run. The pipeline announces every step through the stage hook; a sampler thread reads the process's resident size and its
-//! `phys_footprint` (the number iOS's jetsam is expressed in) every `SAMPLE_EVERY` (`task_info`, the kernel's own numbers) and keeps the largest of each per step, and what each
-//! was when the step ended (what the stage left behind). `ru_maxrss` (the process high-water mark) is also read at every boundary, and a step that raised it has that as its resident
-//! peak: the kernel's maximum is exact whatever the sampling, so a spike between two samples is not lost there. The same holds for the footprint: the kernel's footprint high-water mark
-//! (`sys::mem::footprint_peak`, TASK_VM_INFO's `ledger_phys_footprint_peak`) is read at every boundary, and a step that raised it has it as its footprint peak (review r4 B4).
+//! Per-stage wall time and peak memory for a CLI run. A sampler thread reads the process's resident size and its `phys_footprint` (what iOS's jetsam counts)
+//! every `SAMPLE_EVERY` and keeps the largest of each per step, and what each was when the step ended. The kernel's own high-water marks (`ru_maxrss`,
+//! `sys::mem::footprint_peak`) are read at every boundary, and a step that raised one has it as its peak: exact, whatever the sampling.
 
 use ibuilder_pipeline::stage::{module_counter, set_stage_hook};
 use ibuilder_pipeline::sys::mem::{footprint_peak, mem_now};
@@ -25,10 +23,8 @@ pub struct Segment {
     pub footprint_at_end: u64,
 }
 
-/// How often the sampler reads the memory: the peaks that matter (a module's rewrite, the split's archives, the translation) last seconds, and the kernel keeps the exact resident
-/// high-water mark itself. It was 5 ms: 200 samples a second, ~85,000 kernel calls over a 141 s build (review r4 §6.3).
-/// Known limit (review r5 P16, accepted): a step shorter than this, or a spike between two samples, that does NOT raise `ru_maxrss` / the footprint high-water mark has only the values read at
-/// its two ends (and any sample that fell inside it) as its peaks: such a peak is below the process's earlier maximum, so it can be under-reported for that step, never for the run.
+/// How often the sampler reads the memory: the peaks that matter last seconds. Known limit: a spike between two samples that does NOT raise the process's
+/// high-water marks can be under-reported for that step, never for the run.
 pub const SAMPLE_EVERY: Duration = Duration::from_millis(100);
 
 struct State {

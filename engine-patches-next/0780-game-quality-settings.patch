@@ -1,0 +1,599 @@
+# iBuilderNX (Claude) 2026-12-24: the quality settings an Unreal or Unity game turned down for the Switch, raised again (DM_GAME_QUALITY=1 or 2, off by default), with the game's own values back when a frame no longer fits
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -23,6 +23,7 @@ DM_PRESENT_INTERVAL	choice	game=30 fps,display=60 fps	display	DM_GAME_PRESENT_DI
+ DM_FRAMEGEN	toggle	-	0	gfxapi:nvn	Game	Frame generation	Shows 60 frames a second while the game draws 30 by synthesizing a frame between each two presents. Less work and heat than 60 fps, with more input delay than real 60; fast motion can smear.	needs=DM_FPS_TARGET=30
+ DM_DYNAMIC_RESOLUTION	toggle	-	0	fixups:DYNAMIC_RESOLUTION	Game	Dynamic resolution	Lets the game lower its resolution under load. Turn off to keep full resolution for the selected console mode.
+ DM_RENDER_SCALE	range	0.5:1.0:0.05	1.0	fixups:RENDER_SCALE	Game	Render scale		level=basic
++DM_GAME_QUALITY	choice	0=Switch,1=High,2=Maximum	0	fixups:GAME_QUALITY	Game	Game quality	Raises the settings this game turned down for the Switch: view distance, distant models, shadows, antialiasing. Uses more GPU and some memory; the game's own values come back when a frame no longer fits.	level=basic
+ DM_OPMODE	choice	1=Docked,0=Handheld	DM_GAME_OPMODE	always	Game	Console mode		level=basic
+ DM_DISPLAY_RES	choice	auto=Automatic,720=720p,1080=1080p,1440=1440p,2160=4K	auto	vi-res	Game	TV resolution	Higher renders more pixels: slower and warmer.	needs=DM_OPMODE=1
+ DM_PRESENT_UPSCALE	choice	off=Standard,metalfx=MetalFX	off	always	Game	Upscaling	Uses more GPU time and can increase heat.
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3678,6 +3678,7 @@ __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine
+ static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
+ __attribute__((weak)) int dm_fps_lock_engine(void) { return g_engine_stub; }   // hle_fpslock.c: the host writes fps_target into an engine limiter of this main
+ __attribute__((weak)) int dm_fps_cut_active(void) { return 0; }   // loader.c: runtime-switched 60 fps MATCH_CUTS on TIMING_PAGE (the game sets its own present interval)
++__attribute__((weak)) int dm_game_quality_on; __attribute__((weak)) void dm_game_quality_present(double gpu_ms, double period_ms) { (void)gpu_ms; (void)period_ms; }   // hle_gamequality.c: DM_GAME_QUALITY
+ __attribute__((weak)) void dm_ue_cvar_tick(void) {}   // hle_uecvar.c: Unreal's texture streaming pool (profile ue_texture_pool)
+ int dm_movie_hz(void);   // hle_movie.c: the picture rate of the movie playing, 0 when none; graphics unit tests have no movie decoder
+ __attribute__((weak)) void dm_movie_present(uint64_t presents, int target) { (void)presents; (void)target; }
+@@ -4495,6 +4496,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
+     // GPU replay carries the submitted frame, even when a later CPU frame is already queued.
+     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
+     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
++    if (dm_game_quality_on) dm_game_quality_present(heat_gpu_ms(), (double)period / 1e6);
+     // Metal numbers presents across window recreation (Mina 60 ↔ 120), while o->presents starts over.
+     uint64_t pn = f + 1;
+     g_hold_ring[pn % 16] = (uint8_t)present_itv(o);
+diff --git a/dm/host/game_quality.h b/dm/host/game_quality.h
+new file mode 100644
+--- /dev/null
++++ b/dm/host/game_quality.h
+@@ -0,0 +1,96 @@
++// The quality settings a Switch release turned down, raised again (DM_GAME_QUALITY; hle_gamequality.c reads and writes the game, this file decides): pure functions, unit test tests/t_gamequality.c.
++// Two decisions. gq_target: what one setting becomes at a level, from the value the game gave it; a setting is never made worse than the game's. gq_gov_step: the level to run at, once a second:
++// the player's choice as long as the frame fits its budget, one level less after three seconds over it, and not again before a wait that doubles each time, so that the picture does not
++// go back and forth. A second the game did not play (a load, a pause of the process) says nothing about the budget
++#pragma once
++#include <stdint.h>
++#include <math.h>
++enum { GQ_GAME = 0, GQ_HIGH = 1, GQ_MAX = 2 };   // DM_GAME_QUALITY: the game's own values, high, maximum
++
++typedef enum { GQ_ATLEAST = 1, GQ_ATMOST, GQ_TIMES } gq_rule;   // at least / at most the level's number; the game's value times it, up to cap
++typedef struct { const char *name; uint8_t rule, is_float; float high, max, cap; } gq_row;   // high, max: 0 leaves the setting to the game at that level
++static inline double gq_target(const gq_row *r, double game, int level) {
++    double v = level >= GQ_MAX ? r->max : level == GQ_HIGH ? r->high : 0;
++    if (!v || !isfinite(game)) return game;
++    if (r->rule == GQ_ATMOST) return game > v ? v : game;
++    if (r->rule == GQ_TIMES) { v = game * v; if (r->cap && v > r->cap) v = r->cap; }
++    return v > game ? v : game;
++}
++// Two readings of one value: Unreal keeps a variable as text as well, so 1.8000001 written comes back 1.8
++static inline int gq_same(double a, double b) { return fabs(a - b) <= 1e-4 * fmax(fabs(a), fabs(b)); }
++// The value the setting should have at a level, as it is read back
++static inline double gq_value(const gq_row *r, double game, int level) { double t = gq_target(r, game, level); return r->is_float ? (double)(float)t : (double)(int64_t)t; }
++// One setting of a running game. The game may write its own value again (a settings screen, a new level): that is the new base, and the raise is made again on it. It may also write back
++// a value it read here: Asterix & Obelix saves lodBias before a cutscene, plays it at 100 and restores what it had saved, the raised one. Taken for the game's own, it would be raised
++// once more each time; a raised value of this base or of the one before it brings that base back
++typedef struct { double game, before, ours; uint8_t have, changed; } gq_val;
++static inline double gq_track(gq_val *s, const gq_row *r, double cur, int level) {   // cur: the value read now; returns the value the setting should have (cur: nothing to write)
++    if (!s->have) { s->game = s->before = cur; s->have = 1; }
++    else if (!gq_same(cur, s->ours) && !gq_same(cur, s->game)) {
++        int back = 0; double base[2] = {s->game, s->before};
++        for (int b = 0; b < 2 && !back; b++) for (int l = GQ_GAME; l <= GQ_MAX && !back; l++) if (gq_same(cur, gq_value(r, base[b], l))) { back = 1; if (b) { s->before = s->game; s->game = base[1]; } }
++        if (!back) { s->before = s->game; s->game = cur; }
++    }
++    double t = gq_value(r, s->game, level);
++    s->changed = !gq_same(t, cur); s->ours = t;
++    return t;
++}
++
++// Unreal (4.x, 5.x): console variables (hle_uecvar.c dm_ue_cvar's names, the rewriter's UE_Q rows). Shadow maps stop at 2048: four cascades of 4096 would take 256 MB
++static const gq_row GQ_UE[] = {
++    { "r.StaticMeshLODDistanceScale", GQ_ATMOST,  1, 1.0f, 0.5f, 0 },      // smaller: the detailed model is kept further away
++    { "r.ViewDistanceScale",          GQ_ATLEAST, 1, 1.0f, 1.5f, 0 },
++    { "foliage.LODDistanceScale",     GQ_ATLEAST, 1, 1.0f, 1.5f, 0 },
++    { "r.Shadow.MaxCSMResolution",    GQ_ATLEAST, 0, 2048, 2048, 0 },
++    { "r.Shadow.DistanceScale",       GQ_TIMES,   1, 0,    1.5f, 3.0f },
++};
++// Unity: QualitySettings, then the fields of the Universal Render Pipeline's asset, by name
++static const gq_row GQ_UNITY_LOD = { "lodBias", GQ_TIMES, 1, 2.0f, 3.0f, 6.0f };
++static const gq_row GQ_URP[] = {
++    { "m_MainLightShadowmapResolution", GQ_ATLEAST, 0, 2048, 4096, 0 },    // one atlas for every cascade: 4096 is 64 MB at most
++    { "m_ShadowDistance",               GQ_TIMES,   1, 0,    1.5f, 150.0f },
++    { "m_MSAA",                         GQ_ATLEAST, 0, 0,    4,    0 },
++};
++#define GQ_N(a) ((int)(sizeof(a) / sizeof *(a)))
++
++typedef struct { uint64_t now; double gpu_ms, frame_ms, gap_ms, period_ms; int frames, thermal; long room_mb; } gq_in;   // one second of play: gpu_ms < 0 not measured, thermal < 0 and room_mb < 0 unknown
++enum { GQ_WHY_NONE = 0, GQ_WHY_GPU, GQ_WHY_FRAME, GQ_WHY_HEAT, GQ_WHY_MEMORY, GQ_WHY_ROOM };   // why the level changed, for the log (ROOM: the frame has room again)
++typedef struct { int level, want, over, good, falls, stopped, started, why; uint64_t until; double was_gpu, was_frame; } gq_gov;
++#define GQ_SEC 1000000000ull
++#define GQ_OVER_S 3         // seconds over the budget before a level is given back
++#define GQ_GOOD_S 15        // seconds with room before one is taken again
++#define GQ_WAIT_S 30        // the first wait after a level was given back; it doubles each time
++#define GQ_FALLS 4          // after that many, the game keeps the level it holds
++#define GQ_ROOM_LOW 350     // MB the process may still take: under it the game's own values, for good
++#define GQ_ROOM_UP 700      // MB wanted before anything is raised
++static inline void gq_down(gq_gov *s, const gq_in *in, int to, int why, uint64_t wait_s) {
++    s->level = to; s->why = why; s->over = s->good = 0; s->until = in->now + wait_s * GQ_SEC; s->was_gpu = in->gpu_ms; s->was_frame = in->frame_ms;
++}
++static inline int gq_gov_step(gq_gov *s, int want, const gq_in *in) {   // returns the level to run at; s->why says what changed it, GQ_WHY_NONE when nothing did
++    double p = in->period_ms > 1 ? in->period_ms : 1000.0 / 60;
++    s->why = GQ_WHY_NONE;
++    int room = in->room_mb < 0 || in->room_mb >= GQ_ROOM_UP;
++    if (!s->started || want != s->want) {   // the start, or another choice of the player
++        *s = (gq_gov){ .started = 1, .want = want, .level = room ? want : GQ_GAME, .until = room ? 0 : in->now + GQ_WAIT_S * GQ_SEC, .why = room ? GQ_WHY_NONE : GQ_WHY_MEMORY };
++        return s->level;
++    }
++    if (in->room_mb >= 0 && in->room_mb < GQ_ROOM_LOW) { s->stopped = 1; if (s->level) gq_down(s, in, GQ_GAME, GQ_WHY_MEMORY, 0); return s->level; }
++    if (in->thermal >= 2) { if (s->level) gq_down(s, in, GQ_GAME, GQ_WHY_HEAT, 60); else if (s->until < in->now + 60 * GQ_SEC) s->until = in->now + 60 * GQ_SEC; s->good = 0; return s->level; }
++    if (in->frames < 5 || in->gap_ms > 400) { s->over = s->good = 0; return s->level; }   // it loads, or it was held
++    int gpu = in->gpu_ms > 0.92 * p, slow = in->frame_ms > 1.12 * p;
++    if (gpu || slow) {
++        s->good = 0; s->over += in->gpu_ms > 1.25 * p ? 2 : 1;
++        if (s->over >= GQ_OVER_S && s->level) {
++            uint64_t w = (uint64_t)GQ_WAIT_S << (s->falls < 5 ? s->falls : 5);
++            if (++s->falls >= GQ_FALLS) s->stopped = 1;
++            gq_down(s, in, s->level - 1, gpu ? GQ_WHY_GPU : GQ_WHY_FRAME, w);
++        }
++        return s->level;
++    }
++    s->over = 0;
++    s->good = in->gpu_ms < 0.60 * p && in->frame_ms < 1.05 * p ? s->good + 1 : 0;
++    if (s->level < want && !s->stopped && in->now >= s->until && s->good >= GQ_GOOD_S && room) {
++        s->level++; s->why = GQ_WHY_ROOM; s->good = 0; s->was_gpu = in->gpu_ms; s->was_frame = in->frame_ms;
++    }
++    return s->level;
++}
+diff --git a/dm/host/hle_gamequality.c b/dm/host/hle_gamequality.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/hle_gamequality.c
+@@ -0,0 +1,187 @@
++// DM_GAME_QUALITY: the quality settings an Unreal or Unity game turned down for the Switch, raised again while it runs (1 high, 2 maximum; unset or 0: nothing here reads or writes the game).
++// The rewriter found them by their names (crates/ibuilder-rewrite game_quality.rs; GAME_QUALITY, UE_Q, UNITY_Q rows of main's fixups, which nothing else reads):
++//  - Unreal: console variables. The value is written as hle_uecvar.c does, both threads' copies; the engine keeps some of them in a cache its scalability sink fills
++//    (ScalabilityCVarsSinkCallback, UE_Q_SINK), so that function is called after a write, as the engine does when a variable changes
++//  - Unity: QualitySettings.lodBias through the engine's own getter and setter; and, in a game that draws with the Universal Render Pipeline, the fields of its asset, found by name in
++//    the object's class (Il2CppClass keeps each field's name, type and offset), so in any version of the pipeline
++// Both run on the game's own main thread, where the engine expects these calls: dm_game_quality_poll is called at the head of the take-overs that thread calls every frame (the controller
++// and system message reads, hle_hid.c and hle_oe.c). game_quality.h decides the values and, once a second from the presents (hle_nvn.c), the level: a frame over its budget, heat or a
++// lack of memory give the game its own values back
++#include "hle.h"
++#include "game_quality.h"
++#include <TargetConditionals.h>
++#include <mach/mach.h>
++#include <os/proc.h>
++#include <pthread.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++int dm_game_quality_on;                          // hle_nvn.c calls dm_game_quality_present only when set
++static _Atomic int g_st = -1;   // -1 the switch not read yet, 0 off, 1 on
++static _Atomic int g_level, g_gen;               // the level the game should run at, and how often it changed
++static _Atomic(const char *) g_reason;           // what the last change was for (a static string), for the log line the main thread writes
++static gq_gov g_gov;
++static struct { char name[48]; uint64_t off; } g_row[24]; static int g_nrow;
++static uint8_t *g_base; static int g_unity; static uint64_t g_sink;
++static gq_val g_ue[GQ_N(GQ_UE)], g_lod, g_urp[GQ_N(GQ_URP)]; static struct { int have, aa, method; } g_fxaa;
++static int g_nlog;
++static uint64_t g_poll_next, g_t0, g_last; static int g_poll_gen = -1, g_n; static double g_gap;
++
++static int rd(uint64_t a, void *out, size_t n) { vm_size_t got = 0; return a >= 0x1000 && vm_read_overwrite(mach_task_self(), (vm_address_t)a, n, (vm_address_t)out, &got) == KERN_SUCCESS && got == n; }
++static void wr32(uint64_t a, uint32_t v) { void *p = (void *)(uintptr_t)a; dm_guest_write_prepare(p, 4); __atomic_store_n((uint32_t *)p, v, __ATOMIC_RELAXED); }
++static uint32_t bits(double v, int is_float) { if (!is_float) return (uint32_t)(int32_t)v; float f = (float)v; uint32_t u; memcpy(&u, &f, 4); return u; }
++static double value(uint32_t u, int is_float) { if (!is_float) return (double)(int32_t)u; float f; memcpy(&f, &u, 4); return isfinite(f) ? (double)f : 0; }
++static uint64_t row(const char *name) { for (int i = 0; i < g_nrow; i++) if (!strcmp(g_row[i].name, name)) return g_row[i].off; return 0; }
++static int want(void) { const char *e = getenv("DM_GAME_QUALITY"); int v = e ? atoi(e) : 0; return v < 0 ? 0 : v > GQ_MAX ? GQ_MAX : v; }
++
++// main's rows, straight from its fixups header: a build made before the rewriter knew them has none
++static int read_rows(void) {
++    const module_t *m = NULL; for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
++    if (!m || !m->dir) return 0;
++    char path[1100], line[256], key[48]; unsigned long long v; int found = 0; snprintf(path, sizeof path, "%s/main.fixups.tsv", m->dir);
++    FILE *f = fopen(path, "r"); if (!f) return 0;
++    g_base = m->base; g_nrow = 0; g_unity = 0;
++    while (fgets(line, sizeof line, f) && line[0] == '#') {
++        if (sscanf(line, "# %47s %llx", key, &v) != 2 || v >= m->size) continue;
++        const char *n = !strncmp(key, "UE_CVAR:", 8) ? key + 8 : !strncmp(key, "UE_Q:", 5) ? key + 5 : !strncmp(key, "UNITY_Q:", 8) ? key + 8 : NULL;
++        if (!strcmp(key, "GAME_QUALITY")) found = 1;
++        if (!strcmp(key, "UE_Q_SINK")) g_sink = v;
++        if (!n || g_nrow == (int)(sizeof g_row / sizeof *g_row)) continue;
++        if (key[1] == 'N') g_unity = 1;
++        strlcpy(g_row[g_nrow].name, n, sizeof g_row[0].name); g_row[g_nrow++].off = v;
++    }
++    fclose(f);
++    return found;
++}
++
++// what changed in this pass, one text for the log
++static char g_msg[700];
++static void note(const char *name, double was, double now) {
++    size_t n = strlen(g_msg); snprintf(g_msg + n, sizeof g_msg - n, "%s%s %g → %g", n ? ", " : "", name, was, now);
++}
++
++// ---------- Unreal ----------
++static uint64_t cvar(const char *name) { uint64_t o = row(name), v; return o && rd((uint64_t)(uintptr_t)g_base + o + 0x10, &v, sizeof v) ? v : 0; }   // the variable's two values, 0 before its constructor ran
++static void cvar_set(uint64_t v, uint32_t u) { wr32(v, u); wr32(v + 4, u); }
++static void unreal(int level) {
++    int cached = 0; const char *cap = getenv("DM_UE_VIEW_DISTANCE");   // the player lowered the distances himself (hle_uecvar.c): they stay his
++    for (int i = 0; i < GQ_N(GQ_UE); i++) {
++        const gq_row *r = &GQ_UE[i]; uint64_t v = cvar(r->name); uint32_t u;
++        if (!v || !rd(v, &u, 4) || (cap && *cap && strstr(r->name, "Distance") && r->rule != GQ_ATMOST)) continue;
++        double cur = value(u, r->is_float), to = gq_track(&g_ue[i], r, cur, level);
++        if (!g_ue[i].changed) continue;
++        cvar_set(v, bits(to, r->is_float)); note(r->name, cur, to); cached = 1;
++    }
++    // no antialiasing at all: the engine's own FXAA, before the game draws its HUD (a game that has one keeps it)
++    uint64_t q = cvar("r.PostProcessAAQuality"), m = cvar("r.DefaultFeature.AntiAliasing"); int32_t aa, method;
++    if (q && m && rd(q, &aa, 4) && rd(m, &method, 4)) {
++        if (level && !aa) { if (!g_fxaa.have) { g_fxaa.have = 1; g_fxaa.aa = aa; g_fxaa.method = method; } cvar_set(q, 4); cvar_set(m, 1); note("antialiasing (FXAA)", 0, 1); cached = 1; }
++        else if (!level && g_fxaa.have) { if (aa == 4 && method == 1) { cvar_set(q, (uint32_t)g_fxaa.aa); cvar_set(m, (uint32_t)g_fxaa.method); note("antialiasing (FXAA)", 1, 0); cached = 1; } g_fxaa.have = 0; }
++    }
++    if (cached && g_sink) ((void (*)(void))(uintptr_t)(g_base + g_sink))();
++}
++
++// ---------- Unity ----------
++static int cstr(uint64_t a, char *o, size_t n) { for (size_t k = 0; k + 1 < n; k++) { if (!rd(a + k, o + k, 1)) return 0; if (!o[k]) return k > 0; if (o[k] < 33 || o[k] > 126) return 0; } return 0; }
++// The pipeline's asset: the managed object itself (up to 2023), or a handle that points at it (Unity 6). Its class holds the name at +0x10 and, at an offset that moves between versions,
++// the table of its fields: 32 bytes each, {name, type, class, offset, token}, recognised by the class pointer every entry carries
++static uint64_t g_urp_class; static int32_t g_urp_off[GQ_N(GQ_URP)];
++static uint64_t urp_asset(void) {
++    uint64_t f = row("render_pipeline"), v, k, s; char n[64]; if (!f) return 0;
++    v = ((uint64_t (*)(void))(uintptr_t)(g_base + f))();
++    for (int pass = 0; v && pass < 2; pass++) {
++        uint64_t o = v; if (pass && !rd(v & ~7ull, &o, 8)) return 0;
++        if (o & 7 || !rd(o, &k, 8) || !rd(k + 0x10, &s, 8) || !cstr(s, n, sizeof n)) continue;
++        if (strcmp(n, "UniversalRenderPipelineAsset")) return 0;
++        if (k == g_urp_class) return o;
++        g_urp_class = k; memset(g_urp_off, 0, sizeof g_urp_off); memset(g_urp, 0, sizeof g_urp);
++        for (uint64_t at = 0x40; at < 0x100; at += 8) {
++            uint64_t t, c, nm; char fn[64]; if (!rd(k + at, &t, 8) || !rd(t + 0x10, &c, 8) || c != k || !rd(t, &nm, 8) || !cstr(nm, fn, sizeof fn)) continue;
++            for (int i = 0; i < 400 && rd(t + 32u * (uint64_t)i, &nm, 8) && rd(t + 32u * (uint64_t)i + 0x10, &c, 8) && c == k && cstr(nm, fn, sizeof fn); i++) {
++                int32_t off; if (!rd(t + 32u * (uint64_t)i + 0x18, &off, 4)) break;
++                for (int r = 0; r < GQ_N(GQ_URP); r++) if (!strcmp(fn, GQ_URP[r].name) && off >= 0x10 && off < 0x1000) g_urp_off[r] = off;
++            }
++            break;
++        }
++        return o;
++    }
++    return 0;
++}
++static void unity(int level) {
++    uint64_t get = row("get_lodBias"), set = row("set_lodBias");
++    if (get && set) {
++        double cur = ((float (*)(void))(uintptr_t)(g_base + get))(), to = gq_track(&g_lod, &GQ_UNITY_LOD, cur, level);
++        if (g_lod.changed) { ((void (*)(float))(uintptr_t)(g_base + set))((float)to); note(GQ_UNITY_LOD.name, cur, to); }
++    }
++    uint64_t o = urp_asset();
++    for (int i = 0; o && i < GQ_N(GQ_URP); i++) {
++        const gq_row *r = &GQ_URP[i]; uint32_t u; if (!g_urp_off[i] || !rd(o + (uint64_t)g_urp_off[i], &u, 4)) continue;
++        double cur = value(u, r->is_float), to = gq_track(&g_urp[i], r, cur, level);
++        if (g_urp[i].changed) { wr32(o + (uint64_t)g_urp_off[i], bits(to, r->is_float)); note(r->name, cur, to); }
++    }
++}
++
++// ---------- the two threads ----------
++static void start(void) {   // first present of the game: the switch, then what the rewriter found
++    int w = want(); atomic_store(&g_st, 0); if (!w) return;
++    if (g_is_arm32 || !read_rows()) { LOG("[quality] DM_GAME_QUALITY=%d: no Unreal or Unity settings found in this game; it keeps its own", w); return; }
++    LOG("[quality] DM_GAME_QUALITY=%d (%s): %s, %d settings found by name%s", w, w == GQ_MAX ? "maximum" : "high", g_unity ? "Unity" : "Unreal", g_nrow, g_sink ? ", and the engine's cache of them" : "");
++    atomic_store(&g_st, 1);
++}
++// Whether this thread is the one the engine's settings belong to: Unity's main thread, Unreal's GameThread (the first thread itself in a game that makes none)
++static int game_thread(void) {
++    static __thread int8_t is; if (is) return is > 0;
++    char n[64] = ""; pthread_getname_np(pthread_self(), n, sizeof n);
++    static _Atomic int named; int ue = strstr(n, "GameThread") != NULL; if (ue) atomic_store(&named, 1);
++    if (!ue && !strstr(n, "main thread")) { is = -1; return 0; }
++    if (ue || g_unity) is = 1;
++    return is > 0 || !atomic_load(&named);
++}
++void dm_game_quality_poll(void) {
++    if (atomic_load_explicit(&g_st, memory_order_relaxed) <= 0) return;
++    static _Atomic int busy;
++    int g = atomic_load(&g_gen); if (!g) return;   // no second of play measured yet
++    uint64_t now = now_ns(); if ((g == g_poll_gen && now < g_poll_next) || !game_thread() || atomic_exchange(&busy, 1)) return;
++    int level = atomic_load(&g_level), fresh = g != g_poll_gen; g_poll_next = now + GQ_SEC; g_poll_gen = g; g_msg[0] = 0;
++    if (g_unity) unity(level); else unreal(level);
++    const char *why = atomic_exchange(&g_reason, NULL);
++    if ((g_msg[0] || (fresh && why)) && g_nlog++ < 60)
++        LOG("[quality] level %d%s%s: %s", level, why ? ", " : fresh ? "" : ", the game set its own values again", why ? why : "", g_msg[0] ? g_msg : "nothing to change");
++    atomic_store(&busy, 0);
++}
++__attribute__((weak)) int dm_thermal_now(void) { return -1; }   // as hle_nvn.c's: iOS has the strong one (front_ios.m)
++int dm_thermal_script(void);
++void dm_game_quality_present(double gpu_ms, double period_ms) {   // the present thread, every frame
++    int st = atomic_load_explicit(&g_st, memory_order_relaxed); if (st < 0) { start(); st = atomic_load(&g_st); if (!st) dm_game_quality_on = 0; }
++    if (!st) return;
++    uint64_t now = now_ns(); double d = g_last ? (now - g_last) / 1e6 : 0; g_last = now; if (d > g_gap) g_gap = d; g_n++;
++    if (!g_t0) { g_t0 = now; g_n = 0; g_gap = 0; return; }
++    if (now - g_t0 < GQ_SEC) return;
++    gq_in in = { .now = now, .gpu_ms = gpu_ms, .frame_ms = (now - g_t0) / 1e6 / g_n, .gap_ms = g_gap, .period_ms = period_ms, .frames = g_n, .thermal = -1, .room_mb = -1 };
++    g_t0 = now; g_n = 0; g_gap = 0;
++    if ((in.thermal = dm_thermal_script()) < 0) in.thermal = dm_thermal_now();
++#if TARGET_OS_IPHONE
++    in.room_mb = (long)(os_proc_available_memory() >> 20);
++#endif
++    int had = g_gov.started, l = gq_gov_step(&g_gov, want(), &in);
++    if (had && l == atomic_load(&g_level)) return;
++    static char why[160]; double p = in.period_ms > 1 ? in.period_ms : 1000.0 / 60; long wait_s = g_gov.until > now ? (long)((g_gov.until - now) / GQ_SEC) : 0;
++    char next[48]; if (g_gov.stopped) strcpy(next, "kept for this session"); else snprintf(next, sizeof next, "next try in %ld s at the earliest", wait_s);
++    switch (g_gov.why) {
++    case GQ_WHY_GPU: snprintf(why, sizeof why, "back a step: the GPU takes %.1f ms, the frame has %.1f (%s)", in.gpu_ms, p, next); break;
++    case GQ_WHY_FRAME: snprintf(why, sizeof why, "back a step: a frame takes %.1f ms, it has %.1f (%s)", in.frame_ms, p, next); break;
++    case GQ_WHY_HEAT: snprintf(why, sizeof why, "the game's own values: the device is hot (%s)", next); break;
++    case GQ_WHY_MEMORY: snprintf(why, sizeof why, "the game's own values: only %ld MB of memory left (%s)", in.room_mb, next); break;
++    case GQ_WHY_ROOM: snprintf(why, sizeof why, "a step up again: the GPU takes %.1f ms of %.1f", in.gpu_ms, p); break;
++    default: strcpy(why, "as chosen");
++    }
++    atomic_store(&g_reason, why); atomic_store(&g_level, l); atomic_fetch_add(&g_gen, 1);
++}
++void dm_game_quality_arm(void) { const char *e = getenv("DM_GAME_QUALITY"); dm_game_quality_on = e && atoi(e) > 0; }   // before the game runs (main.c): off, no present asks
++// The next game in the same process reads its own switch and its own main
++void dm_game_quality_teardown(void) {
++    dm_game_quality_on = 0; atomic_store(&g_st, -1); atomic_store(&g_level, 0); atomic_store(&g_gen, 0); atomic_store(&g_reason, NULL);
++    memset(&g_gov, 0, sizeof g_gov); memset(g_ue, 0, sizeof g_ue); memset(g_urp, 0, sizeof g_urp); memset(&g_lod, 0, sizeof g_lod); memset(&g_fxaa, 0, sizeof g_fxaa);
++    memset(g_urp_off, 0, sizeof g_urp_off); g_urp_class = g_sink = g_poll_next = g_t0 = g_last = 0; g_poll_gen = -1; g_n = 0; g_gap = 0; g_nrow = g_nlog = g_unity = 0; g_base = NULL;
++}
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -767,7 +767,9 @@ static void fill_pad_slot(int p, uint64_t *b, int32_t a[4], uint32_t shown) {
+         a[1] = pick(a[1], jy);
+     }
+ }
++__attribute__((weak)) void dm_game_quality_poll(void) {}   // hle_gamequality.c: the game's main thread is here every frame
+ static void fill(NpadState *s, uint32_t id, uint32_t style) {
++    dm_game_quality_poll();
+     memset(s, 0, sizeof *s);
+     s->sampling = atomic_fetch_add(&g_sampling, 1) + 1;
+     npad_ref ref = npad_resolve(id);
+@@ -2228,7 +2230,7 @@ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_16NpadJoyLeftStateERKj", "left Joy-Con
+ HLE_FORCE("_ZN2nn3hid12GetNpadStateEPNS0_17NpadJoyRightStateERKj", "right Joy-Con current state (not connected on the host)", void, h_hid_StateJoyRight, NpadState *s, const uint32_t *id) { fill(s, *id, STYLE_JOYRIGHT); }
+ 
+ static uint32_t g_comm_mode, g_hh_mode;
+-HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { return (int)atomic_load(&g_hold_type); }
++HLE_FORCE("_ZN2nn3hid18GetNpadJoyHoldTypeEv", "Joy-Con hold orientation: returns the value that was set", int, h_hid_GetHold, void) { dm_game_quality_poll(); return (int)atomic_load(&g_hold_type); }
+ HLE_FORCE("_ZN2nn3hid24GetSupportedNpadStyleSetEv", "supported controller styles: all", uint32_t, h_hid_GetStyles, void) { return atomic_load(&g_styles_supported); }
+ HLE_FORCE("_ZN2nn3hid24GetNpadCommunicationModeEv", "wireless communication mode: returns the value that was set", int, h_hid_GetComm, void) { return (int)g_comm_mode; }
+ HLE_FORCE("_ZN2nn3hid24SetNpadCommunicationModeENS0_21NpadCommunicationModeE", "wireless communication mode; the host only records it", void, h_hid_SetComm, int m) { g_comm_mode = (uint32_t)m; }
+diff --git a/dm/host/hle_lifecycle.c b/dm/host/hle_lifecycle.c
+--- a/dm/host/hle_lifecycle.c
++++ b/dm/host/hle_lifecycle.c
+@@ -110,6 +110,7 @@ __attribute__((weak, visibility("hidden"))) void dm_msl_trailer_teardown(void) {
+ __attribute__((weak)) void dm_fs_teardown(void) {}
+ __attribute__((weak)) void dm_ue_malloc_teardown(void) {}
+ __attribute__((weak)) void dm_ue_cvar_teardown(void) {}
++__attribute__((weak)) void dm_game_quality_teardown(void) {}
+ __attribute__((weak)) void dm_guest_clock_wake_teardown(void) {}
+ __attribute__((weak)) void dm_sf_stop_all(void) {}
+ __attribute__((weak)) void dm_sf_teardown(void) {}
+@@ -169,6 +170,7 @@ void dm_host_teardown_for_shell(void) {
+     dm_guest_memory_release(1);
+     dm_ue_malloc_teardown();
+     dm_ue_cvar_teardown();
++    dm_game_quality_teardown();
+     dm_exl_teardown();
+     dm_jit_teardown();   // before the loader, which unmaps the plugin and the layout the image lies in
+     dm_modules_teardown();
+diff --git a/dm/host/hle_oe.c b/dm/host/hle_oe.c
+--- a/dm/host/hle_oe.c
++++ b/dm/host/hle_oe.c
+@@ -637,7 +637,9 @@ static unsigned mq_pop(uint32_t *msg, int block) {
+     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
+     return ok;
+ }
++__attribute__((weak)) void dm_game_quality_poll(void) {}   // hle_gamequality.c: the game's main thread, in most engines
+ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue; front end state changes are queued", unsigned, h_oe_TryPopMsg, uint32_t *msg) {
++    dm_game_quality_poll();
+     return mq_pop(msg, 0);
+ }
+ // The ARM32 SDK cannot wait on the host pointer returned by h_oe_GetMsgEv.
+diff --git a/dm/host/main.c b/dm/host/main.c
+--- a/dm/host/main.c
++++ b/dm/host/main.c
+@@ -209,6 +209,7 @@ int main(int argc, char **argv) {
+         void crash_thread_init(void); crash_thread_init();   // The signal alternate stack is per thread: loading installed it on another thread, so add it for this thread
+         LOG("host loading already finished early in the background (dm_host_preload_start)");
+     } else host_preload(argc, argv);
++    { void dm_game_quality_arm(void); dm_game_quality_arm(); }   // DM_GAME_QUALITY (hle_gamequality.c)
+     { void dm_fps_state_apply(void); dm_fps_state_apply(); }   // frame rate and render scale into the frame step state page (loader.c): the iOS launcher sets them after the loading began
+     dm_mods_report();   // the mods this run starts with (hle_mods.c): after preload joins so iOS launcher setenv calls have finished and environ can be walked safely
+     dm_session_events_start();
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -35,6 +35,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
+ 	$(B)/t_audio_stats
+ 	$(B)/t_fpslock
+ 	$(B)/t_uecvar
++	$(B)/t_gamequality
+ 	$(B)/t_oodle
+ 	$(B)/t_ue_heap_span
+ 	$(B)/t_audren_work
+@@ -328,6 +329,9 @@ $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ run: $(B)/t_ue_heap_span
+ $(B)/t_ue_heap_span: t_ue_heap_span.c ../hle_uemalloc.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(GINC) -o $@ t_ue_heap_span.c
++run: $(B)/t_gamequality
++$(B)/t_gamequality: t_gamequality.c ../hle_gamequality.c ../game_quality.h ../hle.h ../dm.h $(GAME_H) | $(B)
++	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_gamequality.c ../hle_profile.c
+ run: $(B)/t_uecvar
+ $(B)/t_uecvar: t_uecvar.c ../hle_uecvar.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_uecvar.c ../hle_profile.c
+diff --git a/dm/host/tests/t_gamequality.c b/dm/host/tests/t_gamequality.c
+new file mode 100644
+--- /dev/null
++++ b/dm/host/tests/t_gamequality.c
+@@ -0,0 +1,130 @@
++// DM_GAME_QUALITY (hle_gamequality.c, game_quality.h): what a setting becomes at each level, the level the frame's budget allows, and both engines on a small stand-in for the game's
++// main: Unreal's console variables and the function that caches them, Unity's lodBias calls and the fields of its pipeline's asset, found by name
++#include "../hle_gamequality.c"
++#include <assert.h>
++#include <mach-o/ldsyms.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++static module_t mods[1]; module_t *g_mod = mods; int g_nmod = 1; int g_is_arm32;
++static uint64_t t_now = 5 * GQ_SEC; uint64_t now_ns(void) { return t_now; }
++static int t_hot = -1; int dm_thermal_script(void) { return t_hot; }
++static int writes; void dm_guest_write_prepare(void *p, size_t n) { (void)p; assert(n == 4); writes++; }
++
++// ---------- the decisions ----------
++static gq_in second(uint64_t *t, double gpu, double frame) { *t += GQ_SEC; return (gq_in){ .now = *t, .gpu_ms = gpu, .frame_ms = frame, .gap_ms = frame, .period_ms = 16.667, .frames = 60, .thermal = 0, .room_mb = 2000 }; }
++static void values(void) {
++    gq_row most = { "", GQ_ATMOST, 1, 1.0f, 0.5f, 0 }, least = { "", GQ_ATLEAST, 0, 2048, 4096, 0 }, times = { "", GQ_TIMES, 1, 0, 1.5f, 3.0f };
++    assert(gq_target(&most, 3, GQ_HIGH) == 1 && gq_target(&most, 3, GQ_MAX) == 0.5 && gq_target(&most, 0.25, GQ_MAX) == 0.25 && gq_target(&most, 3, GQ_GAME) == 3);
++    assert(gq_target(&least, 1024, GQ_HIGH) == 2048 && gq_target(&least, 8192, GQ_MAX) == 8192);
++    assert(gq_target(&times, 1.2, GQ_HIGH) == 1.2 && gq_target(&times, 4, GQ_MAX) == 4 && gq_target(&times, 2.5, GQ_MAX) == 3);
++    // the game's writes: its own value is the new base, its restore of a raised value is not
++    gq_row lod = GQ_UNITY_LOD; gq_val s = {0};
++    assert(gq_track(&s, &lod, 1, GQ_MAX) == 3 && s.changed && gq_track(&s, &lod, 3, GQ_MAX) == 3 && !s.changed);
++    assert(gq_track(&s, &lod, 100, GQ_MAX) == 100 && !s.changed);                        // a cutscene's own value, above the cap
++    assert(gq_track(&s, &lod, 3, GQ_MAX) == 3 && !s.changed && s.game == 1);             // what it had saved: ours, raised from 1
++    assert(gq_track(&s, &lod, 3, GQ_GAME) == 1 && s.changed);                            // the level goes back: the game's value
++    assert(gq_track(&s, &lod, 1.5, GQ_HIGH) == 3 && s.game == 1.5);                      // a new value of the game
++    s = (gq_val){0}; assert(fabs(gq_track(&s, &times, (double)1.2f, GQ_MAX) - 1.8) < 1e-6); gq_track(&s, &times, 1, GQ_MAX);
++    gq_track(&s, &times, (double)1.8f, GQ_MAX); assert(!s.changed && s.game == (double)1.2f);   // 1.8000001 written, 1.8 read back through Unreal's text
++}
++static void governor(void) {
++    gq_gov g = {0}; uint64_t t = 100 * GQ_SEC; gq_in in = second(&t, 8, 16.7);
++    assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX);
++    for (int i = 0; i < 100; i++) { in = second(&t, 14, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }    // inside the budget: it stays
++    for (int i = 0; i < 2; i++) { in = second(&t, 16, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }
++    in = second(&t, 9, 16.7); gq_gov_step(&g, GQ_MAX, &in);                                                        // two seconds over: nothing
++    for (int i = 0; i < 2; i++) { in = second(&t, 16, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }
++    in = second(&t, 16, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_HIGH && g.why == GQ_WHY_GPU);              // three: one level
++    int up = 0; while (g.level == GQ_HIGH) { in = second(&t, 9, 16.7); gq_gov_step(&g, GQ_MAX, &in); up++; }
++    assert(up >= GQ_WAIT_S && up <= GQ_WAIT_S + 1 && g.why == GQ_WHY_ROOM);                                        // room again: not before the wait
++    // it does not fit: every fall waits twice as long, and after GQ_FALLS it stays down
++    uint64_t t0 = t; int changes = 0, was = g.level, n = 0;
++    for (; n < 3600; n++) { double gpu = g.level == GQ_MAX ? 18 : 9; in = second(&t, gpu, 16.7); gq_gov_step(&g, GQ_MAX, &in); changes += g.level != was; was = g.level; }
++    assert(g.level == GQ_HIGH && g.stopped && changes == 5 && t > t0);
++    // a frame too long for another reason than the GPU counts too; a load says nothing
++    g = (gq_gov){0}; in = second(&t, 5, 16.7); gq_gov_step(&g, GQ_HIGH, &in);
++    for (int i = 0; i < 10; i++) { in = second(&t, 5, 40); in.gap_ms = 900; assert(gq_gov_step(&g, GQ_HIGH, &in) == GQ_HIGH); }
++    for (int i = 0; i < 3; i++) { in = second(&t, 5, 20); gq_gov_step(&g, GQ_HIGH, &in); }
++    assert(g.level == GQ_GAME && g.why == GQ_WHY_FRAME);
++    // a game at 30: its budget is 33 ms
++    g = (gq_gov){0}; for (int i = 0; i < 60; i++) { in = second(&t, 25, 33.4); in.period_ms = 33.333; assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_MAX); }
++    // heat gives the game's values back at once, and holds them a minute after it
++    g = (gq_gov){0}; in = second(&t, 5, 16.7); gq_gov_step(&g, GQ_HIGH, &in); in = second(&t, 5, 16.7); in.thermal = 2; assert(gq_gov_step(&g, GQ_HIGH, &in) == GQ_GAME && g.why == GQ_WHY_HEAT);
++    n = 0; while (!g.level) { in = second(&t, 5, 16.7); gq_gov_step(&g, GQ_HIGH, &in); n++; } assert(n >= 59 && n <= 61);
++    // memory: nothing raised without room, and back for good when it runs out
++    g = (gq_gov){0}; in = second(&t, 5, 16.7); in.room_mb = 500; assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_GAME && g.why == GQ_WHY_MEMORY);
++    for (int i = 0; i < 40; i++) { in = second(&t, 5, 16.7); in.room_mb = 500; assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_GAME); }
++    in = second(&t, 5, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_HIGH);
++    in = second(&t, 5, 16.7); in.room_mb = 200; assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_GAME);
++    for (int i = 0; i < 400; i++) { in = second(&t, 5, 16.7); assert(gq_gov_step(&g, GQ_MAX, &in) == GQ_GAME); }
++}
++
++// ---------- the game's side ----------
++#define OFF(p) ((unsigned long long)((uint8_t *)(p) - (uint8_t *)&_mh_execute_header))
++typedef struct { void *vt, *target, *value; } cvar_obj;
++static int32_t v_lod[2], v_dist[2], v_csm[2] = {1024, 1024}, v_shd[2], v_aa[2], v_def[2] = {3, 3}, v_view[2];
++static cvar_obj c_lod = {0, 0, v_lod}, c_csm = {0, 0, v_csm}, c_shd = {0, 0, v_shd}, c_aa = {0, 0, v_aa}, c_def = {0, 0, v_def}, c_view = {0, 0, v_view};
++static int sinks, sunk; __attribute__((used)) static void sink_fn(void) { sinks++; sunk = v_csm[0]; }
++static void setf(int32_t *v, float f) { memcpy(v, &f, 4); memcpy(v + 1, &f, 4); }
++static float getf(const int32_t *v) { float f; memcpy(&f, v, 4); assert(v[0] == v[1]); return f; }
++
++static float u_lod = 1; static float lod_get(void) { return u_lod; } static void lod_set(float f) { u_lod = f; }
++typedef struct { const char *name; void *type, *klass; int32_t off; uint32_t token; } field;
++static struct { void *image, *gc; const char *name, *space; void *more[12]; field *fields; void *rest[8]; } klass = {0, 0, "UniversalRenderPipelineAsset", "UnityEngine.Rendering.Universal", {0}, NULL, {0}};
++static struct { void *klass, *monitor; int32_t pad[4], msaa, res; float dist; } asset = {&klass, 0, {0}, 1, 1024, 25};
++static field fields[] = {{"m_Renderers", 0, &klass, 0x10, 0}, {"m_MSAA", 0, &klass, 0x20, 0}, {"m_MainLightShadowmapResolution", 0, &klass, 0x24, 0}, {"m_ShadowDistance", 0, &klass, 0x28, 0}, {0}};
++static void *handle = &asset; static int by_handle; static void *pipeline(void) { return by_handle ? (void *)&handle : (void *)&asset; }
++
++static void fixups(const char *dir, const char *rows) {
++    char p[600]; snprintf(p, sizeof p, "%s/main.fixups.tsv", dir); FILE *f = fopen(p, "w"); assert(f);
++    fprintf(f, "# PATCH_OFF\t-0x1000\n%smain_row\t0\n", rows); fclose(f);
++    strcpy(g_mod[0].name, "main"); g_mod[0].dir = dir; g_mod[0].base = (uint8_t *)&_mh_execute_header; g_mod[0].size = 1u << 30;
++}
++static void play(int s, double gpu) { for (int i = 0; i < 60 * s; i++) { t_now += GQ_SEC / 60 + 1; if (dm_game_quality_on) dm_game_quality_present(gpu, 16.667); dm_game_quality_poll(); } }
++
++static void game(int which, const char *dir) {
++    char rows[1500]; const char *ue = "# GAME_QUALITY\t6\n# UE_CVAR:r.ViewDistanceScale\t%#llx\n# UE_CVAR:r.Shadow.DistanceScale\t%#llx\n# UE_Q:r.StaticMeshLODDistanceScale\t%#llx\n# UE_Q:r.Shadow.MaxCSMResolution\t%#llx\n"
++                                      "# UE_Q:r.PostProcessAAQuality\t%#llx\n# UE_Q:r.DefaultFeature.AntiAliasing\t%#llx\n# UE_Q_SINK\t%#llx\n";
++    snprintf(rows, sizeof rows, ue, OFF(&c_view), OFF(&c_shd), OFF(&c_lod), OFF(&c_csm), OFF(&c_aa), OFF(&c_def), OFF(sink_fn));
++    setf(v_lod, 3); setf(v_shd, 1.2f); setf(v_view, 0.6f); setf(v_dist, 1);
++    if (which == 0) {   // off: nothing is read or written, whatever the rewriter found
++        fixups(dir, rows); pthread_setname_np("0x1002 GameThread"); dm_game_quality_arm(); play(5, 5); assert(!dm_game_quality_on && !writes && getf(v_lod) == 3 && !sinks); return;
++    }
++    if (which == 1) {   // another engine: chosen, and still nothing
++        fixups(dir, "# UE_CVAR:r.ViewDistanceScale\t0x10\n"); setenv("DM_GAME_QUALITY", "2", 1); pthread_setname_np("0x1001 main thread"); dm_game_quality_arm(); play(5, 5);
++        assert(!dm_game_quality_on && !writes); return;
++    }
++    if (which == 2) {   // Unreal
++        fixups(dir, rows); setenv("DM_GAME_QUALITY", "1", 1); pthread_setname_np("0x1003 RHIThread"); dm_game_quality_arm(); play(3, 5); assert(!writes);   // not the game's thread
++        return;
++    }
++    if (which == 3) {
++        fixups(dir, rows); setenv("DM_GAME_QUALITY", "1", 1); pthread_setname_np("0x1002 GameThread"); dm_game_quality_arm(); play(3, 5);
++        assert(getf(v_lod) == 1 && getf(v_view) == 1 && v_csm[1] == 2048 && getf(v_shd) == 1.2f && v_aa[0] == 4 && v_def[0] == 1 && sinks == 1 && sunk == 2048);
++        int w = writes; play(5, 5); assert(writes == w && sinks == 1);                                     // nothing more to do
++        setf(v_lod, 2); play(2, 5); assert(getf(v_lod) == 1 && sinks == 2);                                // the game set it again
++        play(6, 20); assert(getf(v_lod) == 2 && v_csm[0] == 1024 && getf(v_view) == 0.6f && !v_aa[0] && v_def[1] == 3 && sinks == 3 && sunk == 1024);   // over the budget: all back
++        dm_game_quality_teardown(); assert(!dm_game_quality_on && !g_nrow);
++        setenv("DM_UE_VIEW_DISTANCE", "0.6", 1); dm_game_quality_arm(); play(3, 5); assert(getf(v_view) == 0.6f && getf(v_lod) == 1); return;   // distances the player lowered stay
++    }
++    klass.fields = fields; by_handle = which == 5;
++    snprintf(rows, sizeof rows, "# GAME_QUALITY\t3\n# UNITY_Q:get_lodBias\t%#llx\n# UNITY_Q:set_lodBias\t%#llx\n# UNITY_Q:render_pipeline\t%#llx\n", OFF(lod_get), OFF(lod_set), OFF(pipeline));
++    fixups(dir, rows); setenv("DM_GAME_QUALITY", "2", 1); pthread_setname_np("0x1001 main thread"); dm_game_quality_arm(); play(3, 5);
++    assert(u_lod == 3 && asset.msaa == 4 && asset.res == 4096 && asset.dist == 37.5f);
++    t_hot = 2; play(2, 5); assert(u_lod == 1 && asset.msaa == 1 && asset.res == 1024 && asset.dist == 25);
++    t_hot = -1; setenv("DM_GAME_QUALITY", "1", 1); play(3, 5); assert(u_lod == 2 && asset.msaa == 1 && asset.res == 2048 && asset.dist == 25);
++    if (which == 5) return;
++    dm_game_quality_teardown(); u_lod = 1; klass.name = "HDRenderPipelineAsset"; asset.res = 1024; dm_game_quality_arm(); play(3, 5); assert(u_lod == 2 && asset.res == 1024);   // another pipeline: only lodBias
++}
++
++int main(void) {
++    values(); governor();
++    char dir[] = "/tmp/t_gamequality.XXXXXX"; assert(mkdtemp(dir));
++    for (int i = 0; i < 6; i++) {
++        pid_t p = fork(); assert(p >= 0); if (!p) { game(i, dir); _exit(0); }
++        int st; assert(waitpid(p, &st, 0) == p); assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
++    }
++    char f[64]; snprintf(f, sizeof f, "%s/main.fixups.tsv", dir); unlink(f); rmdir(dir);
++    puts("game quality: the values and the levels, Unreal's variables and their cache, Unity's lodBias and pipeline fields; off or another engine, nothing written");
++}
+diff --git a/dm/ios/Sources/player_env.h b/dm/ios/Sources/player_env.h
+--- a/dm/ios/Sources/player_env.h
++++ b/dm/ios/Sources/player_env.h
+@@ -19,6 +19,7 @@ static inline int dm_player_diagnostic_key(const char *key) {
+         "DM_FPS_HOLD", "DM_FPS_TARGET", "DM_FRAMEGEN", "DM_FRAMEGEN_ENGINE", "DM_FRAMEGEN_SCALE",
+         "DM_FRAMEWORK", "DM_FRAMEWORK_NAME", "DM_FRAMEWORK_ONLY", "DM_FULLSCREEN",
+         "DM_FX_DIRECT", "DM_FX_INPLACE", "DM_GAME_ENV", "DM_GAME_MENU_TEXT",
++        "DM_GAME_QUALITY",
+         "DM_GIP_PADS", "DM_GPU_KEEP", "DM_GUEST_FILE", "DM_GUEST_FILE_CHUNK",
+         "DM_GUEST_FILE_DIR", "DM_GUEST_FILE_HOST", "DM_GUEST_FILE_MIN_FREE", "DM_HDR",
+         "DM_HEAT_GEARS", "DM_HEAT_GPU_TIME",
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -93,6 +93,7 @@ DM_GAMES_DIR	path	Profile folders outside the repository, separated by `:`, sear
+ DM_GAMES_FIRST	switch	`=1` searches `DM_GAMES_DIR` before `dm/games`, so a provisional or derived profile wins over the game's own (the NSP script's `--provisional`)
+ DM_GAME_ENV	switch	`KEY=VALUE` pairs, separated by spaces, that the game's own `getenv` returns, in place of the profile's `game_env` (`hle_os.c`); any other name goes to the SDK's empty environment
+ DM_GAME_MENU_TEXT	switch	Localized labels for the iOS in-game gear menu, one per line ([Starting a game](frontends.md#starting-a-game)). An empty or missing line keeps the English label
++DM_GAME_QUALITY	player	`1` (high) or `2` (maximum) raises the quality settings an Unreal or Unity game turned down for the Switch (distant models, view distance, shadow maps, antialiasing), found by name in its main (`hle_gamequality.c`; docs/reference/rendering.md); `0` or unset leaves the game alone. The game's values come back when a frame no longer fits its budget, on heat or when memory runs low; `[quality]` lines in the log (engine-patches-next/0780)
+ DM_GFX_FIXTURE_OUT	test	`=<dir>`: graphics tests write their raw result textures and buffers there
+ DM_GFX_SCALE	diagnostic	The graphics scale tier `oe::GetCurrentGraphicsScale` answers: `0` (default, both modes), or `1` or `2`, the reduced tiers at which a Switch 2 game renders smaller
+ DM_GIP_LOG	diagnostic	`1` logs each packet other than an input report that an Xbox One pad read over USB sends (`pad_gip_mac.h`), its command and length; Mac only
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -485,6 +485,17 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+ - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (GitHub issue #589). The rewriter finds the pool in every Unreal main on the drive: OCTOPATH TRAVELER and Yoshi's Crafted World (UE 4.1x, UTF-32), Pikmin 4 (4.26), OCTOPATH TRAVELER II and DRAGON QUEST VII Reimagined (4.27), Octopath Traveler 0 (UE 5) and FINAL FANTASY RESONANCE (5.6).
+ - **Check:** `t_uecvar` (the variable named in main's table, or not; the value raised, kept and left); the search itself, `test_ue_cvar.py`. On a Mac run, `DM_CTL` `cvari <main offset> <MB>` sets the pool while the game runs, for an A/B at one spot.
+ 
++### The quality settings a Switch release turned down
++
++- **Symptom:** distant models are coarse or missing, shadows blurred and edges jagged in an Unreal or Unity game, on any host: Asterix & Obelix: Mission Babylon draws no ship on the horizon, Horizon Chase 2 simplifies the towers at the end of the road and has no antialiasing at all.
++- **Cause:** not the host: the Switch release sets the engine's own quality settings low, and the engine still has them. Horizon Chase 2 (Unreal 4.27): `r.StaticMeshLODDistanceScale` 3 (1 on a PC; larger is coarser), `r.Shadow.MaxCSMResolution` 1024, `r.PostProcessAAQuality` 0. Asterix (Unity 6000.1, Universal Render Pipeline): `lodBias` 1, main light shadow map 1024, MSAA 1.
++- **Fix (an improvement over the Switch):** `DM_GAME_QUALITY` `1` or `2` (off by default). The rewriter finds the settings by name in any build (`game_quality.rs`: the rows `GAME_QUALITY`, `UE_Q:`, `UE_Q_SINK`, `UNITY_Q:` of main's fixups; the module itself is unchanged), and `hle_gamequality.c` raises them from the game's own main thread, at the head of the controller and system message calls it makes every frame. Unreal keeps some variables in a cache (`GCachedScalabilityCVars`) that its scalability sink fills, so a written shadow map size does nothing until that function runs: the host calls it after a write. Unity's `lodBias` goes through the engine's getter and setter; the pipeline's settings are fields of a managed object, found by name in its `Il2CppClass`.
++- **The values** (`game_quality.h`): never worse than the game's, and kept to what showed on a capture. A value the game writes later is the new base; one it saved and restores is recognised as raised (Asterix plays its cutscenes at `lodBias` 100 and puts back what it had read, which would otherwise be raised again each time).
++- **The budget:** once a second, from the presents: three seconds over 92% of the frame's time on the GPU, or with frames 12% too long, give one level back; the wait before the next try starts at 30 s and doubles, and after four falls the level stays. Heat (serious) or under 350 MB of memory left give the game's own values back at once. A second with a hold over 400 ms (a load) does not count.
++- **Cost** (M1 Pro at its high clock, 1080p): Horizon Chase 2 3.0 → 3.9 ms at both levels; Asterix 2.9 → 3.0 ms at high, 4.6 ms at maximum (MSAA 4x is nearly all of it).
++- **Not raised:** the material quality level and the number of cascades (their shader variants may have been stripped from the release), Unreal's SSR and ambient occlusion (nothing appeared), foliage density and Unity's texture mip limit (no visible change).
++- **Check:** `t_gamequality`; the detector's tests in `game_quality.rs`. On a Mac run, `DM_CTL` `env DM_GAME_QUALITY=0` / `=2` changes the level of a game started with it on.
++
+ ### Models black for one frame when a streaming step replaces their textures
+ 
+ - **Symptom:** large static and mesh-shader models (Ocarina of Time's castle town wall, rocks, trees, Lon Lon Ranch's barn) draw black for exactly one frame, with the fog in front and the terrain untouched, in pairs four or five frames apart; a few times a minute in play, at fixed places of a route.
+diff --git a/docs/settings.md b/docs/settings.md
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -378,6 +378,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
+ |---|---|---|
+ | Frame rate | `DM_FPS_TARGET` | `30`, `40` (Ocarina of Time, a 120 Hz screen), `60`, `120` (games with `fps_max 120`) |
+ | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
++| Game quality | `DM_GAME_QUALITY` | `0` the game's Switch values, `1` high, `2` maximum. Offered for an Unreal or Unity game whose settings the rewriter found by name |
+ | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
+ | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` (docked Switch 2 games: what `vi` and `oe` report as the TV) |
+ | Game language | `DM_LANG` | a language code, such as `ja` |

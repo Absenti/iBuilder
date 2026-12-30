@@ -58,21 +58,6 @@ pub fn pyint(s: &str) -> i64 {
     if neg { -v } else { v }
 }
 
-/// `int(s, 0)` that reports a malformed number as None (Python raises ValueError)
-pub fn try_pyint(s: &str) -> Option<i64> {
-    let t = s.trim();
-    let (neg, t) = match t.strip_prefix('-') {
-        Some(t) => (true, t),
-        None => (false, t),
-    };
-    let v = if let Some(h) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        i64::from_str_radix(h, 16).ok()?
-    } else {
-        t.parse::<i64>().ok()?
-    };
-    Some(if neg { -v } else { v })
-}
-
 /// `has18`: the operand text names x18 / w18 as a whole word
 pub fn has18(ins: &Ins) -> bool {
     cs::has_xw18(ins.op_str.as_bytes())

@@ -1,12 +1,10 @@
 //! The stop request: a build is paused or cancelled by another thread (the app's UI) while the chain runs on a thread of its own.
 //!
-//! One process-wide byte, `0` none, `1` pause, `2` cancel. Every long loop of the chain (the stages, the modules of the rewrite, the shaders of stage 3, the waits of the memory and thermal
-//! gates) reads it at its safe points and ends the work in hand, never starting a new unit. A **cancel overrides a pause, never the other way** (a build the player gave up on must not
-//! turn back into one that can be resumed). The chain clears the byte when a run starts (`chain::run_chain`): a request is for the run that is going, and one that came before a run or
-//! after the last one ended must not stop the next build. The reading costs one relaxed load, so a build that is never stopped does exactly what it did before.
+//! One process-wide byte, `0` none, `1` pause, `2` cancel. Every long loop of the chain reads it at its safe points and never starts a new unit. A **cancel
+//! overrides a pause, never the other way**. The chain clears it when a run starts (`chain::run_chain`): a request is for the run that is going.
 //!
-//! The two kinds end the run differently (`chain::RC_PAUSED` / `chain::RC_CANCELLED`); what is left on disk is the same: nothing is ever written under its final name until it is whole, so the
-//! work that was finished (the shader cache, the rewrite cache, the split's jobs) stays and a later run continues from it.
+//! What is left on disk is the same for both (`chain::RC_PAUSED` / `chain::RC_CANCELLED`): nothing is written under its final name until it is whole, so the
+//! finished work stays and a later run continues from it.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 

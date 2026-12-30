@@ -1,6 +1,10 @@
 //! The split end to end on a synthetic game (a folder RomFS with a BNSH file, a SARC and junk, and an NSO whose text holds a GLSLC output): no game data needed.
 
+use crate::common::{bnsh, glslc, lcg, nso, shader, with_cx};
 use ibuilder_shadersplit::ctl::*;
+use ibuilder_shadersplit::image::Loc;
+use ibuilder_shadersplit::scan::{FileRef, Gather, finish, scan_file};
+use ibuilder_shadersplit::scan_types::Shader;
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitError, SplitOptions, split};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -12,73 +16,6 @@ fn temp(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
-/// a control section + code area of stage `st`, as `mk_shader` of the vector generator makes them
-fn shader(seed: u64, st: St) -> (Vec<u8>, Vec<u8>) {
-    let (n, ncode) = (0x850usize, 0x100usize);
-    let mut code = lcg(seed, ncode);
-    let mut ctl = lcg(seed + 1, n);
-    ctl[..4].copy_from_slice(&CTL_MAGIC);
-    ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
-    ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
-    for buf in [&mut ctl[4..], &mut code[..]] {
-        let mut i = 0;
-        while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
-            buf[i + p] ^= 0x55;
-            i += p + 1;
-        }
-    }
-    if st == St::Cs {
-        code[..4].copy_from_slice(&CS_MAGIC);
-        ctl[0x748..0x758].copy_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]); // the thread group, then 0 bytes of shared memory
-    } else {
-        code[..4].copy_from_slice(&GFX_MAGIC);
-        let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
-        code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
-    }
-    (ctl, code)
-}
-
-fn bnsh(seed: u64) -> Vec<u8> {
-    let mut d = vec![0u8; 0x100];
-    d[..8].copy_from_slice(b"BNSH\0\0\0\0");
-    d[0x60..0x64].copy_from_slice(b"grsc");
-    d[0x7c..0x80].copy_from_slice(&1u32.to_le_bytes());
-    d[0x80..0x88].copy_from_slice(&0x100u64.to_le_bytes());
-    d.extend_from_slice(&[0u8; 0x40]);
-    let prog = d.len();
-    d.extend_from_slice(&[0u8; 0x50]);
-    d[0x110..0x118].copy_from_slice(&(prog as u64).to_le_bytes());
-    for (si, st) in [(0usize, St::Vs), (4, St::Ps)] {
-        let (ctl, code) = shader(seed + si as u64, st);
-        let sc = d.len();
-        d.extend_from_slice(&[0u8; 0x20]);
-        let pctl = d.len();
-        d.extend_from_slice(&ctl);
-        let pcode = d.len();
-        d.extend_from_slice(&code);
-        d[sc + 8..sc + 16].copy_from_slice(&(pctl as u64).to_le_bytes());
-        d[sc + 16..sc + 24].copy_from_slice(&(pcode as u64).to_le_bytes());
-        d[sc + 24..sc + 28].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        d[sc + 28..sc + 32].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-        d[prog + 8 + 8 * si..prog + 16 + 8 * si].copy_from_slice(&(sc as u64).to_le_bytes());
-    }
-    let n = d.len() as u32;
-    d[0x1c..0x20].copy_from_slice(&n.to_le_bytes());
     d
 }
 
@@ -130,46 +67,6 @@ fn sarc(members: &[(&str, &[u8])]) -> Vec<u8> {
     out.resize(doff, 0);
     out.extend_from_slice(&data);
     out
-}
-
-/// a GLSLC output of one stage
-fn glslc(seed: u64, st: St) -> Vec<u8> {
-    let (ctl, code) = shader(seed, st);
-    let hdr = 0x90 + 0x90;
-    let total = hdr + ctl.len() + code.len();
-    let mut d = vec![0u8; total];
-    d[..4].copy_from_slice(&GLSLC_MAGIC);
-    d[0x44..0x48].copy_from_slice(&(total as u32).to_le_bytes());
-    d[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
-    d[0x90..0x94].copy_from_slice(&((ctl.len() + code.len()) as u32).to_le_bytes());
-    d[0x94..0x98].copy_from_slice(&(hdr as u32).to_le_bytes());
-    d[0x90 + 0x34..0x90 + 0x38].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[0x90 + 0x38..0x90 + 0x3c].copy_from_slice(&(code.len() as u32).to_le_bytes());
-    d[0x90 + 0x3c..0x90 + 0x40].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[hdr..hdr + ctl.len()].copy_from_slice(&ctl);
-    d[hdr + ctl.len()..].copy_from_slice(&code);
-    d
-}
-
-/// an uncompressed NSO with `text` as its text segment
-fn nso(text: &[u8]) -> Vec<u8> {
-    let mut h = vec![0u8; 0x100];
-    h[..4].copy_from_slice(b"NSO0");
-    let end = ((text.len() + 0xfff) & !0xfff) as u32;
-    for (i, (fo, mo, sz)) in [
-        (0x100u32, 0u32, text.len() as u32),
-        (0x100 + text.len() as u32, end, 0),
-        (0x100 + text.len() as u32, end, 0),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        h[0x10 + i * 0x10..0x14 + i * 0x10].copy_from_slice(&fo.to_le_bytes());
-        h[0x14 + i * 0x10..0x18 + i * 0x10].copy_from_slice(&mo.to_le_bytes());
-        h[0x18 + i * 0x10..0x1c + i * 0x10].copy_from_slice(&sz.to_le_bytes());
-    }
-    h.extend_from_slice(text);
-    h
 }
 
 struct Game {
@@ -501,4 +398,72 @@ fn a_table_that_cannot_be_written_whole_stays_as_it_was() {
             .all(|(n, _)| !n.ends_with(".part"))
     );
     let _ = std::fs::remove_dir_all(&g.dir);
+}
+
+/// `Gather` lets a repeat's bytes go as it comes; what it gives at the end is `finish`'s answer, and two different shaders of one key are refused all the same
+#[test]
+fn gather_is_finish_without_the_repeats() {
+    let made = |seed, st, var: usize| {
+        let (ctl, code) = shader(seed, st);
+        Shader::new(format!("/a.pak#1#SDF#var{var}"), st, &ctl, &code)
+    };
+    let found: Vec<Shader> = (0..12)
+        .flat_map(|i| {
+            [
+                made(10 + i as u64 % 3, St::Vs, i),
+                made(20 + i as u64 % 4, St::Ps, i),
+            ]
+        })
+        .collect();
+    with_cx(|cx| {
+        let mut g = Gather::new(cx);
+        for s in &found {
+            g.push(s.clone()).unwrap();
+        }
+        let got = g.finish("a.pak");
+        let want = finish(cx, "a.pak", found.clone(), [], Default::default()).unwrap();
+        assert_eq!(
+            (&got.rel, &got.uniq, &got.pairs),
+            (&want.rel, &want.uniq, &want.pairs)
+        );
+        assert_eq!((got.uniq.len(), got.pairs.len()), (7, 12));
+
+        // a ray tracing shader's key takes the first 0x48 bytes of its control section only
+        let mut ctl = vec![0u8; 0x80];
+        ctl[..4].copy_from_slice(&CTL_MAGIC);
+        (ctl[4], ctl[0x56]) = (0xc9, 8);
+        let first = Shader::new("first", St::Cs, &ctl, &[1; 16]);
+        ctl[0x60] = 1;
+        let other = Shader::new("other", St::Cs, &ctl, &[1; 16]);
+        let mut g = Gather::new(cx);
+        g.push(first.clone()).unwrap();
+        let e = g.push(other.clone()).unwrap_err().to_string();
+        assert!(
+            e.contains("is the same but") && e.contains("(other)"),
+            "{e}"
+        );
+        let f = finish(cx, "", vec![first, other], [], Default::default()).unwrap_err();
+        assert_eq!(e, f.to_string());
+    });
+}
+
+/// The Witcher 3's speech (3.4 GB a language) is known by its first bytes and never searched: both spellings of its magic, and nothing else by that name
+#[test]
+fn speech_files_are_not_searched() {
+    let d = temp("speech");
+    let p = d.join("en.w3speech");
+    for (magic, found) in [(b"CPSW", 0), (b"CSPW", 0), (b"WAVE", 1)] {
+        let mut b = magic.to_vec();
+        b.resize(0x1000, 0);
+        b.extend_from_slice(&glslc(5, St::Vs));
+        std::fs::write(&p, &b).unwrap();
+        let f = FileRef {
+            root: 0,
+            rel: "content/en.w3speech".into(),
+            loc: Loc::Path(p.clone(), b.len() as u64),
+        };
+        let r = with_cx(|cx| scan_file(cx, &f).unwrap());
+        assert_eq!(r.uniq.len(), found, "{magic:?}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }

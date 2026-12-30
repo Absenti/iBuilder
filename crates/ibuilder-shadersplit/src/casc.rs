@@ -618,7 +618,7 @@ pub fn plan(
                 )),
             }
         };
-        let es = match files_of(&d, &names, &read) {
+        let es = match self::files(&d, &names, &read) {
             Ok(es) => es,
             Err(CascErr::Casc(e)) => {
                 log(&format!(
@@ -673,14 +673,6 @@ pub fn plan(
         }
     }
     Ok((jobs, taken))
-}
-
-fn files_of(
-    d: &str,
-    names: &BTreeSet<String>,
-    read: &dyn Fn(&str) -> Result<Vec<u8>, String>,
-) -> Result<Vec<Entry>, CascErr> {
-    files(d, names, read)
 }
 
 /// `casc_shaders(path, rel, ents, out)`: each file of the range decoded and scanned like a loose file, labelled `/<folder>/<file ID>`; a file that does not decode is logged and

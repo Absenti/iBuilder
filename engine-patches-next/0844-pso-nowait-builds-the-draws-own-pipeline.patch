@@ -1,0 +1,35 @@
+# iBuilderNX (Claude) 2026-12-26: a pipeline built in the background while its draw is skipped (DM_PSO_NOWAIT, the default on iOS) is made with the specialization of its key (pso_off), as every other build of it. Before, only the border switch was passed (all there was when paches/0203 was written): the pipeline kept every storage length test, the sparse fallback and the run-time blend words for the whole session, and its base, under a key nobody looks up, was compiled again at the next start.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 6ca7e5c..073a530 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -22942,7 +22942,7 @@ static dispatch_queue_t nw_queue(void) {
+     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
+     if (!v) {
+         g_nw[kd] = NSNull.null; *fresh = 1;
+-        MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); int off = !k->border;
++        MTLRenderPipelineDescriptor *d = pso_desc(k, vs, fs, nil, 0); uint64_t off = pso_off(k, fs, 0);
+         bg_async(nw_queue(), ^{
+             NSError *e = nil; id<MTLRenderPipelineState> built = pso_build(d, off, &e);
+             pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
+diff --git a/dm/gfx/tests/t_pso_bg_look.m b/dm/gfx/tests/t_pso_bg_look.m
+index 819be26..c198642 100644
+--- a/dm/gfx/tests/t_pso_bg_look.m
++++ b/dm/gfx/tests/t_pso_bg_look.m
+@@ -159,6 +159,16 @@ int main(void) { @autoreleasepool {
+         CHECK(wait_lookups(), "budgeted qb workers finish");
+         CHECK(g_pp_admit == admit0 + PSO_PREDICT_BUDGET, "budgeted qb background lookups do not double-count g_pp_admit");
+     }
++    // 7. DM_PSO_NOWAIT: the pipeline built in the background is the draw's own, from the base of the key's specialization (pso_off): the one the archive and the next start's prewarm have
++    {   NvProg *p = program(library(.0625f), "nowait", 0); static prog_t pg = {.serial = 990110}; serial_put(pg.serial, p);   // kept: the bases are keyed by its functions' addresses
++        pso_key k; state_reset(); pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0);
++        id<MTLRenderPipelineState> ps = nil; int fresh = 0;
++        for (int i = 0; i < 500 && !ps && fresh >= 0; i++) { ps = pso_nw_get(&k, p->sh[0], p->sh[1], &fresh); usleep(10000); }
++        CHECK(ps != nil, "the draw's pipeline is built in the background");
++        pbase_key bk; pbase_key_of(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), pso_off(&k, p->sh[1], 0), &bk);
++        os_unfair_lock_lock(&g_pbase_lock); int own = hm_get_id(&g_pbase, &bk) != nil; os_unfair_lock_unlock(&g_pbase_lock);
++        CHECK(own, "it is made from the base of the key's own specialization");
++    }
+     printf("background base lookups: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }

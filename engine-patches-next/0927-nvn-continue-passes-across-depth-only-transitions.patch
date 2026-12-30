@@ -1,0 +1,1543 @@
+# 0927-nvn-continue-passes-across-depth-only-transitions
+#
+# Upstream: seedds/nxnative 046817e32 + 85304c10e, test fix e0896d2 (MIT license)
+#
+# - Depth-drop ([C, D] -> [C]): the open pass goes on with D attached and hidden: no
+#   depth / stencil test, write, depth bounds, early read-only depth or store
+#   tracking; a draw that samples or aliases D ends the pass (rt_sub_check).
+# - Depth-preattach ([C] -> [C, D]): a colour-only pass looks ahead when it opens and
+#   takes D along (Load, stored only if written) when the game draws into [C, D]
+#   without clearing D (rt_depth_preattach_try).
+# - 85304c10e: storage buffers and GMEM are checked against the attachments in
+#   non-bindless shaders too.
+# - DM_NVN_RT_SUB_DEPTH (default 1, 0, ab).
+# - e0896d2: t_feedback binds a depth target where it tests early depth rejection.
+#
+# Deviations from upstream (a test fails without each of the first three):
+# - DM_NVN_SKIP_BLOOM / _SKIP_SHADOWS: R.rt_exp_mask is computed again when the depth
+#   target comes or goes inside a pass. Kept from [C], it dropped the [C, D] draws.
+# - 0611 + 0800: sd_finish asks fgc_keeps for the open pass's depth target
+#   (g_rt_super while g_rt_sub), not R.rt's, which is NULL after a depth-drop: the
+#   depth frame generation reads was trimmed.
+# - 0543: a depth range observed or memoryless is not attached early (mlz_watched):
+#   mlz_ahead took the [C, D] draws for a later read and gave the range back.
+# - gpu_samples() in the size check; g_rt_sub_depth_m / _n reset at teardown.
+# - t_ms_fuse builds again with this SDK (bind() of <sys/socket.h>).
+#
+# No later upstream commit corrects the engine part (50e45f2 only renames the state).
+#
+# Pipelines: the [C] draws of such a pass take a pipeline with a depth format. On an
+# M1 Pro that variant costs 0.01-0.04 ms and is found in an MTLBinaryArchive written
+# without depth (FailOnBinaryArchiveMiss, 24 of 24), against 20-30 ms for a new one:
+# no new compilation. Not measured on an iPhone.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_rt_sub_depth 190 checks, 10 failed; t_rt_continue_texu 108, 6 failed.
+# - AFTER: t_rt_sub_depth 215/0 (ENC 0 / 1, RT_SUB_DEPTH 1 / 0), t_rt_continue_texu
+#   108/0 (104/0 with DM_NVN_RT_TEXU=0), t_rt_unbind 480/0, t_pass_trim 264/0,
+#   t_feedback 753/0 (751 / 7 failed without e0896d2: the test, not the engine),
+#   t_memless 990 / 1 failed and t_ms_fuse 314 / 1 failed: both already on 5ae5a23.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -13893,10 +13893,12 @@ static void stretch_note(uint64_t frame_draws) {
+ static int g_rt_merged;         // The current pass has already been continued (at least one same-target SetRenderTargets was merged in)
+ static int g_rt_sub;            // the game's targets are a leading part of the open pass's (g_rt_super): the pass goes on with the others attached and unwritten (rt_prefix)
+ static int g_rt_sub_ever;       // the open pass entered a leading-target subset at least once
++static p_set_rt g_rt_super;     // the open pass's targets while g_rt_sub
+ static uint64_t g_fb_bar;       // cache-invalidating game barriers so far (texture, shader, tiled, unknown)
+ static uint64_t g_fb_tex_bar;   // texture-cache-invalidating game barriers so far (excludes INVALIDATE_SHADER alone)
+ static uint64_t g_pass_fb_bar;  // g_fb_bar when the current render pass opened
+-static uint64_t g_rt_sub_n;
++static uint64_t g_rt_sub_n, g_rt_sub_depth_n;
++static int rt_depth_preattach_try(p_set_rt *out_super);
+ static uint64_t g_rt_merge_n;   // Cumulative continuation count
+ // DM_NVN_ENC_LABEL=1: label every render encoder with 'p<index of the render pass within the frame> <width>x<height> <first 8 digits of the first draw's fragment key> d<draw count>'; in Instruments (xctrace Game Performance / Metal System Trace)
+ // the encoder track and the GPU interval table carry this name directly, and shader_map.tsv maps it back to the shader; off by default (one string allocation per pass)
+@@ -14572,6 +14574,14 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     else if (g_dual_c0) dup_prefer = 1;
+     uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
+     rt_dup_clear_transfer(dup_omit);
++    int pre_depth = 0; p_set_rt orig_rt = R.rt, pre_super = {0};
++    if (!clear_only && !g_geo_omit_colors && !g_dual_c0 && !g_sm_plan.on && !g_fsp_plan.on && !g_rp_layered && !dup_omit && !R.rt.depth && R.rt.n > 0) {
++        if (rt_depth_preattach_try(&pre_super)) {
++            pre_depth = 1;
++            R.rt.depth = pre_super.depth; R.rt.has_dview = pre_super.has_dview; R.rt.dview = pre_super.dview;
++            R.clear_d = 0; R.clear_s = 0;
++        }
++    }
+     if (__builtin_expect(g_nrtmd != 0, 0)) {
+         int alias = g_fsm_drain || (R.rt.depth && rtmd_overlaps_alias(R.rt.depth));
+         for (int i = 0; i < R.rt.n && i < 8 && !alias; i++) if (R.rt.color[i] && rtmd_overlaps_alias(R.rt.color[i])) alias = 1;
+@@ -14706,6 +14716,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         any = 1;
+     }
+     if (!any) {
++        if (pre_depth) R.rt = orig_rt;
+         g_nua_pend = 0;
+         RED_ONCE(4, "no render target could get an MTLTexture");
+         if (passdump()) {   // PASSDUMP: when a whole pass is skipped, list its targets (serial, format, compressed or not)
+@@ -14774,6 +14785,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         for (int i = 0; i < R.rt.n && i < 8 && !left; i++)
+             left = pd.colorAttachments[i].texture && pd.colorAttachments[i].loadAction == MTLLoadActionClear;
+         if (!left) {
++            if (pre_depth) R.rt = orig_rt;
+             memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+             if (g_nbcrt) bcrt_flush();
+             if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }
+@@ -14897,6 +14909,14 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     if (g_enc && ds_clear) fb_ds_note_write(ds_clear);
+     args_dirty_all();
+     if (enc_label_on()) { id<MTLTexture> lt = pd.colorAttachments[0].texture ?: pd.depthAttachment.texture ?: pd.stencilAttachment.texture; g_el_w = (int)lt.width; g_el_h = (int)lt.height; g_el_draws = 0; g_el_key[0] = 0; }
++    if (pre_depth) {
++        R.rt = orig_rt;
++        if (g_enc && (g_pass.hd || g_pass.hs)) {
++            g_rt_super = pre_super; g_rt_sub = 1; g_rt_sub_ever = 1; g_dss_dirty = 1; g_rt_sub_depth_n++;
++            if (g_rt_sub_depth_n == 1) MLOG("depth-preattach continuation: pre-attached depth ser=%llu onto colour-only pass %llu (DM_NVN_RT_SUB_DEPTH)", (unsigned long long)pre_super.depth->serial, g_stat_pass);
++            PD("M %llu depth-preattach: pre-attached depth ser=%llu", g_stat_pass, (unsigned long long)pre_super.depth->serial);
++        }
++    }
+     return (__bridge void *)g_enc;
+ }
+ // Empty-scissor precheck before opening a pass: the size of the selected level of the first valid target is an upper bound on the minimum bounds of the actual pass.
+@@ -19715,10 +19735,12 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
+                 RED_ONCE(79, "color slot %d holds the same texture as an earlier slot (ser=%llu) and this draw writes it (mask %#x): these writes are lost", i, (unsigned long long)R.rt.color[i]->serial, (S.chmask.mask >> (4 * i)) & 0xf);
+     }
+     {
+-        uint32_t want = (raster_mask & 0xffu) | (image_write ? (1u << 10) : 0u) | (S.ds.dw ? (1u << 8) : 0u) | (S.ds.st ? (1u << 9) : 0u);
++        int has_d = R.rt.depth != NULL;
++        uint32_t want = (raster_mask & 0xffu) | (image_write ? (1u << 10) : 0u) | (has_d && S.ds.dw ? (1u << 8) : 0u) | (has_d && S.ds.st ? (1u << 9) : 0u);
+         if (!(want & g_sd_pend)) return;
+     }
+     uint32_t pend = 0;
++    int has_d = R.rt.depth != NULL;
+     for (int i = 0; i < g_nsd; i++) {
+         sd_att *t = &g_sd[i];
+         // The draw already accounted for the pipeline's channel masks and physical output mapping.
+@@ -19727,8 +19749,8 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
+         if (color_write) t->rast = 1;
+         if (image_write) { t->wrote = 1; t->wwhy = 1; }
+         else if (color_write) { t->wrote = 1; t->wwhy = 2; }
+-        else if (t->depth == 1 && S.ds.dw) { t->wrote = 1; t->wwhy = 4; }
+-        else if (t->depth == 2 && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])
++        else if (t->depth == 1 && has_d && S.ds.dw) { t->wrote = 1; t->wwhy = 4; }
++        else if (t->depth == 2 && has_d && S.ds.st && (S.st_wmask[0] || S.st_wmask[1])
+                 && (S.ds.fail_f != NVN_STENCIL_OP_KEEP || S.ds.zfail_f != NVN_STENCIL_OP_KEEP || S.ds.zpass_f != NVN_STENCIL_OP_KEEP
+                     || S.ds.fail_b != NVN_STENCIL_OP_KEEP || S.ds.zfail_b != NVN_STENCIL_OP_KEEP || S.ds.zpass_b != NVN_STENCIL_OP_KEEP)) { t->wrote = 1; t->wwhy = 5; }
+         if (t->depth == 0 && t->idx >= 0 && (!t->wrote || !t->rast)) pend |= 1u << t->idx;
+@@ -19740,7 +19762,8 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
+ }
+ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretained NvProg *pr, uint32_t raster_mask) {
+     if (__builtin_expect(!g_sd_dup_mask && pr && pr->c_iw == 1, 1)) {
+-        uint32_t want = (raster_mask & 0xffu) | (S.ds.dw ? (1u << 8) : 0u) | (S.ds.st ? (1u << 9) : 0u);
++        int has_d = R.rt.depth != NULL;
++        uint32_t want = (raster_mask & 0xffu) | (has_d && S.ds.dw ? (1u << 8) : 0u) | (has_d && S.ds.st ? (1u << 9) : 0u);
+         if (__builtin_expect(!(want & g_sd_pend), 1)) return;
+     }
+     udc_note_draw_slow(pr, raster_mask);
+@@ -23912,8 +23935,9 @@ static inline int cps_off(NvShader *cs, int border, int pmark, int sparse) {
+ }
+ // Early tests can count a discarded fragment or update its attachments before the discard.
+ // With only a read-only depth comparison and no observed query, its rejection is invisible to the game.
++static int g_pso_pred;   // 1 while pso_predict_rest() is speculatively building keys (pool_mark_off must not mutate probe state; a key's own depth format counts, not the live R.rt.depth)
+ static inline int pso_early_read_only(NvShader *fs) {
+-    return fs && fs->early_read_only && S.ds.dt && !S.ds.dw && S.ds.df != NVN_DEPTH_FUNC_ALWAYS &&
++    return fs && fs->early_read_only && (g_pso_pred || R.rt.depth) && S.ds.dt && !S.ds.dw && S.ds.df != NVN_DEPTH_FUNC_ALWAYS &&
+         !S.ds.st && !(g_vis_counting && g_vis_need);
+ }
+ // Pipeline key: current state S + pass formats (normal pass; a merged pass additionally carries lmap / specialized function, filled in by pso_get)
+@@ -28782,7 +28806,6 @@ static own_dead_stats tu_pass_pressure(int critical) {
+     }
+     return tu_pass_ex(idle_ds, UINT32_MAX, alias_idle);
+ }
+-static int g_pso_pred;   // 1 while pso_predict_rest() is speculatively building keys (pool_mark_off must not mutate probe state)
+ static int pool_mark_skip_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_POOL_MARK_SKIP", 1); return m; }
+ static int pool_mark_off(void) {
+     if (!sw_on(pool_mark_skip_mode()) || !g_seen_buf) return 0;
+@@ -31661,7 +31684,7 @@ static void sd_finish(void) {
+         // (Dark Souls' image-only AO pass). Mixed tile/image writers retain their store.
+         int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
+         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
+-        if (g_ptr_mode > 0) dead |= ptr_store(i, dead) && !(g_fgc_watch && t->depth == 1 && fgc_keeps(R.rt.depth));   // 0611 DM_NVN_PASS_TRIM: a store learned dead (nothing reads it before the next clear) is DontCare
++        if (g_ptr_mode > 0) dead |= ptr_store(i, dead) && !(g_fgc_watch && t->depth == 1 && fgc_keeps(g_rt_sub ? g_rt_super.depth : R.rt.depth));   // 0611 DM_NVN_PASS_TRIM: a store learned dead (nothing reads it before the next clear) is DontCare
+         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
+         mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
+         // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
+@@ -32115,16 +32138,22 @@ static int view_same(const view_t *x, const view_t *y) {
+     return 1;
+ }
+ static const char *g_rt_diff;   // why the last rt_same said no (the pass dump's M line)
+-static p_set_rt g_rt_super;     // the open pass's targets while g_rt_sub
+ static int rt_same(const p_set_rt *a, const p_set_rt *b);
+ static int rt_ncolor(const p_set_rt *a) { int n = a->n; while (n > 0 && !a->color[n - 1]) n--; return n; }
+ // b is a leading part of a: b's colour slots are a's first ones (texture and view), the rest of a's are not in b, the depth / stencil target is the same,
+ // and the extra trailing targets did not shrink the open pass's bounds or alter its sample count.
+ // Xenoblade Chronicles: Definitive Edition binds its 8-target G-buffer for each character's skinning draw, then the first 5 of them with the same depth for the character's draws
++static int g_rtsub_m = -1, g_rt_sub_depth_m = -1;
++static int rtsub_on(void) { if (g_rtsub_m < 0) { g_rtsub_m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!g_rtsub_m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(g_rtsub_m); }
++static int rt_sub_depth_on(void) { if (g_rt_sub_depth_m < 0) { g_rt_sub_depth_m = sw_mode("DM_NVN_RT_SUB_DEPTH", 1); if (!g_rt_sub_depth_m) MLOG("DM_NVN_RT_SUB_DEPTH=0: depth-drop and depth-preattach pass continuations are off"); } return sw_on(g_rt_sub_depth_m); }
+ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+     int na = rt_ncolor(a), nb = rt_ncolor(b);
+-    if (nb < 1 || nb >= na) return 0;
++    int depth_drop = rt_sub_depth_on() && a->depth != NULL && b->depth == NULL;
++    if (nb < 1 || nb > na) return 0;
++    if (nb < na && !rtsub_on()) return 0;
++    if (nb == na && !depth_drop) return 0;
+     p_set_rt x = *a; x.n = nb; for (int k = nb; k < 8; k++) { x.color[k] = NULL; x.has_cview[k] = 0; }
++    if (depth_drop) { x.depth = NULL; x.has_dview = 0; }
+     if (!rt_same(&x, b)) return 0;
+     NSUInteger bw = 0, bh = 0; uint32_t bsamp = 0;
+     for (int k = 0; k < nb; k++) {
+@@ -32138,8 +32167,6 @@ static int rt_prefix(const p_set_rt *a, const p_set_rt *b) {
+     }
+     return bw && g_pass.tw == bw && g_pass.th == bh && g_pass.samples == bsamp;
+ }
+-static int g_rtsub_m = -1;
+-static int rtsub_on(void) { if (g_rtsub_m < 0) { g_rtsub_m = sw_mode("DM_NVN_RT_SUBSET", 1); if (!g_rtsub_m) MLOG("DM_NVN_RT_SUBSET=0: a leading part of the open pass's targets begins a pass of its own"); } return sw_on(g_rtsub_m); }
+ static int rt_same(const p_set_rt *a, const p_set_rt *b) {   // Same set of targets: compare by texture serial and view (not by object pointer: the game may copy texture objects by value)
+     int na = a->n, nb = b->n;   // trailing empty colour slots do not change the set
+     while (na > 0 && !a->color[na - 1]) na--;
+@@ -32457,7 +32484,7 @@ static int tex_storage_overlap(const tex_t *a, const tex_t *b) {
+ }
+ static int g_samples_fb_left;   // draw_samples_rt: a fragment texture that is a colour attachment does not count: fb_prepare answers for it, as for any draw of a pass
+ static const char *g_dsr_why;   // what draw_samples_rt found (the pass dump's split line)
+-static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep legacy bindless-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
++static int rt_texu_mode(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_RT_TEXU", 1); if (!m) MLOG("DM_NVN_RT_TEXU=0: continued passes keep conservative storage-buffer and TEXA/IMGU/TBUFU splits"); } return m; }
+ static inline int rt_texu_on(void) { return sw_on(rt_texu_mode()); }
+ static uint64_t g_dsr_sp_lo[4], g_dsr_sp_hi[4], g_dsr_sp_pgen;
+ static unsigned g_dsr_sp_n, g_dsr_sp_next;
+@@ -32632,7 +32659,7 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
+     // no in-pass shader writes, and no pending pass-end mirror/alias flush is a state-only no-op in NVN:
+     // unknown bindless texture/buffer pools cannot legally observe earlier writes of this pass without a
+     // barrier, while direct/uniform handles (and fb_prepare / fb_pool_depth) remain checked as usual.
+-    int same_nobar = g_samples_fb_left && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
++    int same_nobar = g_samples_fb_left == 1 && g_enc && !g_rt_sub_ever && g_fb_bar == g_pass_fb_bar
+         && !g_pass_swrite && !g_nrtm && !g_nbcrt && !g_nbcp;
+     int narrow = rt_texu_on();
+     uint64_t cur_rg = 0, cur_sg = 0, cur_psg = 0, cur_pgen = 0, cur_rcg = 0, cur_ubdv = 0;
+@@ -32659,11 +32686,12 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
+         int handles = st <= 1 && g_samples_fb_left && fb_mode();   // Resolve vertex and fragment uniform handles; slice merging keeps its conservative guard.
+         if (!same_nobar && (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles))) DSR("unknown-handles");
+         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
+-            // A raw/storage buffer can read an attachment's pool bytes, including a mirror written only at pass end.
++            // A raw/storage buffer can read or write an attachment's pool bytes, including a mirror written only at pass end.
+             // Without pool/dyn reflection the shader cannot index texture pools, so a disjoint [lo, hi) range proves no attachment alias.
+-            if (!same_nobar && sh->rf.bindless && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
++            if (!same_nobar && (b->kind == NVN_RB_GMEM || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ)) {
+                 if (!narrow || b->kind == NVN_RB_GMEM
+-                    || dsr_sbuf_hits_rt(st, b, rt_n, g_tso_lo, g_tso_hi, g_tso_min_lo, g_tso_max_hi, g_tso_has_mem, g_tso_any_bad, rt_sa, rt_sra)) DSR("bindless-buffer");
++                    || dsr_sbuf_hits_rt(st, b, rt_n, g_tso_lo, g_tso_hi, g_tso_min_lo, g_tso_max_hi, g_tso_has_mem, g_tso_any_bad, rt_sa, rt_sra))
++                    DSR(sh->rf.bindless ? "bindless-buffer" : "storage-buffer");
+                 continue;
+             }
+             // Tables, pool reads and dynamic/push image handles have no complete attachment proof here; TEXA/IMGU/TBUFU resolve when narrow is on.
+@@ -32677,8 +32705,8 @@ static int draw_samples_rt(NvProg *pr) {   // Keep storage-alias guards for reso
+             if (!texu && !res_u && !res_a && b->kind != NVN_RB_IMG && b->kind != NVN_RB_TEX && b->kind != NVN_RB_TBUF) continue;
+             if ((texu || res_u) && b->n > 512) DSR("unknown-binding");
+             if (res_a && (!b->n || b->n > 512)) DSR("unknown-binding");
+-            uint8_t fb_col = (uint8_t)(g_samples_fb_left && st == 1 && b->kind == NVN_RB_TEX);
+-            uint8_t fb_dep = (uint8_t)(st == 1 && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX));
++            uint8_t fb_col = (uint8_t)(g_samples_fb_left == 1 && st == 1 && b->kind == NVN_RB_TEX);
++            uint8_t fb_dep = (uint8_t)(g_samples_fb_left == 1 && st == 1 && handles && fb_depth_on() && (texu || b->kind == NVN_RB_TEX));
+             for (int k = 0, n = (texu || res_u || res_a) && b->n ? b->n : 1; k < n; k++) {
+                 int tid;
+                 if (texu) {
+@@ -33551,7 +33579,7 @@ static void fbd_add(long x0, long y0, long x1, long y1) {
+     }
+ }
+ static void fbd_draw_note(NvProg *pr, MTLPrimitiveType mp, MTLScissorRect sc, int unbounded) {
+-    if (!g_fbd_any || !g_pass.dsrc || S.rast_discard) return;
++    if (!g_fbd_any || !g_pass.dsrc || S.rast_discard || !R.rt.depth) return;
+     int dw = g_pass.hd && S.ds.dt && S.ds.dw;
+     int sw = g_pass.hs && S.ds.st && (S.st_wmask[0] || S.st_wmask[1]);
+     if (!dw && !sw) return;
+@@ -35370,17 +35398,19 @@ static inline int skip_fs_draw(__unsafe_unretained NvProg *pr) {   // DM_NVN_SKI
+ static void rt_sub_check(NvProg *pr) {
+     if (!g_rt_sub || !g_enc) return;
+     int n = rt_ncolor(&R.rt);
++    int has_extra_color = rt_ncolor(&g_rt_super) > n;
++    int has_extra_depth = !R.rt.depth && g_rt_super.depth != NULL;
+     NvShader *fs = pr && !S.rast_discard ? pr->sh[1] : nil;
+     const char *why = NULL;
+-    if (fs && (!fs->rf.color_known || fs->rf.color_mask >> n)) why = "writes past the game's targets";
+-    else if (fs && lop_on()) why = "uses a logic operation";
+-    else {
++    if (has_extra_color && fs && (!fs->rf.color_known || fs->rf.color_mask >> n)) why = "writes past the game's targets";
++    else if (has_extra_color && fs && lop_on()) why = "uses a logic operation";
++    else if (has_extra_color || has_extra_depth) {
+         p_set_rt keep = R.rt, x = g_rt_super;
+         for (int k = 0; k < n; k++) x.color[k] = NULL;
+-        x.depth = NULL; x.has_dview = 0;
+-        R.rt = x;
++        if (!has_extra_depth) { x.depth = NULL; x.has_dview = 0; }
++        R.rt = x; g_samples_fb_left = 2;
+         if (draw_samples_rt(pr)) why = "reads one of the pass's other targets";
+-        R.rt = keep;
++        g_samples_fb_left = 0; R.rt = keep;
+     }
+     if (why) { PD("M %llu leading-target continuation ends: the draw %s (%s)", g_stat_pass, why, g_dsr_why ?: "-"); rp_end(); }
+ }
+@@ -36279,6 +36309,12 @@ static int mlz_find(const tex_t *t, int kind) {
+     int k = -1; for (int i = 0; i < MLZ_MAX && k < 0; i++) if (g_mlz[i].state && g_mlz[i].kind == kind && mlz_key_eq(&g_mlz[i], t)) k = i;
+     os_unfair_lock_unlock(&g_mlz_lk); return k;
+ }
++static int mlz_watched(const tex_t *t) {   // a depth range observed or memoryless
++    if (!mlz_quick(t)) return 0;
++    os_unfair_lock_lock(&g_mlz_lk);
++    int hit = 0; for (int i = 0; i < MLZ_MAX && !hit; i++) hit = (g_mlz[i].state == MLZ_OBSERVE || g_mlz[i].state == MLZ_MEMLESS) && g_mlz[i].kind == 0 && mlz_key_eq(&g_mlz[i], t);
++    os_unfair_lock_unlock(&g_mlz_lk); return hit;
++}
+ static int mlz_registered(const tex_t *t) {   // a texture ID over the range: one scan of the registrations, when the range is first seen (later ones: mtl_reg_tex's hook)
+     int hit = 0; os_unfair_lock_lock(&g_rmu);
+     for (int i = 1; i < g_ntreg && !hit; i++) { const treg_t *q = &g_treg[i];
+@@ -37101,7 +37137,7 @@ static __attribute__((noinline, cold)) int skip_fs_draw_slow(__unsafe_unretained
+     return 0;
+ }
+ static int rt_has_depth(void) {
+-    if (g_enc) return g_pass.hd;
++    if (g_enc) return g_pass.hd && R.rt.depth != NULL;
+     if (!R.has_rt || !R.rt.depth) return 0;
+     uint32_t nf = R.rt.has_dview && R.rt.dview.set_format ? R.rt.dview.format : R.rt.depth->d.format, pf = 0;
+     return nvn_fmt_to_mtl((int)nf, &pf, NULL) && (pf == MTLPixelFormatDepth16Unorm || pf == MTLPixelFormatDepth32Float || pf == MTLPixelFormatDepth32Float_Stencil8);
+@@ -37532,7 +37568,7 @@ static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, ui
+ // Covers both depth-writing draws and read-only depth-testing draws whose selected entry lacks [[early_fragment_tests]].
+ static int pm_depth_late(NvProg *pr, int early_read_only) {
+     __unsafe_unretained NvShader *fs = pr->sh[1];
+-    if (!fs || !fs->rf.tex_pool || fs->rf.writes_depth || !g_pass.hd || !S.ds.dt) return 0;
++    if (!fs || !fs->rf.tex_pool || fs->rf.writes_depth || !g_pass.hd || !R.rt.depth || !S.ds.dt) return 0;
+     if (!S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS) return 0;
+     if (fs->rf.early_z) return 0;
+     if (fs->early_fn && (!fs->early_read_only || early_read_only) && !S.ms.a2c &&
+@@ -37847,12 +37883,13 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     if (g_sm_pass && g_sm_applied != g_sm_cur) {   // the layer this draw goes to (see g_sm_plan)
+         MTLVertexAmplificationViewMapping vm = {0, (uint32_t)(g_sm_cur - g_sm_lo)}; [(id<MTL4RenderCommandEncoder>)en setVertexAmplificationCount:1 viewMappings:&vm]; g_sm_applied = g_sm_cur; }
+     // Diagnostic DM_NVN_DEPTHOVR=fragment shader key prefix,...: those draws compare depth with ALWAYS, which tells "the depth test rejects every fragment" from "nothing rasterizes" (with DM_NVN_HILITE); unset = unchanged
++    int eff_hd = R.rt.depth ? g_pass.hd : 0, eff_hs = R.rt.depth ? g_pass.hs : 0;   // a depth target the pass keeps from the game's other target set (g_rt_sub) is neither tested nor written
+     static char dko[8][24]; static int ndko = -1;
+     if (ndko < 0) { ndko = 0; const char *e = getenv("DM_NVN_DEPTHOVR");
+         for (const char *q = e; q && *q && ndko < 8; q = strchr(q, ',') ? strchr(q, ',') + 1 : q + strlen(q)) { size_t n = strcspn(q, ","); if (n > 23) n = 23; memcpy(dko[ndko], q, n); dko[ndko++][n] = 0; } }
+     if (ndko) { int ovr = 0; for (int i = 0; i < ndko && pr->sh[1]; i++) ovr |= !strncmp(pr->sh[1]->key, dko[i], strlen(dko[i]));
+-        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; g_draw_cur_ds = dss_get(g_pass.hd, g_pass.hs); S.ds.df = df0; g_draw_cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
+-    else if (g_dss_dirty || g_draw_cur_ds_pass != g_pass.serial) { g_draw_cur_ds = dss_get(g_pass.hd, g_pass.hs); g_draw_cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
++        unsigned df0 = (unsigned)S.ds.df; if (ovr) S.ds.df = 8; g_draw_cur_ds = dss_get(eff_hd, eff_hs); S.ds.df = df0; g_draw_cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
++    else if (g_dss_dirty || g_draw_cur_ds_pass != g_pass.serial) { g_draw_cur_ds = dss_get(eff_hd, eff_hs); g_draw_cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
+     if (g_draw_cur_ds != g_enc_dss) { enc_r_dss(en, g_draw_cur_ds); g_enc_dss = g_draw_cur_ds; }
+     NSUInteger tw = g_pass.tw, th = g_pass.th;
+     {
+@@ -37897,7 +37934,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+             // and Metal refuses them: skip the draw on a GPU with the test. A GPU without it draws as if the test were off, those draws too
+             if (ed_need & ED_DBND) {
+                 int dbk = DBND_OFF; float dbb[2] = {0, 1};
+-                if (__builtin_expect(S.dbnd.on, 0) && g_pass.hd && dbnd_on()) dbk = dbnd_resolve(1, S.dbnd.lo, S.dbnd.hi, dbb);
++                if (__builtin_expect(S.dbnd.on, 0) && g_pass.hd && R.rt.depth && dbnd_on()) dbk = dbnd_resolve(1, S.dbnd.lo, S.dbnd.hi, dbb);
+                 if (dbk == DBND_EMPTY && !S.rast_discard && dbnd_hw()) {
+                     g_dbnd_empty++; static int once; if (!once++) MLOG("depth bounds %g..%g: no stored depth passes, so draws with such bounds are skipped", S.dbnd.lo, S.dbnd.hi);
+                     PD("Z %llu draw skipped: depth bounds %g..%g pass nothing", g_stat_pass, S.dbnd.lo, S.dbnd.hi); return;
+@@ -41389,7 +41426,7 @@ static int pass_split_enough_left(int min_draws) {
+                 int empty = !r->depth; for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                 if (empty) break;
+                 const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
+-                if (!rt_same(cur_rt, r) && !(rtsub_on() && rt_prefix(cur_rt, r))) return 0;
++                if (!rt_same(cur_rt, r) && !((rtsub_on() || rt_sub_depth_on()) && rt_prefix(cur_rt, r))) return 0;
+                 break;
+             }
+             case OP_DISPATCH: case OP_COPY_T2T: case OP_COPY_B2T: case OP_COPY_T2B:
+@@ -41614,8 +41651,9 @@ static int sub_copy_defer_ub(uint64_t src, uint64_t dst, uint64_t n) {
+         gw_live(src, src + n) || gsb_held((const void *)(uintptr_t)src, n) || ubd_hits(src, src + n) ||
+         draw_copy_hit(src, n, 0) || draw_copy_hit(dst, n, 1) ||
+         nvn_sparse_read_alias(src, src + n) || !nvn_host_readable(src, n)) return 0;
+-    for (int i = -1; i < R.rt.n; i++) {
+-        const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i];
++    const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
++    for (int i = -1; i < cur_rt->n; i++) {
++        const tex_t *t = i < 0 ? cur_rt->depth : cur_rt->color[i];
+         if (t && t->mem && (!t->L.size || draw_copy_overlap(src, n, (uintptr_t)t->mem, t->L.size))) return 0;
+     }
+     uint64_t plo = 0, phi = 0; uint32_t pflags = 0;
+@@ -41744,7 +41782,7 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
+     memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+     p_scissor sc = R.sc;
+     int unb = 0, had_ub = 0;
+-    int can_cont = rtc_on(), can_unb = can_cont && unb_on(), can_sub = can_cont && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt, can_ubd = ubd_on();
++    int can_cont = rtc_on(), can_unb = can_cont && unb_on(), can_sub = can_cont && (rtsub_on() || rt_sub_depth_on()) && !g_sm_pass && !g_fsp_pass && !g_nbcrt, can_ubd = ubd_on();
+     const char *saved_diff = g_rt_diff;
+     op_hdr hq; const void *aq;
+     for (int guard = 0; guard < 32768; guard++) {
+@@ -41770,7 +41808,8 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
+                 for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
+                 if (empty) { if (!can_unb) goto done; unb = 1; break; }
+                 unb = 0;
+-                if (can_cont && (rt_same(&R.rt, r) || (can_sub && rt_prefix(&R.rt, r)))) break;
++                const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
++                if (can_cont && (rt_same(cur_rt, r) || (can_sub && rt_prefix(cur_rt, r)))) break;
+                 int sl;
+                 if (g_sm_pass && sm_rt_slice(&R.rt, r, &sl) && sl >= g_sm_lo && sl <= g_sm_hi) break;
+                 goto done;
+@@ -41797,6 +41836,186 @@ static int rpa_scan(NSUInteger tw, NSUInteger th, NSUInteger *pw, NSUInteger *ph
+     g_rt_diff = saved_diff;
+     *pw = w; *ph = h; return 1;
+ }
++static int sh_splits_sub_rt(__unsafe_unretained NvShader *sh, int st, int fm, int narrow) {
++    if (!sh) return 0;
++    int handles = st <= 1 && fm;
++    if (sh->rf.dyn || sh->rf.pool || (sh->rf.bindless && !handles)) return 1;
++    for (int i = 0; i < sh->rf.nb; i++) {
++        int k = sh->rf.b[i].kind;
++        if (k == NVN_RB_GMEM || (!narrow && (k == NVN_RB_SBUFP || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ))) return 1;
++        int res_u = narrow && handles && (k == NVN_RB_IMGU || k == NVN_RB_TBUFU);
++        int res_a = narrow && handles && k == NVN_RB_TEXA;
++        if (k == NVN_RB_TEXD || k == NVN_RB_TEXH || k == NVN_RB_TEXP || k == NVN_RB_IMGQ || k == NVN_RB_IMGP ||
++            (!res_a && k == NVN_RB_TEXA) || (!res_u && (k == NVN_RB_IMGU || k == NVN_RB_TBUFU))) return 1;
++        if (k == NVN_RB_TEXU && !handles) return 1;
++    }
++    return 0;
++}
++static int prog_splits_sub_rt(__unsafe_unretained NvProg *pr) {
++    if (!pr) return 1;
++    int fm = fb_mode(), narrow = rt_texu_on();
++    for (int st = 0; st < 5; st++) if (sh_splits_sub_rt(pr->sh[st], st, fm, narrow)) return 1;
++    return 0;
++}
++static int bst_splits_sub_rt(const prog_t *const bst[5]) {
++    if (!bst[0] && !bst[4]) return 1;
++    int fm = fb_mode(), narrow = rt_texu_on();
++    const prog_t *last_p = NULL;
++    __unsafe_unretained NvProg *last_np = nil;
++    for (int st = 0; st < 5; st++) {
++        const prog_t *p = bst[st];
++        if (!p) continue;
++        __unsafe_unretained NvProg *np = (p == last_p) ? last_np : (p->serial ? serial_get(p->serial) : nil);
++        if (!np) return 1;
++        last_p = p; last_np = np;
++        if (sh_splits_sub_rt(np->sh[st], st, fm, narrow)) return 1;
++    }
++    return 0;
++}
++static void bst_apply_bind(const prog_t *bst[5], const p_bind_program *bp) {
++    int sb = gfx_stage_bits(bp->stages);
++    if (bp->prog && (sb & 1)) {
++        __unsafe_unretained NvProg *np = bp->prog->serial ? serial_get(bp->prog->serial) : nil;
++        uint8_t m = np ? np->stages : 0;
++        if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) sb &= ~1;
++    }
++    for (int st = 0; st < 5; st++) if (sb >> st & 1) bst[st] = bp->prog;
++}
++// Bounded, zero-malloc lookahead when opening a color-only pass ([C]): if an upcoming OP_SET_RT binds
++// the same color targets (or a leading prefix of them) plus a compatible depth target D (without clearing D
++// first, and without the current draw sampling D or upcoming draws forcing a subset split), pre-attach D
++// onto the new pass (MTLLoadActionLoad) so [C] and [C, D] stay in one render pass (DM_NVN_RT_SUB_DEPTH).
++static int rt_depth_preattach_try(p_set_rt *out_super) {
++    if (!rt_sub_depth_on() || !rtc_on() || !g_exec_next || g_ret_n > 8 || g_rt_sub) return 0;
++    if (g_fb_early_seq == g_draw_seq || g_fb_learn_seq == g_draw_seq) return 0;
++    // Use the real bound program (including task/mesh/geometry stages before draw_() swaps in a raster stand-in).
++    NvProg *cur_pr = S.prog ? prog_get(S.prog) : g_geo_program;
++    if (!cur_pr || prog_splits_sub_rt(cur_pr)) return 0;
++    const p_set_rt *cur = &R.rt;
++    int nc = rt_ncolor(cur);
++    if (nc < 1 || cur->depth) return 0;
++    NSUInteger cw = 0, ch = 0; uint32_t csamp = 0;
++    for (int k = 0; k < nc; k++) {
++        const tex_t *t = cur->color[k];
++        if (!t || rt_dup_slot(cur, k) || nvn_fmt_bc(t->d.format) || fmt_depth(t->d.format)) return 0;
++        uint32_t lv = cur->has_cview[k] && cur->cview[k].set_levels ? cur->cview[k].base_level : 0, w = 0, h = 0;
++        tex_lsize(t, lv, &w, &h, NULL);
++        cw = cw ? MIN(cw, w) : w; ch = ch ? MIN(ch, h) : h;
++        csamp = t->d.samples > 1 ? gpu_samples((uint32_t)t->d.samples) : 1;
++    }
++    if (!cw || !ch) return 0;
++    op_cursor op = {.p = g_exec_next, .ret_n = g_ret_n, .pass_multi = 1};
++    memcpy(op.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
++    const prog_t *bst[5]; memcpy(bst, S.bst, sizeof bst);
++    int sw_seen = prog_swrites(cur_pr);
++    int draws = 0, unb = 0;
++    int can_unb = unb_on(), can_ubd = ubd_on(), can_sub = rtsub_on();
++    const char *saved_diff = g_rt_diff;
++    op_hdr hq; const void *aq;
++    const p_set_rt *found = NULL;
++    for (int guard = 0; guard < 512; guard++) {
++        int prev_rest = op.rest_i;
++        if (!op_next(&op, NULL, &hq, &aq)) break;
++        if (unb && (op.rest_i != prev_rest || !unb_keeps(hq.op))) break;
++        switch (hq.op) {
++            case OP_BIND_PROGRAM:
++                bst_apply_bind(bst, aq);
++                break;
++            case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW:
++                if (++draws > 32 || bst_splits_sub_rt(bst)) goto bail;
++                break;
++            case OP_SET_RT: {
++                const p_set_rt *r = aq;
++                int empty = !r->depth;
++                for (int k = 0; k < r->n && k < 8; k++) if (r->color[k]) empty = 0;
++                if (empty) { if (!can_unb) goto bail; unb = 1; break; }
++                unb = 0;
++                if (rt_same(cur, r)) break;
++                if (!r->depth) goto bail;
++                int nr = rt_ncolor(r);
++                if (nr < 1 || nr > nc || (nr < nc && !can_sub)) goto bail;
++                p_set_rt cx = *cur, rx = *r;
++                cx.n = nr; for (int k = nr; k < 8; k++) { cx.color[k] = NULL; cx.has_cview[k] = 0; }
++                rx.depth = NULL; rx.has_dview = 0;
++                if (!rt_same(&cx, &rx)) goto bail;
++                found = r;
++                goto matched;
++            }
++            case OP_UPDATE_UB:
++                if (!can_ubd) goto bail;
++                break;
++            case OP_COPY_B2B: {
++                uint64_t cn = 0;
++                if (hq.size >= 32) memcpy(&cn, (const uint8_t *)aq + 16, 8);
++                if (!can_ubd || !cn || cn > UBQ_MAX) goto bail;
++                break;
++            }
++            case OP_BARRIER: {
++                int32_t bits = 0;
++                if (hq.size >= 12) memcpy(&bits, aq, 4);
++                if (sw_seen && ((sw_seen & ~1) || (bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)) &&
++                    (bits & (NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT |
++                             NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT))) goto bail;
++                break;
++            }
++            case OP_SCISSOR: case OP_REPORT_COUNTER: case OP_REPORT_VALUE: case OP_RESET_COUNTER:
++            case OP_SIGNAL_EVENT: case OP_FENCE_SYNC: case OP_RENDER_COND:
++            case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: case OP_COPY_STRIDE:
++            case OP_TF_BIND: case OP_BIND_AS: case OP_BEGIN: break;
++            default:
++                if (!draw_binding_op(hq.op)) goto bail;
++                break;
++        }
++    }
++bail:
++    g_rt_diff = saved_diff;
++    return 0;
++matched:
++    g_rt_diff = saved_diff;
++    const tex_t *d = found->depth;
++    if (!d || d->magic != MAGIC('T','E','X',0) || !d->serial || nvn_fmt_bc(d->d.format) || d->d.target == NVN_TEXTURE_TARGET_3D) return 0;
++    if (found->has_dview && found->dview.set_layers && found->dview.nlayers > 1) return 0;
++    uint32_t nf = found->has_dview && found->dview.set_format ? found->dview.format : d->d.format, pf = 0;
++    if (!nvn_fmt_to_mtl((int)nf, &pf, NULL)) return 0;
++    if (pf != MTLPixelFormatDepth16Unorm && pf != MTLPixelFormatDepth32Float &&
++        pf != MTLPixelFormatDepth32Float_Stencil8 && pf != MTLPixelFormatStencil8 &&
++        pf != MTLPixelFormatX32_Stencil8) return 0;
++    uint32_t dlv = found->has_dview && found->dview.set_levels ? found->dview.base_level : 0, dw = 0, dh = 0;
++    tex_lsize(d, dlv, &dw, &dh, NULL);
++    uint32_t dsamp = d->d.samples > 1 ? gpu_samples((uint32_t)d->d.samples) : 1;
++    if (dw != cw || dh != ch || dsamp != csamp) return 0;
++    if (g_mlz_watch && mlz_watched(d)) return 0;   // 0543: mlz_ahead would take the [C, D] draws found here for a later read and give the range back
++    for (int k = 0; k < nc; k++) if (cur->color[k] && tex_storage_overlap(d, cur->color[k])) return 0;
++    if (g_nlc && lc_overlaps_tex(d)) return 0;
++    // Confirm the [C, D] segment actually draws before clearing or switching targets,
++    // and that its first draw will not immediately split on unknown/bindless handles.
++    int saw_draw = 0;
++    for (int guard = 0; guard < 128; guard++) {
++        if (!op_next(&op, NULL, &hq, &aq)) break;
++        if (hq.op == OP_BIND_PROGRAM) { bst_apply_bind(bst, aq); continue; }
++        if (hq.op == OP_DRAW || hq.op == OP_DRAW_IDX || hq.op == OP_MULTI_DRAW) {
++            if (bst_splits_sub_rt(bst)) return 0;
++            saw_draw = 1; break;
++        }
++        if (hq.op == OP_UPDATE_UB) { if (!can_ubd) break; continue; }
++        if (hq.op == OP_BARRIER || hq.op == OP_SCISSOR || hq.op == OP_REPORT_COUNTER || hq.op == OP_REPORT_VALUE ||
++            hq.op == OP_RESET_COUNTER || hq.op == OP_SIGNAL_EVENT || hq.op == OP_FENCE_SYNC || hq.op == OP_RENDER_COND ||
++            hq.op == OP_SET_TEX_POOL || hq.op == OP_SET_SAMP_POOL || hq.op == OP_COPY_STRIDE ||
++            hq.op == OP_TF_BIND || hq.op == OP_BIND_AS || hq.op == OP_BEGIN || draw_binding_op(hq.op)) continue;
++        break;
++    }
++    if (!saw_draw) return 0;
++    // Refuse if the current draw (about to open this pass) samples or aliases D.
++    p_set_rt keep = R.rt, x = {0};
++    x.depth = d; x.has_dview = found->has_dview; x.dview = found->dview;
++    R.rt = x; g_samples_fb_left = 2;
++    int sampled = draw_samples_rt(cur_pr);
++    g_samples_fb_left = 0; R.rt = keep;
++    if (sampled) return 0;
++    *out_super = *cur;
++    out_super->depth = d; out_super->has_dview = found->has_dview; out_super->dview = found->dview;
++    return 1;
++}
+ #include "nvn_accel.inc"
+ #include "nvn_raytrace_dispatch.inc"
+ 
+@@ -41902,13 +42121,18 @@ void mtl_exec(const uint8_t *p) {
+                     const p_set_rt *cur_rt = g_rt_sub ? &g_rt_super : &R.rt;
+                     int same = rt_same(cur_rt, r), can_continue = g_enc_mode != 1 && !g_enc_dual_c0 && !pend && rtc_on();
+                     if (same && can_continue) {
+-                        if (g_rt_sub) { g_rt_sub = 0; PD("M %llu the pass's own targets again", g_stat_pass); }
++                        int depth_changed = !R.rt.depth != !r->depth;
++                        if (g_rt_sub) { g_rt_sub = 0; g_rt_merged = 1; PD("M %llu the pass's own targets again", g_stat_pass); }
+                         else { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); }
+-                        R.rt = *r; break;
++                        R.rt = *r;
++                        if (depth_changed) { g_dss_dirty = 1; R.rt_exp_mask = rt_compute_exp_mask(r); }
++                        break;
+                     }
+-                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
++                    if (!same && can_continue && (rtsub_on() || rt_sub_depth_on()) && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
++                        int depth_changed = !R.rt.depth != !r->depth;
+                         if (!g_rt_sub) g_rt_super = R.rt;
+                         g_rt_sub = 1; g_rt_sub_ever = 1; g_rt_merged = 1; R.rt = *r; g_rt_sub_n++;
++                        if (depth_changed) { g_dss_dirty = 1; R.rt_exp_mask = rt_compute_exp_mask(r); }
+                         if (g_rt_sub_n == 1) MLOG("leading-target continuation: the game's targets are the first %d of the open pass's; it goes on (first case pass %llu)", rt_ncolor(r), g_stat_pass);
+                         PD("M %llu leading-target continuation: the first %d targets of the pass", g_stat_pass, rt_ncolor(r)); break;
+                     }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -358,7 +358,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     }
+     g_htab_last = NULL;
+     g_mrun.n = 0;
+-    g_pass_swst = 0; g_pass_vbar = 0; g_pass_fb_bar = 0; g_rt_sub = 0; g_rt_sub_n = 0; g_rt_sub_ever = 0; memset(&g_rt_super, 0, sizeof g_rt_super);
++    g_pass_swst = 0; g_pass_vbar = 0; g_pass_fb_bar = 0; g_rt_sub = 0; g_rt_sub_n = 0; g_rt_sub_depth_n = 0; g_rt_sub_ever = 0; memset(&g_rt_super, 0, sizeof g_rt_super);
+     for (int i = 0; i < 32; i++) g_draw_copy[i] = (draw_copy){0};
+     g_ndraw_copy = 0; g_draw_copy_ib = 0; g_draw_copy_pool_gen = 0;
+     g_up_cpu_count = 0;
+@@ -368,7 +368,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     for (int i = 0; i < RG_BUFS; i++) { free(g_rg_buf[i]); g_rg_buf[i] = NULL; g_rg_cap[i] = 0; }
+     g_rg_next = 0; g_rg_redirect = NULL; g_rg_runs = 0; g_rg_segs = 0;
+     g_rop_f16_hw_rtz = 0; g_vbar_pass_m = -1; g_rop_on = -1; g_rop_f16_ov = -2;
+-    g_rtsub_m = -1; g_sm_m = -1; g_sm_mrt_m = -1; g_rg_mode = -1;
++    g_rtsub_m = -1; g_rt_sub_depth_m = -1; g_sm_m = -1; g_sm_mrt_m = -1; g_rg_mode = -1;
+     vis_clear(); free(g_vs); g_vs = NULL; g_vscap = 0;
+     for (int i = 0; i < VIS_RING; i++) { g_vis_ring[i].buf = nil; g_vis_ring[i].fence = 0; }
+     g_vis_ring_n = 0; g_vis_ring_i = -1; g_vis = nil;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -155,6 +155,14 @@ check_t_rt_continue_texu: t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_TEXU=0 ./t_rt_continue_texu
++t_rt_sub_depth: $(OBJ_DIR)/t/t_rt_sub_depth.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_rt_sub_depth
++check_t_rt_sub_depth: t_rt_sub_depth
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUB_DEPTH=1 ./t_rt_sub_depth
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=1 ./t_rt_sub_depth
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_RT_SUB_DEPTH=0 ./t_rt_sub_depth
+ # The run list: every t_*.c and t_*.m but those in NOT_RUN. `make run` builds them all (in parallel with -j), then runs them one after another, each through its check_
+ # target: ./t_x by default, with the environment its RUN_ENV gives it (check_t_x: RUN_ENV = MTL_DEBUG_LAYER=1, beside its build rule), or a check_t_x recipe of its own when it
+ # runs several ways. A new test needs its source and its build rule; no list to add it to. NOT_RUN: helpers linked into other tests (t_host_stubs, t_present_rescue_focus, t_present_queue_front, t_gpu_lost_front, t_link_ticks_screen),
+diff --git a/dm/gfx/tests/t_feedback.m b/dm/gfx/tests/t_feedback.m
+--- a/dm/gfx/tests/t_feedback.m
++++ b/dm/gfx/tests/t_feedback.m
+@@ -1907,10 +1907,15 @@ static void depth_rect_case(NvProg *pr) {
+ static void read_only_depth_case(void) {
+     NvShader *fs = [NvShader new];
+     fs->early_read_only = 1;
++    const tex_t *saved_attachment = R.rt.depth;
++    tex_t depth = {0};
+     __typeof__(S.ds) saved_depth = S.ds;
+     int saved_counting = g_vis_counting, saved_need = g_vis_need;
+     S.ds.dt = 1; S.ds.dw = 0; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
+     g_vis_counting = 0; g_vis_need = 1;
++    R.rt.depth = NULL;
++    CHECK(!pso_early_read_only(fs), "no early rejection without a bound depth target");
++    R.rt.depth = &depth;
+     CHECK(pso_early_read_only(fs), "discard can test read-only depth early");
+     S.ds.dw = 1;
+     CHECK(!pso_early_read_only(fs), "discard must precede depth writes");
+@@ -1922,6 +1927,7 @@ static void read_only_depth_case(void) {
+     CHECK(!pso_early_read_only(fs), "occlusion reports must exclude discarded fragments");
+     g_vis_need = 0;
+     CHECK(pso_early_read_only(fs), "an unobserved occlusion query permits early rejection");
++    R.rt.depth = saved_attachment;
+     S.ds = saved_depth;
+     g_vis_counting = saved_counting;
+     g_vis_need = saved_need;
+@@ -1932,6 +1938,9 @@ static void probe_split_depth_case(id<MTLLibrary> lib) {
+     __typeof__(S.ms) saved_ms = S.ms;
+     __typeof__(S.color) saved_color = S.color;
+     __typeof__(g_pass) saved_pass = g_pass;
++    const tex_t *saved_attachment = R.rt.depth;
++    tex_t depth = {0};
++    R.rt.depth = &depth;
+     g_pass.hd = 1; g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm;
+     S.ds.dt = 1; S.ds.dw = 1; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
+     S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_COPY; S.color.blend_en = 0;
+@@ -1958,10 +1967,15 @@ static void probe_split_depth_case(id<MTLLibrary> lib) {
+     CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw with early_fn active does not split");
+     S.ds.st = 1;
+     CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw blocked from early_fn by stencil splits");
++    // The Metal pass can retain depth after the game unbinds it.
++    R.rt.depth = NULL;
++    CHECK(!pm_depth_late(pr, 0), "a retained pass attachment alone does not split the probe");
++    R.rt.depth = &depth;
+     S.ds.df = NVN_DEPTH_FUNC_ALWAYS;
+     CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only ALWAYS depth draw does not split");
+     S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.dw = 1; g_pass.hd = 0;
+     CHECK(!pm_depth_late(pr, 0), "depthless render pass does not split");
++    R.rt.depth = saved_attachment;
+     S.ds = saved_ds; S.ms = saved_ms; S.color = saved_color; g_pass = saved_pass;
+ }
+ int main(int argc, char **argv) { @autoreleasepool {
+diff --git a/dm/gfx/tests/t_ms_fuse.m b/dm/gfx/tests/t_ms_fuse.m
+--- a/dm/gfx/tests/t_ms_fuse.m
++++ b/dm/gfx/tests/t_ms_fuse.m
+@@ -49,6 +49,7 @@ static tex_t tgt(uint64_t serial, NVNformat format, int samples) {
+ static void set_rt(tex_t *c0, tex_t *c1, tex_t *d) { p_set_rt rt = {.n = c1 ? 2 : 1}; rt.color[0] = c0; rt.color[1] = c1; rt.depth = d; emit(OP_SET_RT, &rt, sizeof rt); }
+ static void clear(int slot) { p_clear_color cl = {.index = slot, .mask = 15, .rgba = {0, 0, 0, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl); }
+ static void viewport(void) { p_viewports vp = {.n = 1}; vp.v[0][2] = TW; vp.v[0][3] = TH; emit(OP_VIEWPORTS, &vp, sizeof vp); }
++#define bind test_bind   // <sys/socket.h> declares bind()
+ static void bind(prog_t *p) { p_bind_program bp = {p, 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); }
+ static void tdraw(int k) { p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = 3 * k, .count = 3, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr); }
+ static void tdraws(int from, int n) { for (int k = from; k < from + n; k++) tdraw(k); }
+diff --git a/dm/gfx/tests/t_pass_trim.m b/dm/gfx/tests/t_pass_trim.m
+--- a/dm/gfx/tests/t_pass_trim.m
++++ b/dm/gfx/tests/t_pass_trim.m
+@@ -8,6 +8,7 @@
+ //   4  a fault: promoted, then copied in a later submission: counted, [RED] line, stored for the rest of the session
+ //   5  out of scope: registered in a texture pool (a shader may sample it), a 3-level texture: never tracked / trimmed
+ //   6  another pass at a promoted ordinal (the pass signature changes): learned again before it is trimmed
++//   7  frame generation reads the scene's depth after the frame (fgc_keeps): its store stays, also when the game dropped the depth before the pass ended ([C, D] -> [C], DM_NVN_RT_SUB_DEPTH)
+ #include "../nvn/nvn_mtl.m"
+ void *front_metal_layer(void) { return NULL; }
+ module_t *module_of(const void *p) { (void)p; return NULL; }
+@@ -200,6 +201,21 @@ int main(void) { @autoreleasepool {
+         CHECK(rc && rc->trims == 2 && rc->o[0][0].st == PTR_DEAD, "6. trimmed at frame 3, stored while the new signature is learned, trimmed again at frame 7");
+         printf("6. signature change: colour trimmed %llu times over %d frames\n", rc ? (unsigned long long)rc->trims : 0ull, NF);
+     }
++    // ---- 7. a depth frame generation keeps, dropped by the game before the pass ends
++    for (int keep = 0; keep < 2; keep++) {
++        reset_mode(1); tex_t c = target(987090 + 2 * keep, NVN_FORMAT_RGBA8, 1), d = target(987091 + 2 * keep, NVN_FORMAT_DEPTH32F, 1);
++        if (keep) { g_fgc_watch = 1; g_fgc.dpool = &g_pool; g_fgc.doff = d.off; }
++        uint64_t d0 = g_sd_n_dead, p0 = g_stat_pass;
++        for (int f = 0; f < NF; f++) {
++            frame();
++            set_rt(&c, NULL, &d); clear_c(0); clear_d(); vp(); prog(); ds_state(1, 1, NVN_DEPTH_FUNC_LESS); tdraw(0, 12);
++            set_rt(&c, NULL, NULL); tdraw(12, 3);
++            submit(NULL);
++        }
++        CHECK(g_stat_pass - p0 == (rt_sub_depth_on() ? NF : 2 * NF), "7. [C, D] -> [C]: one pass a frame");
++        CHECK(!rt_sub_depth_on() || g_sd_n_dead - d0 == (uint64_t)(keep ? 1 : 2) * (NF - LEARN), keep ? "7. the depth frame generation reads is stored" : "7. the colour and the depth trimmed");
++        g_fgc_watch = 0; g_fgc.dpool = NULL; g_fgc.doff = 0;
++    }
+     printf("t_pass_trim: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_rt_continue_texu.m b/dm/gfx/tests/t_rt_continue_texu.m
+--- a/dm/gfx/tests/t_rt_continue_texu.m
++++ b/dm/gfx/tests/t_rt_continue_texu.m
+@@ -173,8 +173,35 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
+     memcpy(S.push[0], &zero_addr, 8);
+     CHECK(draw_samples_rt(pr) == 1, "SBUFQ null address stays conservative");
+ 
++    // Non-bindless (rf.bindless == 0) SBUFP / SBUFU / SBUFQ / GMEM: disjoint continues when DM_NVN_RT_TEXU=1, overlapping and GMEM always split
++    rf_clear(&fs->rf);
++    fs->rf.nb = 1;
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
++    S.ssbo[1][0] = (p_bind_buf){.addr = buf_addr, .size = 64};
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFP disjoint continues when DM_NVN_RT_TEXU=1");
++    S.ssbo[1][0] = (p_bind_buf){.addr = rt_addr, .size = 64};
++    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFP overlapping RT splits");
++    S.ssbo[1][0] = (p_bind_buf){0};
++    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFP null address stays conservative");
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 8};
++    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++    memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFU disjoint continues when DM_NVN_RT_TEXU=1");
++    memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
++    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFU overlapping RT splits");
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0};
++    memcpy(S.push[0], &buf_addr, 8);
++    CHECK(draw_samples_rt(pr) == (rt_texu_on() ? 0 : 1), "non-bindless SBUFQ disjoint continues when DM_NVN_RT_TEXU=1");
++    memcpy(S.push[0], &rt_addr, 8);
++    CHECK(draw_samples_rt(pr) == 1, "non-bindless SBUFQ overlapping RT splits");
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GMEM};
++    CHECK(draw_samples_rt(pr) == 1, "non-bindless GMEM always splits");
++
+     // TEXU with unbound UBO stays dummy (no regression vs main)
++    rf_clear(&fs->rf);
++    fs->rf.bindless = 1;
+     fs->rf.nb = 1;
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 2, .off = 0};
+     S.ubo[1][2] = (p_bind_buf){0};
+     CHECK(draw_samples_rt(pr) == 0, "TEXU unbound UBO binds dummy without false split");
+ 
+@@ -229,6 +256,10 @@ int main(void) { @autoreleasepool {
+          "struct TexArr { array<texture2d<float,access::read>, 2> tex [[id(0)]]; };\n"
+          "fragment float4 read_texa(float4 p [[position]], constant TexArr &a [[buffer(0)]]) {\n"
+          "    return a.tex[0].read(uint2(p.xy));\n"
++         "}\n"
++         "struct OnlySbuf { const device uint *buf [[id(0)]]; };\n"
++         "fragment float4 read_only_sbuf(constant OnlySbuf &a [[buffer(0)]]) {\n"
++         "    return a.buf[0] ? float4(0,1,0,1) : float4(0,0,1,1);\n"
+          "}\n" options:nil error:&error];
+     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
+ 
+@@ -277,7 +308,8 @@ int main(void) { @autoreleasepool {
+     // Programs for Cases 1-4 (kept in static strong refs so ARC never reuses pointers in g_pso).
+     prog_t sbufp_pg = {.serial = 991012}, sbufu_pg = {.serial = 991013};
+     prog_t gmem_pg = {.serial = 991014}, pool_pg = {.serial = 991015}, texa_pg = {.serial = 991016};
+-    static NvProg *sbufp_pr, *sbufu_pr, *gmem_pr, *pool_pr, *texa_pr;
++    prog_t nb_sbufp_pg = {.serial = 991017};
++    static NvProg *sbufp_pr, *sbufu_pr, *gmem_pr, *pool_pr, *texa_pr, *nb_sbufp_pr;
+ 
+     sbufp_pr = [NvProg new]; sbufp_pr->sh[0] = vs; sbufp_pr->sh[1] = [NvShader new];
+     sbufp_pr->sh[1]->stage = 1; sbufp_pr->sh[1]->fn = [lib newFunctionWithName:@"read_tex_sbuf"];
+@@ -328,6 +360,16 @@ int main(void) { @autoreleasepool {
+     texa_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXA, .off = DMSH_C2_TEX, .n = 2, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+     serial_put(texa_pg.serial, texa_pr);
+ 
++    nb_sbufp_pr = [NvProg new]; nb_sbufp_pr->sh[0] = vs; nb_sbufp_pr->sh[1] = [NvShader new];
++    nb_sbufp_pr->sh[1]->stage = 1; nb_sbufp_pr->sh[1]->fn = [lib newFunctionWithName:@"read_only_sbuf"];
++    strcpy(nb_sbufp_pr->sh[1]->key, "rt-texu-nb-sbufp");
++    nb_sbufp_pr->sh[1]->ae = [nb_sbufp_pr->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    nb_sbufp_pr->sh[1]->arg_len = nb_sbufp_pr->sh[1]->ae.encodedLength;
++    nb_sbufp_pr->sh[1]->rf.nb = 1;
++    nb_sbufp_pr->sh[1]->rf.color_known = 1; nb_sbufp_pr->sh[1]->rf.color_mask = 1;
++    nb_sbufp_pr->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
++    serial_put(nb_sbufp_pg.serial, nb_sbufp_pr);
++
+     p_bind_buf ub = {.stage = 1, .index = 2, .addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
+     uint64_t expected_cont = rt_texu_on() && rtc_on() ? 1u : 2u;
+ 
+@@ -390,6 +432,20 @@ int main(void) { @autoreleasepool {
+         check_pixels(&rt_tex, 0, 255, "Case 4b: colliding TEXA pixels exact");
+     }
+ 
++    // Case 4b: non-bindless SBUFP (rf.bindless == 0) disjoint vs colliding -> continues vs splits
++    {
++        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_buf, .size = 64};
++        uint64_t passes = replay_after_barrier(&red_pg, &nb_sbufp_pg, &rt_tex, NULL, &sb, NULL, NULL);
++        CHECK(passes == expected_cont, rt_texu_on() ? "Case 4c: non-bindless disjoint SBUFP continues (1 pass)" : "Case 5d: DM_NVN_RT_TEXU=0 splits non-bindless SBUFP (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 4c: non-bindless disjoint SBUFP pixels exact");
++    }
++    {
++        p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)pool_rt, .size = 64};
++        uint64_t passes = replay_after_barrier(&red_pg, &nb_sbufp_pg, &rt_tex, NULL, &sb, NULL, NULL);
++        CHECK(passes == 2u, "Case 4d: non-bindless overlapping SBUFP splits (2 passes)");
++        check_pixels(&rt_tex, 0, 255, "Case 4d: non-bindless overlapping SBUFP pixels exact");
++    }
++
+     test_direct_guards(&rt_tex, &green_tex, pool_rt, pool_buf, pool_ubo);
+ 
+     mtl_tex_release(&rt_tex);
+diff --git a/dm/gfx/tests/t_rt_sub_depth.m b/dm/gfx/tests/t_rt_sub_depth.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_rt_sub_depth.m
+@@ -0,0 +1,706 @@
++// [C] <-> [C, D] depth-preattach and depth-drop render pass continuation (DM_NVN_RT_SUB_DEPTH).
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
++
++static void rf_clear(nvn_refl *rf) {
++    nvn_rbind *b = rf->b; uint16_t b_cap = rf->b_cap;
++    struct nvn_refl_bf *bf = rf->bf; uint8_t bf_owned = rf->bf_owned;
++    memset(rf, 0, sizeof *rf);
++    if (b && b_cap) memset(b, 0, (size_t)b_cap * sizeof *b);
++    rf->b = b; rf->b_cap = b_cap; rf->bf = bf; rf->bf_owned = bf_owned;
++}
++
++typedef struct { uint8_t p[8192]; size_t n; } chain;
++static void emit(chain *c, unsigned op, const void *a, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull;
++    if (c->n + size > sizeof c->p) abort();
++    op_hdr h = {op, (uint32_t)size};
++    memcpy(c->p + c->n, &h, 8);
++    if (n) memcpy(c->p + c->n + 8, a, n);
++    c->n += size;
++}
++
++static tex_t make_tex(uint64_t serial, int fmt) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = serial, .off = (int64_t)serial << 20};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = fmt, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L);
++    return t;
++}
++
++static void triangle(chain *c) {
++    p_draw d = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1};
++    emit(c, OP_DRAW, &d, sizeof d);
++}
++
++static void program(chain *c, const prog_t *pg, unsigned stages) {
++    p_bind_program bind = {.prog = pg, .stages = stages};
++    emit(c, OP_BIND_PROGRAM, &bind, sizeof bind);
++}
++
++static void depth_state(chain *c, int dt, int dw, int df) {
++    ds_st ds = {.dt = dt, .dw = dw, .df = df,
++        .st = 0, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS,
++        .fail_f = NVN_STENCIL_OP_KEEP, .zfail_f = NVN_STENCIL_OP_KEEP, .zpass_f = NVN_STENCIL_OP_KEEP,
++        .fail_b = NVN_STENCIL_OP_KEEP, .zfail_b = NVN_STENCIL_OP_KEEP, .zpass_b = NVN_STENCIL_OP_KEEP};
++    p_bind_state bind = {.kind = 5};
++    memcpy(bind.bytes, &ds, sizeof ds);
++    emit(c, OP_BIND_STATE, &bind, sizeof bind);
++}
++
++static void set_scissor(chain *c, int x, int y, int w, int h) {
++    p_scissor sc = {.x = x, .y = y, .w = w, .h = h};
++    emit(c, OP_SCISSOR, &sc, sizeof sc);
++}
++
++static void run_chain(chain *c) {
++    emit(c, OP_END, NULL, 0);
++    state_reset();
++    memset(&R, 0, sizeof R);
++    mtl_sub_begin();
++    mtl_exec(c->p);
++    mtl_sub_commit();
++    mtl_drain();
++    CHECK(!mtl_last_commit_error(), "submission has no GPU error");
++    CHECK(!g_unb, "submission leaves no deferred unbind");
++}
++
++static uint64_t seeded_replay(const chain *seed, chain *draws) {
++    chain init = *seed, warm = *draws;
++    run_chain(&init);
++    run_chain(&warm);
++    init = *seed;
++    run_chain(&init);
++    uint64_t before = g_stat_pass;
++    run_chain(draws);
++    return g_stat_pass - before;
++}
++
++static id<MTLBuffer> read_pixels(tex_t *t, MTLBlitOption option) {
++    id<MTLTexture> mt = tex_mtl(t);
++    id<MTLBuffer> b = [g_dev newBufferWithLength:2048 options:MTLResourceStorageModeShared];
++    CHECK(mt && b, "readback resources allocate");
++    if (!mt || !b) return nil;
++    id<MTLCommandQueue> q = [g_dev newCommandQueue];
++    id<MTLCommandBuffer> cb = [q commandBuffer];
++    id<MTLBlitCommandEncoder> en = [cb blitCommandEncoder];
++    [en copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
++             sourceSize:MTLSizeMake(8, 8, 1) toBuffer:b destinationOffset:0
++     destinationBytesPerRow:256 destinationBytesPerImage:2048 options:option];
++    [en endEncoding];
++    [cb commit];
++    [cb waitUntilCompleted];
++    CHECK(cb.status == MTLCommandBufferStatusCompleted, "GPU readback completes");
++    return cb.status == MTLCommandBufferStatusCompleted ? b : nil;
++}
++
++static void check_color_halves(tex_t *t, int lr, int lg, int lb, int rr, int rg, int rb, const char *label) {
++    id<MTLBuffer> b = read_pixels(t, MTLBlitOptionNone);
++    if (!b) return;
++    int ok = 1;
++    for (int y = 0; y < 8; y++) {
++        for (int x = 0; x < 8; x++) {
++            const uint8_t *p = (const uint8_t *)b.contents + y * 256 + x * 4;
++            int er = x < 4 ? lr : rr, eg = x < 4 ? lg : rg, eb = x < 4 ? lb : rb;
++            ok &= abs((int)p[0] - er) <= 1 && abs((int)p[1] - eg) <= 1 && abs((int)p[2] - eb) <= 1 && p[3] == 255;
++        }
++    }
++    CHECK(ok, label);
++}
++
++static void check_depth_halves(tex_t *t, float left, float right, const char *label) {
++    id<MTLBuffer> b = read_pixels(t, MTLBlitOptionDepthFromDepthStencil);
++    if (!b) return;
++    int ok = 1;
++    for (int y = 0; y < 8; y++) {
++        const float *row = (const float *)((const uint8_t *)b.contents + y * 256);
++        for (int x = 0; x < 8; x++) {
++            float exp_v = x < 4 ? left : right;
++            ok &= fabsf(row[x] - exp_v) < 1e-4f;
++        }
++    }
++    CHECK(ok, label);
++}
++
++static void check_stencil_halves(tex_t *t, uint8_t left, uint8_t right, const char *label) {
++    id<MTLBuffer> b = read_pixels(t, MTLBlitOptionStencilFromDepthStencil);
++    if (!b) return;
++    int ok = 1;
++    for (int y = 0; y < 8; y++) {
++        const uint8_t *row = (const uint8_t *)b.contents + y * 256;
++        for (int x = 0; x < 8; x++) {
++            uint8_t exp_v = x < 4 ? left : right;
++            ok &= row[x] == exp_v;
++        }
++    }
++    CHECK(ok, label);
++}
++
++static void stencil_state(chain *c, int dt, int dw, int df, int st, int sf, int op, uint32_t ref) {
++    ds_st ds = {.dt = dt, .dw = dw, .df = df,
++        .st = st, .sf_f = sf, .sf_b = sf,
++        .fail_f = op, .zfail_f = op, .zpass_f = op,
++        .fail_b = op, .zfail_b = op, .zpass_b = op};
++    p_bind_state bind = {.kind = 5};
++    memcpy(bind.bytes, &ds, sizeof ds);
++    emit(c, OP_BIND_STATE, &bind, sizeof bind);
++    for (int k = 0; k < 3; k++) {
++        p_stencil s = {.face = NVN_FACE_FRONT_AND_BACK, .which = k, .value_mask = 255, .mask = 255, .ref = ref};
++        emit(c, OP_STENCIL, &s, sizeof s);
++    }
++}
++
++// Static cached synthetic shaders/programs (never freed or reallocated).
++static NvShader *s_vs_z0, *s_vs_z1, *s_fs_red, *s_fs_green, *s_fs_blue, *s_fs_read_d, *s_fs_pool_green, *s_gs_read_d;
++static NvShader *s_fs_sbufp_red, *s_fs_gmem_green;
++static NvProg *s_pr_z0_green, *s_pr_z0_blue, *s_pr_z1_red, *s_pr_z1_blue, *s_pr_read_d, *s_pr_pool_green, *s_pr_gs_read_d;
++static NvProg *s_pr_sbufp_red, *s_pr_gmem_green;
++static prog_t s_pg_z0_green   = {.serial = 892001};
++static prog_t s_pg_z0_blue    = {.serial = 892002};
++static prog_t s_pg_z1_red     = {.serial = 892003};
++static prog_t s_pg_z1_blue    = {.serial = 892004};
++static prog_t s_pg_read_d     = {.serial = 892005};
++static prog_t s_pg_pool_green = {.serial = 892006};
++static prog_t s_pg_gs_read_d  = {.serial = 892007};
++static prog_t s_pg_sbufp_red  = {.serial = 892008};
++static prog_t s_pg_gmem_green = {.serial = 892009};
++
++static NvShader *make_shader(id<MTLLibrary> lib, NSString *entry, int stage) {
++    NvShader *sh = [NvShader new];
++    sh->stage = stage;
++    sh->fn = [lib newFunctionWithName:entry];
++    snprintf(sh->key, sizeof sh->key, "rsd-%s", entry.UTF8String);
++    if (stage == 1) { sh->rf.color_known = 1; sh->rf.color_mask = 1; }
++    return sh;
++}
++
++static void init_programs(void) {
++    if (s_pr_z0_green) return;
++    NSError *error = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "float2 tri(uint i) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return p[i]; }\n"
++        "vertex float4 v_z0(uint i [[vertex_id]]) { return float4(tri(i), 0.25, 1.0); }\n"
++        "vertex float4 v_z1(uint i [[vertex_id]]) { return float4(tri(i), 0.75, 1.0); }\n"
++        "fragment float4 fs_red()   { return float4(1, 0, 0, 1); }\n"
++        "fragment float4 fs_green() { return float4(0, 1, 0, 1); }\n"
++        "fragment float4 fs_blue()  { return float4(0, 0, 1, 1); }\n"
++        "struct D { depth2d<float,access::read> source [[id(0)]]; };\n"
++        "fragment float4 fs_read_d(float4 p [[position]], constant D &a [[buffer(0)]]) {\n"
++        "    return float4(a.source.read(uint2(p.xy)), 1.0, 0.0, 1.0);\n"
++        "}\n"
++        "struct SB { const device uint *buf [[id(0)]]; };\n"
++        "fragment float4 fs_sbufp_red(constant SB &a [[buffer(0)]]) {\n"
++        "    return a.buf[0] ? float4(1, 0, 0, 1) : float4(0, 0, 1, 1);\n"
++        "}\n" options:nil error:&error];
++    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
++    s_vs_z0 = make_shader(lib, @"v_z0", 0);
++    s_vs_z1 = make_shader(lib, @"v_z1", 0);
++    s_fs_red = make_shader(lib, @"fs_red", 1);
++    s_fs_green = make_shader(lib, @"fs_green", 1);
++    s_fs_blue = make_shader(lib, @"fs_blue", 1);
++    s_fs_read_d = make_shader(lib, @"fs_read_d", 1);
++    s_fs_read_d->ae = [s_fs_read_d->fn newArgumentEncoderWithBufferIndex:0];
++    s_fs_read_d->arg_len = s_fs_read_d->ae.encodedLength;
++    s_fs_read_d->rf.nb = 1;
++    s_fs_read_d->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 2, .dtt = MTLTextureType2D, .dpf = NVN_DPF_DEPTH};
++
++    s_fs_pool_green = make_shader(lib, @"fs_green", 1);
++    s_fs_pool_green->rf.pool = 1;
++    s_gs_read_d = [NvShader new];
++    s_gs_read_d->stage = 2;
++    snprintf(s_gs_read_d->key, sizeof s_gs_read_d->key, "rsd-gs_read_d");
++    s_gs_read_d->rf.nb = 1;
++    s_gs_read_d->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 2, .dtt = MTLTextureType2D, .dpf = NVN_DPF_DEPTH};
++
++    s_fs_sbufp_red = make_shader(lib, @"fs_sbufp_red", 1);
++    s_fs_sbufp_red->ae = [s_fs_sbufp_red->fn newArgumentEncoderWithBufferIndex:0];
++    s_fs_sbufp_red->arg_len = s_fs_sbufp_red->ae.encodedLength;
++    s_fs_sbufp_red->rf.nb = 1;
++    s_fs_sbufp_red->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
++
++    s_fs_gmem_green = make_shader(lib, @"fs_green", 1);
++    s_fs_gmem_green->rf.nb = 1;
++    s_fs_gmem_green->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GMEM};
++
++    s_pr_z0_green   = [NvProg new]; s_pr_z0_green->sh[0]   = s_vs_z0; s_pr_z0_green->sh[1]   = s_fs_green;      serial_put(s_pg_z0_green.serial,   s_pr_z0_green);
++    s_pr_z0_blue    = [NvProg new]; s_pr_z0_blue->sh[0]    = s_vs_z0; s_pr_z0_blue->sh[1]    = s_fs_blue;       serial_put(s_pg_z0_blue.serial,    s_pr_z0_blue);
++    s_pr_z1_red     = [NvProg new]; s_pr_z1_red->sh[0]     = s_vs_z1; s_pr_z1_red->sh[1]     = s_fs_red;        serial_put(s_pg_z1_red.serial,     s_pr_z1_red);
++    s_pr_z1_blue    = [NvProg new]; s_pr_z1_blue->sh[0]    = s_vs_z1; s_pr_z1_blue->sh[1]    = s_fs_blue;       serial_put(s_pg_z1_blue.serial,    s_pr_z1_blue);
++    s_pr_read_d     = [NvProg new]; s_pr_read_d->sh[0]     = s_vs_z0; s_pr_read_d->sh[1]     = s_fs_read_d;     serial_put(s_pg_read_d.serial,     s_pr_read_d);
++    s_pr_pool_green = [NvProg new]; s_pr_pool_green->sh[0] = s_vs_z0; s_pr_pool_green->sh[1] = s_fs_pool_green; serial_put(s_pg_pool_green.serial, s_pr_pool_green);
++    s_pr_gs_read_d  = [NvProg new]; s_pr_gs_read_d->sh[0]  = s_vs_z1; s_pr_gs_read_d->sh[1]  = s_fs_red; s_pr_gs_read_d->sh[2] = s_gs_read_d; serial_put(s_pg_gs_read_d.serial, s_pr_gs_read_d);
++    s_pr_sbufp_red  = [NvProg new]; s_pr_sbufp_red->sh[0]  = s_vs_z1; s_pr_sbufp_red->sh[1]  = s_fs_sbufp_red;  serial_put(s_pg_sbufp_red.serial,  s_pr_sbufp_red);
++    s_pr_gmem_green = [NvProg new]; s_pr_gmem_green->sh[0] = s_vs_z0; s_pr_gmem_green->sh[1] = s_fs_gmem_green; serial_put(s_pg_gmem_green.serial, s_pr_gmem_green);
++}
++
++static chain make_seed(tex_t *color, tex_t *color2, tex_t *depth) {
++    chain seed = {0};
++    p_set_rt rt = {.n = 1, .depth = depth}; rt.color[0] = color;
++    emit(&seed, OP_SET_RT, &rt, sizeof rt);
++    p_clear_color black = {.mask = 15, .rgba = {0, 0, 0, 1}};
++    p_clear_ds cd = {.depth = 0.5f, .depth_mask = 1, .stencil = 0, .stencil_mask = 255};
++    emit(&seed, OP_CLEAR_COLOR, &black, sizeof black);
++    emit(&seed, OP_CLEAR_DS, &cd, sizeof cd);
++    if (color2) {
++        p_set_rt rt2 = {.n = 1}; rt2.color[0] = color2;
++        emit(&seed, OP_SET_RT, &rt2, sizeof rt2);
++        emit(&seed, OP_CLEAR_COLOR, &black, sizeof black);
++    }
++    return seed;
++}
++
++int main(void) { @autoreleasepool {
++    alarm(60); setvbuf(stdout, NULL, _IONBF, 0);
++    mtl_init();
++    init_programs();
++
++    tex_t c = make_tex(892101, NVN_FORMAT_RGBA8);
++    tex_t c2 = make_tex(892102, NVN_FORMAT_RGBA8);
++    tex_t d = make_tex(892103, NVN_FORMAT_DEPTH32F_STENCIL8);
++    mtl_reg_tex(701, &d, NULL);
++    p_bind_tex1 bind_d = {.stage = 1, .slot = 2, .h = 701};
++
++    p_set_rt rt_c = {.n = 1}; rt_c.color[0] = &c;
++    p_set_rt rt_cd = {.n = 1, .depth = &d}; rt_cd.color[0] = &c;
++    p_set_rt rt_c2 = {.n = 1}; rt_c2.color[0] = &c2;
++    chain seed = make_seed(&c, &c2, &d);
++
++    // Case 1: [C] -> [C, D(load)] depth-preattach merges into 1 pass (=1) vs 2 passes (=0).
++    // [C] must ignore depth test and not touch D; [C, D] must apply depth test (dw=0).
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        // Exercise >35 state/binding ops between OP_SET_RT [C, D] and the first draw (Orbitals pattern).
++        for (int k = 0; k < 40; k++) depth_state(&ch, 1, 0, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_green, 3);
++        triangle(&ch);
++        set_scissor(&ch, 4, 0, 4, 8);
++        program(&ch, &s_pg_z1_blue, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == (rt_sub_depth_on() && rtc_on() ? 1u : 2u),
++              "case 1: [C] -> [C, D(load)] merges when enabled and splits when disabled");
++        check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 1: [C] ignores depth and [C, D] tests against loaded depth");
++        check_depth_halves(&d, 0.5f, 0.5f, "case 1: [C] does not touch D and read-only [C, D] preserves D");
++    }
++
++    // Case 2: [C, D] -> [C] depth-drop merges into 1 pass (=1) vs 2 passes (=0).
++    // [C] must ignore depth test and must not clobber D.
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_green, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 4, 0, 4, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == (rt_sub_depth_on() && rtc_on() ? 1u : 2u),
++              "case 2: [C, D] -> [C] merges when enabled and splits when disabled");
++        check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 2: [C, D] draws green left and [C] draws red right ignoring depth");
++        check_depth_halves(&d, 0.25f, 0.5f, "case 2: [C] does not clobber D");
++    }
++
++    // Case 3a: hazard refusal in preattach ([C] samples D -> [C, D]) MUST split into 2 passes.
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        emit(&ch, OP_BIND_TEX1, &bind_d, sizeof bind_d);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_read_d, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_blue, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == 2u, "case 3a: [C] sampling D before [C, D] refuses preattach and splits");
++        check_color_halves(&c, 0, 0, 255, 128, 255, 0, "case 3a: pixel-exact color after hazard split");
++        check_depth_halves(&d, 0.25f, 0.5f, "case 3a: depth updated cleanly in second pass");
++    }
++
++    // Case 3b: hazard refusal in depth-drop ([C, D] -> [C] sampling D) MUST split into 2 passes.
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_ALWAYS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_blue, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        emit(&ch, OP_BIND_TEX1, &bind_d, sizeof bind_d);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_read_d, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == 2u, "case 3b: [C] sampling D after [C, D] splits the pass");
++        check_color_halves(&c, 64, 255, 0, 128, 255, 0, "case 3b: [C] reads stored depth written by [C, D]");
++    }
++
++    // Case 4: depth write in [C, D] after preattach is properly stored and visible to a later pass reading D.
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_green, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_c2, sizeof rt_c2);
++        emit(&ch, OP_BIND_TEX1, &bind_d, sizeof bind_d);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_read_d, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == (rt_sub_depth_on() && rtc_on() ? 2u : 3u),
++              "case 4: [C]+[C, D(dw=1)] merges and stores depth for later pass");
++        check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 4: C has green left and red right");
++        check_color_halves(&c2, 64, 255, 0, 128, 255, 0, "case 4: later pass reads stored depth from [C, D]");
++        check_depth_halves(&d, 0.25f, 0.5f, "case 4: D stores 0.25 left and preserves 0.5 right");
++    }
++
++    // Case 5: depth-clear rejection ([C] -> [C, D] -> OP_CLEAR_DS -> draw) MUST refuse preattach and split.
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        p_clear_ds cd_clear = {.depth = 0.1f, .depth_mask = 1, .stencil = 0, .stencil_mask = 0};
++        emit(&ch, OP_CLEAR_DS, &cd_clear, sizeof cd_clear);
++        depth_state(&ch, 1, 0, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_green, 3);   // z=0.25 fails LESS against cleared 0.1
++        triangle(&ch);
++        uint64_t pre0 = g_rt_sub_depth_n;
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(g_rt_sub_depth_n == pre0, "case 5: [C] -> [C, D] followed by OP_CLEAR_DS refuses preattach");
++        CHECK(passes == 2u, "case 5: [C] -> [C, D(clear)] splits into 2 passes");
++        check_color_halves(&c, 255, 0, 0, 255, 0, 0, "case 5: [C, D] depth test sees cleared 0.1");
++        check_depth_halves(&d, 0.1f, 0.1f, "case 5: D holds cleared 0.1 across the whole target");
++    }
++
++    // Case 6: stencil test and writes are suppressed during [C] (both preattach and depth-drop),
++    // and active during [C, D].
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        stencil_state(&ch, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 1, NVN_STENCIL_FUNC_NEVER, NVN_STENCIL_OP_REPLACE, 0x55);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        stencil_state(&ch, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 1, NVN_STENCIL_FUNC_ALWAYS, NVN_STENCIL_OP_REPLACE, 0x33);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_z0_green, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        stencil_state(&ch, 0, 0, NVN_DEPTH_FUNC_ALWAYS, 1, NVN_STENCIL_FUNC_NEVER, NVN_STENCIL_OP_REPLACE, 0x77);
++        set_scissor(&ch, 4, 0, 4, 8);
++        program(&ch, &s_pg_z1_blue, 3);
++        triangle(&ch);
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(passes == (rt_sub_depth_on() && rtc_on() ? 1u : 3u),
++              "case 6: [C] -> [C, D] -> [C] merges into 1 pass with stencil active only in [C, D]");
++        check_color_halves(&c, 0, 255, 0, 0, 0, 255, "case 6: [C] ignores NEVER stencil test in both directions");
++        check_stencil_halves(&d, 0x33, 0, "case 6: [C] does not overwrite stencil; [C, D] writes 0x33 left");
++    }
++
++    // Case 7: [C] followed by a bindless-pool [C, D] draw MUST refuse preattach (avoid wasted depth load).
++    {
++        chain ch = {0};
++        emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++        set_scissor(&ch, 0, 0, 8, 8);
++        program(&ch, &s_pg_z1_red, 3);
++        triangle(&ch);
++        emit(&ch, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        depth_state(&ch, 1, 0, NVN_DEPTH_FUNC_LESS);
++        set_scissor(&ch, 0, 0, 4, 8);
++        program(&ch, &s_pg_pool_green, 3);
++        triangle(&ch);
++        uint64_t pre0 = g_rt_sub_depth_n;
++        uint64_t passes = seeded_replay(&seed, &ch);
++        CHECK(g_rt_sub_depth_n == pre0, "case 7: bindless-pool [C, D] draw refuses preattach upfront");
++        CHECK(passes == 2u, "case 7: [C] -> [C, D(pool)] stays 2 passes");
++        check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 7: pixel-exact color after refusal");
++    }
++
++    // Case 8: when g_geo_program is a stripped raster stand-in (mesh_tasks_draw / geo_mesh_draw),
++    // rt_depth_preattach_try must still inspect S.prog's non-raster stages for D hazards.
++    {
++        chain tail = {0};
++        emit(&tail, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        program(&tail, &s_pg_z0_green, 3);
++        triangle(&tail);
++        emit(&tail, OP_END, NULL, 0);
++
++        state_reset();
++        memset(&R, 0, sizeof R);
++        R.rt = rt_c; R.has_rt = 1;
++        S.prog = &s_pg_gs_read_d;
++        for (int st = 0; st < 3; st++) S.bst[st] = &s_pg_gs_read_d;
++        p_bind_tex1 bind_gs_d = {.stage = 2, .slot = 2, .h = 701};
++        state_bind_tex1(&bind_gs_d);
++
++        NvProg *standin = [NvProg new];
++        standin->sh[0] = s_vs_z1;
++        standin->sh[1] = s_fs_red;
++        g_geo_program = standin;
++        g_exec_next = tail.p;
++        p_set_rt out_super = {0};
++        int pre = rt_depth_preattach_try(&out_super);
++        g_exec_next = NULL;
++        g_geo_program = nil;
++        CHECK(pre == 0, "case 8: stripped g_geo_program still checks S.prog stages for depth sampling hazard");
++    }
++
++    // Case 9: storage-buffer (SBUFP / SBUFU / SBUFQ) and GMEM overlap with D must be checked
++    // even when rf.bindless == 0, in both depth-preattach and depth-drop continuations.
++    {
++        size_t page = (size_t)getpagesize();
++        void *pool_d = NULL, *pool_buf = NULL, *pool_ubo = NULL;
++        if (posix_memalign(&pool_d, page, page) || posix_memalign(&pool_buf, page, page) || posix_memalign(&pool_ubo, page, page)) abort();
++        memset(pool_d, 0, page); memset(pool_buf, 0, page); memset(pool_ubo, 0, page);
++        *(uint32_t *)pool_d = 1;
++        *(uint32_t *)pool_buf = 1;
++        mtl_pool_add(pool_d, page);
++        mtl_pool_add(pool_buf, page);
++        mtl_pool_add(pool_ubo, page);
++
++        tex_t dm = make_tex(892104, NVN_FORMAT_DEPTH32F_STENCIL8);
++        dm.mem = pool_d;
++        p_set_rt rt_cdm = {.n = 1, .depth = &dm}; rt_cdm.color[0] = &c;
++        chain seed_dm = make_seed(&c, NULL, &dm);
++
++        // 9a: Direct rt_depth_preattach_try matrix (disjoint vs overlapping x bindless 0/1) + SBUFU/SBUFQ/GMEM.
++        chain tail = {0};
++        emit(&tail, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
++        program(&tail, &s_pg_z0_green, 3);
++        triangle(&tail);
++        emit(&tail, OP_END, NULL, 0);
++
++        prog_t test_pg = {.serial = 892010};
++        static NvProg *test_pr;
++        static NvShader *test_fs;
++        test_pr = [NvProg new];
++        test_fs = [NvShader new];
++        test_fs->stage = 1;
++        test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
++        test_pr->sh[0] = s_vs_z1;
++        test_pr->sh[1] = test_fs;
++        serial_put(test_pg.serial, test_pr);
++
++        int expect_allow = rt_sub_depth_on() && rtc_on() ? 1 : 0;
++        for (int bindless = 0; bindless < 2; bindless++) {
++            for (int overlap = 0; overlap < 2; overlap++) {
++                state_reset();
++                memset(&R, 0, sizeof R);
++                R.rt = rt_c; R.has_rt = 1;
++                S.prog = &test_pg;
++                S.bst[0] = S.bst[1] = &test_pg;
++                rf_clear(&test_fs->rf);
++                test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
++                test_fs->rf.bindless = (uint8_t)bindless;
++                test_fs->rf.nb = 1;
++                test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0};
++                S.ssbo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
++                g_exec_next = tail.p;
++                p_set_rt out_super = {0};
++                int pre = rt_depth_preattach_try(&out_super);
++                g_exec_next = NULL;
++                CHECK(pre == (overlap ? 0 : expect_allow),
++                      overlap ? (bindless ? "case 9a: overlapping bindless SBUFP refuses preattach"
++                                          : "case 9a: overlapping non-bindless SBUFP refuses preattach")
++                              : (bindless ? "case 9a: disjoint bindless SBUFP allows preattach"
++                                          : "case 9a: disjoint non-bindless SBUFP allows preattach"));
++            }
++        }
++        // Non-bindless SBUFU and SBUFQ: disjoint allows, overlapping refuses.
++        for (int kind_i = 0; kind_i < 2; kind_i++) {
++            for (int overlap = 0; overlap < 2; overlap++) {
++                state_reset();
++                memset(&R, 0, sizeof R);
++                R.rt = rt_c; R.has_rt = 1;
++                S.prog = &test_pg;
++                S.bst[0] = S.bst[1] = &test_pg;
++                rf_clear(&test_fs->rf);
++                test_fs->rf.color_known = 1; test_fs->rf.color_mask = 1;
++                test_fs->rf.nb = 1;
++                uint64_t addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf);
++                if (kind_i == 0) {
++                    test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 2, .off = 0};
++                    S.ubo[1][2] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)pool_ubo, .size = 64};
++                    memcpy(pool_ubo, &addr, 8);
++                } else {
++                    test_fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0};
++                    memcpy(S.push[0], &addr, 8);
++                }
++                g_exec_next = tail.p;
++                p_set_rt out_super = {0};
++                int pre = rt_depth_preattach_try(&out_super);
++                g_exec_next = NULL;
++                CHECK(pre == (overlap ? 0 : expect_allow),
++                      overlap ? (kind_i == 0 ? "case 9a: overlapping non-bindless SBUFU refuses preattach"
++                                             : "case 9a: overlapping non-bindless SBUFQ refuses preattach")
++                              : (kind_i == 0 ? "case 9a: disjoint non-bindless SBUFU allows preattach"
++                                             : "case 9a: disjoint non-bindless SBUFQ allows preattach"));
++            }
++        }
++        // Non-bindless GMEM on either the opening [C] draw or upcoming [C, D] draw refuses preattach upfront.
++        {
++            state_reset();
++            memset(&R, 0, sizeof R);
++            R.rt = rt_c; R.has_rt = 1;
++            S.prog = &s_pg_gmem_green;
++            S.bst[0] = S.bst[1] = &s_pg_gmem_green;
++            g_exec_next = tail.p;
++            p_set_rt out_super = {0};
++            int pre = rt_depth_preattach_try(&out_super);
++            g_exec_next = NULL;
++            CHECK(pre == 0, "case 9a: non-bindless GMEM on opening draw refuses preattach");
++
++            chain tail_gmem = {0};
++            emit(&tail_gmem, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
++            program(&tail_gmem, &s_pg_gmem_green, 3);
++            triangle(&tail_gmem);
++            emit(&tail_gmem, OP_END, NULL, 0);
++            state_reset();
++            memset(&R, 0, sizeof R);
++            R.rt = rt_c; R.has_rt = 1;
++            S.prog = &s_pg_z1_red;
++            S.bst[0] = S.bst[1] = &s_pg_z1_red;
++            g_exec_next = tail_gmem.p;
++            pre = rt_depth_preattach_try(&out_super);
++            g_exec_next = NULL;
++            CHECK(pre == 0, "case 9a: non-bindless GMEM on upcoming [C, D] draw refuses preattach upfront");
++        }
++
++        // 9b: Real replay [C] -> [C, D] with non-bindless SBUFP: disjoint merges, overlapping splits.
++        for (int overlap = 0; overlap < 2; overlap++) {
++            p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
++            chain ch = {0};
++            emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++            set_scissor(&ch, 0, 0, 8, 8);
++            emit(&ch, OP_BIND_SSBO, &sb, sizeof sb);
++            program(&ch, &s_pg_sbufp_red, 3);
++            triangle(&ch);
++            emit(&ch, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
++            depth_state(&ch, 1, 0, NVN_DEPTH_FUNC_LESS);
++            set_scissor(&ch, 0, 0, 4, 8);
++            program(&ch, &s_pg_z0_green, 3);
++            triangle(&ch);
++            uint64_t passes = seeded_replay(&seed_dm, &ch);
++            uint64_t want = (!overlap && rt_sub_depth_on() && rtc_on()) ? 1u : 2u;
++            CHECK(passes == want, overlap ? "case 9b: [C] with overlapping non-bindless SBUFP -> [C, D] refuses preattach"
++                                          : "case 9b: [C] with disjoint non-bindless SBUFP -> [C, D] merges when enabled");
++            check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 9b: color exact after [C] -> [C, D] SBUFP replay");
++            check_depth_halves(&dm, 0.5f, 0.5f, "case 9b: depth preserved after [C] -> [C, D] SBUFP replay");
++        }
++
++        // 9c: Real replay [C, D] -> [C] depth-drop with non-bindless SBUFP: disjoint merges, overlapping splits.
++        for (int overlap = 0; overlap < 2; overlap++) {
++            p_bind_buf sb = {.stage = 1, .index = 0, .addr = (uint64_t)(uintptr_t)(overlap ? pool_d : pool_buf), .size = 64};
++            chain ch = {0};
++            emit(&ch, OP_SET_RT, &rt_cdm, sizeof rt_cdm);
++            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++            set_scissor(&ch, 0, 0, 4, 8);
++            program(&ch, &s_pg_z0_green, 3);
++            triangle(&ch);
++            emit(&ch, OP_SET_RT, &rt_c, sizeof rt_c);
++            depth_state(&ch, 1, 1, NVN_DEPTH_FUNC_LESS);
++            set_scissor(&ch, 4, 0, 4, 8);
++            emit(&ch, OP_BIND_SSBO, &sb, sizeof sb);
++            program(&ch, &s_pg_sbufp_red, 3);
++            triangle(&ch);
++            uint64_t passes = seeded_replay(&seed_dm, &ch);
++            uint64_t want = (!overlap && rt_sub_depth_on() && rtc_on()) ? 1u : 2u;
++            CHECK(passes == want, overlap ? "case 9c: [C, D] -> [C] with overlapping non-bindless SBUFP splits"
++                                          : "case 9c: [C, D] -> [C] with disjoint non-bindless SBUFP merges when enabled");
++            check_color_halves(&c, 0, 255, 0, 255, 0, 0, "case 9c: color exact after [C, D] -> [C] SBUFP replay");
++            check_depth_halves(&dm, 0.25f, 0.5f, "case 9c: depth preserved after [C, D] -> [C] SBUFP replay");
++        }
++
++        mtl_tex_release(&dm);
++        mtl_pool_del(pool_d); free(pool_d);
++        mtl_pool_del(pool_buf); free(pool_buf);
++        mtl_pool_del(pool_ubo); free(pool_ubo);
++    }
++
++    // Case 10 (iBuilderNX): what the engine derives from the bound targets follows a depth-only transition inside one pass.
++    {
++        // 10a: the low-resolution bloom class (DM_NVN_SKIP_BLOOM) is of [H] alone, never of [H, D]: kept across the transition it would drop the [H, D] draws.
++        tex_t h = make_tex(892110, NVN_FORMAT_RGBA16F), z = make_tex(892111, NVN_FORMAT_DEPTH32F);
++        h.d.width = z.d.width = 64; h.d.height = z.d.height = 36; nvn_tex_layout(&h.d, &h.L); nvn_tex_layout(&z.d, &z.L);
++        p_set_rt rt_h = {.n = 1}, rt_hd = {.n = 1, .depth = &z}; rt_h.color[0] = &h; rt_hd.color[0] = &h;
++        CHECK(rt_compute_exp_mask(&rt_h) == RT_EXP_BLOOM && rt_compute_exp_mask(&rt_hd) == 0, "case 10a: [H] is a bloom target, [H, D] is not");
++        for (int back = 0; back < 2; back++) {
++            chain ch = {0};
++            emit(&ch, OP_SET_RT, &rt_h, sizeof rt_h);
++            set_scissor(&ch, 0, 0, 8, 8);
++            program(&ch, &s_pg_z1_red, 3);
++            triangle(&ch);
++            emit(&ch, OP_SET_RT, &rt_hd, sizeof rt_hd);
++            program(&ch, &s_pg_z0_green, 3);
++            triangle(&ch);
++            if (back) { emit(&ch, OP_SET_RT, &rt_h, sizeof rt_h); triangle(&ch); }
++            uint64_t passes = seeded_replay(&seed, &ch);
++            CHECK(passes == (rt_sub_depth_on() && rtc_on() ? 1u : 2u + (unsigned)back), "case 10a: one pass when enabled");
++            CHECK(R.rt_exp_mask == (back ? RT_EXP_BLOOM : 0), back ? "case 10a: [H, D] -> [H] is a bloom target again" : "case 10a: [H] -> [H, D] is no bloom target");
++        }
++        mtl_tex_release(&h); mtl_tex_release(&z);
++
++        // 10b: a depth range DM_NVN_MEMLESS watches or keeps memoryless (0543) is not attached early.
++        chain tail = {0};
++        emit(&tail, OP_SET_RT, &rt_cd, sizeof rt_cd);
++        program(&tail, &s_pg_z0_green, 3);
++        triangle(&tail);
++        emit(&tail, OP_END, NULL, 0);
++        for (int state = 0; state <= MLZ_PRIVATE; state++) {
++            state_reset();
++            memset(&R, 0, sizeof R);
++            R.rt = rt_c; R.has_rt = 1;
++            S.prog = &s_pg_z1_red;
++            S.bst[0] = S.bst[1] = &s_pg_z1_red;
++            os_unfair_lock_lock(&g_mlz_lk);
++            g_mlz[0] = (mlz_rec){.pool = d.pool, .off = d.off, .size = d.L.size, .fmt = d.d.format, .w = d.d.width, .h = d.d.height, .samples = d.d.samples, .state = state};
++            mlz_recount_locked();
++            os_unfair_lock_unlock(&g_mlz_lk);
++            g_exec_next = tail.p;
++            p_set_rt out_super = {0};
++            int pre = rt_depth_preattach_try(&out_super);
++            g_exec_next = NULL;
++            int watched = state == MLZ_OBSERVE || state == MLZ_MEMLESS;
++            CHECK(pre == (!watched && rt_sub_depth_on() && rtc_on()), watched ? "case 10b: a watched or memoryless depth range refuses preattach" : "case 10b: a private depth range allows preattach");
++        }
++        os_unfair_lock_lock(&g_mlz_lk); g_mlz[0] = (mlz_rec){0}; mlz_recount_locked(); os_unfair_lock_unlock(&g_mlz_lk);
++    }
++
++    mtl_tex_release(&c);
++    mtl_tex_release(&c2);
++    mtl_tex_release(&d);
++    printf("rt_sub_depth: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -305,7 +305,8 @@ DM_NVN_RT_DEAD_EVERY	switch	`=<deciseconds>`: how often the render targets drawn
+ DM_NVN_RT_DEAD_MAX	switch	`=<textures>`: the most render targets one release pass lets go (`DM_NVN_RT_DEAD`); default 32 on iOS, 256 on the Mac, the limit before: past 64 (SER_NOTES) the next submission sends every texture ID down the slow path, a 120-250 ms frame on an iPhone
+ DM_NVN_RT_RECYCLE	switch	`0` makes each render target in a GPU-only pool, each feedback snapshot and each resolution family heap its own exact Metal allocation, freed with its texture, as before; by default they are placed in heaps from one free list, and a freed one's heap waits, resident, for the next texture it fits (`ab` alternates it with the `DM_AB` phases)
+ DM_NVN_RT_SUBSET	switch	`0` begins a pass of its own for targets that are the first ones of the open pass's, as before; by default the pass goes on with the others attached, unwritten (`rt_prefix`); `ab` alternates it with `DM_AB`
+-DM_NVN_RT_TEXU	switch	`0` keeps the conservative `bindless-buffer` and `TEXA`/`IMGU`/`TBUFU` splits in `draw_samples_rt`; by default (`1`) continued passes prove `SBUFP`/`SBUFU`/`SBUFQ` ranges disjoint from open attachments (when `!pool && !dyn`) and resolve `TEXA`/`IMGU`/`TBUFU` handles; `ab` alternates with `DM_AB`
++DM_NVN_RT_SUB_DEPTH	switch	`0` disables depth-drop (`[C, D]` -> `[C]`) and depth-preattach (`[C]` -> `[C, D]`) render pass continuations; on by default (`rt_prefix`, `rt_depth_preattach_try`); `ab` alternates it with `DM_AB`
++DM_NVN_RT_TEXU	switch	`0` keeps conservative storage-buffer and `TEXA`/`IMGU`/`TBUFU` splits in `draw_samples_rt`; by default (`1`) continued passes prove `SBUFP`/`SBUFU`/`SBUFQ` ranges disjoint from open attachments (when `!pool && !dyn`) and resolve `TEXA`/`IMGU`/`TBUFU` handles; `ab` alternates with `DM_AB`
+ DM_NVN_RUNTIME_COMPILER	path	Mac development runs: `dmsh_live.py` from the same checkout as the host. Compiles missing NVN1 vertex and pixel stages with the packer's toolchain and caches them under `DM_TEMP/nvn-shaders`.
+ DM_NVN_RUNTIME_PYTHON	path	Mac development runs: the Python executable that runs `DM_NVN_RUNTIME_COMPILER`.
+ DM_NVN_RUNTIME_SOURCE	switch	`1` makes the shader compiler emit Metal source for the host to compile with the Metal API. The Mac app launcher sets this when the compiler is bundled.

@@ -237,7 +237,8 @@ impl Extractor {
         output: &mut [u8],
         offset: usize,
     ) -> Res<usize> {
-        if offset == 0 || self.header.restart_decoder {
+        // the restart is the 256 KB block's: a quantum of it reaches back into a stored or filled one before it (LZB16)
+        if offset == 0 || (self.header.restart_decoder && offset % LARGE_BLOCK == 0) {
             self.output_base = offset;
         }
         let dst_bytes_left = std::cmp::min(output.len() - offset, self.header.block_size());

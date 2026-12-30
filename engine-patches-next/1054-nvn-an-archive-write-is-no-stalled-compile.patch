@@ -1,0 +1,154 @@
+# 1054-nvn-an-archive-write-is-no-stalled-compile
+#
+# iBuilderNX (Claude). Mario Kart World on an iPhone 15 Pro, every line of the lists asked for before the first frame (DM_PSO_PREPARE_PERCENT=100): the game started by itself after 4,512 of 20,199
+# lines, then, asked again, after 5,555 of 19,076.
+#
+# Defect. warm_prepare_run gives the step up when no line ends for DM_PSO_PREPARE_STALL_MS (5 s; twice that while tasks are left to hand out; 0558): a compile that hangs must not keep the game. But a
+# period of 2,000 captures (ARCH_PERIOD_MAX) is written while no compile may run (ser_begin, Metal's #2513), so no line can end meanwhile: 19,054 and 17,892 ms on that phone, for 2,004 pipelines each.
+# The step always ended in its first full period, and the game's first frame then waited for the rest of the write: its 21 pipelines took 16.7 s and 4.6 s. The pairs' step has the same limit for its
+# last compiles (g_pre_tail_ms, 10 s).
+#
+# Change. The time a write waits or is under way (g_ser_want) starts the wait for a line over, as the time the app is away does (1039), and is not counted in the pairs' limit. A compile that hangs has
+# its 5 or 10 s from the write's end, and lets the game go as before; the player's skip answers during a write as before (mtl_prepare_skip, g_prepare_cut_ms). A write is no shorter: its time is
+# Metal's, about 9 ms a pipeline on that phone.
+#
+# Tests. t_pso_warm_stall: 11 more checks (a write 8 times the limit; a hang after it). t_pso_behind: 16 more, with real Metal 4 archives (full periods in a row, each write longer than the limit; the
+# skip during one; the app away during one; the last pair held back by one). Without the change 6 and 16 of them fail.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index d1f723f..f23b519 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -23127,6 +23127,7 @@ static int ser_try_begin(void) {
+     pthread_mutex_unlock(&g_ser_mu);
+     return ready;
+ }
++static int ser_writing(void) { pthread_mutex_lock(&g_ser_mu); int w = g_ser_want; pthread_mutex_unlock(&g_ser_mu); return w > 0; }   // 1054: a write of an archive waits or is under way: no compile begins
+ static void ser_end(void) { pthread_mutex_lock(&g_ser_mu); g_ser_want--; pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
+ // A flush period's size. Metal keeps each serializer's state in an LMDB environment of fixed map size (10 MB, in its own com.apple.gpuarchiver/gpuarchiver-* folder under the
+ // user cache folder, PersistentState), and once that is full every compile through the period's compiler fails ("cannot commit transaction …: MDB_MAP_FULL", "cannot write
+@@ -26965,7 +26966,9 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
+         // A turn of this loop waits 50 ms and blocks on nothing else: one that took over a second means the process itself was stopped, the workers with it (iOS suspends an app left for
+         // another one, and this clock runs on). That is no time the compiler stalled: the wait for a line starts over. Nor is the time the workers wait for the app to come back (1039)
+-        if (done != last_done || now - last_poll > 1000000000ull || prepare_away()) { last_done = done; last_progress = now; }
++        // 1054: nor that of a write of the archive, which holds every worker's compile back (ser_begin) and is no stall: a full period of the prepare step, 2,004 pipelines, took 17.9 and 19.1 s to
++        // write on an iPhone 15 Pro (Mario Kart World), and the step was given up 10 s into each, 4,512 lines done of 20,199. A compile that hangs still has its time from the write's end
++        if (done != last_done || now - last_poll > 1000000000ull || prepare_away() || ser_writing()) { last_done = done; last_progress = now; }
+         last_poll = now;
+         if (!prog->shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
+             prog->shown = 1; last_log_t = now; last_log_done = done;
+@@ -27217,6 +27220,7 @@ static void prepare_prebuild(void) {
+         usleep(50000);
+         uint64_t now = bp_now(); int done = (int)g_pre_done - done0;   // of the pairs left at this start, as pre_pairs_run announces them
+         if (prepare_away()) t0 += now - last;   // 1039: no pair is built meanwhile: that is none of the step's time
++        if (tail0 && ser_writing()) tail0 += now - last;   // 1054: nor may the last compiles return while a write of the archive holds them back
+         last = now;
+         if (!shown && now - t0 >= 500000000ull) shown = 1;
+         if (shown) front_progress("Preparing pipelines", done, n - P->from);
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+index ec9c55b..230dade 100644
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -74,14 +74,14 @@ - (id)forwardingTargetForSelector:(SEL)s { return c; }
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d compilerTaskOptions:(MTL4CompilerTaskOptions *)o error:(NSError **)e { return is_bad(d) ? refuse(e) : [c newRenderPipelineStateWithDescriptor:d compilerTaskOptions:o error:e]; }
+ @end
+ // the periods' serializers: how many writes, each slowed, and those that ran while a capture was in the compiler
+-static _Atomic int g_writes, g_beside; static _Atomic useconds_t g_wslow;
++static _Atomic int g_writes, g_beside, g_win; static _Atomic useconds_t g_wslow;
+ @interface GateSerializer : NSObject { @public id<MTL4PipelineDataSetSerializer> s; } @end
+ @implementation GateSerializer
+ - (id)forwardingTargetForSelector:(SEL)sel { return s; }
+ - (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)u error:(NSError **)e {
+-    int in = atomic_load(&g_in); usleep(atomic_load(&g_wslow)); BOOL ok = [s serializeAsArchiveAndFlushToURL:u error:e];
++    int in = atomic_load(&g_in); atomic_fetch_add(&g_win, 1); usleep(atomic_load(&g_wslow)); BOOL ok = [s serializeAsArchiveAndFlushToURL:u error:e];
+     if (in || atomic_load(&g_in)) atomic_fetch_add(&g_beside, 1);
+-    atomic_fetch_add(&g_writes, 1); return ok;
++    atomic_fetch_sub(&g_win, 1); atomic_fetch_add(&g_writes, 1); return ok;
+ }
+ @end
+ @interface GateDevice : NSObject { @public id<MTLDevice> d; } @end
+@@ -418,6 +418,24 @@ static void library_image(NSString *path, int n, int size) {   // n files of siz
+         atomic_store(&g_warm_stop, 0); setenv("DM_PSO_MANIFEST", [g_tables stringByAppendingPathComponent:@"away.tsv"].UTF8String, 1); setenv("DM_PSO_PREBUILD", "0", 1); restart(1); mtl_warm_pause(1); (void)boot(); EXPECT("a warm phone: every line before the first frame", 12, atomic_load(&g_caps)); mtl_warm_pause(0);
+         unsetenv("DM_PSO_PREPARE_STALL_MS"); unsetenv("DM_PSO_PREBUILD"); setenv("DM_PSO_MANIFEST", was.UTF8String, 1); }
+ 
++    // ---- 5g. 1054: the whole lists before the first frame, over many full periods, each write longer than the stall limit: no write is a stall; the skip answers during one, and so does the app's return
++    {   NSString *was = @(getenv("DM_PSO_MANIFEST")); dispatch_queue_t gq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0); int wave = g_arch_ser_batch;
++        setenv("DM_PSO_MANIFEST", [g_tables stringByAppendingPathComponent:@"away.tsv"].UTF8String, 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_PREPARE_PERCENT", "100", 1); setenv("DM_PSO_PREPARE_STALL_MS", "150", 1);
++        for (int c = 0; c < 3; c++) {   // whole; the player skips during a write; the app goes away during a write and comes back after it
++            restart(1); g_arch_period_max = 2; g_arch_ser_batch = 1; g_prepare_cut_ms = 300; atomic_store(&g_wslow, 900000); __block uint64_t press = 0;
++            if (c) dispatch_async(gq, ^{ (void)until(^{ return (int)(atomic_load(&g_writes) >= 1 && atomic_load(&g_win) > 0); }, 20); usleep(200000); press = bp_now(); if (c == 1) (void)mtl_prepare_skip(); else { mtl_warm_pause(1); mtl_set_present_suspended(1); usleep(1500000); mtl_warm_pause(0); mtl_set_present_suspended(0); } });
++            t = boot(); int left = atomic_load(&g_warm_prepare_detached), caps = atomic_load(&g_caps), wr = atomic_load(&g_writes); double after = press ? (bp_now() - press) / 1e9 : 0; NSString *said = log_since();
++            if (c == 1) { printf("-- full periods, skipped in a write: the start goes on %.2f s after\n", after); EXPECT_TRUE("periods, skip: during a write", press && caps < 12); EXPECT_TRUE("periods, skip: the start goes on", after < 2); atomic_store(&g_wslow, 0); continue; }
++            printf("-- full periods%s: %d writes of 0.9 s, the start goes on after %.1f s\n", c ? ", the app away in a write" : "", wr, t);
++            EXPECT("periods: nothing is taken for stalled", 0, left); EXPECT("periods: every line before the first frame", 12, caps); EXPECT_TRUE("periods: several writes", wr >= 3); EXPECT("periods: all written", 12, indexed(&most)); EXPECT("periods: none beside a compile", 0, atomic_load(&g_beside));
++            EXPECT("periods: not said", 1, [said rangeOfString:@"still stalled"].location == NSNotFound); }
++        // the pairs, all of them before the first frame (DM_PSO_PREBUILD_HEAD=all): the last ones are handed out and held back by a write longer than what the last compiles are given
++        setenv("DM_PSO_MANIFEST", was.UTF8String, 1); setenv("DM_PSO_PREBUILD", "1", 1); setenv("DM_PSO_PREBUILD_HEAD", "all", 1); setenv("DM_PSO_PREPARE_THREADS", "4", 1); int tail = g_pre_tail_ms; g_pre_tail_ms = 300;
++        restart(1); g_arch_period_max = ARCH_PERIOD_MAX; atomic_store(&g_slow, 60000); dispatch_async(gq, ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= NP - 1); }, 20); ser_begin(); usleep(1500000); ser_end(); });
++        (void)boot(); EXPECT("periods, pairs: every one before the first frame", NP, atomic_load(&g_caps)); EXPECT("periods, pairs: none left in the background", 0, atomic_load(&g_pre_running)); atomic_store(&g_slow, 0);
++        g_pre_tail_ms = tail; setenv("DM_PSO_PREPARE_THREADS", "2", 1); (void)idle(20);
++        atomic_store(&g_wslow, 0); restart(1); g_arch_period_max = ARCH_PERIOD_MAX; g_arch_ser_batch = wave; g_prepare_cut_ms = PREPARE_CUT_MS; unsetenv("DM_PSO_PREPARE_PERCENT"); unsetenv("DM_PSO_PREPARE_STALL_MS"); unsetenv("DM_PSO_PREBUILD"); setenv("DM_PSO_MANIFEST", was.UTF8String, 1); }
++
+     // ---- 6. when no pair is built beside the game
+     setenv("DM_PSO_PREBUILD_HEAD", "8", 1); atomic_store(&g_heat, 2); restart(1); (void)boot(); usleep(400000); EXPECT("hot: none", 0, atomic_load(&g_caps)); EXPECT_LOG("hot: said", log_since(), "pipeline prebuild behind the game: the device is hot");
+     atomic_store(&g_heat, 0); EXPECT_TRUE("hot: then they are built", until(^{ return (int)(atomic_load(&g_caps) > 2); }, 20)); mtl_warm_pause(1); usleep(100000); int c1 = atomic_load(&g_caps); usleep(300000); EXPECT("paused: none", c1, atomic_load(&g_caps)); mtl_warm_pause(0);
+diff --git a/dm/gfx/tests/t_pso_warm_stall.m b/dm/gfx/tests/t_pso_warm_stall.m
+index d26ac3e..e100251 100644
+--- a/dm/gfx/tests/t_pso_warm_stall.m
++++ b/dm/gfx/tests/t_pso_warm_stall.m
+@@ -79,6 +79,17 @@ static void freeze_hook(long idx) {
+     usleep(500000);
+ }
+ 
++// 1054: a write of the pipeline archive begins at the second task and holds the workers' compiles back for g_write_ms, far longer than the stall limit; after it, stuck: a task that never returns
++static int g_write_ms = 1200, g_write_stuck;
++static void write_hook(long idx) {
++    static _Atomic int writing;
++    if (idx != 1 || atomic_exchange(&writing, 1)) { plain_compile_begin(); plain_compile_end(); return; }   // the gate every compile goes through
++    ser_begin();
++    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, g_write_ms * (int64_t)NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&writing, 0); ser_end(); });
++    plain_compile_begin(); plain_compile_end();
++    if (g_write_stuck) dispatch_semaphore_wait(g_hook_release, DISPATCH_TIME_FOREVER);
++}
++
+ static void quit_hook(long idx) { if (idx == 1) mtl_warm_stop(); }   // the graceful exit's first step, during the prepare step
+ 
+ // A start that compacts the pipeline archive, cut short or not, then the end of the compaction (arch_compact_finish, on the archive's queue in the host): is the old file still there?
+@@ -314,6 +325,36 @@ int main(void) {
+             g_arch_dir = arch_dir;
+         }
+ 
++        // 10. 1054: the archive's write is no stalled compile, however long: every line is still built before the first frame; a compile that hangs after one lets the game go all the same
++        for (int stuck = 0; stuck < 2; stuck++) {
++            reset_env();
++            setenv("DM_PSO_PREPARE_THREADS", stuck ? "1" : "2", 1);
++            setenv("DM_PSO_PREPARE_STALL_MS", "150", 1);
++            g_write_stuck = stuck; if (stuck) g_hook_release = dispatch_semaphore_create(0);
++            g_warm_task_hook = write_hook;
++            mtl_init();
++            g_msl_dir = g_dir; g_shmap = g_map;
++            log_since();
++            uint64_t holds = atomic_load(&g_ser_holds); t0 = bp_now();
++            warm_start();
++            dt_ms = (bp_now() - t0) / 1000000ull;
++            NSString *l10 = log_since();
++            if (!stuck) {
++                EXPECT("archive write: it held a compile back", 1, atomic_load(&g_ser_holds) > holds);
++                EXPECT("archive write: the step waited for it", 1, dt_ms >= (uint64_t)g_write_ms);
++                EXPECT("archive write: detached == 0", 0, atomic_load(&g_warm_prepare_detached));
++                EXPECT("archive write: all 4 lines done", 4, atomic_load(&g_warm_done));
++                EXPECT_NOLOG("archive write: no stall log", l10, "still stalled after");
++            } else {
++                EXPECT("a hang after a write: detached == 1", 1, atomic_load(&g_warm_prepare_detached));
++                EXPECT("a hang after a write: not before the write's end", 1, dt_ms >= (uint64_t)g_write_ms);
++                EXPECT("a hang after a write: soon after it", 1, dt_ms < (uint64_t)g_write_ms + 3000);
++                EXPECT_LOG("a hang after a write: the stall log", l10, "still stalled after");
++                dispatch_semaphore_signal(g_hook_release);
++            }
++            EXPECT("archive write: detached_inflight returns to 0", 1, wait_inflight_zero(3000));
++        }
++
+         g_warm_task_hook = NULL;
+         dm_gfx_teardown();
+         [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];

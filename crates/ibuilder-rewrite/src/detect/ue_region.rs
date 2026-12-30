@@ -305,6 +305,14 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
     }
     let w = |a: i64| word(img, a);
     let target = |a: i64| a + ((((w(a) & 0x3FFFFFF) ^ 0x2000000) as i64) - 0x2000000) * 4;
+    // where a chain of b ends: a linker puts such a thunk between functions too far apart for one branch
+    let follow_b = |mut a: i64| {
+        let mut trail = BTreeSet::new();
+        while (0..text_end).contains(&a) && w(a) >> 26 == 0x05 && trail.insert(a) {
+            a = target(a);
+        }
+        a
+    };
     // function starts: the targets of every bl and the defined symbols; a function here runs from its start to the next
     let mut starts: BTreeSet<i64> = syms
         .values()
@@ -329,26 +337,46 @@ pub fn find_region(img: &[u8], text_end: i64, ro_off: i64, data_off: i64) -> Reg
         }
     };
     let entry = sym.0;
-    // nninitStartup is a b to the engine's function or calls it first
-    let fns: Vec<i64> = if w(entry) >> 26 == 0x05 {
-        vec![target(entry)]
+    // nninitStartup is a b to the engine's function or calls it first; that function may itself call a helper that reserves
+    let roots: Vec<i64> = if w(entry) >> 26 == 0x05 {
+        vec![follow_b(entry)]
     } else {
         let mut v = vec![entry];
         let mut a = entry;
         while a < entry.saturating_add(sym.1).min(text_end) {
             if w(a) >> 26 == 0x25 {
-                v.push(target(a));
+                v.push(follow_b(target(a)));
             }
             a += 4;
         }
         v
     };
+    let (mut fns, mut seen): (Vec<i64>, BTreeSet<i64>) = (Vec::new(), BTreeSet::new());
+    for r in roots {
+        if !(0..text_end).contains(&r) {
+            continue;
+        }
+        if seen.insert(r) {
+            fns.push(r);
+        }
+        let mut a = r;
+        let e = end(r);
+        while a < e {
+            if w(a) >> 26 == 0x25 {
+                let t = follow_b(target(a));
+                if !stubs.contains(&t) && (0..text_end).contains(&t) && seen.insert(t) {
+                    fns.push(t);
+                }
+            }
+            a += 4;
+        }
+    }
     let (mut found, mut why): (Vec<RegionHit>, Vec<String>) = (Vec::new(), Vec::new());
     for &start in &fns {
         let mut p = start;
         let e = end(start);
         while p < e {
-            if w(p) >> 26 == 0x25 && stubs.contains(&target(p)) {
+            if w(p) >> 26 == 0x25 && stubs.contains(&follow_b(target(p))) {
                 match size_store(img, p, start) {
                     Ok((off, s, x1)) => found.push((p, start, off, s.unwrap(), x1)),
                     Err(no) => why.push(format!("{p:#x}: {no}")),

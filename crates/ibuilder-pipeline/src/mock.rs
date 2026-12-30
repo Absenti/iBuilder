@@ -1,6 +1,6 @@
-//! Deterministic stand-in stage workers: the chain runs end to end with no game data and none of the real stage crates. Used by this crate's tests, by the C ABI test (feature
-//! `mock-stages` of `ibuilder-ffi`) and by `ibuilder --mock`. Each mock does the smallest honest thing (writes the files the next stage reads, from the bytes it was given), so a
-//! run exercises the cache, the markers, the stage lines and the timings exactly as a real run does.
+//! Deterministic stand-in stage workers: the chain runs end to end with no game data. Used by this crate's tests, by the C ABI test (feature `mock-stages` of
+//! `ibuilder-ffi`) and by `ibuilder --mock`. Each mock writes the files the next stage reads, so a run exercises the cache, the markers, the stage lines and
+//! the timings.
 
 use crate::adapters::*;
 use crate::ctx::View;
@@ -196,6 +196,10 @@ pub struct MockShaders {
     pub probes: AtomicUsize,
     /// the shader chain the backend says it builds (None: it does not say, as before)
     pub chain: Option<String>,
+    /// the format reader the config's `format_readers` gives (its record word, `name@digest`): the game needs it
+    pub format_reader: Option<String>,
+    /// what `unknown_containers` answers
+    pub unknown: Vec<String>,
 }
 
 impl ShaderBackend for MockShaders {
@@ -216,6 +220,30 @@ impl ShaderBackend for MockShaders {
     ) -> Option<String> {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.probe.clone()
+    }
+    fn format_readers_verdict(
+        &self,
+        readers: &crate::adapters::FormatReaders<'_>,
+        had: &str,
+        unknown: Option<&str>,
+        _romfs: &Path,
+        _dlc: &[std::path::PathBuf],
+    ) -> Option<crate::shaders::SplitVerdict> {
+        use crate::shaders::SplitVerdict;
+        assert!(!readers.trusted.is_empty() && unknown.is_some());
+        let r = self.format_reader.as_deref()?;
+        if had.split_whitespace().any(|w| w == r) {
+            None
+        } else if r.ends_with('-') {
+            Some(SplitVerdict::Kept(vec![("split-ota".into(), r.into())]))
+        } else {
+            Some(SplitVerdict::Stale(format!(
+                "split without format reader {r}"
+            )))
+        }
+    }
+    fn unknown_containers(&self, _romfs: &Path, _dlc: &[std::path::PathBuf]) -> Vec<String> {
+        self.unknown.clone()
     }
     fn split(&self, req: &SplitRequest<'_>, log: &dyn Log) -> Result<SplitResult> {
         self.splits.fetch_add(1, Ordering::SeqCst);
@@ -361,7 +389,6 @@ impl LauncherBase for MockLauncher {
         _main: &Path,
         _control: &Path,
         gfxapi: &str,
-        _derived: Option<&Path>,
     ) -> Result<serde_json::Value> {
         let mut d = crate::settings::empty_document(tid);
         d["settings"] = serde_json::json!([

@@ -18,6 +18,7 @@ enum TempSweepLogic {
         if n.hasPrefix("engine-") && n.hasSuffix(".ibhost") { return true }                    // EngineHostCard export
         if n.hasPrefix("nas-host-") && n.hasSuffix(".ibhost") { return true }                  // EngineHostCard NAS download
         if n.hasPrefix("pack-") && n.hasSuffix(".ibota") { return true }                       // ProfilePacksCard export
+        if n.hasPrefix("readers-") && (n.hasSuffix(".ibreaders") || n == "readers-etags") { return true } // FormatReadersCard import / download
         if n.hasPrefix("nas-save-") && n.hasSuffix(".zip") { return true }                     // GameSheet NAS save download
         if n.hasPrefix("upload-") && n.hasSuffix(".zip") { return true }                       // UploadStore zips
         if n.hasPrefix("mod-import-") { return true }                                           // ModsSheet
@@ -45,5 +46,12 @@ enum TempSweepLogic {
     /// Documents is the user's and stays).
     static func removeAfterShare(_ url: URL, tmpRoot: URL) -> Bool {
         isInTemp(url, tmpRoot: tmpRoot) && isOurs(url.lastPathComponent)
+    }
+
+    /// The share or the mail is over: the temporary files go, with the staging folder made for them.
+    static func shared(_ urls: [URL], tmpRoot: URL = FileManager.default.temporaryDirectory) {
+        for url in urls.flatMap({ [$0, $0.deletingLastPathComponent()] }) where removeAfterShare(url, tmpRoot: tmpRoot) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 }

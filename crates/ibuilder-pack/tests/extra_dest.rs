@@ -176,9 +176,9 @@ fn an_output_folder_given_with_a_trailing_slash_is_replaced_not_nested() {
     let _ = fs::remove_dir_all(&d);
 }
 
-// ---- N4 (review 4.7), completed: the staged forced pack ---------------------------------------------------------------------------------------------------------------------------------------
-// The two tests above cover a missing `--framework` and a missing `--extra` source. These cover the rest of the contract: what the tree of a forced pack is (directories and permission bits too, not only file
-// bytes), the leftover of a killed run, the refusal without `--force`, and the two things the staging itself must not destroy (a folder of the user's named `<out>.old`, a plain file at `<out>`).
+// ---- the staged forced pack ------------------------------------------------------------------------
+// What the tree of a forced pack is (directories and permission bits too), the leftover of a killed run, the refusal without `--force`, and the two things the
+// staging itself must not destroy (a folder of the user's named `<out>.old`, a plain file at `<out>`).
 
 /// Every entry under `root`, directories included: (relative path, permission bits, bytes of a file). What a tree hash covers.
 fn snapshot(root: &std::path::Path) -> Vec<(String, u32, Option<Vec<u8>>)> {

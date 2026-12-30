@@ -1,0 +1,423 @@
+# 0937-nvn-grouped-mip-chains-and-pass-splits-by-attachment-size
+#
+# Upstream: seedds/nxnative 6ad97d0938f939672a0e622255038dd3259d042a (MIT license),
+# two of its four parts
+#
+# - Two or more copies in a row that each scale a whole level of one slice into the
+#   next level with the linear filter become one generateMipmapsForTexture on a
+#   view of these levels (copy_t2t_mip_batch, enc_b_gen_mips, RO_C_GEN_MIPS)
+#   instead of one render pass each. enc_b_gen_mips notes the write of its texture
+#   (tex_wf_note_tex, 0920), so ReadTexels waits for it.
+# - pass_split_try takes more draws before it splits a pass with more than 24 MB
+#   of attachments, up to 4 times as many: each split stores and loads them all.
+#
+# Left out:
+# - The DM_NVN_MTLQ2 part: we do not have that queue and upstream removed it.
+# - The argument patching (encode_args_patch_slots, compute block reuse, encodes
+#   without g_rmu, skipped length table and border twins). It is written on
+#   8082699f8, 71acee9c0, 39162f35c and 5a8368853 (about 1,100 changed lines in
+#   the draw path), none of which is in our tree, and it changes when an argument
+#   block may be reused, so a miss draws with stale bindings. Upstream measured
+#   about 1 % for one of the four.
+#
+# Deviations from upstream:
+# - The chain notes its texture for 0543, 0611 and 0770 (mlz_tex_op) as copy_t2t_enc
+#   does, and ps_note_write counts it as a write of a presented texture.
+# - msf_scan's prediction of a split keeps the unscaled count, which stays on the
+#   safe side (it only refuses a fuse).
+#
+# Later upstream fixes to these two parts: none (looked at up to ea1c516; 50e45f29a
+# only renames what the chain calls).
+#
+# Verification (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - t_mip_extent 405/0, also with DM_NVN_ENC_THREAD=0 and 1. New: seven chains on
+#   noise (RGBA8, sRGB, R8, RGBA16F, 256x128 to 480x270, one texture without render
+#   usage) give the same bytes grouped (1 encoder) and one by one (6 to 8).
+# - t_feedback 826/0, 826/0, 824/0, 859/0, 859/0, 858/0 (its six modes), with the
+#   new split thresholds.
+# - t_compressed_copy 2523/0 and 2383/0 (no BC); t_copy_alias 1155/0 twice;
+#   t_texel_alias 230/0; t_upgrade_alias 46/0; t_bc_alias 159/0; t_copy_missing;
+#   t_sparse_copy; t_read_owner; t_lazy_clear_order; t_perf_order; t_rec_draws;
+#   t_dispatch_barrier; t_sub_overlap; t_present_keep; t_tiled_resolve 97/0;
+#   t_pass_trim 228/0; t_scenehdr_mtl 36/0; t_fgcam_mtl 34/0; t_args_gen 75/0.
+# - nvn_mtl.m, hle_nvn.c and nvn_deswizzle_gpu.m pass clang -fsyntax-only for iOS.
+# - Red before this patch too (0926): t_memless 1 of 990. t_ms_fuse does not
+#   compile (its own bind() against the system's); with that name changed it gives
+#   the same 314 checks, 1 failed ("4. two attachments") on 0926 and here.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4958,6 +4958,7 @@ static inline id enc_b_begin(id cb) {
+ static inline void enc_b_copy_buffer_texture_opt(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLBlitOption opt) { fbd_written(d); if (e == g_blit) tex_wf_note_tex(d); [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o options:opt]; }
+ static inline void enc_b_copy_texture_buffer_opt(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLSize z, id<MTLBuffer> d, NSUInteger doff, NSUInteger row, NSUInteger img, MTLBlitOption opt) { [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:z toBuffer:d destinationOffset:doff destinationBytesPerRow:row destinationBytesPerImage:img options:opt]; }
+ static inline void enc_b_copy_texture(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin so, MTLSize z, id<MTLTexture> d, NSUInteger dl, NSUInteger dv, MTLOrigin doo) { fbd_written(d); if (e == g_blit) tex_wf_note_tex(d); [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:so sourceSize:z toTexture:d destinationSlice:dl destinationLevel:dv destinationOrigin:doo]; }
++static inline void enc_b_gen_mips(id e, id<MTLTexture> t) { fbd_written(t); if (e == g_blit) tex_wf_note_tex(t); [e generateMipmapsForTexture:t]; }
+ static void blit_note(void);   // Per-pass dump: a copy / buffer update ended the render pass (defined after PD)
+ // Ordering inside the copy encoder: Metal 4 does not order copies / fills within one encoder (no automatic hazard tracking); an operation reading or writing a range an earlier one wrote needs an intra-encoder barrier.
+ // Without it, SMBW's two updates per frame to the same uniform slot ("write 4 bytes −1, then 16 bytes of coefficients") occasionally landed in reverse order; the fountain water wave simulation took −1 as its self coefficient, diverged, and the water vertices were pushed to the top of the screen.
+@@ -13611,7 +13612,7 @@ static int rt_new_target(const tex_t *t, int opens) {
+     return !run || f - g_rt_run[set][at].start < RT_RUN_NEW;
+ }
+ static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color, once_target, new_target; NSUInteger tw, th; uint64_t serial; int layered;
+-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
++    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint64_t att_bytes; uint8_t dup_omit; } g_pass;   // att_bytes: what a store of all its attachments writes (pass_split_try)
+ static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
+ // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
+ // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
+@@ -14825,11 +14826,11 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     if (g_mab_n >= 0) mab_pass(pd);   // 0544 DM_NVN_MEMLESS_AB: the frame's render target signature (rt_sig)
+     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
+     mla_pass(pd);   // DM_MEMORYLESS_AUDIT: does this pass resolve its own multisample attachments?
+-    int nload = 0, natt = 0;
++    int nload = 0, natt = 0; uint64_t pass_att_bytes = 0;
+     for (int i = 0; i < R.rt.n; i++) {
+         MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i];
+         if (!c.texture) continue;
+-        uint64_t b = att_bytes(c.texture, c.level); natt++; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
++        uint64_t b = att_bytes(c.texture, c.level); natt++; pass_att_bytes += b; g_bw_store += b; if (c.loadAction == MTLLoadActionLoad) { g_bw_load += b; nload++; }
+         if (R.rt.has_cview[i] && R.rt.cview[i].set_format) PD("V %llu c%d view format %#x (base texture NVN format %#x)", g_stat_pass + 1, i, R.rt.cview[i].format, R.rt.color[i]->d.format);
+         PD("P %llu c%d ser=%llu fmt=%lu %lux%lu ms%lu lv%lu sl%lu %s mtl=%p", g_stat_pass + 1, i, R.rt.color[i]->serial, (unsigned long)c.texture.pixelFormat,
+            (unsigned long)c.texture.width, (unsigned long)c.texture.height, (unsigned long)c.texture.sampleCount, (unsigned long)c.level, (unsigned long)c.slice,
+@@ -14840,8 +14841,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         uint64_t whole = att_bytes(dt ? dt : stt, dt ? pd.depthAttachment.level : pd.stencilAttachment.level);
+         int comb = (dt ? dt : stt).pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+         uint64_t db = dt ? (comb ? whole / 5 * 4 : whole) : 0, sb = stt && stt != dt ? (comb ? whole / 5 : whole) : stt ? whole - db : 0;
+-        if (dt) { natt++; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
+-        if (stt) { natt += !dt; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
++        if (dt) { natt++; pass_att_bytes += db; g_bw_store += db; if (pd.depthAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += db; nload++; } }
++        if (stt) { natt += !dt; pass_att_bytes += sb; g_bw_store += sb; if (pd.stencilAttachment.loadAction == MTLLoadActionLoad) { g_bw_load += sb; nload += !dt; } }
+         if (dt) PD("P %llu d ser=%llu fmt=%lu %lux%lu %s", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)dt.pixelFormat,
+                    (unsigned long)dt.width, (unsigned long)dt.height, pd.depthAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
+         else if (stt) PD("P %llu s ser=%llu fmt=%lu %lux%lu %s (stencil only)", g_stat_pass + 1, R.rt.depth->serial, (unsigned long)stt.pixelFormat,
+@@ -14882,7 +14883,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         if (pd.colorAttachments[i].texture && pd.colorAttachments[i].loadAction == MTLLoadActionClear && !fam_san_c[i]) g_pass_att_wrote |= (uint16_t)(1u << (i + 2));
+     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
+     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
+-        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
++        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.att_bytes = pass_att_bytes; g_pass.dup_omit = dup_omit;
+         g_pass.bare = (uint8_t)bare;
+         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
+             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
+@@ -41512,6 +41513,109 @@ static void clear_tex(const p_clear_tex *c) {
+     }
+ }
+ 
++// Color-filterable and renderable pixel formats supported by Metal's generateMipmapsForTexture:.
++static int mip_batch_pf_ok(MTLPixelFormat pf) {
++    switch (pf) {
++        case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Snorm:
++        case MTLPixelFormatRG8Unorm: case MTLPixelFormatRG8Snorm:
++        case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatRGBA8Snorm:
++        case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
++        case MTLPixelFormatR16Unorm: case MTLPixelFormatR16Snorm: case MTLPixelFormatR16Float:
++        case MTLPixelFormatRG16Unorm: case MTLPixelFormatRG16Snorm: case MTLPixelFormatRG16Float:
++        case MTLPixelFormatRGBA16Unorm: case MTLPixelFormatRGBA16Snorm: case MTLPixelFormatRGBA16Float:
++        case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm: case MTLPixelFormatRG11B10Float:
++            return 1;
++        case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float:
++            return g_dev.supports32BitFloatFiltering ? 1 : 0;
++        default: return 0;
++    }
++}
++// Coalesce consecutive full-level linear mipmap downsamples (lv -> lv+1 -> ... -> lv+n) on the same slice of a
++// 2D/array/cube single-sample color texture into one Metal 4 generateMipmapsForTexture: call on a level/slice view.
++// Avoids opening N separate render passes (each with MTLStageAll barriers and views) when engines generate mip chains via CopyTextureToTexture.
++static const uint8_t *copy_t2t_mip_batch(const uint8_t *p) {
++    const tex_t *t0 = NULL;
++    unsigned sl0 = 0, slice0 = 0;
++    int n = 0;
++    const uint8_t *next = p;
++    for (; n < 16; n++) {
++        op_hdr h;
++        memcpy(&h, next, sizeof h);
++        if (h.op != OP_COPY_T2T || h.size < sizeof h + sizeof(p_copy_t2t)) break;
++        const p_copy_t2t *c = (const void *)(next + sizeof h);
++        const tex_t *s = c->src, *d = c->dst;
++        if (!s || !d || !s->serial || s->serial != d->serial ||
++            s->magic != MAGIC('T', 'E', 'X', 0) || d->magic != MAGIC('T', 'E', 'X', 0)) break;
++        if ((c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) == 0 ||
++            (c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT)) != 0) break;
++        if ((c->has_sv && c->sv.set_format && c->sv.format != s->d.format) ||
++            (c->has_dv && c->dv.set_format && c->dv.format != d->d.format) ||
++            (c->has_sv && c->sv.set_swizzle) || (c->has_dv && c->dv.set_swizzle)) break;
++        if ((s->d.target != NVN_TEXTURE_TARGET_2D && s->d.target != NVN_TEXTURE_TARGET_2D_ARRAY &&
++             s->d.target != NVN_TEXTURE_TARGET_CUBEMAP && s->d.target != NVN_TEXTURE_TARGET_CUBEMAP_ARRAY) ||
++            s->d.samples > 1 || fmt_depth(s->d.format) || nvn_fmt_bc(s->d.format)) break;
++        if ((c->sr.depth && c->sr.depth != 1) || (c->dr.depth && c->dr.depth != 1) ||
++            c->sr.xoffset || c->sr.yoffset || c->dr.xoffset || c->dr.yoffset) break;
++        unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0;
++        unsigned dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
++        if (dl != sl + 1) break;
++        unsigned s_slice = (c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0) + (unsigned)c->sr.zoffset;
++        unsigned d_slice = (c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0) + (unsigned)c->dr.zoffset;
++        if (s_slice != d_slice) break;
++        uint32_t sw = MAX(s->d.width >> sl, 1u), sh = MAX(s->d.height >> sl, 1u);
++        uint32_t dw = MAX(d->d.width >> dl, 1u), dh = MAX(d->d.height >> dl, 1u);
++        if ((uint32_t)c->sr.width != sw || (uint32_t)c->sr.height != sh ||
++            (uint32_t)c->dr.width != dw || (uint32_t)c->dr.height != dh || (sw == dw && sh == dh)) break;
++        if (n == 0) {
++            if (gsb_target(s)) break;
++            tex_t pair;
++            if (bcp_find(s, &pair)) break;
++            t0 = s; sl0 = sl; slice0 = s_slice;
++        } else {
++            if (s->serial != t0->serial || sl != sl0 + (unsigned)n || s_slice != slice0) break;
++        }
++        next += h.size;
++    }
++    if (n < 2) return p;
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) { mlz_tex_op(t0, MLZ_W_COPY_SRC); mlz_tex_op(t0, MLZ_W_COPY_DST); }   // as copy_t2t_enc
++    if (lc_sel_on()) {
++        if (g_enc) rp_end();
++        else {
++            int pend = R.clear_d || R.clear_s; for (int i = 0; i < 8; i++) pend |= R.clear_c[i];
++            if (pend) { if (g_cb) lc_push(); else rp_flush(); }
++        }
++    } else rp_flush();
++    if (g_nlc) {
++        if (!lc_sel_on()) lc_land();
++        else lc_land_tex(t0);
++    }
++    if (__builtin_expect(g_nrtmd != 0, 0) && (rtmd_overlaps_alias(t0) || rtmd_overlaps_tex(t0))) rt_mirror_drain();
++    id<MTLTexture> mt = tex_mtl_all(t0);
++    if (!mt || mt.isSparse || mt.sampleCount != 1 || mt.width != t0->d.width || mt.height != t0->d.height ||
++        !mip_batch_pf_ok(mt.pixelFormat) || !fam_is_valid(mt) || sl0 + (unsigned)n >= mt.mipmapLevelCount) return p;
++    MTLTextureSwizzleChannels sw = mt.swizzle;
++    if (sw.red != MTLTextureSwizzleRed || sw.green != MTLTextureSwizzleGreen ||
++        sw.blue != MTLTextureSwizzleBlue || sw.alpha != MTLTextureSwizzleAlpha) return p;
++    NSUInteger max_slices = mt.arrayLength * (mt.textureType == MTLTextureTypeCube || mt.textureType == MTLTextureTypeCubeArray ? 6u : 1u);
++    if (slice0 >= max_slices) return p;
++    id<MTLTexture> view = mt;
++    if (sl0 != 0 || (NSUInteger)n + 1u != mt.mipmapLevelCount || mt.textureType != MTLTextureType2D || mt.arrayLength != 1) {
++        view = [mt newTextureViewWithPixelFormat:mt.pixelFormat textureType:MTLTextureType2D
++                                          levels:NSMakeRange(sl0, (NSUInteger)n + 1u)
++                                          slices:NSMakeRange(slice0, 1)];
++        if (!view) return p;
++        defer_obj_unref(view);
++    }
++    if (sl0 == 0) ua_before_read(t0, mt);
++    sparse_gpu_wrote(t0);
++    tu_wrote(mt);
++    enc_b_gen_mips(blit(), view);
++    fam_mark_valid(mt);
++    fb_snap_invalidate(t0->serial);
++    PD("T mip_batch ser=%llu lv%u..%u sl%u (%d steps)", t0->serial, sl0, sl0 + (unsigned)n, slice0, n);
++    return next;
++}
++
+ // Consecutive full clears of independent colour textures can use one render encoder. The load
+ // actions still perform exactly the same conversions. Leave regions, views and storage aliases
+ // on the individual path, where their extra work is ordered between commands.
+@@ -41696,7 +41800,10 @@ static int pass_split_enough_left(int min_draws) {
+ }
+ static void pass_split_try(void) {
+     int n = pass_split_draws();
+-    if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n || rx_work_pending() || !sub_cut_ready()) return;
++    if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n) return;
++    // Each split stores and loads every attachment of the pass. The draws it takes, and those that must still come, grow with them: as set up to 24 MB, up to 4 times for a wide G-buffer
++    uint64_t mult = (g_pass.att_bytes + (24ull << 20) - 1) / (24ull << 20); n *= (int)MIN(MAX(mult, 1ull), 4ull);
++    if (g_stat_draw - g_cut_draw0 < (uint64_t)n || rx_work_pending() || !sub_cut_ready()) return;
+     if (g_sm_pass || g_split_skip_pass == g_setrt_n) return;
+     if (g_mlz_att) return;   // 0543 DM_NVN_MEMLESS: a memoryless attachment cannot be stored and loaded back: the pass is not split
+     if (g_split_pass != g_setrt_n) { g_split_pass = g_setrt_n; g_split_n = 0; }
+@@ -41705,7 +41812,7 @@ static void pass_split_try(void) {
+     g_split_n++;
+     rp_end();
+     sub_cut(); g_split_resume = 1;
+-    if (!g_pass_splits++) MLOG("pass split: a long render pass was ended and its segment committed while the GPU had nothing to do (DM_NVN_PASS_SPLIT=%d, frame %llu pass %llu)", n, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
++    if (!g_pass_splits++) MLOG("pass split: a long render pass was ended and its segment committed while the GPU had nothing to do (DM_NVN_PASS_SPLIT=%d, here %d for %.1f MB of attachments, frame %llu pass %llu)", pass_split_draws(), n, (double)g_pass.att_bytes / 1048576.0, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
+ }
+ uint64_t mtl_pass_splits(void) { return g_pass_splits; }
+ uint64_t mtl_cut_count(void) { return g_cuts; }
+@@ -42507,7 +42614,12 @@ void mtl_exec(const uint8_t *p) {
+             case OP_RAST_DISCARD: PD("Y rasterizer discard %d", ((const p_rast_discard *)a)->on); state_op(h.op, a); break;
+             case OP_COPY_B2T: g_fb_tiled_bar = 0; copy_b2t(a, h.size); ps_note_write(((const p_copy_b2t *)a)->tex); break;
+             case OP_COPY_T2B: g_fb_tiled_bar = 0; copy_t2b(a, h.size); break;
+-            case OP_COPY_T2T: g_fb_tiled_bar = 0; copy_t2t(a); ps_note_write(((const p_copy_t2t *)a)->dst); break;
++            case OP_COPY_T2T: {
++                g_fb_tiled_bar = 0; ps_note_write(((const p_copy_t2t *)a)->dst);
++                const uint8_t *next = copy_t2t_mip_batch(p);
++                if (next != p) { p = next; continue; }
++                copy_t2t(a);
++                break; }
+             case OP_DRAW_TEX: g_fb_tiled_bar = 0; g_draw_ops++; if (g_rc_skip) rc_note_drop("a DrawTexture"); else if (g_draw_tex_failed) drop_note(DR_DRAWTEX, "its pipeline could not be made"); draw_tex(a); break;
+             case OP_CLEAR_TEX: {
+                 g_fb_tiled_bar = 0;
+diff --git a/dm/gfx/nvn/nvn_rec.h b/dm/gfx/nvn/nvn_rec.h
+--- a/dm/gfx/nvn/nvn_rec.h
++++ b/dm/gfx/nvn/nvn_rec.h
+@@ -115,7 +115,7 @@ enum {
+     RO_BAR_QUEUE, RO_BAR_AFTER_STAGES, RO_BAR_ENCODER,
+     RO_R_TABLE, RO_R_PSO, RO_R_DSS, RO_R_VIEWPORT, RO_R_SCISSOR, RO_R_CULL, RO_R_WINDING, RO_R_FILL, RO_R_BIAS, RO_R_CLIP, RO_R_DBND, RO_R_SREF, RO_R_BLEND, RO_R_VIS, RO_R_AMP, RO_R_CMAP,
+     RO_R_DRAW, RO_R_DRAW_INST, RO_R_DRAW_IND, RO_R_DRAW_IDX, RO_R_DRAW_IDX_IND, RO_R_MESH, RO_R_MESH_IND, RO_R_STORE_C, RO_R_STORE_D, RO_R_STORE_S,
+-    RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL, RO_C_TGMEM,
++    RO_C_TABLE, RO_C_PSO, RO_C_DISPATCH, RO_C_DISPATCH_IND, RO_C_COPY_BB, RO_C_COPY_BT, RO_C_COPY_BT_OPT, RO_C_COPY_TB, RO_C_COPY_TB_OPT, RO_C_COPY_TT, RO_C_FILL, RO_C_GEN_MIPS, RO_C_TGMEM,
+     RO_T_ADDR, RO_T_ADDR_STRIDE, RO_T_TEX, RO_T_SAMP, RO_T_RESOURCE,
+     RO_C_AS_BUILD, RO_C_AS_REFIT, RO_C_AS_COPY, RO_C_AS_SIZE,
+     RO_LABEL, RO_R_TS, RO_C_TS,   // diagnostics: DM_NVN_ENC_LABEL, DM_NVN_GPUPROF
+@@ -347,6 +347,7 @@ static void rec_exec(const rec_t *r) {
+     case RO_C_COPY_TT: [(id<MTL4ComputeCommandEncoder>)e copyFromTexture:rec_id(a[0]) sourceSlice:a[2] sourceLevel:a[3] sourceOrigin:MTLOriginMake(a[4], a[5], a[6]) sourceSize:MTLSizeMake(a[7], a[8], a[9])
+                            toTexture:rec_id(a[1]) destinationSlice:a[10] destinationLevel:a[11] destinationOrigin:MTLOriginMake(a[12], a[13], a[14])]; break;
+     case RO_C_FILL: [(id<MTL4ComputeCommandEncoder>)e fillBuffer:rec_id(a[0]) range:NSMakeRange(a[1], a[2]) value:(uint8_t)a[3]]; break;
++    case RO_C_GEN_MIPS: [(id<MTL4ComputeCommandEncoder>)e generateMipmapsForTexture:rec_id(a[0])]; break;
+     case RO_C_TGMEM: [(id<MTL4ComputeCommandEncoder>)e setThreadgroupMemoryLength:a[0] atIndex:a[1]]; break;
+     case RO_C_AS_BUILD: [(id<MTL4ComputeCommandEncoder>)e buildAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) scratchBuffer:(MTL4BufferRange){a[2],a[3]}]; break;
+     case RO_C_AS_REFIT: [(id<MTL4ComputeCommandEncoder>)e refitAccelerationStructure:rec_id(a[0]) descriptor:rec_id(a[1]) destination:rec_id(a[2]) scratchBuffer:(MTL4BufferRange){a[3],a[4]}]; break;
+@@ -642,6 +643,7 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
+     rec_t *r = rec_put(RO_C_COPY_TT, 2); r->a[0] = rec_obj(s); r->a[1] = rec_obj(d); r->a[2] = sl; r->a[3] = lv; r->a[4] = o.x; r->a[5] = o.y; r->a[6] = o.z; r->a[7] = z.width; r->a[8] = z.height; r->a[9] = z.depth;
+     r->a[10] = dsl; r->a[11] = dlv; r->a[12] = dorg.x; r->a[13] = dorg.y; r->a[14] = dorg.z; }
+ - (void)fillBuffer:(id)b range:(NSRange)rg value:(uint8_t)v { rec_t *r = rec_put(RO_C_FILL, 1); r->a[0] = rec_obj(b); r->a[1] = rg.location; r->a[2] = rg.length; r->a[3] = v; }
++- (void)generateMipmapsForTexture:(id)t { rec_t *r = rec_put(RO_C_GEN_MIPS, 1); r->a[0] = rec_obj(t); }
+ // Threadgroup memory for the next dispatches (the tessellation hull kernel, nvn_tess.inc: its patches' control points)
+ - (void)setThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_C_TGMEM, 0); r->a[0] = n; r->a[1] = i; }
+ // Diagnostics: encoder labels (DM_NVN_ENC_LABEL) and timestamps into a counter heap (DM_NVN_GPUPROF); the render form names a stage, the compute form none
+diff --git a/dm/gfx/tests/t_feedback.m b/dm/gfx/tests/t_feedback.m
+--- a/dm/gfx/tests/t_feedback.m
++++ b/dm/gfx/tests/t_feedback.m
+@@ -1277,6 +1277,22 @@ static void pass_split_queued_case(void) {
+     mtl_tex_release(&colour);
+ }
+ 
++// A split stores and loads every attachment of its pass, so a pass with more than 24 MB of them takes that many times the draws (at most 4 times)
++static void pass_split_wide_case(void) {
++    tex_t colour; target(&colour, 99831); state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
++    const struct { uint64_t mb; int mult; } c[] = {{0, 1}, {24, 1}, {25, 2}, {72, 3}, {73, 4}, {500, 4}};
++    for (int i = 0; i < 6; i++) {
++        for (int k = 0; k < 20000 && rx_work_pending(); k++) { rec_publish(); usleep(100); }
++        g_setrt_n++; clear(MTLClearColorMake(1, 0, 0, 1));
++        if (!i) CHECK(g_pass.att_bytes == att_bytes(tex_mtl(&colour), 0), "pass split: the pass knows what a store of its attachments writes");
++        g_pass.att_bytes = c[i].mb << 20;
++        uint64_t n = (uint64_t)pass_split_draws() * (uint64_t)c[i].mult, splits = g_pass_splits;
++        g_stat_draw = g_cut_draw0 + n - 1; pass_split_try(); CHECK(g_enc != nil && g_pass_splits == splits, "pass split: no split one draw below the pass's own threshold");
++        g_stat_draw = g_cut_draw0 + n; pass_split_try(); CHECK(!g_enc && g_pass_splits == splits + 1, "pass split: and one at it");
++    }
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pass split: wide submission completes"); mtl_tex_release(&colour);
++}
++
+ // Output-mapping-only fixture (no rewritable sample): main0 writes magenta to color(0); main0_f remaps
+ // that output through OM_0_k. Specialized with OM_0_1, attachment 1 is magenta and attachment 0 stays the clear colour.
+ static void om_case(const char *dir) {
+@@ -2182,7 +2198,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     cut_boundary_case();
+     report_value_bracket_case();
+     merge_case();
+-    pass_split_queued_case();
++    pass_split_queued_case(); pass_split_wide_case();
+     vertex_read_case();
+     vertex_read_view_case();
+     vertex_read_draw_case();
+diff --git a/dm/gfx/tests/t_mip_extent.m b/dm/gfx/tests/t_mip_extent.m
+--- a/dm/gfx/tests/t_mip_extent.m
++++ b/dm/gfx/tests/t_mip_extent.m
+@@ -105,6 +105,102 @@ static void plane_case(const char *name,int stencil,int clear_only) {
+         for(int i=0;i<n;i++)bad+=((float *)b)[i]!=.75f;EXPECT("stencil ops leave the depth plane unchanged",0,bad);
+         char label[96];snprintf(label,sizeof label,"%s_preserved_depth",name);save(label,l,b,n*4);free(b);}
+ }
++static void mip_batch_case(void) {
++    // Coalesced mipmap chain (copy_t2t_mip_batch): 16x16x2 2D-array RGBA8 with 5 levels (16, 8, 4, 2, 1).
++    // Seed lv0 slice 0 with solid (200, 100, 50, 255), all other mips/slices with (0, 0, 255, 255).
++    // Record a 3-step linear downsample chain on slice 0 (lv0->lv1->lv2->lv3), leaving lv4 and slice 1 untouched.
++    tex_t t = make_tex(16, 16, 5, NVN_FORMAT_RGBA8);
++    t.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
++    t.d.depth = 2;
++    t.L.layers = 2;
++    id<MTLTexture> mt = tex_mtl(&t);
++    {
++        id<MTLCommandBuffer> cb = q_cb();
++        for (int sl = 0; sl < 2; sl++) for (int l = 0; l < 5; l++) {
++            MTLRenderPassDescriptor *p = [MTLRenderPassDescriptor renderPassDescriptor];
++            p.colorAttachments[0].texture = mt; p.colorAttachments[0].level = (NSUInteger)l; p.colorAttachments[0].slice = (NSUInteger)sl;
++            p.colorAttachments[0].loadAction = MTLLoadActionClear; p.colorAttachments[0].storeAction = MTLStoreActionStore;
++            p.colorAttachments[0].clearColor = (sl == 0 && l == 0) ? MTLClearColorMake(200.0/255.0, 100.0/255.0, 50.0/255.0, 1.0) : MTLClearColorMake(0, 0, 1, 1);
++            [[cb renderCommandEncoderWithDescriptor:p] endEncoding];
++        }
++        [cb commit]; [cb waitUntilCompleted];
++        EXPECT("mip_batch seed done", 4, cb.status);
++    }
++    uint64_t passes0 = g_stat_pass, wf0 = atomic_load(&g_tex_wfence[tex_wf_slot((__bridge const void *)mt)]);
++    recording r = begin();
++    for (int l = 0; l < 3; l++) {
++        NVNtextureView sv, dv;
++        h_nvnTextureViewSetDefaults(&sv); h_nvnTextureViewSetLevels(&sv, l, 1); h_nvnTextureViewSetLayers(&sv, 0, 1);
++        h_nvnTextureViewSetDefaults(&dv); h_nvnTextureViewSetLevels(&dv, l + 1, 1); h_nvnTextureViewSetLayers(&dv, 0, 1);
++        NVNcopyRegion sr = {0, 0, 0, 16 >> l, 16 >> l, 1}, dr = {0, 0, 0, 16 >> (l + 1), 16 >> (l + 1), 1};
++        h_nvnCommandBufferCopyTextureToTexture(&r.cb, (const NVNtexture *)&t, &sv, &sr, (const NVNtexture *)&t, &dv, &dr, NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
++    }
++    finish(&r);
++    EXPECT("mip_batch opens 0 render passes", passes0, g_stat_pass);
++    EXPECT("ReadTexels waits for the submission that made the mips", atomic_load(&g_fence), atomic_load(&g_tex_wfence[tex_wf_slot((__bridge const void *)mt)]));
++    EXPECT("and that is a new one", 1, atomic_load(&g_fence) > wf0);
++    // Verify lv1..lv3 slice 0 received (200, 100, 50, 255), lv4 slice 0 stayed (0, 0, 255, 255), and slice 1 lv1 stayed (0, 0, 255, 255).
++    for (int l = 1; l <= 4; l++) {
++        int w = 16 >> l, bad = 0;
++        uint8_t *out = read_mip(&t, l, w, w, 4);
++        uint8_t want[4] = { (uint8_t)(l <= 3 ? 200 : 0), (uint8_t)(l <= 3 ? 100 : 0), (uint8_t)(l <= 3 ? 50 : 255), 255 };
++        for (int i = 0; i < w * w; i++) {
++            for (int c = 0; c < 4; c++) if (abs((int)out[4*i+c] - (int)want[c]) > 1) { bad++; break; }
++        }
++        char label[64]; snprintf(label, sizeof label, "mip_batch slice0 lv%d pixels", l);
++        EXPECT(label, 0, bad);
++        free(out);
++    }
++    // Check slice 1 lv1 stayed blue (untouched)
++    {
++        NSUInteger row = (8 * 4 + 15) & ~15u;
++        id<MTLBuffer> buf = [g_dev newBufferWithLength:row * 8 options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++        [b copyFromTexture:mt sourceSlice:1 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(8, 8, 1)
++                  toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * 8];
++        [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        int bad = 0; uint8_t want[4] = {0, 0, 255, 255};
++        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++) bad += memcmp((uint8_t *)buf.contents + y * row + x * 4, want, 4) != 0;
++        EXPECT("mip_batch leaves slice 1 untouched", 0, bad);
++    }
++}
++// The grouped chain gives what the copies give one by one (a barrier between them keeps them apart): Metal's filter against the bilinear draw, on noise. Its result is the widest difference in
++// 8-bit steps (8-bit formats) or 1/1000 of the value (floats); grouped and alone: the encoders each run began
++static float half_f(uint16_t h){int e=h>>10&31,m=h&1023;float v=e?ldexpf(1.f+m/1024.f,e-15):ldexpf(m/1024.f,-14);return h>>15?-v:v;}
++static unsigned mip_diff(int format,int bpp,int flt,int w,int h,int levels,int read_only,int *grouped,int *alone) {
++    unsigned worst=0;tex_t t[2];size_t n=(size_t)w*h*bpp;uint8_t *noise=malloc(n);uint32_t r32=99;
++    for(size_t i=0;i<n;i++){r32=r32*1664525u+1013904223u;noise[i]=(uint8_t)(r32>>24);}
++    if(flt)for(size_t i=0;i<n/2;i++)((uint16_t *)noise)[i]=(uint16_t)(0x3000+(((uint16_t *)noise)[i]&0x1fff));   // 0.125 to 8
++    for(int k=0;k<2;k++){
++        t[k]=make_tex(w,h,levels,format);
++        if(read_only&&!k){MTLTextureDescriptor *d=tex_desc(&t[k],0);d.usage=MTLTextureUsageShaderRead;id<MTLTexture> ro=[g_dev newTextureWithDescriptor:d];res_add(ro);serial_put(t[k].serial,ro);}   // a texture that was only uploaded and sampled so far
++        id<MTLTexture> mt=tex_mtl(&t[k]);id<MTLBuffer> src=[g_dev newBufferWithBytes:noise length:n options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb=q_cb();id<MTLBlitCommandEncoder> b=[cb blitCommandEncoder];
++        [b copyFromBuffer:src sourceOffset:0 sourceBytesPerRow:(NSUInteger)w*bpp sourceBytesPerImage:n sourceSize:MTLSizeMake(w,h,1) toTexture:mt destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
++        [b endEncoding];[cb commit];[cb waitUntilCompleted];
++        uint64_t enc0=g_cm_enc;recording r=begin();
++        for(int l=0;l+1<levels;l++){NVNtextureView sv,dv;h_nvnTextureViewSetDefaults(&sv);h_nvnTextureViewSetLevels(&sv,l,1);h_nvnTextureViewSetDefaults(&dv);h_nvnTextureViewSetLevels(&dv,l+1,1);
++            NVNcopyRegion sr={0,0,0,MAX(w>>l,1),MAX(h>>l,1),1},dr={0,0,0,MAX(w>>(l+1),1),MAX(h>>(l+1),1),1};
++            h_nvnCommandBufferCopyTextureToTexture(&r.cb,(const NVNtexture *)&t[k],&sv,&sr,(const NVNtexture *)&t[k],&dv,&dr,NVN_COPY_FLAGS_LINEAR_FILTER_BIT);
++            if(k)h_nvnCommandBufferBarrier(&r.cb,NVN_BARRIER_ORDER_FRAGMENTS_BIT);}
++        finish(&r);*(k?alone:grouped)=(int)(g_cm_enc-enc0);
++    }
++    for(int l=1;l<levels;l++){int lw=MAX(w>>l,1),lh=MAX(h>>l,1);uint8_t *x=read_mip(&t[0],l,lw,lh,bpp),*y=read_mip(&t[1],l,lw,lh,bpp);
++        for(int i=0;i<lw*lh*bpp;i+=flt?2:1){float d=flt?fabsf(half_f(*(uint16_t *)(x+i))-half_f(*(uint16_t *)(y+i)))/fabsf(half_f(*(uint16_t *)(y+i)))*1000.f:(float)abs((int)x[i]-(int)y[i]);
++            worst=MAX(worst,(unsigned)lroundf(d));}
++        free(x);free(y);}
++    free(noise);return worst;
++}
++static void mip_same_case(void) {
++    static const struct{const char *name;int format,bpp,flt,w,h,levels,read_only;} c[]={
++        {"RGBA8 256x128",NVN_FORMAT_RGBA8,4,0,256,128,9},{"RGBA8_SRGB 128x128",NVN_FORMAT_RGBA8_SRGB,4,0,128,128,8},{"R8 64x64",NVN_FORMAT_R8,1,0,64,64,7},{"RGBA16F 256x256",NVN_FORMAT_RGBA16F,8,1,256,256,9},
++        {"RGBA8 240x135",NVN_FORMAT_RGBA8,4,0,240,135,7},{"RGBA16F 480x270",NVN_FORMAT_RGBA16F,8,1,480,270,8},
++        {"RGBA8 64x64, sampled only",NVN_FORMAT_RGBA8,4,0,64,64,7,1}};
++    for(unsigned i=0;i<sizeof c/sizeof *c;i++){int grouped=0,alone=0;char label[128];unsigned d=mip_diff(c[i].format,c[i].bpp,c[i].flt,c[i].w,c[i].h,c[i].levels,c[i].read_only,&grouped,&alone);
++        printf("mip chain %s: %d encoders grouped, %d one by one, widest difference %u\n",c[i].name,grouped,alone,d);
++        snprintf(label,sizeof label,"mip chain %s is grouped, its reference is not",c[i].name);EXPECT(label,1,grouped<=1&&alone>=c[i].levels-1);
++        snprintf(label,sizeof label,"mip chain %s: the grouped levels are the copies' (at most 1 apart)",c[i].name);EXPECT(label,1,d<=1);}
++}
+ int main(int argc,char **argv){@autoreleasepool{
+     setvbuf(stdout,NULL,_IONBF,0);mtl_init();NSError *e=nil;
+     id<MTLLibrary> lib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;struct O{float4 p[[position]];float2 uv[[user(locn0)]];};\n"
+@@ -118,6 +214,6 @@ int main(int argc,char **argv){@autoreleasepool{
+     else {for(int lv=0;lv<4;lv++){char name[64];snprintf(name,sizeof name,"bounded_L%d",lv);colour_case(name,lv,1,0,0,0);
+             snprintf(name,sizeof name,"clear_L%d",lv);colour_case(name,lv,1,1,0,0);}
+         colour_case("partial_draw",1,3,0,0,0);colour_case("partial_clear",1,3,1,0,0);colour_case("slot1_clear",1,1,1,1,0);
+-        if(argc==1){colour_case("default",1,0,0,0,0);colour_case("oversized",1,2,0,0,0);colour_case("MRT_min",0,0,0,0,1);plane_case("depth",0,0);plane_case("stencil",1,0);plane_case("depth_clear",0,1);plane_case("stencil_clear",1,1);}}
++        if(argc==1){colour_case("default",1,0,0,0,0);colour_case("oversized",1,2,0,0,0);colour_case("MRT_min",0,0,0,0,1);plane_case("depth",0,0);plane_case("stencil",1,0);plane_case("depth_clear",0,1);plane_case("stencil_clear",1,1);mip_batch_case();mip_same_case();}}
+     printf("== %d checks, %d failed ==\n",cases,failed);return failed!=0;
+ }}

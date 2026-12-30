@@ -4,119 +4,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
+mod common;
+use common::{USER, attrs, real, start};
 use ibuilder_sftp::{Auth, Error, Login, download, host_key, list};
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
-use russh::server::{self, Auth as SAuth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
 
-const USER: &str = "nas";
 const PASSWORD: &str = "correct horse battery staple";
-
-#[derive(Clone)]
-struct Srv {
-    root: PathBuf,
-    attempts: Arc<Mutex<Vec<String>>>,
-}
-
-impl server::Server for Srv {
-    type Handler = Sess;
-    fn new_client(&mut self, _: Option<SocketAddr>) -> Sess {
-        Sess {
-            srv: self.clone(),
-            channels: HashMap::new(),
-        }
-    }
-}
-
-struct Sess {
-    srv: Srv,
-    channels: HashMap<ChannelId, Channel<Msg>>,
-}
-
-impl server::Handler for Sess {
-    type Error = russh::Error;
-
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<SAuth, Self::Error> {
-        self.srv.attempts.lock().unwrap().push(user.to_string());
-        if user == USER && password == PASSWORD {
-            Ok(SAuth::Accept)
-        } else {
-            Ok(SAuth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
-        }
-    }
-
-    async fn channel_open_session(
-        &mut self,
-        channel: Channel<Msg>,
-        reply: russh::server::ChannelOpenHandle,
-        _s: &mut Session,
-    ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
-        reply.accept().await;
-        Ok(())
-    }
-
-    async fn subsystem_request(
-        &mut self,
-        id: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        if name == "sftp" {
-            let channel = self.channels.remove(&id).expect("channel");
-            session.channel_success(id)?;
-            let sftp = Files {
-                root: self.srv.root.clone(),
-                open_dirs: HashSet::new(),
-            };
-            tokio::spawn(async move { russh_sftp::server::run(channel.into_stream(), sftp).await });
-        } else {
-            session.channel_failure(id)?;
-        }
-        Ok(())
-    }
-}
 
 /// A read-only SFTP view of `root` (paths are served as given, under it).
 struct Files {
     root: PathBuf,
     open_dirs: HashSet<String>,
-}
-
-impl Files {
-    fn real(&self, p: &str) -> PathBuf {
-        let rel = p.trim_start_matches('/');
-        if rel.is_empty() || rel == "." {
-            self.root.clone()
-        } else {
-            self.root.join(rel)
-        }
-    }
-    fn attrs(path: &Path) -> Option<FileAttributes> {
-        let md = fs::metadata(path).ok()?;
-        let mut a = FileAttributes {
-            size: Some(md.len()),
-            ..Default::default()
-        };
-        if md.is_dir() {
-            a.set_dir(true)
-        } else {
-            a.set_regular(true)
-        }
-        Some(a)
-    }
 }
 
 fn status(id: u32, code: StatusCode) -> Status {
@@ -154,7 +57,7 @@ impl russh_sftp::server::Handler for Files {
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let p = path;
-        if !self.real(&p).is_dir() {
+        if !real(&self.root, &p).is_dir() {
             return Err(StatusCode::NoSuchFile);
         }
         Ok(Handle {
@@ -172,13 +75,13 @@ impl russh_sftp::server::Handler for Files {
         if !self.open_dirs.insert(h.clone()) {
             return Err(StatusCode::Eof);
         }
-        let dir = self.real(h.trim_start_matches("d:"));
+        let dir = real(&self.root, h.trim_start_matches("d:"));
         let mut files = Vec::new();
         for e in fs::read_dir(dir)
             .map_err(|_| StatusCode::Failure)?
             .flatten()
         {
-            if let Some(a) = Self::attrs(&e.path()) {
+            if let Some(a) = attrs(&e.path()) {
                 files.push(File::new(e.file_name().to_string_lossy().into_owned(), a));
             }
         }
@@ -197,7 +100,7 @@ impl russh_sftp::server::Handler for Files {
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
         let p = path;
-        Self::attrs(&self.real(&p))
+        attrs(&real(&self.root, &p))
             .map(|attrs| Attrs { id, attrs })
             .ok_or(StatusCode::NoSuchFile)
     }
@@ -214,7 +117,7 @@ impl russh_sftp::server::Handler for Files {
         _a: FileAttributes,
     ) -> Result<Handle, Self::Error> {
         let p = filename;
-        if !self.real(&p).is_file() {
+        if !real(&self.root, &p).is_file() {
             return Err(StatusCode::NoSuchFile);
         }
         Ok(Handle {
@@ -229,7 +132,7 @@ impl russh_sftp::server::Handler for Files {
         handle: russh_sftp::protocol::SftpHandle,
     ) -> Result<Attrs, Self::Error> {
         let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        Self::attrs(&self.real(h.trim_start_matches("f:")))
+        attrs(&real(&self.root, h.trim_start_matches("f:")))
             .map(|attrs| Attrs { id, attrs })
             .ok_or(StatusCode::NoSuchFile)
     }
@@ -243,7 +146,7 @@ impl russh_sftp::server::Handler for Files {
     ) -> Result<Data, Self::Error> {
         use std::io::{Read, Seek, SeekFrom};
         let h = String::from_utf8_lossy(handle.as_bytes()).into_owned();
-        let mut f = fs::File::open(self.real(h.trim_start_matches("f:")))
+        let mut f = fs::File::open(real(&self.root, h.trim_start_matches("f:")))
             .map_err(|_| StatusCode::NoSuchFile)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|_| StatusCode::Failure)?;
@@ -255,38 +158,6 @@ impl russh_sftp::server::Handler for Files {
         buf.truncate(n);
         Ok(Data { id, data: buf })
     }
-}
-
-/// A server on a free loopback port in a thread of its own; returns its port, its key's fingerprint and the list of login attempts it saw.
-fn start(root: &Path) -> (u16, String, Arc<Mutex<Vec<String>>>) {
-    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-    let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let attempts = Arc::new(Mutex::new(Vec::new()));
-    let srv = Srv {
-        root: root.to_path_buf(),
-        attempts: attempts.clone(),
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send(listener.local_addr().unwrap().port()).unwrap();
-            let config = server::Config {
-                keys: vec![key],
-                auth_rejection_time: Duration::from_millis(5),
-                auth_rejection_time_initial: Some(Duration::from_millis(0)),
-                ..Default::default()
-            };
-            let mut srv = srv;
-            let _ = srv.run_on_socket(Arc::new(config), &listener).await;
-        });
-    });
-    (rx.recv().unwrap(), fp, attempts)
 }
 
 #[test]
@@ -307,7 +178,13 @@ fn password_login_pinned_key_listing_and_resume() {
     fs::write(root.join("games/#recycle/Gone.nsp"), b"x").unwrap();
     fs::write(root.join("games/notes.txt"), b"x").unwrap();
 
-    let (port, fp, attempts) = start(&root);
+    let (port, fp, attempts) = {
+        let root = root.clone();
+        start(PASSWORD, move || Files {
+            root: root.clone(),
+            open_dirs: HashSet::new(),
+        })
+    };
     let host = "127.0.0.1";
 
     // the server's key is read and nothing is sent
@@ -406,4 +283,17 @@ fn password_login_pinned_key_listing_and_resume() {
     assert_eq!(fs::read(&part).unwrap(), big);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn a_closed_port_is_said_in_plain_words() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|l| l.local_addr())
+        .unwrap()
+        .port(); // free again: the listener is gone
+    let said = host_key("127.0.0.1", port).unwrap_err().to_string();
+    assert!(
+        said.contains(&format!("connexion refusée sur le port {port}")),
+        "{said}"
+    );
 }

@@ -36,15 +36,14 @@ fn signed(n: i64, bits: u32) -> i64 {
     if n & sign != 0 { n - (sign << 1) } else { n }
 }
 
-/// Same predicate as `nso_match._relative`: true for PC-relative branches/loads/adr/adrp.
+/// Same predicate as `nso_match._relative`: true for direct branches only (not `adr`/`adrp` or
+/// literal `ldr`, which QMI fn 1 schedules between `mov x_cap, #0x400000000` and `cmp`).
 #[inline]
 fn is_relative(w: u32) -> bool {
     (w & 0x7C00_0000) == 0x1400_0000 // b, bl
         || (w & 0x7E00_0000) == 0x3400_0000 // cbz, cbnz
         || (w & 0xFF00_0010) == 0x5400_0000 // b.cond
         || (w & 0x7E00_0000) == 0x3600_0000 // tbz, tbnz
-        || (w & 0x1F00_0000) == 0x1000_0000 // adr, adrp
-        || (w & 0x3B00_0000) == 0x1800_0000 // ldr (literal)
 }
 
 /// Core structural locator operating on words, sorted function ranges, and precomputed caller maps
@@ -85,13 +84,6 @@ pub(crate) fn locate_raw(
         }
         hits
     };
-
-    if alloc_callers.is_empty() || map_callers.is_empty() {
-        return (
-            None,
-            "no Switch 2 RE Engine virtual allocator imports".into(),
-        );
-    }
 
     // 1. Unique virtual-allocator initializer
     let mut va_init_hits: Vec<(i64, u32)> = Vec::new();
@@ -376,6 +368,12 @@ pub(crate) fn locate_raw(
 pub fn locate(module: &mut Image) -> (Option<ReEngineSites>, String) {
     let alloc_callers = module.callers(ALLOC_REGION);
     let map_callers: HashMap<i64, Vec<i64>> = module.callers(ALLOC_PAGES).into_iter().collect();
+    if alloc_callers.is_empty() || map_callers.is_empty() {
+        return (
+            None,
+            "no Switch 2 RE Engine virtual allocator imports".into(),
+        );
+    }
     let query_callers: Vec<i64> = module
         .callers(QUERY_MEM)
         .into_iter()
@@ -491,5 +489,98 @@ mod tests {
             }),
             "{why}"
         );
+    }
+
+    #[test]
+    fn walks_across_adrp_and_literal_load_but_stops_at_branch() {
+        // Real Switch 2 RE Engine codegen (e.g. Resident Evil Requiem) schedules `adrp` / `str`
+        // between `mov x_cap, #0x400000000` and `cmp` in QMI fn 1, and may schedule `adrp` or a
+        // literal `ldr` before `bl va_init`. Only direct branches (`nso_match._relative`) and
+        // returns may stop the backward straight-line walk.
+        let mut ws = vec![0xD503_201Fu32; 0x180 / 4];
+
+        // VA init at 0x000
+        let va_fn = 0x000i64;
+        ws[0] = 0xAA04_03F5; // mov x21, x4
+        ws[1] = 0x52A0_0C21; // mov w1, #0x610000
+        ws[2] = bl_to(8, 0x160); // alloc1
+        ws[3] = 0x52A0_0C21; // mov w1, #0x610000
+        ws[4] = bl_to(16, 0x164); // map1
+        ws[5] = 0x5280_5D02; // mov w2, #0x2e8
+        ws[6] = 0x529F_FFE8; // mov w8, #0xffff
+        ws[7] = 0x8B08_02A9; // add x9, x21, x8
+        ws[8] = 0x9270_BD2A; // and x10, x9, #~0xffff
+        ws[9] = 0xAA0A_03E1; // mov x1, x10
+        ws[10] = bl_to(40, 0x160); // alloc2
+        ws[11] = 0xD65F_03C0; // ret
+
+        // VA caller at 0x040 with `adrp` and literal `ldr` between `mov x4, #0x800000000` and `bl`
+        let caller_fn = 0x040i64;
+        ws[0x40 / 4] = 0xD2C0_0104; // mov x4, #0x800000000
+        ws[0x44 / 4] = 0x9000_000C; // adrp x12, #0
+        ws[0x48 / 4] = 0x5800_008D; // ldr x13, #0x10 (literal)
+        ws[0x4c / 4] = bl_to(0x4c, va_fn);
+        ws[0x50 / 4] = 0xD65F_03C0;
+
+        // QMI pre at 0x080 with `adrp` and `str` scheduled between `mov x10, #0x400000000` and `cmp`
+        let qmi_pre_fn = 0x080i64;
+        ws[0x80 / 4] = 0xD2C0_008A; // mov x10, #0x400000000
+        ws[0x84 / 4] = 0x9000_0014; // adrp x20, #0
+        ws[0x88 / 4] = 0xF900_0288; // str x8, [x20]
+        ws[0x8c / 4] = 0xEB0A_011F; // cmp x8, x10
+        ws[0x90 / 4] = 0x9A8A_3108; // csel x8, x8, x10, lo
+        ws[0x94 / 4] = 0x926A_3108; // and x8, x8, #0x7ffc00000
+        ws[0x98 / 4] = 0xF900_0688; // str x8, [x20, #8]
+        ws[0x9c / 4] = 0x52A2_000B; // mov w11, #0x10000000
+        ws[0xa0 / 4] = 0xD65F_03C0;
+
+        // QMI ret at 0x0c0
+        let qmi_ret_fn = 0x0c0i64;
+        ws[0xc0 / 4] = 0xD2C0_0089; // mov x9, #0x400000000
+        ws[0xc4 / 4] = 0xEB09_011F; // cmp x8, x9
+        ws[0xc8 / 4] = 0x9A89_3108; // csel x8, x8, x9, lo
+        ws[0xcc / 4] = 0x926A_3100; // and x0, x8, #0x7ffc00000
+        ws[0xd0 / 4] = 0xD65F_03C0;
+
+        let functions: HashMap<i64, i64> = [
+            (va_fn, 0x040),
+            (caller_fn, 0x060),
+            (qmi_pre_fn, 0x0b0),
+            (qmi_ret_fn, 0x0e0),
+        ]
+        .into_iter()
+        .collect();
+        let alloc_callers = vec![(va_fn, vec![8, 40])];
+        let map_callers: HashMap<i64, Vec<i64>> = [(va_fn, vec![16])].into_iter().collect();
+        let query_callers = vec![qmi_pre_fn, qmi_ret_fn];
+
+        let (sites, why) = locate_raw(
+            &ws,
+            &functions,
+            &alloc_callers,
+            &map_callers,
+            &query_callers,
+        );
+        assert_eq!(
+            sites,
+            Some(ReEngineSites {
+                va: (0x040, 4),
+                qmi_pre: (0x080, 10),
+                qmi_ret: (0x0c0, 9),
+            }),
+            "{why}"
+        );
+
+        // A direct branch (`cbz`) between `mov x10, #0x400000000` and `cmp` MUST still break the walk.
+        ws[0x84 / 4] = 0xB400_0048; // cbz x8, +8
+        let (blocked, blocked_why) = locate_raw(
+            &ws,
+            &functions,
+            &alloc_callers,
+            &map_callers,
+            &query_callers,
+        );
+        assert_eq!(blocked, None);
+        assert!(blocked_why.starts_with("[RED] "), "{blocked_why}");
     }
 }

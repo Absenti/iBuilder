@@ -39,6 +39,9 @@ enum TrustedPublishers {
 
     private struct ListFile: Decodable { let publishers: [Publisher] }
 
+    /// Posted when the list changed: « Moteur » and « Lecteurs de formats » are on the same page and both show it.
+    static let changed = Notification.Name("ibuildernx.trusted-publishers")
+
     private static let service = "dev.ibuildernx.engine-publishers"
     private static let account = "list"
     private static var memory: String?
@@ -73,6 +76,7 @@ enum TrustedPublishers {
         let status = SecItemAdd(q as CFDictionary, nil)
         if status != errSecSuccess { lock.lock(); memory = json; lock.unlock() }
         persisted = status == errSecSuccess
+        NotificationCenter.default.post(name: changed, object: nil)
         return status
     }
 
@@ -106,8 +110,7 @@ enum TrustedPublishers {
     }
 
     private static func text(_ call: (UnsafeMutablePointer<CChar>, Int32) -> Int32) -> (rc: Int32, text: String) {
-        var buf = [CChar](repeating: 0, count: 64 * 1024)
-        let rc = call(&buf, Int32(buf.count))
-        return (rc, String(cString: buf))
+        // room for the list as it is and one more publisher: `_add` / `_remove` answer 0, not the length, and a cut list stored back would trust nobody
+        CoreTextLogic.read(first: max(64 * 1024, (rawJSON?.utf8.count ?? 0) * 2 + 4096), call)
     }
 }

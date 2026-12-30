@@ -1,0 +1,66 @@
+# 0939-nvn-low-memory-is-each-games-own
+#
+# Ours. DM_LOW_MEMORY (the app's « Mode mémoire GPU basse ») and the upload batch size it sets were read once a process: on iOS, where the app goes on after a game, the next game kept the
+# answer of the first one played, whatever its own settings said. Both, and DM_NVN_RT_RECYCLE's mode, are now read again once the graphics of a game are torn down.
+# Test: t_session_reset (17 checks, 4 failed before).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -816,10 +816,11 @@ static void dva_save(int wait_ms, int ending) {
+ // pays for it in time: upload staging blocks of 8 MiB instead of 32 and batches of 16 MiB instead of 128 (up_alloc), render-target heaps not recycled (rh_mode: the default of
+ // DM_NVN_RT_RECYCLE becomes 0), unused render targets released after 1 s instead of 3, looked for every 100 ms instead of every second (tu_tick), at most two command allocators
+ // for the main submissions instead of eight (mtl_sub_begin) and scratch arenas over 8 MiB, not 32, released after 120 idle submissions, not 600 (arena_begin). Each site says what it
+-// costs. Read once; unset or 0 takes every value as before. An explicit DM_NVN_RT_RECYCLE still wins
++// costs. Read once a game (nvn_teardown.inc); unset or 0 takes every value as before. An explicit DM_NVN_RT_RECYCLE still wins
++static int g_low_mem = -1;
+ static int dm_low_memory(void) {
+-    static int v = -1;
+-    if (v < 0) { const char *e = getenv("DM_LOW_MEMORY"); v = e && atoi(e) ? 1 : 0;
++    int v = g_low_mem;
++    if (v < 0) { const char *e = getenv("DM_LOW_MEMORY"); g_low_mem = v = e && atoi(e) ? 1 : 0;
+         if (v) MLOG("DM_LOW_MEMORY: upload staging blocks 8 MiB, batches 16 MiB; render-target heaps not recycled unless DM_NVN_RT_RECYCLE says so; unused render targets released after 1 s, looked for every 100 ms; "
+                     "at most 2 command allocators for the main submissions; scratch arenas over 8 MiB released after 120 idle submissions"); }
+     return v;
+@@ -8764,10 +8765,11 @@ static int bcd_fmt(uint32_t f) {
+ // DM_LOW_MEMORY: 16 MiB a batch (two 8 MiB blocks), so a loading burst holds at most about three batches of staging in flight instead of three of 128 MiB. The cost: such a burst is
+ // cut into more batches, each its own upload command buffer, and the fourth waits for its slot's previous batch on the GPU (up_begin, WS_UPALLOC): slower loading and streaming
+ // DM_NVN_UP_BATCH_MB=<MB> (16 to 512; kid-with-sword-remake L7.2 ships 48 on iOS): the batch's budget, whatever DM_LOW_MEMORY says; unset or empty = as before (16 with DM_LOW_MEMORY, else 128)
++static unsigned g_up_batch_max;   // read once a game (nvn_teardown.inc)
+ static unsigned up_batch_bytes(void) {
+-    static unsigned v;
++    unsigned v = g_up_batch_max;
+     if (!v) { const char *e = getenv("DM_NVN_UP_BATCH_MB"); long mb = e && *e ? atol(e) : 0; unsigned d = dm_low_memory() ? 16u * 1024u * 1024u : 128u * 1024u * 1024u;
+-        v = mb > 0 ? (unsigned)(MAX(16, MIN(mb, 512))) << 20 : d; if (mb > 0) MLOG("upload batches: %u MB of staging each (DM_NVN_UP_BATCH_MB)", v >> 20); }
++        g_up_batch_max = v = mb > 0 ? (unsigned)(MAX(16, MIN(mb, 512))) << 20 : d; if (mb > 0) MLOG("upload batches: %u MB of staging each (DM_NVN_UP_BATCH_MB)", v >> 20); }
+     return v;
+ }
+ #define UP_BATCH_BYTES up_batch_bytes()
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -923,6 +923,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_feedback_q = nil;
+     if (g_present_feedback_q) { dispatch_sync(g_present_feedback_q, ^{}); g_present_feedback_q = nil; }
+     nvn_mip_skip_teardown();
++    g_rh_mode = -1; g_low_mem = -1; g_up_batch_max = 0;   // last: nothing above may read the switches of the game that ended again, and the next one has its own
+ }
+     atomic_fetch_add(&g_defer_gen, 1);
+     atomic_store(&g_image_heap_n, 0);
+diff --git a/dm/gfx/tests/t_session_reset.m b/dm/gfx/tests/t_session_reset.m
+--- a/dm/gfx/tests/t_session_reset.m
++++ b/dm/gfx/tests/t_session_reset.m
+@@ -28,6 +28,13 @@ int main(void) { @autoreleasepool {
+     pso_user_record("row-one\n"); pso_user_record("row-three\n");
+     EXPECT("game B: its own file has its rows, row-one included (a stale seen set would have dropped it)", 1, [slurp(b) isEqualToString:@"row-one\nrow-three\n"]);
+     EXPECT("game A's file did not receive game B's rows", 1, [slurp(a) isEqualToString:@"row-one\nrow-two\n"]);
++    // DM_LOW_MEMORY is a game's own setting: it was read once a process, and the next game kept the last one's
++    dm_gfx_teardown(); setenv("DM_LOW_MEMORY", "1", 1);
++    EXPECT("game C asks for less memory: 8 MiB blocks", 8 << 20, up_block_size()); EXPECT("... 16 MiB batches", 16 << 20, up_batch_bytes()); EXPECT("... two command allocators", 2, alloc_cap());
++    EXPECT("... no heap kept", 0, rh_mode());
++    dm_gfx_teardown(); unsetenv("DM_LOW_MEMORY");
++    EXPECT("game D does not: 32 MiB blocks", 32 << 20, up_block_size()); EXPECT("... 128 MiB batches", 128 << 20, up_batch_bytes()); EXPECT("... eight command allocators", ALLOC_MAX, alloc_cap());
++    EXPECT("... heaps kept", 1, rh_mode());
+     [NSFileManager.defaultManager removeItemAtPath:@(tmpl) error:nil];
+     printf("t_session_reset: %d checks, %d failed\n", checks, failed);
+     return failed != 0;

@@ -299,7 +299,8 @@ fn fatal(e: impl std::fmt::Display) -> Finished {
 fn cross(tools: &dyn ShaderTools, spv: &Path) -> Result<Result<String, String>, Finished> {
     let data = std::fs::read(spv).map_err(|e| fatal(format!("{}: {e}", spv.display())))?;
     let mut args = spv::cross_args(&data, &spv.to_string_lossy()).map_err(fatal)?;
-    args.push(spv.to_string_lossy().into_owned());
+    let input = spv::wrapped_file(spv, &data).map_err(fatal)?;
+    args.push(input.to_string_lossy().into_owned());
     let r = tools.spirv_cross(&args);
     Ok(if r.rc != 0 {
         Err(t160(r.stderr.trim()))

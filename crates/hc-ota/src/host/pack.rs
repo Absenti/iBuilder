@@ -16,18 +16,12 @@
 //!       …   la dylib (host_len octets), jusqu'à la fin du fichier
 //! ```
 //!
-//! Le pack **porte la clé de son éditeur**, et la signature la couvre (avec le manifeste): changer un seul bit de la clé invalide la
-//! signature. Ce que la signature établit est donc « ce pack vient du détenteur de cette clé », jamais « cette clé est digne de confiance »:
-//! cela relève de la liste des éditeurs de confiance de l'utilisateur ([`super::trust`]), consultée après cette vérification, par
-//! l'empreinte de la clé. Un pack sans clé (l'ancien `IBHOST01`) est refusé en le nommant.
+//! La signature établit que le pack vient du détenteur de la clé qu'il porte, jamais que cette clé est digne de confiance: c'est la liste de
+//! l'utilisateur ([`super::trust`]), consultée ensuite. Un pack sans clé (l'ancien `IBHOST01`) est refusé en le nommant. Le domaine de
+//! signature n'est pas celui d'`IBOTA001`: une signature de pack de profils n'est pas valable ici, et réciproquement.
 //!
-//! Même discipline que `IBOTA001` (signature détachée du manifeste, JSON jamais lu avant la signature) avec **un autre domaine de
-//! signature**: une signature de pack de profils n'est pas valable ici, et réciproquement (un pack de profils est du texte; un pack
-//! moteur est du code natif).
-//!
-//! [`verify_bytes`] est la seule porte d'entrée d'un pack non fiable. Ordre: structure → CRC d'en-tête → CRC du manifeste →
-//! **signature, par la clé que le pack porte** → désérialisation → règles du manifeste → taille et SHA-256 de la dylib. Rien n'est
-//! écrit nulle part.
+//! [`verify_bytes`] est la seule porte d'entrée d'un pack non fiable: structure → CRC d'en-tête → CRC du manifeste → **signature** →
+//! désérialisation → règles du manifeste → taille et SHA-256 de la dylib.
 
 use std::path::Path;
 

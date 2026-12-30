@@ -1,0 +1,127 @@
+# 1039-nvn-the-steps-before-the-first-frame-wait-while-the-app-is-away
+#
+# Ours. Point G2-29-3.
+#
+# Defect. When the app went to the background during the prepare step, the archive's write began beside the workers' compiles: the prewarm's tail and the pairs behind the game stop for it, the lists'
+# step (warm_prepare_run) and the pairs' (pre_pairs_run) did not. A write waits 2 s for the compiles under way, then goes ahead beside them (Metal crashes on that, #2513) or drops its period.
+#
+# Change. Their workers take nothing new while graphics are suspended, between two pipelines, and end at the player's skip, the game's end and the teardown. The time away counts neither as a stall nor in
+# the 15 s the pairs may take. They look at g_present_suspended, not at g_warm_pause as the point proposed: the app's governor (CoolBoost) sets g_warm_pause on a phone that is only warm, which this step
+# makes it, and the first picture would have waited for it to cool.
+#
+# Test: t_pso_behind part 5f (9 of its checks fail without this).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -25128,6 +25128,9 @@ static int pre_full(void) {
+     }
+     int f = full; os_unfair_lock_unlock(&lock); return f;
+ }
++// 1039: the app is in the background (dm_gfx_suspend(1)) while a step before the first frame runs: its workers take nothing new, so the archive's write that comes with it is not beside their compiles.
++// Not g_warm_pause: the app's governor sets that too, on a warm phone, and the player would wait for it to cool before the first picture
++static int prepare_away(void) { return atomic_load_explicit(&g_present_suspended, memory_order_relaxed); }
+ static void pre_pairs_run(PrePairs *P, int threads, int wait, dispatch_qos_class_t qos) {
+     P->ord = pre_order(P->pairs);
+     int n = P->n, zero = P->zero, done0 = g_pre_done; uint64_t t0 = P->t0; NSArray<NSArray<NSString *> *> *pairs = P->pairs; NSArray<NSNumber *> *ord = P->ord;
+@@ -25146,6 +25149,7 @@ static void pre_pairs_run(PrePairs *P, int threads, int wait, dispatch_qos_class
+     for (int t = 0; t < threads; t++) dispatch_group_async(g, dispatch_get_global_queue(qos, 0), ^{
+         PreLater l;
+         for (;;) {
++            while (prepare_away() && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown) && !atomic_load(&g_pre_cut)) usleep(20000);   // 1039; a skip cuts (prepare_prebuild)
+             if (pre_full()) atomic_store(&g_pre_cut, 1);
+             if (atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown) || atomic_load(&g_pre_cut)) break;   // the process is ending, or the shell tears the host down: the pairs left are built at the next start; cut: behind the first frame
+             // a pair put back whose functions are free now goes before a new one: the captures of a shader function many pairs share (Ocarina of Time: one vertex shader
+@@ -25498,6 +25502,7 @@ static void warm_dict_clear(void) {
+ static inline int warm_task_abort(WarmPrepareState *st) {
+     return atomic_load(&g_gfx_teardown) || atomic_load(&g_warm_stop) || (st && (atomic_load_explicit(&st->detached, memory_order_acquire) || atomic_load(&g_prepare_skip)));   // 0995: skipped: no other line; what is under way is kept (warm_task_abort_mid)
+ }
++static void warm_away_wait(WarmPrepareState *st) { while (st && prepare_away() && !warm_task_abort(st)) usleep(20000); }   // 1039
+ static inline int warm_task_abort_mid(WarmPrepareState *st) {
+     return atomic_load(&g_gfx_teardown) || (st && (atomic_load(&g_warm_stop) || atomic_load_explicit(&st->detached, memory_order_acquire)));
+ }
+@@ -26425,6 +26430,7 @@ static void warm_task_c(WarmTask *t, WarmPrepareState *st) {
+             g_warm_done++; return;
+         }
+         for (NSData *row in t->rs) {
++            warm_away_wait(st);
+             if (warm_task_abort(st) || warm_budget_exceeded()) break;
+             @autoreleasepool {
+                 [row getBytes:&sk length:sizeof sk];
+@@ -26744,6 +26750,7 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+     for (int w = 0; w < prog->workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+         t_warm_prepare_state = st;
+         for (;;) {
++            warm_away_wait(st);
+             if (warm_task_abort(st) || warm_budget_exceeded()) break;
+             WarmLater *wl = warm_later_take(0, st);
+             if (wl) { warm_run_later(wl); continue; }
+@@ -26752,7 +26759,7 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+             if (g_warm_task_hook) g_warm_task_hook(i);
+             warm_task_c(ordered[(NSUInteger)i], st);
+         }
+-        for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1, st)) != nil; ) warm_run_later(wl);
++        for (WarmLater *wl; !warm_task_abort(st) && !warm_budget_exceeded() && (wl = warm_later_take(1, st)) != nil; ) { warm_away_wait(st); if (!warm_task_abort(st)) warm_run_later(wl); }
+         t_warm_prepare_state = nil;
+         os_unfair_lock_lock(&st->lock);
+         if (atomic_load_explicit(&st->detached, memory_order_relaxed)) atomic_fetch_sub(&g_warm_detached_inflight, 1);
+@@ -26767,8 +26774,8 @@ static void warm_prepare_run(NSArray<WarmTask *> *tasks, warm_prog_t *prog) {
+         long done = warm_prog_done(prog);
+         double rest = done ? (double)el * (double)(prog->total - done) / (double)done : 1e18;
+         // A turn of this loop waits 50 ms and blocks on nothing else: one that took over a second means the process itself was stopped, the workers with it (iOS suspends an app left for
+-        // another one, and this clock runs on). That is no time the compiler stalled: the wait for a line starts over
+-        if (done != last_done || now - last_poll > 1000000000ull) { last_done = done; last_progress = now; }
++        // another one, and this clock runs on). That is no time the compiler stalled: the wait for a line starts over. Nor is the time the workers wait for the app to come back (1039)
++        if (done != last_done || now - last_poll > 1000000000ull || prepare_away()) { last_done = done; last_progress = now; }
+         last_poll = now;
+         if (!prog->shown && el >= 500000000ull && (rest >= 3e8 || el >= 1500000000ull)) {
+             prog->shown = 1; last_log_t = now; last_log_done = done;
+@@ -27013,12 +27020,14 @@ static void prepare_prebuild(void) {
+     }
+     arch_batch_begin();
+     pre_pairs_run(P, prepare_workers(), 0, QOS_CLASS_USER_INITIATED);
+-    uint64_t t0 = bp_now(), tail0 = 0, said = t0; int shown = 0, cut = 0, writing = 0, skip0 = 0;
++    uint64_t t0 = bp_now(), tail0 = 0, said = t0, last = t0; int shown = 0, cut = 0, writing = 0, skip0 = 0;
+     // every pair handed out and none put back (pre_pair): a pair whose shader function was under way waits in g_pre_later, and counts as not yet built. Then the last in-flight compiles,
+     // briefly, so the final flush period can be opened before frame 0; once every worker has returned (g_pre_flushing), the flush
+     while (atomic_load(&g_pre_running) && !atomic_load(&g_warm_stop)) {
+         usleep(50000);
+         uint64_t now = bp_now(); int done = (int)g_pre_done - done0;   // of the pairs left at this start, as pre_pairs_run announces them
++        if (prepare_away()) t0 += now - last;   // 1039: no pair is built meanwhile: that is none of the step's time
++        last = now;
+         if (!shown && now - t0 >= 500000000ull) shown = 1;
+         if (shown) front_progress("Preparing pipelines", done, n - P->from);
+         if (now - said >= NSEC_PER_SEC && !atomic_load(&g_pre_flushing)) { said = now; MLOG("pipeline prepare: %d of %d shader pairs after %.1f s", done, n - P->from, (now - t0) / 1e9); }
+diff --git a/dm/gfx/tests/t_pso_behind.m b/dm/gfx/tests/t_pso_behind.m
+--- a/dm/gfx/tests/t_pso_behind.m
++++ b/dm/gfx/tests/t_pso_behind.m
+@@ -7,6 +7,8 @@
+ //  - a session cut short: the position covers written files only, the next start goes on from there, builds only what is missing and stamps; its files are the same and more;
+ //  - few pairs: all of them before the first frame, as before 0995 (adopted, stamped); a compiler too slow for the step's time: the first frame comes, the rest is built behind;
+ //  - the player's skip (mtl_prepare_skip): during the pairs, and during the head of the lists with a compile that does not return, the start goes on within g_prepare_cut_ms;
++//  - the app in the background during the steps before the first frame: they take nothing new and count no stall, go on when it is back, end at the player's skip or the game's end; the governor's pause
++//    of a warm phone does not hold them (1039);
+ //  - thermal state serious, a paused prewarm, a low memory floor: no pair is built until it is over; the system's memory warning ends the walk;
+ //  - a skip while the lists' compiles are sound (0.2 s each): the workers take no other line, those compiles are waited for, no write runs beside one, no period is dropped, and a compaction
+ //    it cuts short, also between two lists, leaves the old files and counts as one a stalled compile cut: after two in a row the next starts leave the files alone (1037); a write the first frame did not wait for is opened for this session's draws all the same;
+@@ -402,6 +404,20 @@ static void library_image(NSString *path, int n, int size) {   // n files of siz
+         printf("-- room for the device's files: %.0f MB alone, %llu bytes less beside a bundled file of %llu\n", alone / 1048576.0, (unsigned long long)(alone - g_arch_room), (unsigned long long)z); EXPECT_TRUE("room: less by the bundled files", alone > g_arch_room && alone - g_arch_room >= z);
+         uint64_t room0 = g_arch_room; g_arch_room = 0; g_pre_full_ns = 0; EXPECT("room: none left is full", 1, pre_full()); g_arch_room = UINT64_MAX; EXPECT("room: not known is no limit", 0, pre_full()); g_arch_room = room0; g_pre_full_ns = 2 * NSEC_PER_SEC; }
+ 
++    // ---- 5f. the app goes to the background during a step before the first frame (what dm_gfx_suspend does here)
++    {   void (^away)(int) = ^(int on) { mtl_warm_pause(on); mtl_set_present_suspended(on); }; NSString *was = @(getenv("DM_PSO_MANIFEST")); dispatch_queue_t gq = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
++        NSMutableString *l = [NSMutableString string]; for (int i = 0; i < 12; i++) [l appendString:row(i % NV, (i / NV * 2 + i % 2) % NF)]; put([g_tables stringByAppendingPathComponent:@"away.tsv"], l);
++        for (int lists = 1; lists >= 0; lists--) for (int end = 0; end < 3; end++) {   // the lists, then the pairs; the app comes back, the player skips, the game ends
++            int all = lists ? 12 : NP; setenv("DM_PSO_MANIFEST", lists ? [g_tables stringByAppendingPathComponent:@"away.tsv"].UTF8String : was.UTF8String, 1); setenv("DM_PSO_PREBUILD", lists ? "0" : "1", 1); setenv("DM_PSO_PREBUILD_HEAD", "all", 1); setenv("DM_PSO_PREPARE_STALL_MS", "150", 1);
++            restart(1); atomic_store(&g_slow, 40000); __block int at1 = 0, at2 = 0;
++            dispatch_async(gq, ^{ (void)until(^{ return (int)(atomic_load(&g_caps) >= 3); }, 20); away(1); usleep(150000); at1 = atomic_load(&g_caps); usleep(350000); at2 = atomic_load(&g_caps); if (end == 1) (void)mtl_prepare_skip(); else if (end == 2) mtl_warm_stop(); else away(0); });
++            uint64_t b0 = bp_now(); (void)boot(); double took = (bp_now() - b0) / 1e9; int c = atomic_load(&g_caps), left = atomic_load(&g_warm_prepare_detached); if (end) away(0); atomic_store(&g_slow, 0);
++            char w[64]; snprintf(w, sizeof w, "away, %s, %s", lists ? "lists" : "pairs", end == 0 ? "back" : end == 1 ? "skipped" : "ended"); EXPECT(w, at1, at2); EXPECT(w, 1, at1 >= 3 && at1 < all && took < 5); EXPECT(w, 0, left); EXPECT(w, end ? at2 : all, c);
++        }
++        // the governor's pause alone: the first frame does not wait for the phone to cool
++        atomic_store(&g_warm_stop, 0); setenv("DM_PSO_MANIFEST", [g_tables stringByAppendingPathComponent:@"away.tsv"].UTF8String, 1); setenv("DM_PSO_PREBUILD", "0", 1); restart(1); mtl_warm_pause(1); (void)boot(); EXPECT("a warm phone: every line before the first frame", 12, atomic_load(&g_caps)); mtl_warm_pause(0);
++        unsetenv("DM_PSO_PREPARE_STALL_MS"); unsetenv("DM_PSO_PREBUILD"); setenv("DM_PSO_MANIFEST", was.UTF8String, 1); }
++
+     // ---- 6. when no pair is built beside the game
+     setenv("DM_PSO_PREBUILD_HEAD", "8", 1); atomic_store(&g_heat, 2); restart(1); (void)boot(); usleep(400000); EXPECT("hot: none", 0, atomic_load(&g_caps)); EXPECT_LOG("hot: said", log_since(), "pipeline prebuild behind the game: the device is hot");
+     atomic_store(&g_heat, 0); EXPECT_TRUE("hot: then they are built", until(^{ return (int)(atomic_load(&g_caps) > 2); }, 20)); mtl_warm_pause(1); usleep(100000); int c1 = atomic_load(&g_caps); usleep(300000); EXPECT("paused: none", c1, atomic_load(&g_caps)); mtl_warm_pause(0);

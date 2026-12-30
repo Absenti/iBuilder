@@ -165,13 +165,16 @@ fn main() {
                     &opts,
                 )
                 .map(|x| {
+                    if let Some(aoc) = aoc.as_deref().filter(|_| !x.dlc.is_empty()) {
+                        ibuilder_nup::dlc::prune(aoc, &x.dlc);
+                    }
                     println!(
                         "{}: version {} ({}), image {}, {} DLC",
                         x.title_id,
                         x.version,
                         x.package,
                         x.how.as_str(),
-                        x.dlc
+                        x.dlc.len()
                     );
                 })
             };
@@ -299,23 +302,28 @@ fn info(n: &Nup) -> i32 {
             }
         }
     }
-    let (mut raw, mut z, mut rb, mut zb, mut zs) = (0u64, 0u64, 0u64, 0u64, 0u64);
+    // files, bytes, stored bytes, by codec
+    let mut by = [[0u64; 3]; 3];
     for i in 0..n.file_count() {
-        let (_, es, codec) = n.file_extent(i);
-        if codec == 0 {
-            raw += 1;
-            rb += n.file_size(i);
-        } else {
-            z += 1;
-            zb += n.file_size(i);
-            zs += es;
-        }
+        let (_, stored, codec) = n.file_extent(i);
+        let c = &mut by[codec as usize];
+        *c = [c[0] + 1, c[1] + n.file_size(i), c[2] + stored];
     }
+    let [raw, zstd, lz4b] = by;
+    let packed = |c: [u64; 3], name: &str| {
+        format!(
+            "{} {name} ({:.2} GiB stored as {:.2} GiB)",
+            c[0],
+            gib(c[1]),
+            gib(c[2])
+        )
+    };
     println!(
-        "files: {raw} raw ({:.2} GiB), {z} zstd ({:.2} GiB stored as {:.2} GiB)",
-        gib(rb),
-        gib(zb),
-        gib(zs)
+        "files: {} raw ({:.2} GiB), {}, {}",
+        raw[0],
+        gib(raw[1]),
+        packed(zstd, "zstd"),
+        packed(lz4b, "LZ4B")
     );
     match scan(n, None) {
         Ok(sc) => println!(

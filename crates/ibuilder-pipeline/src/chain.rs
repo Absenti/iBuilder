@@ -1,15 +1,13 @@
-//! The chain driver (`gameapp_pipeline.py`'s `main` / `_chain`): stage 0/1 derive the profile, stage 2 rewrite, stage 3 shaders, stage 4 assemble and sign, stage 5 boot, with
-//! the settings, the memory lines, the interrupted-run markers, the resume, the timings row and the logs around them. Workers are `adapters`; each step here is a `Stage`.
+//! The chain driver: stage 0/1 derive the profile, stage 2 rewrite, stage 3 shaders, stage 4 assemble and sign, stage 5 boot, with the settings, the memory
+//! lines, the interrupted-run markers, the resume, the timings row and the logs around them. Workers are `adapters`; each step here is a `Stage`.
 //!
-//! Result codes (what `gameapp_run_chain` returned): 0 the chain ran and every stage that ran succeeded (or had nothing to build), 1 a stage that must succeed failed (NUP read, profile,
-//! rewrite) or a boot-only launch whose boot did not run, 2 no `extract_out` in the config, 3 boot-only had nothing to boot, 4 the game has no shader library: stage 3 had to build one and
-//! could not (`shaders=failed (no library: ...)`; the chain still went on to the assembly, as in Python, but the game is neither booted nor stamped), or a boot-only launch whose stage 3
-//! could not build it (the boot is refused), 5 no framework: stage 4 (the assembly or the signature) failed (`assemble=failed`; the chain does not stop before it, as in Python, but there
-//! is nothing to boot or to stamp; it wins over 4 when both failed), 75 the chain ended on purpose to be restarted (memory between the rewrite and the shaders), 130 cancelled, 131 paused
-//! by the user (both stopped at the next safe point; `stop`). `shaders=none (...)` (nothing to build: no chain in the config, `shader_build=0`, a game whose split finds no shader) is not
-//! a failure and keeps 0. `ChainReport::status` says which stage failed in every case.
+//! Result codes: 0 every stage that ran succeeded (or had nothing to build: `shaders=none (...)`); 1 a stage that must succeed failed (NUP read, profile,
+//! rewrite) or a boot-only launch whose boot did not run; 2 no `extract_out` in the config; 3 boot-only had nothing to boot; 4 no shader library
+//! ([`RC_NO_SHADER_LIBRARY`]); 5 no framework: the assembly or the signature failed (wins over 4); 75 the chain ended on purpose to be restarted (memory
+//! between the rewrite and the shaders); 130 cancelled, 131 paused by the user. `ChainReport::status` says which stage failed.
 
 use crate::boot::{boot_after_build, boot_only};
+use crate::config::Config;
 use crate::ctx::Ctx;
 use crate::error::{PipelineError, Result};
 use crate::markers::{
@@ -28,7 +26,6 @@ use crate::shaders::stage_shaders;
 use crate::stage::{Stage, StageId, StageOutcome, write_stage};
 use crate::stop;
 use crate::util::{is_file, utc_now_iso};
-use crate::{assemble::do_assemble, config::Config};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
@@ -39,13 +36,11 @@ pub const RC_OK: i32 = 0;
 pub const RC_FAILED: i32 = 1;
 pub const RC_NO_EXTRACT_OUT: i32 = 2;
 pub const RC_NOTHING_TO_BOOT: i32 = 3;
-/// The game has no shader library (review r4 §4.1): stage 3 had to build one and could not (`shaders=failed (no library: ...)`). The chain went on to the assembly (a failed stage 3 does not
-/// stop it, as in Python) but it boots nothing, writes no framework stamp (the app reads the build as not ready) and returns this instead of 0; a boot-only launch whose stage 3 cannot
-/// build the missing library refuses the boot and returns it too. A game with no library draws nothing. `none (...)` (nothing to build) is not this.
+/// Stage 3 had to build the game's shader library and could not (`shaders=failed (no library: ...)`). The chain still goes on to the assembly, but boots
+/// nothing and writes no framework stamp; a boot-only launch refuses the boot. A game with no library draws nothing.
 pub const RC_NO_SHADER_LIBRARY: i32 = 4;
-/// No framework (review r4 follow-up): stage 4 failed, the assembly or the signature (`assemble=failed`: the signer's rc 10-14 for a missing or unreadable certificate, a module the
-/// assembler refused, ...). Nothing was stamped or booted (a framework that was not signed is not one to boot); the chain returned 0 here, as Python did, and the app said "Built: ready
-/// to play.". When stage 3 failed too, this is the code (the game has neither), and the status names both.
+/// No framework: the assembly or the signature failed (`assemble=failed`). Nothing was stamped or booted. When stage 3 failed too, this is the code (the game
+/// has neither), and the status names both.
 pub const RC_NO_FRAMEWORK: i32 = 5;
 pub const RC_RESTART: i32 = crate::state::RESTART_RC;
 pub const RC_CANCELLED: i32 = 130;
@@ -400,17 +395,6 @@ impl Stage for ShadersStage {
     }
 }
 
-pub struct AssembleStage;
-impl Stage for AssembleStage {
-    fn id(&self) -> StageId {
-        StageId::Assemble
-    }
-    fn run(&self, ctx: &mut Ctx) -> Result<StageOutcome> {
-        do_assemble(ctx)?;
-        Ok(StageOutcome::Done)
-    }
-}
-
 /// `nup_extracted`: extract/ExeFS/main and extract/RomFS.img are there: an earlier run of this build already read the game's container (a `.nup`, a `.nsp` or a `.xci`).
 pub fn nup_extracted(ctx: &Ctx) -> bool {
     let extract = ctx
@@ -653,7 +637,6 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     ctx.timing.launch_available = ctx.mem.mem().available;
     note_killed_run(ctx);
     crate::shaders::recover_interrupted_installs(ctx); // a shader pack install a kill cut short (review r4 §4.1): before a boot reads a pack or stage 3 looks for one
-    let continued = take_continue(ctx);
 
     // A boot-only launch: an earlier launch built and signed the framework and left this request, so nothing here runs a stage -- this process exists to hand the guest a machine that has not
     // rewritten anything. The request is NOT removed here: boot_only() marks it attempted before the boot and consumes it once the boot has come back, so a boot that dies leaves it for the next
@@ -665,6 +648,8 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
         return report(ctx, rc);
     }
 
+    // taken (and so deleted) only by a launch that builds: a boot-only one, of another game, leaves a paused build the note it is continued with
+    let continued = take_continue(ctx);
     crate::sys::boot::note_build_in_process();
     ctx.status.clear();
     let cont_stage: i64 = continued
@@ -695,6 +680,7 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     } else if ctx.cfg.get_nonempty("dump").is_some() {
         match timed_stage(ctx, &DumpStage) {
             Ok(_) => {
+                note_container(ctx, Path::new(&extract_out));
                 ctx.status.insert("nup".into(), "ok".into());
             }
             Err(PipelineError::Cancelled) => {
@@ -836,32 +822,38 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     }
     let (mut framework, mut flat): (Option<PathBuf>, Option<PathBuf>) = (None, None);
     let mut assemble_error: Option<String> = None;
-    let t = Instant::now();
-    let r = if let Some((fw, fl)) = ctx.preassembled.take() {
-        ctx.log(
-            "stage 4: framework already assembled and signed for Oodle shader extraction — reusing",
-        );
-        Ok((fw, fl))
+    let skip_assemble = ctx.preassembled.is_none() && shader_library_failure(&ctx.status).is_some();
+    if skip_assemble {
+        ctx.log("stage 4 skipped: stage 3 did not produce a shader library");
+        ctx.status
+            .insert("assemble".into(), "none (no shader library)".into());
     } else {
-        crate::assemble::do_assemble_unstamped(ctx)
-    };
-    ctx.timing.add("assemble", t.elapsed().as_secs_f64());
-    match r {
-        Ok((f, fl)) => {
-            framework = Some(f);
-            flat = Some(fl);
-            ctx.status.insert("assemble".into(), "ok".into());
-        }
-        Err(PipelineError::Cancelled) => return stopped(ctx, "stage 4 (assembly)"),
-        Err(e) => {
-            ctx.log(&format!("stage 4 FAILED: {e}"));
-            ctx.status.insert("assemble".into(), "failed".into());
-            assemble_error = Some(e.to_string());
+        let t = Instant::now();
+        let r = if let Some((fw, fl)) = ctx.preassembled.take() {
+            ctx.log(
+                "stage 4: framework already assembled and signed for Oodle shader extraction — reusing",
+            );
+            Ok((fw, fl))
+        } else {
+            crate::assemble::do_assemble_unstamped(ctx)
+        };
+        ctx.timing.add("assemble", t.elapsed().as_secs_f64());
+        match r {
+            Ok((f, fl)) => {
+                framework = Some(f);
+                flat = Some(fl);
+                ctx.status.insert("assemble".into(), "ok".into());
+            }
+            Err(PipelineError::Cancelled) => return stopped(ctx, "stage 4 (assembly)"),
+            Err(e) => {
+                ctx.log(&format!("stage 4 FAILED: {e}"));
+                ctx.status.insert("assemble".into(), "failed".into());
+                assemble_error = Some(e.to_string());
+            }
         }
     }
-    // The game is not started: a stop asked for during the build is not followed by the boot. A pause that came while a build that worked was being signed finds nothing left to stop:
-    // the run ends as the finished build it is (its Resume did the whole assembly again, C-5.23). A cancel is still one, and it leaves no stamp: with one the app kept the
-    // cancelled build as a game to play, with no name (`save_game_identity` had not run) and its mods recorded as applied.
+    // A stop asked for during the build is not followed by the boot. A pause that came while a build that worked was being signed finds nothing left to stop:
+    // the run ends as the finished build it is. A cancel is still one and leaves no stamp, or the app would keep the cancelled build as a game to play.
     let stop_asked = ctx.stop_kind(); // read once: a stop that comes after the stamp finds a finished build
     let paused_when_done = stop_asked == stop::PAUSE
         && assemble_error.is_none()
@@ -869,7 +861,7 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
     if stop_asked != stop::NONE && !paused_when_done {
         return stopped(ctx, "the end of stage 4 (assembly)");
     }
-    if assemble_error.is_none() {
+    if !skip_assemble && assemble_error.is_none() {
         // the framework is there: the library made for it takes the old one's place now, not before (a build that ends above leaves the kept game what it is played with)
         if let Err(e) = crate::shaders::commit_library(ctx) {
             ctx.log(&format!("stage 3 shaders: [RED] {e}"));
@@ -937,13 +929,17 @@ fn chain_inner(ctx: &mut Ctx) -> ChainReport {
                 ctx.log("the chain finished (marker cleared): the run ends here, with no boot");
             }
         } else if ctx.boot_enabled {
-            // Stage 5 in THIS process: the boot is called from here, because iOS reaps a UI-less app the moment the host returns. The guest runs inside this process.
-            boot_after_build(ctx, &fw, &flat_p);
+            boot_after_build(ctx);
         }
     }
     if let Some(e) = &assemble_error {
         // review r4 follow-up: nothing to boot or to stamp; it returned 0 and the app said "Built: ready to play."
         ctx.log(&format!("stage 5 NOT STARTED: [RED] the game could not be assembled or signed (stage 4: {e}): there is no framework to play -- see the lines above, rebuild it, or send the log"));
+        if ctx.boot_enabled && fs::remove_file(ctx.docs.running()).is_ok() {
+            ctx.log("the chain finished (marker cleared): the run ends here, with no boot");
+        }
+    } else if skip_assemble && let Some(why) = &no_library {
+        ctx.log(&format!("stage 5 NOT STARTED: [RED] the game has no shader library (stage 3: {why}): stage 4 was skipped and it is not booted -- rebuild it, or send the log"));
         if ctx.boot_enabled && fs::remove_file(ctx.docs.running()).is_ok() {
             ctx.log("the chain finished (marker cleared): the run ends here, with no boot");
         }
@@ -985,10 +981,8 @@ fn paused(ctx: &mut Ctx, at: &str) -> ChainReport {
     report(ctx, RC_PAUSED)
 }
 
-/// Hot-reassembles `DmGameProbe.framework` from an existing `extract/flat/` without re-extracting,
-/// re-profiling, re-writing or re-translating shaders (e.g. after switching OTA engine host).
-/// `flat/` is the active game's (a build slot restores it with `profile.tsv`) and is used as it is: `extract/rewrite/` belongs to the last game built, and rebuilding `flat/` from
-/// it gave this game another game's modules (`assemble::reassemble_from_flat`). The modules are the profile's (as `boot_only` reads them), else those `flat/` holds.
+/// Hot-reassembles `DmGameProbe.framework` from the active game's `extract/flat/` (e.g. after switching OTA engine host), without re-extracting, re-profiling,
+/// rewriting or translating (`assemble::reassemble_from_flat`). The modules are the profile's, as `boot_only` reads them, else those `flat/` holds.
 pub fn reassemble_only(ctx: &mut Ctx) -> Result<ChainReport> {
     use_config_paths(ctx);
     let flat = ctx
@@ -1002,8 +996,27 @@ pub fn reassemble_only(ctx: &mut Ctx) -> Result<ChainReport> {
             "ré-assemblage rapide impossible : extract/flat est absent (construis le jeu d'abord)",
         ));
     }
+    if let Some(other) = ctx
+        .title_id()
+        .and_then(|tid| crate::shaderpack::library_of_another_chain(ctx, &tid))
+    {
+        return Err(PipelineError::failed(format!(
+            "réassemblage impossible : les shaders de ce jeu viennent d'une autre version de l'app ({other}), que ce moteur refuse -- reconstruis le jeu"
+        )));
+    }
     let _ = crate::settings::apply_game_settings(ctx);
     let _ = crate::settings::apply_env_files(ctx);
+    // the other direction of a changed engine: one from before the compressed libraries reads nothing of one. Re-assembled, the game would be stamped up to date and refused at
+    // its next launch; a build writes the library plain again.
+    if crate::shaderpack::lib_pack_asked(ctx) == Some(false)
+        && ctx.title_id().is_some_and(|tid| {
+            crate::shaderpack::library_is_packed(&ctx.shader_packs.join(tid.to_uppercase()))
+        })
+    {
+        return Err(PipelineError::failed(
+            "réassemblage impossible : les shaders de ce jeu sont compressés et le moteur choisi, plus ancien, ne sait pas les lire : reconstruis le jeu (rien n'est retraduit), ou reviens au moteur intégré (Réglages)",
+        ));
+    }
     let modules: Vec<String> = match profile_modules_in(ctx, &flat) {
         Some(m) => m.split_whitespace().map(String::from).collect(),
         None => crate::assemble::flat_modules(&flat, &ctx.cfg.modules()),
@@ -1240,6 +1253,48 @@ mod tests {
         fs::write(table.join("game.tsv"), format!("title_id\t{a}\n")).unwrap();
         reassemble_only(&mut ctx).unwrap();
         assert_eq!(ctx.cfg.get("modules"), Some("main sdk"));
+
+        // a library of another chain only (a game of an older app): with this engine the game would have no shaders and could not make them, so it stays as it is, playable with its own
+        ctx.cfg.set("shader_chain", "e2490ba328fe");
+        let pack = ctx.shader_packs.join(a);
+        fs::create_dir_all(&pack).unwrap();
+        fs::write(pack.join("b-bfe61e92d46e.img"), "OLD").unwrap();
+        fs::write(&fw, "A's framework, old host").unwrap();
+        let e = reassemble_only(&mut ctx).unwrap_err().to_string();
+        assert!(e.contains("b-bfe61e92d46e.img"), "{e}");
+        assert_eq!(fs::read_to_string(&fw).unwrap(), "A's framework, old host");
+        // this app's is there too, or the game has none at all: as before
+        fs::write(pack.join("b-e2490ba328fe.img"), "NEW").unwrap();
+        reassemble_only(&mut ctx).unwrap();
+        fs::remove_dir_all(&pack).unwrap();
+        reassemble_only(&mut ctx).unwrap();
+
+        // a library whose text is compressed, and an engine that does not read it (`shader_lib_pack=0`): re-assembled, the game would be stamped up to date and refused at its
+        // next launch, so it stays as it is, playable with its own
+        fs::create_dir_all(&pack).unwrap();
+        // the image's header and its index of one entry, stored compressed (its flag)
+        let mut library = b"DMROMFS1".to_vec();
+        for v in [32u64, 24, 1] {
+            library.extend_from_slice(&v.to_le_bytes());
+        }
+        library.extend_from_slice(&[0; 23]);
+        library.push(ibuilder_libpack::ENTRY_FLAG);
+        fs::write(pack.join("b-e2490ba328fe.img"), &library).unwrap();
+        ctx.cfg.set("shader_lib_pack", "0");
+        fs::write(&fw, "A's framework, its engine").unwrap();
+        let e = reassemble_only(&mut ctx).unwrap_err().to_string();
+        assert!(e.contains("compressés"), "{e}");
+        assert_eq!(
+            fs::read_to_string(&fw).unwrap(),
+            "A's framework, its engine"
+        );
+        assert!(!d.join(".reassembly").exists());
+        // an engine that reads it, or a library stored plain: as before
+        ctx.cfg.set("shader_lib_pack", "1");
+        reassemble_only(&mut ctx).unwrap();
+        ctx.cfg.set("shader_lib_pack", "0");
+        fs::write(pack.join("b-e2490ba328fe.img"), "PLAIN").unwrap();
+        reassemble_only(&mut ctx).unwrap();
     }
 
     #[test]
@@ -1424,7 +1479,6 @@ mod tests {
             );
             ctx.cfg.set("modules", "main");
             ctx.cfg.set("app_build", "test-build");
-            ctx.cfg.set("boot_after_build", "0");
             ctx.cfg.set("shader_chain", "abcdef123456");
             ctx.cfg.set("game", "OodleGame [0100ABCD12340000].nsp");
             let rep = run_chain(&mut ctx);

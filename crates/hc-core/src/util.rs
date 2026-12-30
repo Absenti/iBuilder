@@ -90,6 +90,74 @@ pub fn stray_temps(dir: &Path, name: &str) -> Vec<PathBuf> {
     out
 }
 
+/// The volume's "available capacity for important usage" (what iPhone Settings shows: free space PLUS purgeable space iOS clears on demand), through CoreFoundation
+/// (`kCFURLVolumeAvailableCapacityForImportantUsageKey`). `None` when it cannot be read or is not positive: callers fall back to `statvfs`.
+#[cfg(target_vendor = "apple")]
+#[allow(unsafe_code)]
+pub fn free_bytes_important(path: &Path) -> Option<i64> {
+    use std::ffi::c_void;
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFURLVolumeAvailableCapacityForImportantUsageKey: *const c_void;
+        fn CFURLCreateFromFileSystemRepresentation(
+            alloc: *const c_void,
+            buf: *const u8,
+            len: isize,
+            is_dir: u8,
+        ) -> *const c_void;
+        fn CFURLCopyResourcePropertyForKey(
+            url: *const c_void,
+            key: *const c_void,
+            value: *mut *const c_void,
+            err: *mut *const c_void,
+        ) -> u8;
+        fn CFNumberGetValue(n: *const c_void, kind: isize, out: *mut c_void) -> u8;
+        fn CFRelease(o: *const c_void);
+    }
+    const SINT64: isize = 4; // kCFNumberSInt64Type
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    // SAFETY: every CF object created here is released once; `bytes` outlives the call; out-pointers are valid locals; a CFNumber is read with its own type.
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as isize,
+            0,
+        );
+        if url.is_null() {
+            return None;
+        }
+        let mut value: *const c_void = std::ptr::null();
+        let mut err: *const c_void = std::ptr::null();
+        let ok = CFURLCopyResourcePropertyForKey(
+            url,
+            kCFURLVolumeAvailableCapacityForImportantUsageKey,
+            &mut value,
+            &mut err,
+        );
+        let mut out: i64 = 0;
+        let got = ok != 0
+            && !value.is_null()
+            && CFNumberGetValue(value, SINT64, &mut out as *mut i64 as *mut c_void) != 0;
+        if !value.is_null() {
+            CFRelease(value);
+        }
+        if !err.is_null() {
+            CFRelease(err);
+        }
+        CFRelease(url);
+        (got && out > 0).then_some(out)
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+pub fn free_bytes_important(_: &Path) -> Option<i64> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

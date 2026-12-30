@@ -6,14 +6,18 @@
 //! * key = `sha256(SPIR-V words)[:16]`, Metal function `vk_<key>` (`_d`: the dual-source variant of a fragment shader, `_vp<n>`: a vertex shader that writes the
 //!   viewport index a folded geometry stage routed from its output `n`);
 //! * bindings renumbered per Metal slot class in a copy of the SPIR-V (`--msl-decoration-binding`), sets moved to argument buffers only past Metal's limits;
-//! * a triangle pass-through geometry stage is proved by a small symbolic interpreter ([`geometry_viewport`]) and folded into the vertex stage (`geomvp:<n>`).
+//! * a triangle pass-through geometry stage is proved by a small symbolic interpreter ([`geometry_viewport`]) and folded into the vertex stage (`geomvp:<n>`);
+//! * tessellation: `tesc:` / `tese:` rows with the layouts of the records passed between the stages, `vk_<key>_te<points>` for each control point count of the library,
+//!   and `vk_<key>_tv`, a vertex shader as the kernel that runs before the control stage (its row is then `vert:<stride>,<layout>`);
+//! * a module with several entry points gives one row each (`entry` and `metal_key` columns, Metal function `vk_<key>_<model>_<entry key>`);
+//! * signed arithmetic is made to wrap in the copy SPIRV-Cross reads (the Python compiles with `-fwrapv`, which the phone's compile from source has no option for).
 //!
 //! A `red()` of the Python (or an exception it does not catch) is an `Err(Fatal)`: the whole run stops, as the Python's does.
 
 use crate::py::isspace;
 use crate::tools::{Tool, run};
 use crate::walk::{self, Root};
-use crate::{Api, Fatal, Layer, LayerTools, red};
+use crate::{Api, Fatal, Layer, LayerTools, red, vk_containers};
 use regex::Regex;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -23,7 +27,11 @@ use std::sync::OnceLock;
 
 const MAGIC: u32 = 0x0723_0203;
 const SPIRV_MAGIC: [u8; 4] = MAGIC.to_le_bytes();
+const FSL_MAGIC: [u8; 4] = *b"@FSL";
 const MATERIAL_MAGIC: [u8; 8] = 0x0A11_DA1Au64.to_le_bytes();
+const OP_NAME: u32 = 5;
+const OP_FUNCTION: u32 = 54;
+const OP_VARIABLE: u32 = 59;
 const OP_DECORATE: u32 = 71;
 const OP_MEMBER_DECORATE: u32 = 72;
 const OP_TYPE_ARRAY: u32 = 28;
@@ -34,6 +42,7 @@ const DEC_BINDING: u32 = 33;
 const DEC_SET: u32 = 34;
 const DEC_BUILTIN: u32 = 11;
 const DEC_LOCATION: u32 = 30;
+const DEC_COMPONENT: u32 = 31;
 const POSITION: u32 = 0;
 const INSTANCE_INDEX: u32 = 43;
 const VIEWPORT_INDEX: u32 = 10;
@@ -156,7 +165,7 @@ fn head_chars(s: &str, n: usize) -> String {
 // ---- inputs ------------------------------------------------------------------------------------------------------------------------------
 
 /// `whole_module(data, start, end)`
-fn whole_module(data: &[u8], start: usize, end: usize) -> bool {
+pub(crate) fn whole_module(data: &[u8], start: usize, end: usize) -> bool {
     if end > data.len() || end < start || end - start < 24 || !(end - start).is_multiple_of(4) {
         return false;
     }
@@ -178,23 +187,29 @@ fn u32le(d: &[u8], o: usize) -> u32 {
     u32::from_le_bytes([d[o], d[o + 1], d[o + 2], d[o + 3]])
 }
 
-/// `bgfx_modules(data)`: `(offset, SPIR-V)` of the size-delimited payload of every bgfx v5 graphics or v3 compute shader in `data`
-fn bgfx_modules(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
+/// `bgfx_modules(data)`: `(offset, SPIR-V, new)` of the size-delimited payload of every bgfx v5 / v6 / v8 graphics or v3 compute shader in `data` (`new`: v6 and v8,
+/// which the phone did not read before)
+fn bgfx_modules(data: &[u8]) -> Vec<(usize, Vec<u8>, bool)> {
     static R: OnceLock<regex::bytes::Regex> = OnceLock::new();
-    let r = R.get_or_init(|| regex::bytes::Regex::new(r"(?-u)[VF]SH\x05|CSH\x03").unwrap());
+    let r =
+        R.get_or_init(|| regex::bytes::Regex::new(r"(?-u)[VF]SH[\x05\x06\x08]|CSH\x03").unwrap());
     let mut out = Vec::new();
     for m in r.find_iter(data) {
-        let mut pos = m.end() + 4; // shader I/O hash
+        let version = data[m.end() - 1];
+        // shader I/O hash: separate input and output hashes from v6
+        let mut pos = m.end() + if version >= 6 { 8 } else { 4 };
         if pos + 2 > data.len() {
             break;
         }
+        // includes the name length byte; v8 adds the texture component and dimension
+        let uniform_size = if version >= 8 { 9 } else { 7 };
         let uniforms = u16::from_le_bytes([data[pos], data[pos + 1]]);
         pos += 2;
         for _ in 0..uniforms {
             if pos >= data.len() {
                 break;
             }
-            pos += 7 + data[pos] as usize; // name length, name, type, element count, register index and count
+            pos += uniform_size + data[pos] as usize; // name length, name, type, element count, register index and count
         }
         if pos + 4 > data.len() {
             continue;
@@ -202,7 +217,7 @@ fn bgfx_modules(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
         let size = u32le(data, pos) as usize;
         let (start, end) = (pos + 4, pos + 4 + size);
         if whole_module(data, start, end) {
-            out.push((start, data[start..end].to_vec()));
+            out.push((start, data[start..end].to_vec(), matches!(version, 6 | 8)));
         }
     }
     out
@@ -211,15 +226,7 @@ fn bgfx_modules(data: &[u8]) -> Vec<(usize, Vec<u8>)> {
 /// One shader module of the inputs: `(key, where, SPIR-V bytes)`
 pub type Source = (String, String, Vec<u8>);
 
-/// The modules of one input file: `(offset in it, or None for a whole SPIR-V file, bytes)`
-enum ModAt {
-    Whole,
-    Offset(usize),
-    Member(String),
-}
-type Modules = Vec<(ModAt, Vec<u8>)>;
-
-/// A translated shader: `(key, stage field, resources, [(msl file name, text)], where, the module for the AIR compiler)`
+/// A translated shader: `(Metal key, stage field, resources, [(msl file name, text)], where, the module for the AIR compiler)`
 type Done = (
     String,
     String,
@@ -229,12 +236,162 @@ type Done = (
     Option<crate::air::AirJob>,
 );
 
+/// Where a module is in its input file
+enum ModAt {
+    Whole,
+    Offset(u64),
+    Member(String),
+}
+
+/// The modules of one input file, and for each whether only a reader the phone did not have before finds it
+type Modules = Vec<(ModAt, Vec<u8>, bool)>;
+
+/// What `shader_inputs` takes a file of a tree for
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Spirv,
+    Fsl,
+    Crab,
+    Material,
+    Ucfb,
+    Dtz,
+    Gro,
+}
+
+/// `shader_inputs`, for one file
+fn kind_of(f: &walk::File) -> Result<Option<Kind>, Fatal> {
+    let head = f.head(8).map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
+    Ok(if head.starts_with(&SPIRV_MAGIC) {
+        Some(Kind::Spirv)
+    } else if head.starts_with(&FSL_MAGIC) {
+        Some(Kind::Fsl)
+    } else if head == vk_containers::CRAB_HEAD {
+        Some(Kind::Crab)
+    } else if head == MATERIAL_MAGIC {
+        Some(Kind::Material)
+    } else if head.starts_with(b"ucfb") {
+        Some(Kind::Ucfb)
+    } else if f.name.to_lowercase().ends_with(".dtz") {
+        Some(Kind::Dtz)
+    } else if head.starts_with(b"PK\x03\x04") && f.rel.to_ascii_lowercase().ends_with(".gro") {
+        let src = f.loc.open().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
+        crate::vk_gro::is_shader_archive(&f.rel, &head, &src).then_some(Kind::Gro)
+    } else {
+        None
+    })
+}
+
+/// `embedded_modules(path, kind)` (a whole SPIR-V file is its own module); `name`: how the file is named in the table
+fn file_modules(f: &walk::File, kind: Kind, name: &str) -> Result<Modules, Fatal> {
+    let io = |e: std::io::Error| fatal(format!("{}: {e}", f.rel));
+    let new = |mods: Vec<(u64, Vec<u8>)>| -> Modules {
+        mods.into_iter()
+            .map(|(o, d)| (ModAt::Offset(o), d, true))
+            .collect()
+    };
+    Ok(match kind {
+        Kind::Spirv => vec![(ModAt::Whole, f.read().map_err(io)?, false)],
+        Kind::Material => bgfx_modules(&f.read().map_err(io)?)
+            .into_iter()
+            .map(|(o, d, n)| (ModAt::Offset(o as u64), d, n))
+            .collect(),
+        Kind::Fsl => new(vk_containers::fsl_modules(&f.read().map_err(io)?)),
+        Kind::Dtz => new(vk_containers::dtz_modules(&f.read().map_err(io)?)),
+        Kind::Ucfb => {
+            let src = f.loc.open().map_err(io)?;
+            new(vk_containers::ucfb_modules(&src).map_err(io)?)
+        }
+        Kind::Crab => {
+            let src = f.loc.open().map_err(io)?;
+            vk_containers::crab_modules(&src)
+                .map_err(io)?
+                .into_iter()
+                .map(|(member, d)| (ModAt::Member(member), d, true))
+                .collect()
+        }
+        Kind::Gro => {
+            let mut found = Vec::new();
+            let src = f.loc.open().map_err(io)?;
+            match crate::vk_gro::shader_modules(name, &src) {
+                Ok(raw_mods) => {
+                    let mut skipped = 0usize;
+                    for (member, data) in raw_mods {
+                        if !whole_module(&data, 0, data.len()) {
+                            skipped += 1;
+                            continue;
+                        }
+                        found.push((ModAt::Member(member), data, false));
+                    }
+                    if skipped > 0 {
+                        eprintln!(
+                            "[glvk] {name}: skipped {skipped} incomplete/invalid SMOL-V module(s)"
+                        );
+                    }
+                    if found.is_empty() && skipped > 0 {
+                        return Err(fatal(format!(
+                            "{name}: no valid SPIR-V module decoded ({skipped} skipped)"
+                        )));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[glvk] {name}: skipping unreadable .gro shader archive ({e})");
+                }
+            }
+            found
+        }
+    })
+}
+
+/// Whether `spirv_inputs(root)` yields anything: a SPIR-V file, a `.gro` shader cache, or a container that holds a module
+pub fn has_modules(root: &Path) -> Result<bool, Fatal> {
+    for d in walk::walk(root)? {
+        for f in &d.files {
+            let Ok(Some(kind)) = kind_of(f) else {
+                continue;
+            };
+            // one that cannot be read says nothing here: `spirv_sources` reports it
+            if matches!(kind, Kind::Spirv | Kind::Gro)
+                || file_modules(f, kind, &f.rel).is_ok_and(|m| !m.is_empty())
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// `spirv_sources(roots)`: every SPIR-V module of the roots, deduplicated by key (the first one found keeps its path)
 pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
+    Ok(find_sources(roots)?.0)
+}
+
+/// [`spirv_sources`], and the keys of the modules only a reader the phone did not have before finds (no library held them: one that does not translate is left to the
+/// translation at run time, as until now, and never stops a build)
+fn find_sources(roots: &[PathBuf]) -> Result<(Vec<Source>, HashSet<String>), Fatal> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let (mut new_keys, mut old_keys) = (HashSet::new(), HashSet::new());
+    // one file's modules at a time, duplicates dropped as they come: a game's archives repeat their shaders many times over
+    let mut add = |name: &str, modules: Modules| {
+        for (offset, data, new) in modules {
+            let key = key_of(&data);
+            if new {
+                new_keys.insert(key.clone());
+            } else {
+                old_keys.insert(key.clone());
+            }
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let at = match offset {
+                ModAt::Whole => name.to_string(),
+                ModAt::Offset(o) => format!("{name}@{o:#x}"),
+                ModAt::Member(m) => format!("{name}!{m}"),
+            };
+            out.push((key, at, data));
+        }
+    };
     for root in roots {
-        let mut modules: Vec<(String, Modules)> = Vec::new();
         match walk::root(root)? {
             Root::Missing => return red(format!("{}: no such file or folder", root.display())),
             Root::File(p) => {
@@ -248,84 +405,26 @@ pub fn spirv_sources(roots: &[PathBuf]) -> Result<Vec<Source>, Fatal> {
                         .map_err(|e| Fatal(format!("[RED] {e}")))?;
                     let found = bgfx_modules(&m.image)
                         .into_iter()
-                        .map(|(o, d)| (ModAt::Offset(o), d))
+                        .map(|(o, d, n)| (ModAt::Offset(o as u64), d, n))
                         .collect();
-                    modules.push((name, found));
+                    add(&name, found);
                 }
             }
             Root::Tree(dirs) => {
                 for d in dirs {
                     for f in d.files {
-                        let head = f.head(8).map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
+                        let Some(kind) = kind_of(&f)? else {
+                            continue;
+                        };
                         let name = format!("/{}", f.rel);
-                        if head.starts_with(&SPIRV_MAGIC) {
-                            let data = f.read().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
-                            modules.push((name, vec![(ModAt::Whole, data)]));
-                        } else if head == MATERIAL_MAGIC {
-                            let data = f.read().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
-                            let found = bgfx_modules(&data)
-                                .into_iter()
-                                .map(|(o, d)| (ModAt::Offset(o), d))
-                                .collect();
-                            modules.push((name, found));
-                        } else if head.starts_with(b"PK\x03\x04")
-                            && f.rel.to_ascii_lowercase().ends_with(".gro")
-                        {
-                            let src = f.loc.open().map_err(|e| fatal(format!("{}: {e}", f.rel)))?;
-                            if crate::vk_gro::is_shader_archive(&f.rel, &head, &src) {
-                                match crate::vk_gro::shader_modules(&name, &src) {
-                                    Ok(raw_mods) => {
-                                        let mut found = Vec::with_capacity(raw_mods.len());
-                                        let mut skipped = 0usize;
-                                        for (member, data) in raw_mods {
-                                            if !whole_module(&data, 0, data.len()) {
-                                                skipped += 1;
-                                                continue;
-                                            }
-                                            found.push((ModAt::Member(member), data));
-                                        }
-                                        if skipped > 0 {
-                                            eprintln!(
-                                                "[glvk] {name}: skipped {skipped} incomplete/invalid SMOL-V module(s)"
-                                            );
-                                        }
-                                        if found.is_empty() && skipped > 0 {
-                                            return Err(fatal(format!(
-                                                "{name}: no valid SPIR-V module decoded ({skipped} skipped)"
-                                            )));
-                                        }
-                                        if !found.is_empty() {
-                                            modules.push((name, found));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!(
-                                            "[glvk] {name}: skipping unreadable .gro shader archive ({e})"
-                                        );
-                                    }
-                                }
-                            }
-                        }
+                        add(&name, file_modules(&f, kind, &name)?);
                     }
                 }
             }
         }
-        for (name, ms) in modules {
-            for (offset, data) in ms {
-                let key = key_of(&data);
-                if !seen.insert(key.clone()) {
-                    continue;
-                }
-                let at = match offset {
-                    ModAt::Whole => name.clone(),
-                    ModAt::Offset(o) => format!("{name}@{o:#x}"),
-                    ModAt::Member(m) => format!("{name}!{m}"),
-                };
-                out.push((key, at, data));
-            }
-        }
     }
-    Ok(out)
+    new_keys.retain(|k| !old_keys.contains(k));
+    Ok((out, new_keys))
 }
 
 /// `hashlib.sha256(data).hexdigest()[:16]`
@@ -427,6 +526,59 @@ pub fn fix_strides(words: Vec<u32>) -> Result<Vec<u32>, Fatal> {
     }
     out.extend_from_slice(&words[at..]);
     Ok(out)
+}
+
+/// `strip_fn_names(words)`: the debug names (`OpName`) of the functions go. SPIRV-Cross keeps the name of a helper function, and one called `length_squared` is then
+/// ambiguous with Metal's own under `using namespace metal` (Space Marshals 3): the library of such a shader does not compile
+pub fn strip_fn_names(words: Vec<u32>) -> Result<Vec<u32>, Fatal> {
+    let mut functions = HashSet::new();
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if n == 0 {
+            return red("SPIR-V instruction length 0");
+        }
+        if op == OP_FUNCTION && n >= 3 {
+            functions.insert(word(&words, i + 2)?);
+        }
+        i += n;
+    }
+    if functions.is_empty() {
+        return Ok(words);
+    }
+    let mut out = words[..5].to_vec();
+    let mut i = 5;
+    while i < words.len() {
+        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
+        if !(op == OP_NAME && n >= 2 && functions.contains(&word(&words, i + 1)?)) {
+            out.extend_from_slice(&words[i..(i + n).min(words.len())]);
+        }
+        i += n;
+    }
+    Ok(out)
+}
+
+/// `has_duplicate_input_locations(words)`: two input variables at the same location and component, which Metal refuses in a `[[stage_in]]`. The game gives them their real
+/// locations before it hands the module over (Space Marshals 3 rewrites 50 modules at boot, with SPIRV-Reflect): the host translates the one it gets
+fn has_duplicate_input_locations(words: &[u32]) -> Result<bool, Fatal> {
+    let (mut locations, mut components) = (HashMap::new(), HashMap::new());
+    let mut inputs = HashSet::new();
+    for (op, a) in spv_ops(words)? {
+        if op == OP_VARIABLE && a.len() >= 3 && a[2] == 1 {
+            inputs.insert(a[1]);
+        } else if op == OP_DECORATE && a.len() >= 3 {
+            match a[1] {
+                DEC_LOCATION => _ = locations.insert(a[0], a[2]),
+                DEC_COMPONENT => _ = components.insert(a[0], a[2]),
+                _ => {}
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    Ok(inputs
+        .iter()
+        .filter_map(|v| Some((*locations.get(v)?, components.get(v).copied().unwrap_or(0))))
+        .any(|slot| !seen.insert(slot)))
 }
 
 /// `unsigned_bone_indices(words)`: RenderDragon's scalar `int a_indices` vertex input becomes unsigned, each load followed by an OpBitcast under the old signed id
@@ -1108,6 +1260,187 @@ fn viewport_variant(src: &str, key: &str, location: u32) -> Option<String> {
     Some(v.replace(&format!("vk_{key}"), &format!("vk_{key}_vp{location}")))
 }
 
+/// `shader_words(source)`: the module's words, repaired as every translation of it needs them
+fn shader_words(source: &Source) -> Result<Vec<u32>, Fatal> {
+    let (_, path, data) = source;
+    if !data.len().is_multiple_of(4) {
+        return red(format!(
+            "{path}: SPIR-V length {} is not a multiple of 4",
+            data.len()
+        ));
+    }
+    let words = strip_fn_names(fix_strides(crate::spv::words(data))?)?;
+    if path.contains(".material.bin@") {
+        return unsigned_bone_indices(words);
+    }
+    Ok(words)
+}
+
+/// One entry point of a module
+struct Entry {
+    model: u32,
+    func: u32,
+    name: Vec<u8>,
+}
+
+/// `shader_entries(words)`: the entry points, in the module's order
+fn shader_entries(words: &[u32]) -> Result<Vec<Entry>, Fatal> {
+    spv_ops(words)?
+        .into_iter()
+        .filter(|(op, _)| *op == 15)
+        .map(|(_, a)| {
+            Ok(Entry {
+                model: word(&a, 0)?,
+                func: word(&a, 1)?,
+                name: crate::spv::literal(a.get(2..).unwrap_or(&[])),
+            })
+        })
+        .collect()
+}
+
+/// `only_entry(words, entry)`: the module with that entry point alone, and its execution modes
+fn only_entry(words: &[u32], entry: &Entry) -> Result<Vec<u32>, Fatal> {
+    let mut out = words[..5.min(words.len())].to_vec();
+    for (op, a) in spv_ops(words)? {
+        let other = match op {
+            15 => {
+                a.first() != Some(&entry.model)
+                    || a.get(1) != Some(&entry.func)
+                    || crate::spv::literal(a.get(2..).unwrap_or(&[])) != entry.name
+            }
+            16 | 331 => a.first() != Some(&entry.func),
+            _ => false,
+        };
+        if other {
+            continue;
+        }
+        out.push(((a.len() as u32 + 1) << 16) | op);
+        out.extend(a);
+    }
+    Ok(out)
+}
+
+/// `tess_control_mode(words, entry)`: `(output control points, domain, partition mode, winding)`; DXVK puts the subdivision and winding modes on the control stage
+fn tess_control_mode(words: &[u32], func: u32) -> Result<(u32, u32, u32, u32), Fatal> {
+    let mut modes: HashMap<u32, Vec<u32>> = HashMap::new();
+    for (op, a) in spv_ops(words)? {
+        if op == 16 && a.first() == Some(&func) {
+            modes.insert(word(&a, 1)?, a[2..].to_vec());
+        }
+    }
+    let has = |m: u32| modes.contains_key(&m);
+    let points = modes.get(&26).and_then(|v| v.first().copied()).unwrap_or(0);
+    let domain = if has(22) {
+        3
+    } else if has(24) {
+        4
+    } else {
+        0
+    };
+    // the Metal partition mode
+    let partition = if has(3) {
+        2
+    } else if has(2) {
+        3
+    } else if has(1) {
+        1
+    } else {
+        0
+    };
+    // VertexOrderCw / VertexOrderCcw
+    let winding = if has(4) {
+        1
+    } else if has(5) {
+        2
+    } else {
+        0
+    };
+    Ok((points, domain, partition, winding))
+}
+
+/// `tess_layout(src, struct_name, variables)`: the stride of the raw Metal record passed between tessellation stages and the digest of its members; `None` for a
+/// member the layout cannot describe, stride 0 when the shader has no such record
+fn tess_layout(src: &str, struct_name: &str, variables: &[Value]) -> Option<(u64, String)> {
+    let body = Regex::new(&format!(
+        r"struct {}\s*\{{([^}}]*)\}};",
+        regex::escape(struct_name)
+    ))
+    .unwrap();
+    let Some(body) = body.captures(src) else {
+        return Some((0, "0".repeat(16)));
+    };
+    let locations: HashMap<&str, i64> = variables
+        .iter()
+        .filter_map(|v| Some((v.get("name")?.as_str()?, v.get("location")?.as_i64()?)))
+        .collect();
+    static DECL: OnceLock<Regex> = OnceLock::new();
+    let decl = rx(
+        &DECL,
+        r"^\s*(spvUnsafeArray<)?((?:float|int|uint)([234])?)(?:, (\d+)>)?\s+(\w+);$",
+    );
+    let (mut offset, mut alignment) = (0u64, 1u64);
+    let mut layout: Vec<String> = Vec::new();
+    for line in crate::py::splitlines(crate::py::strip(&body[1])) {
+        let m = decl.captures(line)?;
+        let location = *locations.get(&m[5])?;
+        if m.get(1).is_some() != m.get(4).is_some() {
+            return None;
+        }
+        let width: u64 = m.get(3).map_or(Some(1), |w| w.as_str().parse().ok())?;
+        let align = if width == 3 { 16 } else { 4 * width };
+        let count: u64 = m.get(4).map_or(Some(1), |c| c.as_str().parse().ok())?;
+        offset = offset.checked_next_multiple_of(align)?;
+        layout.push(format!("({location}, '{}', {count}, {offset})", &m[2]));
+        offset = offset.checked_add(align.checked_mul(count)?)?;
+        alignment = alignment.max(align);
+    }
+    let stride = offset.checked_next_multiple_of(alignment)?;
+    // the digest of the Python list's repr
+    let repr = format!("[{}]", layout.join(", "));
+    Some((stride, key_of(repr.as_bytes())))
+}
+
+/// SPIRV-Cross reserves these buffer slots for the records of tessellation: whether no resource of the shader takes one
+fn scratch_slots_free(res: &[String]) -> Result<bool, Fatal> {
+    const SCRATCH: [i64; 7] = [20, 22, 26, 27, 28, 29, 30];
+    for token in res {
+        if !token.starts_with(['u', 'b', 'p', 'U', 'B', 'T', 'S', 'q']) {
+            continue;
+        }
+        let rhs = token.split_once('=').map_or("", |(_, r)| r);
+        let rhs = rhs.split('@').next().unwrap_or("");
+        let (slot, span) = rhs.split_once('*').unwrap_or((rhs, ""));
+        let slot: i64 = slot.parse().map_err(fatal)?;
+        let n: i64 = if !span.is_empty() && token.starts_with(char::is_lowercase) {
+            span.parse().map_err(fatal)?
+        } else {
+            1
+        };
+        if SCRATCH.iter().any(|&s| s >= slot && s < slot + n) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// A failure of this machine (a file it cannot write or read back), not of the shader: never one a module is skipped for
+fn os_error(e: impl std::fmt::Display) -> Fatal {
+    Fatal(format!("OSError: {e}"))
+}
+
+/// The same, of a SPIRV-Cross run that could not do its work here (the words of the in-process command line, app/c/spvc_cli.c)
+fn tool_os_error(r: &crate::ToolRun) -> Option<Fatal> {
+    (r.rc != 0
+        && [
+            "Failed to write file",
+            "Failed to open SPIR-V",
+            "out of memory",
+        ]
+        .iter()
+        .any(|m| r.stderr.contains(m)))
+    .then(|| os_error(crate::py::strip(&r.stderr)))
+}
+
 /// `entry_args(src, key, path)`: the span of the translated entry point's argument list
 fn entry_args(src: &str, key: &str, path: &str) -> Result<(usize, usize), Fatal> {
     let r = Regex::new(&format!(r"(?s)\bvk_{key}\((.*?)\)\s*\{{")).unwrap();
@@ -1185,6 +1518,8 @@ enum Row {
     ),
     /// a stage that is skipped and counted
     Skipped(String),
+    /// a module that no library held before and that does not translate, with why: the host translates it while the game runs
+    Failed(String),
 }
 
 fn jint(v: &Value) -> Option<i64> {
@@ -1298,23 +1633,22 @@ fn argument_sets(
     Ok(argsets)
 }
 
-/// `one(source, tmp)`
-fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal> {
-    let (key, path, data) = source;
-    if !data.len().is_multiple_of(4) {
-        return red(format!(
-            "{path}: SPIR-V length {} is not a multiple of 4",
-            data.len()
-        ));
-    }
-    let mut words = fix_strides(crate::spv::words(data))?;
-    if path.contains(".material.bin@") {
-        words = unsigned_bone_indices(words)?;
-    }
+/// `one(source, tmp, words=, tess_points=)`: one module of one entry point. `tess_points`: the output control point counts of the library's control stages.
+fn one(
+    source: &Source,
+    tools: &dyn LayerTools,
+    tmp: &Path,
+    mut words: Vec<u32>,
+    tess_points: &[u32],
+) -> Result<Row, Fatal> {
+    let (key, path, _) = source;
     let src_spv = tmp.join(format!("{key}.in.spv"));
-    std::fs::write(&src_spv, crate::spv::bytes(&words)).map_err(fatal)?;
+    std::fs::write(&src_spv, crate::spv::bytes(&words)).map_err(os_error)?;
     let src_spv_s = src_spv.to_string_lossy().into_owned();
     let r = run(tools, Tool::SpirvCross, &[&src_spv_s, "--reflect"]);
+    if let Some(e) = tool_os_error(&r) {
+        return Err(e);
+    }
     if r.rc != 0 {
         return Err(fatal(format!(
             "subprocess.CalledProcessError: spirv-cross {src_spv_s} --reflect returned non-zero exit status {}",
@@ -1352,8 +1686,11 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
             None,
         ));
     }
-    if !matches!(stage.as_str(), "vert" | "frag" | "comp") {
+    if !matches!(stage.as_str(), "vert" | "frag" | "comp" | "tesc" | "tese") {
         return Ok(Row::Skipped(stage));
+    }
+    if stage == "frag" && has_duplicate_input_locations(&words)? {
+        return Ok(Row::Skipped("duplicate stage input location".into()));
     }
     let mut field = stage.clone();
     if stage == "comp" {
@@ -1500,7 +1837,11 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
     }
     let spv = tmp.join(format!("{key}.spv"));
     let msl = tmp.join(format!("{key}.metal"));
-    std::fs::write(&spv, crate::spv::bytes(&words)).map_err(fatal)?;
+    // the copy SPIRV-Cross reads: its signed arithmetic wraps, as the Python's `metal -fwrapv` makes it (the AIR compiler below takes the module as it is)
+    let module = crate::spv::bytes(&words);
+    let wrapped = ibuilder_shader::finish::spv::wrap_signed_integers(&module)
+        .map_err(|e| Fatal(format!("[RED] {path}: {e}")))?;
+    std::fs::write(&spv, &wrapped).map_err(os_error)?;
     let (spv_s, msl_s) = (
         spv.to_string_lossy().into_owned(),
         msl.to_string_lossy().into_owned(),
@@ -1544,19 +1885,27 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
             ]);
         }
     }
-    if stage == "vert" {
+    if stage == "vert" || stage == "tese" {
         cmd.push("--flip-vert-y".into());
+    }
+    if stage == "tesc" {
+        cmd.push("--msl-multi-patch-workgroup".into());
+    }
+    if stage == "tese" {
+        cmd.push("--msl-raw-buffer-tese-input".into());
     }
     let argv: Vec<&str> = cmd.iter().map(|s| s.as_str()).collect();
     let r = run(tools, Tool::SpirvCross, &argv);
+    if let Some(e) = tool_os_error(&r) {
+        return Err(e);
+    }
     if r.rc != 0 {
         return red(format!(
             "{path}: spirv-cross failed: {}",
             head_chars(crate::py::strip(&r.stderr), 300)
         ));
     }
-    let raw = std::fs::read(&msl)
-        .map_err(|e| fatal(format!("FileNotFoundError: {}: {e}", msl.display())))?;
+    let raw = std::fs::read(&msl).map_err(|e| os_error(format!("{}: {e}", msl.display())))?;
     let mut src = crate::py::text_mode(&String::from_utf8_lossy(&raw));
     let mut m = entry_args(&src, key, path)?;
     if let Some(pc) = pcs.first() {
@@ -1711,6 +2060,72 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
     let src = rx(&PRECISE, r"\bfast::(min|max|clamp)\(")
         .replace_all(&src, "precise::${1}(")
         .into_owned();
+    let scratch_free = scratch_slots_free(&res)?;
+    let variables = |k: &str| refl.get(k).and_then(|v| v.as_array()).unwrap_or(&empty);
+    if stage == "tesc" {
+        let entry = shader_entries(&words)?;
+        let func = entry.first().ok_or_else(index_error)?.func;
+        let (points, domain, partition, winding) = tess_control_mode(&words, func)?;
+        let inputs = tess_layout(&src, &format!("vk_{key}_in"), variables("inputs"));
+        let outputs = variables("outputs");
+        let control = tess_layout(&src, &format!("vk_{key}_out"), outputs);
+        let patch = tess_layout(&src, &format!("vk_{key}_patchOut"), outputs);
+        match (inputs, control, patch) {
+            (Some(i), Some(c), Some(p))
+                if scratch_free
+                    && (1..=32).contains(&points)
+                    && domain != 0
+                    && partition != 0
+                    && winding != 0
+                    && i.0 != 0 =>
+            {
+                field = format!(
+                    "tesc:{points},{domain},{partition},{winding},{},{},{},{},{},{}",
+                    i.0, i.1, c.0, c.1, p.0, p.1
+                );
+            }
+            _ => {
+                return Ok(Row::Skipped(
+                    "tesc with unsupported modes or buffer layouts".into(),
+                ));
+            }
+        }
+    }
+    if stage == "tese" {
+        static PATCH: OnceLock<Regex> = OnceLock::new();
+        let mode = rx(&PATCH, r"\[\[ patch\((triangle|quad), 0\) \]\]").captures(&src);
+        let ins = variables("inputs");
+        let control = tess_layout(&src, &format!("vk_{key}_in"), ins);
+        let patch = tess_layout(&src, &format!("vk_{key}_patchIn"), ins);
+        let (Some(mode), Some(c), Some(p), true) = (
+            mode,
+            control,
+            patch,
+            scratch_free && !tess_points.is_empty() && src.contains("gl_PrimitiveID * 0"),
+        ) else {
+            return Ok(Row::Skipped(
+                "tese with unsupported modes or buffer layouts".into(),
+            ));
+        };
+        let domain = if &mode[1] == "triangle" { 3 } else { 4 };
+        field = format!("tese:{domain},{},{},{},{}", c.0, c.1, p.0, p.1);
+        // the evaluation module has no OutputVertices: one variant for each control point count of the library
+        let msls = tess_points
+            .iter()
+            .map(|points| {
+                let variant = src
+                    .replacen(&format!("vk_{key}("), &format!("vk_{key}_te{points}("), 1)
+                    .replacen(&mode[0], &format!("[[ patch({}, {points}) ]]", &mode[1]), 1)
+                    .replacen(
+                        "gl_PrimitiveID * 0",
+                        &format!("gl_PrimitiveID * {points}"),
+                        1,
+                    );
+                (format!("{key}_te{points}.metal"), variant)
+            })
+            .collect();
+        return Ok(Row::Ok(key.clone(), field, res, msls, path.clone(), None));
+    }
     let mut msls = vec![(format!("{key}.metal"), src.clone())];
     if stage == "frag" {
         // Metal needs two outputs of the same type for the dual-source variant
@@ -1726,6 +2141,67 @@ fn one(source: &Source, tools: &dyn LayerTools, tmp: &Path) -> Result<Row, Fatal
             msls.push((format!("{key}_d.metal"), d));
         }
     } else if stage == "vert" {
+        if !tess_points.is_empty() && scratch_free {
+            // the same shader as the kernel that runs it before a tessellation control stage
+            let capture = tmp.join(format!("{key}_tv.metal"));
+            let capture_s = capture.to_string_lossy().into_owned();
+            let kernel_name = format!("{vk_name}_tv");
+            let mut argv: Vec<&str> = cmd
+                .iter()
+                .filter(|a| *a != "--flip-vert-y")
+                .map(|a| {
+                    if *a == msl_s {
+                        capture_s.as_str()
+                    } else if *a == vk_name {
+                        kernel_name.as_str()
+                    } else {
+                        a.as_str()
+                    }
+                })
+                .collect();
+            argv.push("--msl-vertex-for-tessellation");
+            let r = run(tools, Tool::SpirvCross, &argv);
+            if let Some(e) = tool_os_error(&r) {
+                return Err(e);
+            }
+            if r.rc == 0 {
+                let raw =
+                    std::fs::read(&capture).map_err(|e| os_error(format!("{capture_s}: {e}")))?;
+                let kernel = crate::py::text_mode(&String::from_utf8_lossy(&raw));
+                let layout =
+                    tess_layout(&kernel, &format!("vk_{key}_tv_out"), variables("outputs"));
+                let k = entry_args(&kernel, &format!("{key}_tv"), path)?;
+                static SLOTS: OnceLock<Regex> = OnceLock::new();
+                let params: BTreeSet<(String, String)> =
+                    rx(&SLOTS, r"\[\[(buffer|texture|sampler)\((\d+)\)\]\]")
+                        .captures_iter(&kernel[k.0..k.1])
+                        .map(|c| (c[1].to_string(), c[2].to_string()))
+                        .collect();
+                // the kernel takes what the vertex function takes, and the buffer of its records
+                let mut want: BTreeSet<(String, String)> = used
+                    .iter()
+                    .map(|(cls, n)| {
+                        let cls = match cls {
+                            Class::Buffer => "buffer",
+                            Class::Texture => "texture",
+                            Class::Sampler => "sampler",
+                        };
+                        (cls.to_string(), n.to_string())
+                    })
+                    .collect();
+                want.insert(("buffer".to_string(), "28".to_string()));
+                if let Some((stride, signature)) = layout
+                    && stride != 0
+                    && params == want
+                {
+                    field = format!("vert:{stride},{signature}");
+                    let kernel = rx(&PRECISE, r"\bfast::(min|max|clamp)\(")
+                        .replace_all(&kernel, "precise::${1}(")
+                        .into_owned();
+                    msls.push((format!("{key}_tv.metal"), kernel));
+                }
+            }
+        }
         for location in instance_locations(&words)? {
             if let Some(v) = viewport_variant(&src, key, location) {
                 msls.push((format!("{key}_vp{location}.metal"), v));
@@ -1765,6 +2241,64 @@ fn truthy(v: &Value) -> bool {
     }
 }
 
+/// `module_entries(source, tmp, tess_points)`: the rows of one module, each with its entry key: one for a module with one entry point (entry key empty), else one for
+/// each of its entry points, translated from its own copy of the module as `vk_<key>_<model>_<entry key>`.
+///
+/// Never fatal for what no library held before (a module with several entry points, a tessellation stage, a module of a new reader, `new`): it is left whole to the
+/// translation at run time. A row it would have had is worse than none: with a table row the host does not translate the module itself.
+fn module_entries(
+    source: &Source,
+    new: bool,
+    tools: &dyn LayerTools,
+    tmp: &Path,
+    tess_points: &[u32],
+) -> Result<Vec<(String, Row)>, Fatal> {
+    let mut lenient = new;
+    let mut rows = || -> Result<Vec<(String, Row)>, Fatal> {
+        let (key, path, data) = source;
+        let words = shader_words(source)?;
+        let entries = shader_entries(&words)?;
+        lenient |= entries.len() > 1 || entries.iter().any(|e| matches!(e.model, 1 | 2));
+        if entries.len() <= 1 {
+            return Ok(vec![(
+                String::new(),
+                one(source, tools, tmp, words, tess_points)?,
+            )]);
+        }
+        entries
+            .iter()
+            .map(|entry| {
+                let name_key = key_of(&entry.name);
+                let metal_key = format!("{key}_{}_{name_key}", entry.model);
+                let words = crate::spv::drop_dead(&only_entry(&words, entry)?);
+                let part = (metal_key, path.clone(), data.clone());
+                Ok((name_key, one(&part, tools, tmp, words, tess_points)?))
+            })
+            .collect()
+    };
+    match rows() {
+        Err(e) if lenient && !e.0.starts_with("OSError: ") => {
+            Ok(vec![(String::new(), Row::Failed(e.0))])
+        }
+        r => r,
+    }
+}
+
+/// The output control point counts of the tessellation control stages of the modules (a module that cannot be read says nothing here: its translation reports it)
+fn control_points(source: &Source) -> Vec<u32> {
+    let Ok(words) = shader_words(source) else {
+        return Vec::new();
+    };
+    shader_entries(&words)
+        .unwrap_or_default()
+        .iter()
+        .filter(|e| e.model == 1)
+        .filter_map(|e| tess_control_mode(&words, e.func).ok())
+        .map(|m| m.0)
+        .filter(|p| (1..=32).contains(p))
+        .collect()
+}
+
 /// The table line of a game none of whose files (nor its captures so far) holds SPIR-V: it makes its shaders while it runs (Super Mario Galaxy's GX shaders)
 pub const RUNTIME_SPIRV: &str = "# no SPIR-V file: the game makes its shaders at run time";
 
@@ -1776,9 +2310,9 @@ pub fn build_for_game(
     work: &Path,
     jobs: usize,
 ) -> Result<Layer, Fatal> {
-    let files = spirv_sources(roots)?;
+    let (files, new) = find_sources(roots)?;
     if !files.is_empty() {
-        return build_sources(files, tools, work, jobs);
+        return build_sources(files, &new, tools, work, jobs);
     }
     Ok(Layer {
         api: Api::Vk,
@@ -1800,17 +2334,18 @@ pub fn build(
     work: &Path,
     jobs: usize,
 ) -> Result<Layer, Fatal> {
-    let files = spirv_sources(roots)?;
+    let (files, new) = find_sources(roots)?;
     if files.is_empty() {
         let names: Vec<String> = roots.iter().map(|r| r.display().to_string()).collect();
         return red(format!("no SPIR-V files in {}", names.join(" ")));
     }
-    build_sources(files, tools, work, jobs)
+    build_sources(files, &new, tools, work, jobs)
 }
 
-/// [`build`] over the modules [`spirv_sources`] found
+/// [`build`] over the modules [`spirv_sources`] found (`new`: those only a new reader finds, [`find_sources`])
 fn build_sources(
     files: Vec<Source>,
+    new: &HashSet<String>,
     tools: &dyn LayerTools,
     work: &Path,
     jobs: usize,
@@ -1820,19 +2355,37 @@ fn build_sources(
         .num_threads(jobs.max(1))
         .build()
         .map_err(fatal)?;
-    let rows: Vec<Result<Row, Fatal>> = pool.install(|| {
+    let modules: Vec<Result<Vec<(String, Row)>, Fatal>> = pool.install(|| {
         use rayon::prelude::*;
-        files.par_iter().map(|s| one(s, tools, work)).collect()
+        let points: BTreeSet<u32> = files.par_iter().flat_map_iter(control_points).collect();
+        let points: Vec<u32> = points.into_iter().collect();
+        files
+            .par_iter()
+            .map(|s| module_entries(s, new.contains(&s.0), tools, work, &points))
+            .collect()
     });
-    let mut seen: Vec<Done> = Vec::new();
+    // one row a (module key, stage, entry key), in the order first met
+    let mut seen: Vec<((String, String, String), Done)> = Vec::new();
+    let mut at: HashMap<(String, String, String), usize> = HashMap::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
-    for row in rows {
-        match row? {
-            Row::Skipped(s) => *skipped.entry(s).or_insert(0) += 1,
-            Row::Ok(key, stage, res, msl, src, air) => match seen.iter_mut().find(|r| r.0 == key) {
-                Some(r) => *r = (key, stage, res, msl, src, air),
-                None => seen.push((key, stage, res, msl, src, air)),
-            },
+    let mut failed: Vec<String> = Vec::new();
+    for (source, rows) in files.iter().zip(modules) {
+        for (entry, row) in rows? {
+            match row {
+                Row::Skipped(s) => *skipped.entry(s).or_insert(0) += 1,
+                Row::Failed(why) => failed.push(why),
+                Row::Ok(metal_key, stage, res, msl, src, air) => {
+                    let id = (source.0.clone(), stage.clone(), entry);
+                    let done = (metal_key, stage, res, msl, src, air);
+                    match at.get(&id) {
+                        Some(&i) => seen[i].1 = done,
+                        None => {
+                            at.insert(id.clone(), seen.len());
+                            seen.push((id, done));
+                        }
+                    }
+                }
+            }
         }
     }
     let mut log = Vec::new();
@@ -1846,14 +2399,20 @@ fn build_sources(
                 .join(", ")
         ));
     }
+    if let Some(first) = failed.first() {
+        log.push(format!(
+            "vk: {} module(s) left to the translation while the game runs; the first: {first}",
+            failed.len()
+        ));
+    }
     let suffixes: HashSet<String> = seen
         .iter()
-        .filter(|r| r.1.starts_with("geomvp:"))
-        .map(|r| format!("_vp{}.metal", r.1.split(':').nth(1).unwrap_or("")))
+        .filter(|(_, r)| r.1.starts_with("geomvp:"))
+        .map(|(_, r)| format!("_vp{}.metal", r.1.split(':').nth(1).unwrap_or("")))
         .collect();
     let msl: Vec<(String, String)> = seen
         .iter()
-        .flat_map(|r| r.3.iter())
+        .flat_map(|(_, r)| r.3.iter())
         .filter(|(name, _)| {
             !name.contains("_vp") || suffixes.iter().any(|s| name.ends_with(s.as_str()))
         })
@@ -1865,13 +2424,17 @@ fn build_sources(
         HEADER.to_string(),
         format!("# spirv-cross {}", py_split(&both).join(" ")),
     ];
-    let mut rows: Vec<&Done> = seen.iter().collect();
+    let mut rows: Vec<&((String, String, String), Done)> = seen.iter().collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
-    for (k, stage, res, _, src, _) in rows {
-        tsv.push(format!("{k}\t{stage}\t{}\t{src}", res.join(" ")));
+    for ((k, _, entry), (metal_key, stage, res, _, src, _)) in rows {
+        let mut row = format!("{k}\t{stage}\t{}\t{src}", res.join(" "));
+        if !entry.is_empty() {
+            row.push_str(&format!("\t{entry}\t{metal_key}"));
+        }
+        tsv.push(row);
     }
     log.push(format!("vk: {} shaders", seen.len()));
-    let air = seen.iter().filter_map(|r| r.5.clone()).collect();
+    let air = seen.iter().filter_map(|(_, r)| r.5.clone()).collect();
     Ok(Layer {
         api: Api::Vk,
         table: tsv.join("\n") + "\n",
@@ -1924,6 +2487,52 @@ mod tests {
         let mut w2 = w.clone();
         w2.extend([(4 << 16) | OP_DECORATE, 11, DEC_ARRAY_STRIDE, 16]);
         assert_eq!(fix_strides(w2.clone()).unwrap(), w2);
+    }
+
+    #[test]
+    fn only_the_names_of_functions_go() {
+        let mut w = header();
+        w.extend_from_slice(&[(3 << 16) | OP_NAME, 7, 0x61]); // the function
+        w.extend_from_slice(&[(3 << 16) | OP_NAME, 8, 0x62]); // a variable
+        w.extend_from_slice(&[(5 << 16) | OP_FUNCTION, 1, 7, 0, 2]);
+        w.extend_from_slice(&[(1 << 16) | 56]);
+        let got = strip_fn_names(w.clone()).unwrap();
+        let mut want = w.clone();
+        want.drain(5..8);
+        assert_eq!(got, want);
+        // nothing to take out: the words as they were
+        assert_eq!(strip_fn_names(want.clone()).unwrap(), want);
+        assert_eq!(strip_fn_names(header()).unwrap(), header());
+        // cut and damaged modules: an error or fewer words, never a panic
+        for cut in 0..w.len() {
+            let _ = strip_fn_names(w[..cut].to_vec());
+        }
+        w[5] = OP_NAME;
+        let e = strip_fn_names(w).unwrap_err();
+        assert_eq!(e.0, "[RED] SPIR-V instruction length 0");
+    }
+
+    #[test]
+    fn two_inputs_at_one_location_and_component() {
+        let input = |id: u32, class: u32| [(4 << 16) | OP_VARIABLE, 1, id, class];
+        let decorate = |id: u32, what: u32, n: u32| [(4 << 16) | OP_DECORATE, id, what, n];
+        let module = |parts: &[[u32; 4]]| {
+            let mut w = header();
+            w.extend(parts.iter().flatten());
+            has_duplicate_input_locations(&w).unwrap()
+        };
+        let (a, b) = (decorate(10, DEC_LOCATION, 3), decorate(11, DEC_LOCATION, 3));
+        assert!(module(&[a, b, input(10, 1), input(11, 1)]));
+        // an output there, another component, another location, or no location at all
+        assert!(!module(&[a, b, input(10, 1), input(11, 3)]));
+        let other = decorate(11, DEC_COMPONENT, 2);
+        assert!(!module(&[a, b, other, input(10, 1), input(11, 1)]));
+        let next = decorate(11, DEC_LOCATION, 4);
+        assert!(!module(&[a, next, input(10, 1), input(11, 1)]));
+        assert!(!module(&[input(10, 1), input(11, 1)]));
+        // component 0 said and unsaid is the same place
+        let zero = decorate(11, DEC_COMPONENT, 0);
+        assert!(module(&[a, b, zero, input(10, 1), input(11, 1)]));
     }
 
     #[test]
@@ -2076,7 +2685,9 @@ mod tests {
         let td = std::env::temp_dir().join(format!("ibuilder-glvk-alias-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&td);
         let src: Source = ("0123456789abcdef".into(), "aliased.spv".into(), raw);
-        let Row::Ok(_, stage, resources, _, _, _) = one(&src, &tools, &td).unwrap() else {
+        let words = shader_words(&src).unwrap();
+        let Row::Ok(_, stage, resources, _, _, _) = one(&src, &tools, &td, words, &[]).unwrap()
+        else {
             panic!("expected Row::Ok");
         };
         let _ = std::fs::remove_dir_all(&td);

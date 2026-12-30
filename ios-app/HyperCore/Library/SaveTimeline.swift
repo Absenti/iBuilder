@@ -36,6 +36,11 @@ struct SaveTimelineButton: View {
     }
 }
 
+extension Saves.Snapshot {
+    /// The save profile this copy holds (`SaveProfilesLogic.held`), nil for an ordinary copy.
+    var profileName: String? { SaveProfilesLogic.held(origin: origin.rawValue, label: label) }
+}
+
 struct SaveTimelineView: View {
     let titleID: String
     let gameName: String
@@ -117,7 +122,7 @@ struct SaveTimelineView: View {
             }
             .scrollIndicators(.hidden)
             .background(Theme.sheet.ignoresSafeArea())
-            .navigationTitle("Frise des sauvegardes")
+            .navigationTitle("Frise")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -139,12 +144,13 @@ struct SaveTimelineView: View {
             } message: { snap in
                 Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) remplacera la sauvegarde actuelle. L'état actuel est d'abord conservé (« avant-restauration ») : la restauration peut elle-même être annulée.")
             }
-            .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
+            .alert(SaveProfilesLogic.deleteQuestion(profile: deleteCandidate?.profileName, date: "").title,
+                   isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }),
                    presenting: deleteCandidate) { snap in
                 Button("Supprimer", role: .destructive) { delete(snap) }
                 Button("Annuler", role: .cancel) {}
             } message: { snap in
-                Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
+                Text(SaveProfilesLogic.deleteQuestion(profile: snap.profileName, date: Saves.humanStampPrecise.string(from: snap.date)).message)
             }
             .alert(activeProfile == nil ? "Enregistrer comme profil" : "Nouveau profil", isPresented: $naming) {
                 TextField("Nom du profil", text: $profileName)
@@ -209,8 +215,7 @@ struct SaveTimelineView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+        .cardSurface()
     }
 
     private var profilesCard: some View {
@@ -247,7 +252,7 @@ struct SaveTimelineView: View {
                     .accessibilityIdentifier("save-profile-new")
                 if let activeProfile {
                     CapsuleButton(title: "Enregistrer", symbol: "square.and.arrow.down", kind: .secondary, height: 34, font: 13, expand: false) {
-                        saveActiveProfile(activeProfile)
+                        saveProfile(activeProfile)
                     }
                     .disabled(busy)
                     .accessibilityIdentifier("save-profile-save")
@@ -260,20 +265,12 @@ struct SaveTimelineView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).fill(Theme.surface)
-            .overlay(RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous).strokeBorder(Theme.line)))
+        .cardSurface()
     }
 
-    private func saveActiveProfile(_ name: String) {
-        guard !busy else { return }
-        busy = true
+    private func saveProfile(_ name: String) {
         let tid = titleID
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { Saves.saveProfile(titleID: tid, name: name) }.value
-            feedback = (r.message, r.ok)
-            await reloadAsync()
-            busy = false
-        }
+        act({ Saves.saveProfile(titleID: tid, name: name) }) { ($0.message, $0.ok) }
     }
 
     private func saveNewProfile() {
@@ -283,49 +280,17 @@ struct SaveTimelineView: View {
                         : String(localized: "Un profil porte déjà ce nom."), false)
             return
         }
-        guard !busy else { return }
-        busy = true
-        let tid = titleID
-        let name = profileName
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { Saves.saveProfile(titleID: tid, name: name) }.value
-            feedback = (r.message, r.ok)
-            await reloadAsync()
-            busy = false
-        }
+        saveProfile(profileName)
     }
 
     private func switchTo(_ p: SaveProfilesLogic.Profile) {
-        guard !chain.running else {
-            feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
-            return
-        }
-        guard !busy else { return }
-        busy = true
         let tid = titleID
-        let name = p.name
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { Saves.switchProfile(titleID: tid, to: name) }.value
-            feedback = (r.message, r.ok)
-            await reloadAsync()
-            busy = false
-        }
+        act(replacing: true, { Saves.switchProfile(titleID: tid, to: p.name) }) { ($0.message, $0.ok) }
     }
 
     private func startBlank() {
-        guard !chain.running else {
-            feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
-            return
-        }
-        guard !busy else { return }
-        busy = true
         let tid = titleID
-        Task {
-            let r = await Task.detached(priority: .userInitiated) { Saves.startBlankProfile(titleID: tid) }.value
-            feedback = (r.message, r.ok)
-            await reloadAsync()
-            busy = false
-        }
+        act(replacing: true, { Saves.startBlankProfile(titleID: tid) }) { ($0.message, $0.ok) }
     }
 
     private var summaryLine: String {
@@ -424,6 +389,8 @@ struct SaveTimelineView: View {
         }
         .contentShape(Rectangle())
         .onTapGesture { if comparing { pick(s) } }
+        .accessibilityElement(children: comparing ? .combine : .contain)
+        .accessibilityAddTraits(!comparing ? [] : selected ? [.isButton, .isSelected] : .isButton)
         .accessibilityIdentifier("save-timeline-row")
     }
 
@@ -499,83 +466,52 @@ struct SaveTimelineView: View {
         }
     }
 
-    private func takeManual() {
-        guard !busy else { return }
-        busy = true
-        let tid = titleID
-        Task {
-            let outcome = await Task.detached(priority: .userInitiated) { Saves.snapshotOutcome(titleID: tid, origin: .manuelle) }.value
-            switch outcome {
-            case .made, .unchanged:
-                feedback = (String(localized: "Copie de la sauvegarde faite."), true)
-            case .noSave:
-                feedback = (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
-            case .failed(let reason):
-                feedback = (String(localized: "Copie impossible : \(reason)"), false)
-            }
-            await reloadAsync()
-            busy = false
-        }
-    }
-
-    private func restore(_ snap: Saves.Snapshot) {
-        // said, not swallowed: a build may have started after the alert was opened, and it reads that save folder
-        guard !chain.running else {
+    /// `work` off the main thread (it reads, hashes and copies the save), what it `said`, if anything, then the list again.  One at a time.
+    /// `replacing`: not during a build, which reads that save folder; said, not swallowed: it may have started after the question was opened.
+    private func act<T: Sendable>(replacing: Bool = false, _ work: @escaping @Sendable () -> T, said: @escaping (T) -> (text: String, ok: Bool)?) {
+        guard !replacing || !chain.running else {
             feedback = (String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant."), false)
             return
         }
         guard !busy else { return }
         busy = true
         Task {
-            let r = await Task.detached(priority: .userInitiated) { Saves.restoreChosen(snap) }.value
-            feedback = (r.message, r.ok)
+            let r = await Task.detached(priority: .userInitiated) { work() }.value
+            if let said = said(r) { feedback = said }
             await reloadAsync()
             busy = false
         }
+    }
+
+    private func takeManual() {
+        let tid = titleID
+        act({ Saves.snapshotOutcome(titleID: tid, origin: .manuelle) }) { outcome in
+            switch outcome {
+            case .made, .unchanged: (String(localized: "Copie de la sauvegarde faite."), true)
+            case .noSave: (String(localized: "Pas de copie : ce jeu n'a pas encore de sauvegarde."), false)
+            case .failed(let reason): (String(localized: "Copie impossible : \(reason)"), false)
+            }
+        }
+    }
+
+    private func restore(_ snap: Saves.Snapshot) {
+        act(replacing: true, { Saves.restoreChosen(snap) }) { ($0.message, $0.ok) }
     }
 
     private func delete(_ snap: Saves.Snapshot) {
-        guard !busy else { return }
-        busy = true
-        Task {
-            let ok = await Task.detached(priority: .userInitiated) { Saves.delete(snap) }.value
-            feedback = ok
-                ? (String(localized: "Copie supprimée."), true)
-                : (String(localized: "Suppression impossible : \(snap.folder)"), false)
-            await reloadAsync()
-            busy = false
-        }
+        act({ Saves.delete(snap) }) { $0 ? (String(localized: "Copie supprimée."), true) : (String(localized: "Suppression impossible : \(snap.folder)"), false) }
     }
 
     private func pin(_ snap: Saves.Snapshot, _ on: Bool) {
-        guard !busy else { return }
-        busy = true
-        Task {
-            let ok = await Task.detached(priority: .userInitiated) { Saves.setPinned(snap, on) }.value
-            if !ok {
-                feedback = (String(localized: "Impossible de modifier cette copie."), false)
-            }
-            await reloadAsync()
-            busy = false
-        }
+        act({ Saves.setPinned(snap, on) }) { $0 ? nil : (String(localized: "Impossible de modifier cette copie."), false) }
     }
 
     private func rename(_ snap: Saves.Snapshot) {
-        guard !busy else { return }
         let label = renameText
-        renaming = nil
-        busy = true
-        Task {
-            let problem: String? = await Task.detached(priority: .userInitiated) {
-                if let why = Saves.profileRenameProblem(snap, label: label) { return why }
-                return Saves.rename(snap, label: label) ? nil : String(localized: "Impossible de modifier cette copie.")
-            }.value
-            if let problem {
-                feedback = (problem, false)
-            }
-            await reloadAsync()
-            busy = false
-        }
+        act({ () -> String? in
+            if let why = Saves.profileRenameProblem(snap, label: label) { return why }
+            return Saves.rename(snap, label: label) ? nil : String(localized: "Impossible de modifier cette copie.")
+        }) { problem in problem.map { ($0, false) } }
     }
 
     private func pick(_ s: Saves.Snapshot) {

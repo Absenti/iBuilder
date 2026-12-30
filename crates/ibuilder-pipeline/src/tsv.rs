@@ -178,10 +178,9 @@ pub fn last_guest_run(guest_log: &Path, tid: &str) -> String {
     }
 }
 
-/// `game_table_dir`: the folder holding this game's profile table (`game.tsv`): the one this app derived for a game the engine does not
-/// know (`Documents/profile-derived/<id>/`), else the engine's own table shipped in the bundle (`dm/games/<id>/`), else the engine
-/// repository's folder the profile stage cached for it (`Documents/profiles-cache/<id>/`, docs/UPSTREAM-PROFILES.md: the cache is the
-/// sibling of `derived_root`). `None` if none exists. An installed profile pack's table is in the derived folder (`profilepack`).
+/// The folder holding this game's profile table (`game.tsv`): the one this app derived (`Documents/profile-derived/<id>/`; an installed
+/// profile pack's table is there too), else the bundle's (`dm/games/<id>/`), else the one the profile stage cached from the engine
+/// repository (`Documents/profiles-cache/<id>/`, the sibling of `derived_root`).
 pub fn game_table_dir(derived_root: &Path, bundle: &Path, tid: &str) -> Option<PathBuf> {
     if tid.is_empty() {
         return None;
@@ -191,11 +190,13 @@ pub fn game_table_dir(derived_root: &Path, bundle: &Path, tid: &str) -> Option<P
         .find(|d| is_file(&d.join("game.tsv")))
 }
 
-/// The folders a game's tables are looked for in, in [`game_table_dir`]'s order: derived, bundle, upstream cache.
+/// The folders a game's tables are looked for in, in [`game_table_dir`]'s order: derived, bundle, the seed list the app downloaded in the bundle's place
+/// ([`crate::seedstore`]; never a `game.tsv`), upstream cache.
 pub fn game_table_sources(derived_root: &Path, bundle: &Path, tid: &str) -> Vec<PathBuf> {
     vec![
         derived_root.join(tid),
         bundle.join("dm").join("games").join(tid),
+        crate::seedstore::seed_lists_beside(derived_root).join(tid),
         crate::layout::profiles_cache_beside(derived_root).join(tid),
     ]
 }

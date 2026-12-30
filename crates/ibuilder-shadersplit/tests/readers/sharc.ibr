@@ -1,0 +1,35 @@
+ibr 1
+reader sharc 1 "GIANTS Engine SHARC (Farming Simulator 26)"
+match magic 0 "RAHS"
+
+let header = u32(file, 0x10)
+need u32(file, 4) == 11 && header >= 0x2c, "a version this reader does not know"
+let infos = u32(file, 0x14)
+let count = u32(file, 0x18)
+let table = header + 24 * infos
+# the data: metadata blocks first, then the shaders, each after the records of the one before
+let pos = table + 32 * count + 20 * u32(file, 0x1c)
+need pos <= len(file), "the tables run past the file"
+for i in 0..infos {
+    pos = pos + u32(file, header + 24 * i) + 5 * u16(file, header + 24 * i + 4)
+    need pos <= len(file), "the metadata runs past the file"
+}
+for i in 0..count {
+    let e = table + 32 * i
+    let size = u32(file, e)
+    let chunk = file[pos..+size]
+    need size > 5, "a short member"
+    pos = pos + size + 5 * u32(file, e + 4) + 16 * u32(file, e + 8)
+    need pos <= len(file), "the records run past the file"
+    for k in 0..u32(file, e + 28) {
+        need has(file, pos, 2), "a name runs past the file"
+        pos = pos + 2 + file[pos + 1]
+        need pos <= len(file), "a name runs past the file"
+    }
+    let d = unpack_max("lzma", chunk, 10000000)
+    # a GLSLC output says its own length (another place on Switch 2)
+    let whole = u32(d, 0x44)
+    if len(d) >= 0x68 && u32(d, 0x30) == 0xc9 && whole == 0 { whole = u32(d, 0x5c) }
+    need d[0..4] == "\x91\x68\x86\x19" && whole > 0, "not a GLSLC output"
+    scan d[..whole] as f"#{i}" required
+}

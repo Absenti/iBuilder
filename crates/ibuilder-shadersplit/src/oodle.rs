@@ -15,6 +15,12 @@ pub trait OodleDecoder: Send + Sync {
         self.decode(comp, raw_len, legacy_lzna).ok()
     }
 
+    /// [`Self::try_decode`] for a block nothing says is Oodle but a format reader installed over the air: a refusal is
+    /// never one of [`Self::misses`].
+    fn probe(&self, comp: &[u8], raw_len: usize) -> Option<Vec<u8>> {
+        self.try_decode(comp, raw_len, false)
+    }
+
     /// Distinguishes decoder capabilities in `splitjobs/` memo keys (e.g. `"builtin"` vs `"builtin+game"`),
     /// so a fallback pass with the game's decoder never reuses a `.job` produced by the built-in decoder alone.
     fn memo_tag(&self) -> &'static str {

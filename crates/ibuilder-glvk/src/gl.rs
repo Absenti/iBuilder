@@ -188,6 +188,7 @@ lazy!(
     r"(?m)^[ \t]*#[ \t]*version[ \t]+(\d+)([^\r\n]*)\r?\n?"
 );
 lazy!(VERSION_LINE, r"\A#version[^\r\n]*\r?\n?");
+lazy!(VERSION_EOL, r"\A(#version[^\r\n]*\r?\n)");
 lazy!(ES_VERSION, r"\A#version[ \t]+\d+[ \t]+es\b");
 lazy!(
     ANY_VERSION,
@@ -2059,18 +2060,35 @@ pub fn translate(
         // Vulkan SPIR-V requires GLSL ES 3.10 (Naruto Storm 4's UI: `#version 300 es`)
         ES300.replace(&pre, "#version 310 es").into_owned()
     };
-    let fixed = fixups(&pre, stage, &mut renamed, desktop_legacy)?;
+    let mut fixed = fixups(&pre, stage, &mut renamed, desktop_legacy)?;
     wr(&g, fixed.as_bytes())?;
     let compile = [
         "-V", "-R", "--aml", "--amb", "-q", "-S", stage, &gs, "-o", &spv_path,
     ];
     let mut r = run(tools, Tool::Glslang, &compile);
     if r.rc != 0
+        && !ES_VERSION.is_match(&fixed)
+        && [&r.stdout, &r.stderr]
+            .iter()
+            .any(|o| o.contains("'{ } style initializers' : not supported"))
+    {
+        // NVIDIA's desktop GL compiler accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+        fixed = VERSION_EOL
+            .replace(
+                &fixed,
+                "${1}#extension GL_ARB_shading_language_420pack : enable\n",
+            )
+            .into_owned();
+        wr(&g, fixed.as_bytes())?;
+        r = run(tools, Tool::Glslang, &compile);
+    }
+    if r.rc != 0
         && [&r.stdout, &r.stderr]
             .iter()
             .any(|o| o.contains("'mix' : no matching overloaded function"))
     {
-        wr(&g, scalar_bool_mix(&fixed).as_bytes())?;
+        fixed = scalar_bool_mix(&fixed);
+        wr(&g, fixed.as_bytes())?;
         r = run(tools, Tool::Glslang, &compile);
     }
     if r.rc != 0 {
@@ -2131,7 +2149,10 @@ pub fn translate(
         buffers,
         instanced,
     } = argument_names(&data)?;
-    wr(Path::new(&spv_path), &new_spv)?;
+    // the copy SPIRV-Cross reads: its signed arithmetic wraps, as the Python's `metal -fwrapv` makes it (the AIR compiler below takes `new_spv`)
+    let wrapped = ibuilder_shader::finish::spv::wrap_signed_integers(&new_spv)
+        .map_err(|e| fatal(format!("ValueError: {e}")))?;
+    wr(Path::new(&spv_path), &wrapped)?;
     let ep = format!("gl_{key}_{}", &stage[..1]);
     let mut argv: Vec<&str> = vec![
         &spv_path,
@@ -2710,5 +2731,133 @@ mod tests {
         assert_eq!(splitext(".vs"), "");
         assert_eq!(splitext("a..fs"), ".fs");
         assert_eq!(splitext("noext"), "");
+    }
+
+    #[test]
+    fn desktop_420pack_retry_conditions() {
+        use std::sync::Mutex;
+        struct FakeTools {
+            calls: Mutex<Vec<String>>,
+            script: Vec<(i32, &'static str, &'static str)>,
+        }
+        impl LayerTools for FakeTools {
+            fn glslang(&self, args: &[String]) -> crate::ToolRun {
+                if args.first().map(String::as_str) == Some("-E") {
+                    let src = std::fs::read_to_string(args.last().unwrap()).unwrap();
+                    return crate::ToolRun {
+                        rc: 0,
+                        stdout: src,
+                        stderr: String::new(),
+                    };
+                }
+                let src_path = args.iter().find(|a| a.ends_with(".frag")).unwrap();
+                let body = std::fs::read_to_string(src_path).unwrap();
+                let mut calls = self.calls.lock().unwrap();
+                let idx = calls.len();
+                calls.push(body);
+                let (rc, out, err) =
+                    self.script
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((1, "", "unexpected call"));
+                crate::ToolRun {
+                    rc,
+                    stdout: out.to_string(),
+                    stderr: err.to_string(),
+                }
+            }
+            fn spirv_cross(&self, _args: &[String]) -> crate::ToolRun {
+                crate::ToolRun {
+                    rc: 1,
+                    stdout: String::new(),
+                    stderr: "unexpected spirv-cross".to_string(),
+                }
+            }
+        }
+        let work = std::env::temp_dir().join(format!("glvk-420pack-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+
+        // 1. Desktop GLSL 410 with brace-initializer error retries once with 420pack inserted after #version.
+        let t1 = FakeTools {
+            calls: Mutex::new(Vec::new()),
+            script: vec![
+                (
+                    1,
+                    "",
+                    "ERROR: 0:3: '{ } style initializers' : not supported in this version",
+                ),
+                (1, "", "ERROR: 0:3: stop after retry"),
+            ],
+        };
+        let src410 = b"#version 410\nstruct M { vec3 d; float r; };\nuniform M m = {vec3(1.0), 2.0};\nout vec4 o;\nvoid main() { o = vec4(m.d, m.r); }\n";
+        let _ = translate(src410, "frag", "0000000000000001", &work, &t1).unwrap();
+        let c1 = t1.calls.lock().unwrap().clone();
+        assert_eq!(c1.len(), 2, "desktop 410 should retry once: {c1:?}");
+        assert!(!c1[0].contains("GL_ARB_shading_language_420pack"));
+        assert!(
+            c1[1]
+                .starts_with("#version 410\n#extension GL_ARB_shading_language_420pack : enable\n"),
+            "retry should insert 420pack right after #version: {:?}",
+            c1[1]
+        );
+
+        // 2. GLSL ES never retries with GL_ARB_shading_language_420pack.
+        let t2 = FakeTools {
+            calls: Mutex::new(Vec::new()),
+            script: vec![(
+                1,
+                "",
+                "ERROR: 0:3: '{ } style initializers' : not supported",
+            )],
+        };
+        let src_es = b"#version 310 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(1.0); }\n";
+        let _ = translate(src_es, "frag", "0000000000000002", &work, &t2).unwrap();
+        assert_eq!(
+            t2.calls.lock().unwrap().len(),
+            1,
+            "ES must never retry with 420pack"
+        );
+
+        // 3. Unrelated compile error on desktop GLSL 410 never retries with 420pack.
+        let t3 = FakeTools {
+            calls: Mutex::new(Vec::new()),
+            script: vec![(1, "", "ERROR: 0:2: 'nope' : undeclared identifier")],
+        };
+        let _ = translate(src410, "frag", "0000000000000003", &work, &t3).unwrap();
+        assert_eq!(
+            t3.calls.lock().unwrap().len(),
+            1,
+            "unrelated error must not retry"
+        );
+
+        // 4. Composed retry: brace-initializer error followed by bool mix error keeps 420pack.
+        let t4 = FakeTools {
+            calls: Mutex::new(Vec::new()),
+            script: vec![
+                (
+                    1,
+                    "",
+                    "ERROR: 0:3: '{ } style initializers' : not supported",
+                ),
+                (
+                    1,
+                    "ERROR: 0:4: 'mix' : no matching overloaded function found",
+                    "",
+                ),
+                (1, "", "ERROR: stop after mix retry"),
+            ],
+        };
+        let src_both = b"#version 410\nstruct M { vec3 d; float r; };\nuniform M m = {vec3(1.0), 2.0};\nout vec4 o;\nvoid main() { o = vec4(mix(1.0, 0.0, true)); }\n";
+        let _ = translate(src_both, "frag", "0000000000000004", &work, &t4).unwrap();
+        let c4 = t4.calls.lock().unwrap().clone();
+        assert_eq!(c4.len(), 3, "should retry 420pack then mix: {c4:?}");
+        assert!(
+            c4[2].contains("#extension GL_ARB_shading_language_420pack : enable"),
+            "second retry must preserve 420pack: {:?}",
+            c4[2]
+        );
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

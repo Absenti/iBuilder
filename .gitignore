@@ -211,6 +211,8 @@ extract/
 *.spv
 # ... except the SPIR-V the AIR emitter's tessellation lowering compiles from its own GLSL (crates/ibuilder-air/src/tess/*.comp|tesc|tese)
 !crates/ibuilder-air/src/tess/*.spv
+# ... and the small ones the tests read
+!/crates/*/tests/fixtures/**/*.spv
 *.metallib
 shadercache/
 /shaders/
@@ -250,6 +252,8 @@ dist/frameworks/
 # iBuilderNX build products
 /build/
 /device/
+# Shader Lab, a test tool that stays on the Mac: never published
+/tools/shader-lab/
 # personal notes at the root
 /plan*.md
 /NOTES*.md

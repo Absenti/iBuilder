@@ -1,17 +1,8 @@
 //! `romfsck <RomFS.img> [chemin...]`: re-reads an image the extraction wrote and counts what its
-//! tables hold.
-//!
-//! The image has no magic, so `ncafiles` cannot be pointed at it: this walks it the way the NCA
-//! reader does — header at 0, then the four tables — and reports two counts: the entries reachable
-//! from the **first MiB alone**, and the entries in the whole table window.  A `RomFS.img` is only
-//! good if the second is > 0 and the two agree on everything inside the first MiB.
-//!
-//! Each path after the image is then located in the tables and its **first 16 bytes** printed: the
-//! cheapest way to show that what the extraction wrote is the game's own data and not zeros.
-//!
-//! ```text
-//! cargo run -p hc-vfs --release --bin romfsck -- /tmp/ex_grizzy/RomFS.img /config.ini
-//! ```
+//! tables hold: the entries reachable from the **first MiB alone**, and those in the whole table
+//! window. An image is only good if the second is > 0 and the two agree on everything inside the
+//! first MiB. The **first 16 bytes** of each path given are printed, to show they are the game's
+//! data and not zeros.
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 

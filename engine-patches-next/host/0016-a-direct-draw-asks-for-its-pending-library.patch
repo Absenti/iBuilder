@@ -1,0 +1,24 @@
+# iBuilderNX (Claude) 2026-12-27: nvn_mtl.m (the copy, after host/0015): the two draws a command list replays directly (OP_DRAW, OP_DRAW_IDX) ask prog_pend_skip, as draw() does: a draw whose shader
+# library is still compiling from Metal source is skipped before its pass opens, or waits for the library where skipping is not safe (host/0014, 0015). They went on without it: the pass opened and the
+# draw was dropped, also where 0014 waits. Tests: t_pso_skip_safe with PSS_PEND (two cases through mtl_exec, fail before).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -43407,12 +43407,14 @@ void mtl_exec(const uint8_t *p) {
+                 g_mdx_epoch++;
+                 break;
+             case OP_DRAW: { g_draw_ops++; if (g_rc_would) rc_note_ignored(); if (g_rc_skip) { rc_note_drop("a draw"); break; } if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
+-                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
++                p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(prog_pend_skip(), 0)) {} else if (__builtin_expect(DM_IS_MESH_TASKS(dw->prim), 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // prog_pend_skip: host/0016   // Lookahead start point
+             case OP_DRAW_IDX: { g_draw_ops++; if (g_rc_would) rc_note_ignored(); if (g_rc_skip) { rc_note_drop("an indexed draw"); break; } if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
+                 p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
+                 const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
+-                if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
+-                g_draw_copy_ib = g_enc ? di->ibuf : 0;
++                if (__builtin_expect(!prog_pend_skip(), 1)) {   // host/0016
++                    if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
++                    g_draw_copy_ib = g_enc ? di->ibuf : 0;
++                }
+                 cp_end(5, cs); g_exec_next = NULL; break; }
+             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
+             case OP_BIND_PROGRAM: { state_bind_program(a);

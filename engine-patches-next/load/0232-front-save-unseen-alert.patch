@@ -1,0 +1,65 @@
+iCloud did not answer on a start with no local save yet: front_save_unseen shows a non-blocking alert matching front_save_failed (no semaphore wait), with front_l10n key "Une sauvegarde plus récente existe sur iCloud." so the player knows before starting a new save.
+
+diff --git a/load/front_pad.m b/load/front_pad.m
+index a0145e6..b3f08d2 100644
+--- a/load/front_pad.m
++++ b/load/front_pad.m
+@@ -30,6 +30,8 @@
+ //                         stand-in answering 0 = "cancel", so a game asking for a name could never get past that screen.
+ //   front_save_failed     a save the phone refused (storage full): the player is told, as front_ios.m does, instead of a
+ //                         log line only (hle_fs.c's weak default).
++//   front_save_unseen     iCloud did not answer with no local save (save_sync.c's weak default): non-blocking alert so the
++//                         player knows a cloud save could exist before starting a new game.
+ //
+ //   front_message         a game's error dialog (nn::err, hle_err.c): it was the weak default, a log line and nothing on screen.
+ //   front_web_attach      a game's offline HTML page (web_apple.m): put over the picture, on the phone or on the TV.
+@@ -590,6 +592,17 @@ DM_EXPORT void front_save_failed(int err)
+     });
+ }
+ 
++// ---- iCloud did not answer with no local save (save_sync.h front_save_unseen) --------------------------------------------
++DM_EXPORT void front_save_unseen(void)
++{
++    fprintf(stderr, "front end: iCloud save did not answer with no local save, telling the player\n");
++    dispatch_async(dispatch_get_main_queue(), ^{
++        UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:front_l10n(@"Une sauvegarde plus récente existe sur iCloud.", @"A newer save exists on iCloud.") preferredStyle:UIAlertControllerStyleAlert];
++        [a addAction:[UIAlertAction actionWithTitle:front_l10n(@"OK", @"OK") style:UIAlertActionStyleDefault handler:nil]];
++        alert_present(a, 20);
++    });
++}
++
+ // ---- the screen's refresh rate (front.h front_screen_max_fps; the engine's iOS front end has none) ------------------------
+ // 120 on a ProMotion iPhone (with CADisableMinimumFrameDurationOnPhone in Info.plist, which lets a display link above 60 Hz),
+ // 60 elsewhere. The engine runs a game with fps_max 120 at 120 only when this says so (hle_nvn.c: the 120 cap needs a
+diff --git a/load/tests/ui_front_pad.m b/load/tests/ui_front_pad.m
+index ed7efb3..f53a6a9 100644
+--- a/load/tests/ui_front_pad.m
++++ b/load/tests/ui_front_pad.m
+@@ -71,6 +71,19 @@ static void live_shader(void) {   // the main thread waits for the game's, as dm
+     }
+ }
+ 
++static void *call_save_unseen(void *p) { (void) p; front_save_unseen(); return NULL; }
++static void save_unseen(void) {
++    pthread_t t; g_alert = nil; atomic_store(&g_front_quit, 1);
++    pthread_create(&t, NULL, call_save_unseen, NULL);
++    pthread_join(t, NULL);   // non-blocking: returns before the main run loop drains
++    for (int k = 0; k < 200 && !g_alert.actions.count; k++) [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
++    if (!g_alert) { FAIL("front_save_unseen created no alert"); return; }
++    if (g_alert.title != nil) FAIL("front_save_unseen alert title is '%s', want nil", g_alert.title.UTF8String);
++    if (![g_alert.message isEqualToString:@"A newer save exists on iCloud."]) FAIL("front_save_unseen message is '%s'", g_alert.message.UTF8String);
++    if (g_alert.actions.count != 1 || ![g_alert.actions.firstObject.title isEqualToString:@"OK"]) FAIL("front_save_unseen actions wrong");
++    g_alert = nil;
++}
++
+ int main(void) {
+     @autoreleasepool {
+         alarm(60); g_layer = [CAMetalLayer layer]; NSString *dir = @(getenv("FRONT_TEST_DIR") ?: "/nonexistent");
+@@ -82,6 +95,7 @@ int main(void) {
+         ask((ask_t){"", "Guide", "", 1}, @"Guide", @"é", NO, YES);
+         ask((ask_t){"Sub", "", "Link", 3}, @"Sub", @"Li", YES, NO);
+         live_shader();
++        save_unseen();
+         if (!g_fail) printf("ok: front pad with UIKit\n");
+     }
+     return g_fail > 100 ? 100 : g_fail;

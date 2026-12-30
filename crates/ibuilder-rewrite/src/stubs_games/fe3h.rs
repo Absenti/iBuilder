@@ -3,8 +3,9 @@
 use crate::Res;
 use crate::matching::{Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, word_hex};
+use crate::stubs_games::{GamePort, u32_at, word_hex};
 use ibuilder_a64::asm;
+use ibuilder_a64::bits::adrp_page;
 
 pub static PORT: GamePort = GamePort {
     profile: "010055D009F78000",
@@ -21,20 +22,6 @@ pub static PORT: GamePort = GamePort {
         }],
     )],
 };
-
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
 
 fn locate_render_thread_wait(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
@@ -55,8 +42,7 @@ fn locate_render_thread_wait(module: &mut Image) -> Result<(i64, Found), MatchEr
                 if (w3 & 0xffc003e0) == (0xbd400000 | (rd << 5)) {
                     let sreg = w3 & 0x1f;
                     if w4 == (0x1e200800 | (sreg << 16)) {
-                        let imm = ((((w2 >> 5) & 0x7ffff) << 2) | ((w2 >> 29) & 3)) as i64;
-                        let page = ((off + 8) & !0xfff) + (signed(imm, 21) << 12);
+                        let page = adrp_page(w2, off + 8);
                         let target = page + (((w3 >> 10) & 0xfff) as i64) * 4;
                         if target >= module.text_end
                             && target + 4 <= img.len() as i64

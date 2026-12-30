@@ -278,16 +278,6 @@ impl Spill {
     pub fn read(&mut self, at: At, out: &mut Vec<u8>) -> io::Result<()> {
         self.read_range(at.off, at.nctl as usize + at.ncode as usize, out)
     }
-
-    /// The first `n` bytes of a shader's control section (or all of it, when it is shorter), in `out`
-    pub fn read_ctl_prefix(&mut self, at: At, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
-        self.read_range(at.off, n.min(at.nctl as usize), out)
-    }
-
-    /// The first `n` bytes of a shader's code area (or all of it, when it is shorter), in `out`
-    pub fn read_code_prefix(&mut self, at: At, n: usize, out: &mut Vec<u8>) -> io::Result<()> {
-        self.read_range(at.off + at.nctl as u64, n.min(at.ncode as usize), out)
-    }
 }
 
 impl Drop for Spill {
@@ -344,11 +334,6 @@ mod tests {
         assert_eq!((&out[..33], &out[33..]), (&ctl[..], &code[..]));
         s.read(b, &mut out).unwrap();
         assert_eq!((&out[..33], &out[33..]), (&ctl[..], &code[..]));
-        // a code prefix, and the whole code when it is shorter than asked
-        s.read_code_prefix(at[5], 0x68, &mut out).unwrap();
-        assert_eq!(&out[..], &want[5].1[..0x68]);
-        s.read_code_prefix(a, 0x68, &mut out).unwrap();
-        assert_eq!(&out[..], &code[..]);
         let path = s.path.clone();
         assert!(path.exists());
         drop(s);

@@ -1,9 +1,9 @@
-//! Installed profile packs (`Documents/profile-packs/<title id>/game.tsv`, hc-ota's `install_trusted`): the build that comes next uses the table a publisher the player trusts signed,
-//! before the bundle's (C-5.1: packs went to `Documents/games/<id>/`, where no build ever looked).
+//! Installed profile packs (`Documents/profile-packs/<title id>/game.tsv`, hc-ota's `install_trusted`): the next build uses the table a publisher the player
+//! trusts signed, before the bundle's.
 //!
-//! Every stage and boot, the rewriter included, looks for a game's table in `Documents/profile-derived/<id>/` first (`tsv::game_table_dir`). So the pack's table goes there, right
-//! after stage 0 derived or picked the game's own, with the memory keys this device measured kept on top (as `ibuilder_profile::derive` keeps them over a bundled table) and the bundle's
-//! other tables of the game beside it: the later stages read one folder. [`forget`] takes it all out before the next stage 0, so a pack that was removed leaves nothing.
+//! Every stage and boot looks for a game's table in `Documents/profile-derived/<id>/` first (`tsv::game_table_dir`), so the pack's table goes there right after
+//! stage 0, with the memory keys this device measured kept on top and the bundle's other tables of the game beside it. [`forget`] takes it all out before the
+//! next stage 0, so a removed pack leaves nothing.
 
 use crate::chain::extract_title;
 use crate::ctx::Ctx;

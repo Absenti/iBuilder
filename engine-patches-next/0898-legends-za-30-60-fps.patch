@@ -1,0 +1,137 @@
+# 0898: Pokémon Legends: Z-A (0100F43008C44000) — choose 30 or 60 fps at run time, start at 30
+#
+# Upstream: mianmuhammadse/nxnative (branch no-bc) commit f04fa7fddd487f417e57febba9b0e91e92702a20 (MIT, Mian Muhammad)
+# Ported for iBuilderNX: marks Legends Z-A's 60 fps cut with fps_60=True and sets fps_target 30 in
+# game.tsv so DM_FPS_TARGET=30 runs the stock two-tick mode (normal speed) and DM_FPS_TARGET=60
+# engages the 60 fps trampoline. Paired with crates/ibuilder-rewrite/src/tables.rs (fps_60: true).
+# Docs/agents/game-patches.md adapted to this tree's 1-game profile switch table (no fps_cap row).
+# Verified: test_patches.py (test_legends_za_60fps_locator) and test_settings.py
+# (test_legends_za_starts_at_30_and_offers_60_fps) fail before and pass after.
+
+--- a/dm/games/0100F43008C44000/README.md
++++ b/dm/games/0100F43008C44000/README.md
+@@ -1,6 +1,6 @@
+ # Pokémon Legends: Z-A (`0100F43008C44000`)
+ 
+-Update 2.0.2 (v393216) over the base game, SDK 19.3.11 (NVN 55). Game Freak's Trinity engine with Havok 2022.2 on NVN. Modules `main` and `sdk`. Started from the provisional profile the NSP script wrote from its survey (`dm/games/profile_guess.py`). Playable on the iPhone with a memory footprint of about 2 GB in the original 30 fps mode. On the Mac, brought up through language select, character creation, the opening and the first minutes of play in Lumiose City. The profile selects the game's [60 fps mode](#frame-rate).
++Update 2.0.2 (v393216) over the base game, SDK 19.3.11 (NVN 55). Game Freak's Trinity engine with Havok 2022.2 on NVN. Modules `main` and `sdk`. Started from the provisional profile the NSP script wrote from its survey (`dm/games/profile_guess.py`). Playable on the iPhone with a memory footprint of about 2 GB in the original 30 fps mode. On the Mac, brought up through language select, character creation, the opening and the first minutes of play in Lumiose City. The launcher offers 30 and 60 fps and starts at [30](#frame-rate), the game's own mode.
+ 
+ ## What it needs
+ 
+@@ -12,7 +12,7 @@
+ | Horizon physical-pool limit (`mem_map_limit_on()`, default in host) | `hle_svc.c` (formerly `mem_map_limit on` in `game.tsv`) | the SDK keeps the pages of `nninitStartup`'s probe mapped until a map fails; the pool is enforced as on Horizon, so it gives them back |
+ | `pad_layout simple` | `game.tsv` | the 2D gamepad layout |
+ | `depth_mode zero` | `game.tsv` | the game sets near = 0 with `nvnDeviceSetDepthMode`; see [Pipeline bases made before the game runs](#pipeline-bases-made-before-the-game-runs) |
+-| Native 60 fps mode | [`patches.py`](patches.py) | select presentation and simulation timing together; see [Frame rate](#frame-rate) |
++| Native 60 fps mode, chosen at run time (`fps_60`); `fps_target 30` | [`patches.py`](patches.py), `game.tsv` | select presentation and simulation timing together; 60 slows the game down on a phone that misses it; see [Frame rate](#frame-rate) |
+ 
+ Render conditions, which the host evaluates for every game: evaluating them changed nothing in this game.
+ 
+@@ -26,11 +26,14 @@
+ 
+ ## Frame rate
+ 
+-The frame clock reads a signed mode byte at `[[this+0x40]+0x20]`. Mode 1 requests two vsyncs between presents and gives the simulation two 60 Hz ticks per update. Mode 0 requests one and gives it one. The rewriter selects mode 0 at the read and preserves the clock's own time and channel handling. NVN already honors the interval the game requests. A present-only override leaves the simulation in the two-tick mode. [ZA Recomp's frame-clock analysis](https://github.com/Hexveil404/PokeZ-ARecomp/blob/pokemon-za/tools/za_patches.py)
++The frame clock reads a signed mode byte at `[[this+0x40]+0x20]`. Mode 1 requests two vsyncs between presents and gives the simulation two 60 Hz ticks per update. Mode 0 requests one and gives it one. At `DM_FPS_TARGET=60` the rewriter's trampoline at the read selects mode 0; at 30 (the profile's default) or 0 it runs the game's own load, mode 1. It preserves the clock's own time and channel handling. NVN already honors the interval the game requests. A present-only override leaves the simulation in the two-tick mode. [ZA Recomp's frame-clock analysis](https://github.com/Hexveil404/PokeZ-ARecomp/blob/pokemon-za/tools/za_patches.py)
+ 
+ The rewriter locates the frame clock structurally from its four 60 Hz nanosecond thresholds, the adjacent mode/variable-step byte loads, the renderer present-interval setter call (`mov w1, w<mode>; bl setter`), and the 5/60 s overflow clamp, deriving the destination register for `mov w<mode>, wzr` from the `ldrsb` instruction. One function matches on each of 1.0.0 (`main+0x19e3730`, cut `+0x78`) and 2.0.2 (`main+0x1b29660`, cut `+0x78`), with byte-identical rewritten output to the earlier fingerprinted rule. A missing or ambiguous match leaves the stock mode in place. Pokémon Scarlet 1.0.0 and 4.0.0 fail closed (Scarlet passes `mode + 1` inline to `nvnWindowSetPresentInterval` instead of calling the Z-A setter), so the rule is scoped to Z-A.
+ 
+ Instruction replay on both Z-A builds checked the interval passed to the renderer and the step delivered to two clock channels. At the target cadence, both modes advance 60 simulation ticks per second. The patch preserves the separate elapsed-time path when the game enables it. In fixed-step scenes, the 60 fps mode can slow down when the hardware misses that rate. The earlier iPhone playtest used the original 30 fps mode.
++
++- **Resolved: no way to play at 30 fps at the right speed.** From 2026-12-03 the cut was applied when the app was packed, so every build ran mode 0 and the launcher had no Frame rate row. Holding its presents at 30 fps then gave the simulation 30 of its 60 ticks a second, half speed, as an iPhone 13 player reported. On an iPhone 15 (A16, build `53eac411f8e4`, 2026-12-20, thermal state 2 throughout play) mode 0 ran at 41 to 60 fps in most 300-frame windows after frame 9,000, with GPU p50 13 to 17 ms and p95 up to 25 ms: over the 16.7 ms of 60 fps, within the 33.3 ms of 30.
++- **Current:** the cut is `fps_60`. Checked on 2.0.2 on a Mac (M1 Pro, 2026-12-24, headless, 75 s from a fresh save, no shader libraries, so the timing only and no picture): at 30 the game sets present interval 2 and frames take 33.33 ms (p95 33.36); at 60 it keeps interval 1 and they take 16.67 ms. **Open:** 30 fps in play on an iPhone 15 and an iPhone 13.
+ 
+ On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2, 1920×1080), 2.0.2 went from 30.0 to 60.0 fps on the appearance screen over 20 seconds per run. Median frame time fell from 33.33 to 16.67 ms, and p95 fell from 33.41 to 16.83 ms. The 60 fps run passed the 3D character preview and naming screen and reached the opening cinematic with audio. The Mac shader build completed all 28,603 shaders.
+ 
+--- a/dm/games/0100F43008C44000/game.tsv
++++ b/dm/games/0100F43008C44000/game.tsv
+@@ -14,6 +14,9 @@
+ pad_layout	simple
+ # the game sets the near=0 depth mode (nvnDeviceSetDepthMode): the pipeline bases made before it runs take the main0_z vertex entries
+ depth_mode	zero
++# the frame rate the launcher starts at: 30 = the game's own mode (two vsyncs and two simulation ticks a frame), 60 = its 60 fps mode (patches.py). In 60 the simulation takes one
++# tick a frame, so the game slows down whenever a frame takes longer than 16.7 ms: an iPhone 15 held 41 to 58 fps in the city
++fps_target	30
+ 
+ # ---- Versions ----
+ build	v393216	2.0.2	main=b1f12fd919eae86ab8a978317677e64b	sdk=df7a3960c74c3a4803f826c587153252
+--- a/dm/games/0100F43008C44000/patches.py
++++ b/dm/games/0100F43008C44000/patches.py
+@@ -1,5 +1,7 @@
+ # The frame clock uses the mode byte for both the present interval and the simulation step.
+ # Mode 0 is one 60 Hz tick per frame; mode 1 is two. Keep the engine's own timing paths.
++# The cut is chosen at run time (fps_60): DM_FPS_TARGET=60 reads mode 0, and 30 or 0 runs the game's own load (mode 1), so a phone
++# that cannot hold 60 plays at the right speed at 30. Capping the presents of mode 0 at 30 instead halves the game's speed.
+ import bisect
+ import struct
+ 
+@@ -152,6 +154,7 @@
+ MATCH_CUTS = {'main': [
+     {
+         'name': 'Legends Z-A native 60 fps mode',
++        'fps_60': True,
+         'locate': _locate_za_60fps,
+     },
+ ]}
+--- a/dm/games/README.md
++++ b/dm/games/README.md
+@@ -467,7 +467,7 @@
+ | [Pokémon Friends](010008C01E742000/README.md) | `010008C01E742000` | 1.1.5 | 19.3.11 | Unity 2022.3.62f1 IL2CPP, FMOD | NVN | — |
+ | [Pokémon LeafGreen Version](010034D02340E000/README.md) | `010034D02340E000` | 1.0.0 | 20.5.19 | Game Boy Advance emulator | NVN | — |
+ | [Pokémon Legends: Arceus](01001F5010DFA000/README.md) | `01001F5010DFA000` | 1.1.1 | 11.4.0 | Game Freak's engine (between Sword's and Trinity) | NVN | — |
+-| [Pokémon Legends: Z-A](0100F43008C44000/README.md) | `0100F43008C44000` | 2.0.2 | 19.3.11 | Game Freak's Trinity engine | NVN | <!-- frame-rate-note --> [60 fps mode](0100F43008C44000/README.md#frame-rate) |
++| [Pokémon Legends: Z-A](0100F43008C44000/README.md) | `0100F43008C44000` | 2.0.2 | 19.3.11 | Game Freak's Trinity engine | NVN | [30 fps target](0100F43008C44000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps mode](0100F43008C44000/README.md#frame-rate) |
+ | [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](0400F43008C44001/README.md) | `0400F43008C44001` | 2.0.2 (Switch 2) | 19.3.11 (Ounce) | Game Freak's Trinity engine | NVN2 | — |
+ | [Pokémon: Let's Go, Eevee!](0100187003A36000/README.md) | `0100187003A36000` | 1.0.2 | 5.4.151 | Game Freak's engine | NVN | <!-- frame-rate-note --> [60 fps target on matching builds](0100187003A36000/README.md#frame-rate) |
+ | [Pokémon: Let's Go, Pikachu!](010003F003A34000/README.md) | `010003F003A34000` | 1.0.2 (provisional Mac profile) | 5.4.151 | Game Freak's engine | NVN | <!-- frame-rate-note --> [60 fps target on matching builds](010003F003A34000/README.md#frame-rate) |
+--- a/dm/tools/tests/test_patches.py
++++ b/dm/tools/tests/test_patches.py
+@@ -3417,6 +3417,7 @@
+         m = MODS[REPO / 'dm/games/0100F43008C44000/patches.py']
+         rule, = m.MATCH_CUTS['main']
+         self.assertTrue(callable(rule.get('locate')))
++        self.assertIs(rule.get('fps_60'), True)   # DM_FPS_TARGET=30 must run the stock two-tick mode, not half speed
+ 
+         def make_img(*, fn_at=0x400, pad=0, mode_reg=20, base_reg=9, step_reg=22,
+                      thresh_reg=9, mode_off=0x20, setter_off=0x140,
+@@ -3469,8 +3470,10 @@
+ 
+         # Positive 1: canonical Z-A registers and offsets
+         img, cut_at = make_img()
+-        cuts = resolve(img, 0x2000, [rule], lambda _: None)
++        fps_offs = set()
++        cuts = resolve(img, 0x2000, [rule], lambda _: None, fps_60=fps_offs)
+         self.assertEqual([(c[0], c[1], c[2]) for c in cuts], [(cut_at, '3481c039', 'f4031f2a')])
++        self.assertEqual(fps_offs, {cut_at})
+ 
+         # Positive 2: shifted offsets, reallocated registers (w23, x10, w24, +0x28/+0x29, setter +0x160)
+         img2, cut_at2 = make_img(
+--- a/dm/tools/tests/test_settings.py
++++ b/dm/tools/tests/test_settings.py
+@@ -52,6 +52,16 @@
+                     self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], (gid, platform))
+                     self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', (gid, platform))
+ 
++    def test_legends_za_starts_at_30_and_offers_60_fps(self):
++        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
++            (Path(tmp) / 'main.fixups.tsv').write_text('# FPS_CUT_MODE\t0xc000\n')
++            for platform in ('ios', 'mac'):
++                with patch.dict(settings.os.environ, {'SETTINGS_PLATFORM': platform, 'GFXAPI': 'nvn'}):
++                    rows = {s['env']: s for s in settings.build('0100F43008C44000', tmp, 'unused')['settings']}
++                self.assertEqual(rows['DM_FPS_TARGET']['default'], '30', platform)
++                self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']], platform)
++                self.assertEqual(rows['DM_FRAMEGEN']['needs'], 'DM_FPS_TARGET=30', platform)
++
+ class UpscalerSetting(unittest.TestCase):
+     def test_only_for_games_naming_their_upscaler(self):
+         with tempfile.TemporaryDirectory() as tmp,patch.object(settings.nacp,'languages',return_value=['en-US']):
+--- a/docs/agents/game-patches.md
++++ b/docs/agents/game-patches.md
+@@ -1179,6 +1179,7 @@
+ 
+ | Key and value | Games | Binding | Why |
+ |---|---|---|---|
++| `fps_target 30` | [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md) | `game`, at goal | a choice per game |
+ | `game_args +set r_swapInterval 1 +set com_adaptiveTickMaxHz 90 +set com_adaptiveTickMinHz 15 +set com_adaptiveTickImmediateMode 1` | [DOOM](../../dm/games/0100416004C00000/README.md) | `game`, at goal | the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds |
+ | `game_args --nn_thread_pool_max_size=16` | [Unrailed 2: Back on Track](../../dm/games/01006D00241E6000/README.md) | `game`, at goal | the engine option limits the number of large worker stacks so the game has room in its allocator |
+ | `game_args -SwitchVirtualAddressSpaceSize=3584` | [Horizon Chase 2](../../dm/games/0100001019F6E000/README.md) | `game`, at goal | the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout |

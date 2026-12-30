@@ -121,11 +121,14 @@ final class ExternalDisplay {
             w.frame = CGRect(x: b.width - 330, y: 24, width: 320, height: 180)
             w.windowLevel = .alert + 10
         } else {
+            // TVs without EDID overscan info otherwise make UIKit inset the external screen with black borders
+            target.screen.overscanCompensation = .none
             w = UIWindow(windowScene: target)
         }
         w.rootViewController = tvVC
         w.isHidden = false   // without a window iOS goes on mirroring; not key, so the phone's window keeps the keyboard
         window = w
+        DynamicScaleGovernor.externalScreenMaxHz = target.screen.maximumFramesPerSecond
         owner.movePictureTo(tvVC.view, maxPixels: Self.maxPixels)
         InGameLiveBridge.heatOnTV(true)
         _ = gameapp_tv_attached(1)
@@ -135,6 +138,7 @@ final class ExternalDisplay {
     private func detach(gameEnding: Bool) {
         guard let w = window else { return }
         window = nil
+        DynamicScaleGovernor.externalScreenMaxHz = nil
         if !gameEnding { owner?.movePictureBack() }
         _ = gameapp_tv_attached(0)
         InGameLiveBridge.heatOnTV(false)
@@ -252,10 +256,13 @@ enum GameOrientation {
     /// What the game on screen allows; nil: no game, or « Auto ».
     private(set) static var lock: UIInterfaceOrientationMask?
 
+    /// Always nil on an iPad: iPadOS does not ask an app that can share the screen, and refuses a change it asks for (« The current windowing mode does not allow for programmatic changes to
+    /// interface orientation », iPadOS 27.2).  The row is not shown there; a value that came with an imported profile is left alone.
     static func mask(row: String?) -> UIInterfaceOrientationMask? {
+        guard UIDevice.current.userInterfaceIdiom != .pad else { return nil }
         switch row {
         case "landscape": return .landscape
-        case "portrait": return UIDevice.current.userInterfaceIdiom == .pad ? [.portrait, .portraitUpsideDown] : .portrait
+        case "portrait": return .portrait
         default: return nil
         }
     }

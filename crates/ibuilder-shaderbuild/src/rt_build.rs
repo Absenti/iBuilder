@@ -175,6 +175,8 @@ pub struct Module {
     pub relocations: Vec<Relocation>,
     pub native_module160_bytes: u32,
     pub module_fields: (u32, u32, u32),
+    /// h[13], or h[12] in an outer header without the region selectors
+    pub outer_flag: u32,
     pub metadata: Vec<u8>,
     pub code: Vec<u8>,
 }
@@ -270,8 +272,12 @@ fn resource(r: &mut Rd<'_>) -> R<Resource> {
 
 type Inner = ([u8; 16], Vec<Entry>, Vec<Resource>, u32, (u32, u32, u32));
 
-fn inner(metadata: &[u8], start: u64, size: u64) -> R<Inner> {
+/// `versioned`: a u32 tag of 2 comes before the fingerprint
+fn inner(metadata: &[u8], start: u64, size: u64, versioned: bool) -> R<Inner> {
     let mut r = Rd::new(metadata, start, size)?;
+    if versioned {
+        require(r.u32()? == 2, "unknown inner metadata version")?;
+    }
     let fingerprint: [u8; 16] = r.take(16)?.try_into().unwrap();
     r.vector(1)?;
     r.align(8)?;
@@ -362,7 +368,18 @@ pub fn parse_module(
     }
     require(h[3] >= 56 && h[3] % 8 == 0, "misaligned inner metadata")?;
     require(h[4] > 0, "invalid outer region count")?;
-    require(0 < h[11] && h[11] <= h[4], "invalid outer entry count")?;
+    // an older RTCore (Switch 2 SDK 19: Persona 3 Reload) writes no table of region selectors: the fields after h[7] come one word earlier and h[13] is padding
+    let has_selectors = 0 < h[11] && h[11] <= h[4] && h[8] >= h[3] && h[12] >= h[3];
+    let (reloc_count, reloc_offset, entry_count, entry_counts_offset, outer_flag) = if has_selectors
+    {
+        (h[9], h[10], h[11], h[12], h[13])
+    } else {
+        require(
+            0 < h[10] && h[10] <= h[4] && h[11] >= h[3] && h[13] == 0,
+            "invalid outer entry count",
+        )?;
+        (h[8], h[9], h[10], h[11], h[12])
+    };
     let words = |offset: u32, count: u32, label: &str| -> R<Vec<u32>> {
         require(offset.is_multiple_of(4), &format!("misaligned {label}"))?;
         let n = metadata.len() as u64;
@@ -378,8 +395,12 @@ pub fn parse_module(
     let starts = words(h[5], h[4], "region starts")?;
     let sizes = words(h[6], h[4], "region sizes")?;
     let names = words(h[7], h[4], "region names")?;
-    let selectors = words(h[8], h[4], "region selectors")?;
-    let entry_counts = words(h[12], h[11], "entry region counts")?;
+    let selectors = if has_selectors {
+        words(h[8], h[4], "region selectors")?
+    } else {
+        vec![u32::MAX; h[4] as usize] // `starts` has proved that h[4] words fit in the metadata
+    };
+    let entry_counts = words(entry_counts_offset, entry_count, "entry region counts")?;
     require(
         entry_counts.iter().all(|&c| c != 0)
             && entry_counts.iter().map(|&c| c as u64).sum::<u64>() == h[4] as u64,
@@ -419,14 +440,19 @@ pub fn parse_module(
             selector,
         });
     }
-    let (fingerprint, entries, resources, module160, module_fields) =
-        inner(metadata, h[3] as u64, h[2] as u64)?;
+    let tag = metadata.get(h[3] as usize..h[3] as usize + 4);
+    let parsed = match inner(metadata, h[3] as u64, h[2] as u64, false) {
+        // some RTCore serializers prefix the same 16-byte fingerprint with a u32 tag (Stellar Blade)
+        Err(_) if tag == Some(&[2, 0, 0, 0][..]) => inner(metadata, h[3] as u64, h[2] as u64, true),
+        r => r,
+    };
+    let (fingerprint, entries, resources, module160, module_fields) = parsed?;
     if let Some(e) = expected_fingerprint {
         require(e.len() == 16, "expected fingerprint must contain 16 bytes")?;
         require(fingerprint[..] == *e, "inner fingerprint mismatch")?;
     }
     require(
-        entries.len() as u64 == h[11] as u64,
+        entries.len() as u64 == entry_count as u64,
         "inner/outer entry count mismatch",
     )?;
     require(
@@ -443,10 +469,18 @@ pub fn parse_module(
             .eq(regions.iter().map(|r| &r.name)),
         "inner/outer region names disagree",
     )?;
-    let raw = span(metadata, h[10] as u64, h[9] as u64 * 40, "relocation table")?;
-    require(h[10] % 8 == 0, "misaligned relocation table")?;
+    let raw = span(
+        metadata,
+        reloc_offset as u64,
+        reloc_count as u64 * 40,
+        "relocation table",
+    )?;
+    require(
+        reloc_offset.is_multiple_of(8),
+        "misaligned relocation table",
+    )?;
     let mut relocations = Vec::new();
-    for i in 0..h[9] as usize {
+    for i in 0..reloc_count as usize {
         let b = &raw[40 * i..40 * i + 40];
         let rel = Relocation {
             patch_offset: u64::from_le_bytes(b[0..8].try_into().unwrap()),
@@ -498,6 +532,7 @@ pub fn parse_module(
         relocations,
         native_module160_bytes: module160,
         module_fields,
+        outer_flag,
         metadata: metadata.to_vec(),
         code: code.to_vec(),
     })
@@ -554,7 +589,7 @@ pub fn make_link_plan(
         )?;
     }
     require(
-        module.header[13] == 0 || module.header[13] == 1,
+        module.outer_flag == 0 || module.outer_flag == 1,
         "unsupported outer metadata flag",
     )?;
     require(

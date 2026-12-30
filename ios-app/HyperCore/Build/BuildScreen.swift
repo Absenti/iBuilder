@@ -48,16 +48,6 @@ enum BuildClock {
         return (nil, nil)
     }
 
-    static func timeLeft(stageText: String, stageIndex: Int, stageCount: Int, fraction: Double, stageStarts: [Int: Date], elapsed: TimeInterval, now: Date) -> TimeInterval? {
-        if let c = shaderCounter(stageText), c.done >= 20, c.total > c.done,
-           let t0 = stageStarts[stageIndex] ?? stageStarts[stageCount >= 5 ? 4 : 3] {
-            let spent = now.timeIntervalSince(t0)
-            if spent > 5 { return spent / Double(c.done) * Double(c.total - c.done) }
-        }
-        if fraction >= 0.05, fraction < 1, elapsed > 10 { return elapsed * (1 - fraction) / fraction }
-        return nil
-    }
-
     enum LogKind { case info, stage, warning, error }
 
     static func kind(of line: String) -> LogKind {
@@ -84,7 +74,13 @@ struct BuildScreen: View {
     @EnvironmentObject private var queue: BuildQueue
     @EnvironmentObject private var shelf: Shelf
 
-    var body: some View { BuildScreenContent(item: subject) }
+    var body: some View {
+        BuildScreenContent(item: subject)
+            // « Reprendre » on a hot phone asks here: the alert of the screen below this cover cannot show
+            .modifier(HeatAlert(inCover: true))
+            .onAppear { HeatGate.shared.coverUp = true }
+            .onDisappear { HeatGate.shared.coverUp = false }
+    }
 
     /// The game the chain's state is about: the one the screen was opened on, then the next of the queue once its build runs (`BuildScreenLogic.subject`).
     private var subject: ShelfItem {
@@ -128,13 +124,19 @@ private struct BuildScreenContent: View {
             ? [String(localized: "Profil"), String(localized: "Réécriture"), String(localized: "Shaders"), String(localized: "Signature")]
             : [String(localized: "Lecture"), String(localized: "Réécriture"), String(localized: "Shaders"), String(localized: "Signature"), String(localized: "Jeu")]
     }
-    private var paused: Bool { !chain.running && chain.pausedContainer != nil && ChainRunner.sameContainer(chain.pausedContainer, chain.currentContainer) }
+    private var paused: Bool {
+        if chain.running { return false }
+        // paused before the app was closed: the card knows it from the disk (`Shelf.items`), and no run of this launch was for its file
+        if item.state == .paused && !ChainRunner.sameContainer(chain.currentContainer, item.fileName ?? item.external?.containerName) { return true }
+        return chain.pausedContainer != nil && ChainRunner.sameContainer(chain.pausedContainer, chain.currentContainer)
+    }
     /// The outcome of the last BUILD: a hot re-assembly's or a game play's `lastRC` says nothing about it.
     private var lastBuildRC: Int32? { (chain.lastRunWasReassembly || chain.lastRunWasPlay) ? nil : chain.lastRC }
     private var continuing: Bool { !chain.running && lastBuildRC == 75 }
     private var cancelled: Bool { !chain.running && lastBuildRC == 130 }
     private var failed: Bool { !chain.running && !paused && !continuing && (lastBuildRC ?? 0) != 0 && lastBuildRC != 130 }
     private var finishedOK: Bool { !chain.running && !paused && lastBuildRC == 0 }
+    private var tooFew: TooFewShaders? { finishedOK ? item.titleId.flatMap { DrawNothing.tooFew(titleID: $0, flags: Engine.flags(titleId: $0)) } : nil }
     private var unsupported: Bool { finishedOK && item.titleId.map { DrawNothing.check(titleID: $0).unsupported } ?? false }
 
     var body: some View {
@@ -354,7 +356,7 @@ private struct BuildScreenContent: View {
                 Text(chain.running ? BuildClock.left(left) : finishedOK ? String(localized: "Terminé") : continuing ? String(localized: "À reprendre") : paused ? String(localized: "En pause") : cancelled ? String(localized: "Annulé") : failed ? String(localized: "Arrêté") : "—")
                     .font(Theme.display(22, .bold)).foregroundStyle(Theme.text).minimumScaleFactor(0.6).lineLimit(1)
                     .accessibilityIdentifier("build-time-left")
-                Text(clockNote(left: left, rate: est.ratePerSec, elapsed: elapsed, now: now)).font(Theme.body(12)).foregroundStyle(Theme.muted).lineLimit(2)
+                Text(clockNote(left: left, rate: est.ratePerSec, now: now)).font(Theme.body(12)).foregroundStyle(Theme.muted).lineLimit(2)
             }
             card("Mémoire") {
                 check(SigningInspector.current.increasedMemory(file: haveInfo ? info.increased_memory : -1) == true, "RAM débloquée", "RAM non débloquée")
@@ -365,12 +367,12 @@ private struct BuildScreenContent: View {
         }
     }
 
-    private func clockNote(left: TimeInterval?, rate: Double?, elapsed: TimeInterval, now: Date) -> String {
+    private func clockNote(left: TimeInterval?, rate: Double?, now: Date) -> String {
         if chain.running {
             if let left {
-                let end = String(localized: "fin vers \(Self.hourFormat.string(from: now.addingTimeInterval(left)))")
+                let end = String(localized: "fin vers \(now.addingTimeInterval(left).formatted(date: .omitted, time: .shortened))")
                 if let rate, rate > 0 {
-                    let pace = rate >= 10 ? "\(Int(rate.rounded())) sh/s" : rate >= 1 ? String(format: "%.1f sh/s", rate) : String(format: "%.1f s/sh", 1.0 / rate)
+                    let pace = rate >= 10 ? "\(Int(rate.rounded())) sh/s" : rate >= 1 ? String(format: "%.1f sh/s", locale: .current, rate) : String(format: "%.1f s/sh", locale: .current, 1.0 / rate)
                     return "\(end) · \(pace)"
                 }
                 return end
@@ -382,20 +384,13 @@ private struct BuildScreenContent: View {
         return ""
     }
 
-    private static let hourFormat: DateFormatter = {
-        let f = DateFormatter()
-        f.dateFormat = "HH:mm"
-        return f
-    }()
-
     private func card<C: View>(_ title: LocalizedStringKey, @ViewBuilder _ content: () -> C) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(Theme.body(12)).foregroundStyle(Theme.muted)
             content()
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 18, style: .continuous).fill(Theme.surface)
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.line)))
+        .cardSurface(radius: 18)
     }
 
     private func check(_ ok: Bool, _ yes: LocalizedStringKey, _ no: LocalizedStringKey) -> some View {
@@ -410,6 +405,7 @@ private struct BuildScreenContent: View {
             if unsupported {
                 noticeRow(String(localized: "Construit, mais pas encore pris en charge : \(DrawNothing.shortText)"), tint: Theme.warn)
             }
+            if let tooFew { noticeRow(tooFew.shortText, tint: Theme.warn) }
             if continuing {
                 noticeRow(String(localized: "Redémarre l'app avant de reprendre les shaders pour libérer un maximum de mémoire."), tint: Theme.warn)
             }
@@ -479,9 +475,13 @@ private struct BuildScreenContent: View {
             if chain.running {
                 HStack(spacing: 10) {
                     barButton(notify ? "Je serai prévenu" : "Me prévenir", notify ? "bell.fill" : "bell", .secondary, id: "build-notify") { toggleNotify() }
-                    barButton(chain.stopRequest == 1 ? "Pause…" : "Pause", "pause.fill", .secondary, enabled: chain.stopRequest == 0, id: "build-pause") { chain.stop(cancel: false) }
+                    if !chain.lastRunWasReassembly {
+                        barButton(chain.stopRequest == 1 ? "Pause…" : "Pause", "pause.fill", .secondary, enabled: chain.stopRequest == 0, id: "build-pause") { chain.stop(cancel: false) }
+                    }
                 }
-                barButton("Annuler le build", "xmark", .destructive, enabled: chain.stopRequest != 2, id: "build-cancel") { confirmCancel = true }
+                if !chain.lastRunWasReassembly {
+                    barButton("Annuler le build", "xmark", .destructive, enabled: chain.stopRequest != 2, id: "build-cancel") { confirmCancel = true }
+                }
             } else if paused || continuing {
                 barButton("Reprendre", "play.fill", .primary, id: "build-primary") { resume() }
                 HStack(spacing: 10) {

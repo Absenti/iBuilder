@@ -1,10 +1,9 @@
 //! # ibuilder-cli
 //!
-//! The Mac command line over the chain driver: `ibuilder --exefs <ExeFS dir> --out <dir> ...` runs profile -> rewrite -> assemble -> sign on an already extracted game, through
-//! the real stage crates (`adapters`), or on stand-in workers with `--mock`. With `--shaders --shader-chain ID --engine DIR` (a build with the `shader-host-tools` feature) stage 3
-//! runs too, between the rewrite and the assembly: the split and the build of `ibuilder-shadersplit` / `ibuilder-shaderbuild` through the pipeline's own stage 3
-//! (`ibuilder_pipeline::shaders`: work folder and resume, gates, cache, library pack), the engine's native `dmsh_xlate` and `spirv-cross` as child processes. Per-step wall time and
-//! peak memory are measured (`meter`) and printed. The library half is also the adapter set the FFI crate uses for the app (`adapters::real_adapters`).
+//! The Mac command line over the chain driver: `ibuilder --exefs <ExeFS dir> --out <dir> ...` runs profile -> rewrite -> assemble -> sign on an already
+//! extracted game, through the real stage crates (`adapters`), or on stand-in workers with `--mock`. With `--shaders --shader-chain ID --engine DIR` (feature
+//! `shader-host-tools`) stage 3 runs too, with the engine's native `dmsh_xlate` and `spirv-cross` as child processes. Per-step wall time and peak memory are
+//! measured (`meter`). The library half is also the adapter set the FFI crate uses for the app (`adapters::real_adapters`).
 
 pub mod adapters;
 pub mod air_census;
@@ -31,7 +30,7 @@ pub fn air_compiler_fp() -> Option<&'static str> {
 
 use ibuilder_pipeline::adapters::Adapters;
 use ibuilder_pipeline::chain::{ChainReport, banner, load_config, run_chain};
-use ibuilder_pipeline::config::Config;
+use ibuilder_pipeline::config::{Config, NSP_DLC_SEP};
 use ibuilder_pipeline::ctx::Ctx;
 use ibuilder_pipeline::env::MapEnv;
 use ibuilder_pipeline::log::{FileLog, Log, NullLog, TeeLog};
@@ -181,9 +180,8 @@ pub struct CliReport {
     pub peak_rss: u64,
 }
 
-/// The process exit code of a run that reached the chain: 0 every stage ok (stage 3 `none (...)` included: nothing to build), 1 a stage failed (one that stops the chain, or one that does not:
-/// stage 3 with no library, the chain's 4; the assembly or the signature, the chain's 5), 75 the chain ended on purpose to be run again (memory before stage 3), 130 cancelled, 131 paused. The
-/// chain's 2, 3, 4 and 5 are 1 here: 2 is the CLI's usage error (review r3 §3.1, §5.3, r4 §4.1).
+/// The process exit code of a run that reached the chain: 0 every stage ok (stage 3 `none (...)` included), 1 a stage failed (the chain's 2 to 5 included: 2 is
+/// the CLI's usage error), 75 the chain ended on purpose to be run again (memory before stage 3), 130 cancelled, 131 paused.
 pub fn exit_code(chain: &ChainReport) -> u8 {
     use ibuilder_pipeline::chain::{RC_CANCELLED, RC_OK, RC_PAUSED, RC_RESTART};
     match chain.rc {
@@ -195,9 +193,9 @@ pub fn exit_code(chain: &ChainReport) -> u8 {
     }
 }
 
-/// `dst` (an entry of `<out>/extract`) becomes a link to `src`, or is cleared when this run has no such input (`src` is `None`). A link an earlier run left there is ours: it is replaced, or removed, so
-/// the chain never reads an earlier run's input. A REAL file or folder is not ours: an earlier `--nup` run extracted it (or someone put it there), and linking over it, or leaving it and reading it as
-/// if it were this run's input, would silently build the wrong game (review finding 4.10). It is refused, with the way out, unless it already IS the requested input.
+/// `dst` (an entry of `<out>/extract`) becomes a link to `src`, or is cleared when this run has no such input, so the chain never reads an earlier run's. A
+/// REAL file or folder there is not ours (an earlier `--nup` run extracted it, or someone put it there): using it or linking over it would silently build the
+/// wrong game, so it is refused, with the way out, unless it already IS the requested input.
 fn link(src: Option<&Path>, dst: &Path) -> std::io::Result<()> {
     if let Ok(m) = fs::symlink_metadata(dst) {
         if m.file_type().is_symlink() {
@@ -287,6 +285,12 @@ pub fn prepare_extract(a: &CliArgs) -> std::io::Result<PathBuf> {
     Ok(extract)
 }
 
+/// `p` from the root, its links followed; as it is when it does not exist (the chain says so)
+fn canonical(p: &Path) -> String {
+    let real = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    real.to_string_lossy().into_owned()
+}
+
 /// The config the chain reads, as the app's `ConfigText` writes it, for a CLI run.
 pub fn make_config(a: &CliArgs) -> Config {
     make_config_with_env(a, |k| std::env::var_os(k))
@@ -320,7 +324,6 @@ fn make_config_with_env(
     c.set("profile", out.join("profile.tsv").to_string_lossy());
     c.set("romfs", extract.join("RomFS.img").to_string_lossy());
     c.set("boot_seconds", "0");
-    c.set("boot_after_build", "0");
     c.set("keep_exefs", "1"); // the CLI never deletes its inputs
     c.set(
         "app_build",
@@ -353,49 +356,16 @@ fn make_config_with_env(
             })
     };
     if let Some(aoc_dir) = &a.aoc_dir {
-        c.set(
-            "aoc_dir",
-            fs::canonicalize(aoc_dir)
-                .unwrap_or_else(|_| aoc_dir.clone())
-                .to_string_lossy(),
-        );
+        c.set("aoc_dir", canonical(aoc_dir));
     }
     if let Some(nup) = &a.nup {
         // stage 1 reads the container (the config key `nup`, as the app's ConfigText writes it for a .nup in Documents)
-        c.set(
-            "nup",
-            fs::canonicalize(nup)
-                .unwrap_or_else(|_| nup.clone())
-                .to_string_lossy(),
-        );
+        c.set("nup", canonical(nup));
         if let Some(p) = a.nup_program {
             c.set("nup_program", p.to_string());
         }
         if let Some(v) = a.nup_version {
             c.set("nup_version", v.to_string());
-        }
-        if !a.dlc.is_empty() {
-            c.set(
-                "nsp_dlc",
-                a.dlc
-                    .iter()
-                    .map(|d| {
-                        fs::canonicalize(d)
-                            .unwrap_or_else(|_| d.clone())
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
-            );
-            if let Some(k) = resolve_keys() {
-                c.set(
-                    "keys",
-                    fs::canonicalize(&k)
-                        .unwrap_or_else(|_| k.clone())
-                        .to_string_lossy(),
-                );
-            }
         }
         c.set(
             "game",
@@ -405,41 +375,12 @@ fn make_config_with_env(
         );
     }
     if let Some(dump) = &a.dump {
-        c.set(
-            "dump",
-            fs::canonicalize(dump)
-                .unwrap_or_else(|_| dump.clone())
-                .to_string_lossy(),
-        );
+        c.set("dump", canonical(dump));
         if let Some(p) = a.nup_program {
             c.set("nup_program", p.to_string());
         }
         if let Some(ver) = a.dump_version {
             c.set("dump_version", ver.to_string());
-        }
-        // DLC attached to a dump (as for a .nup: the app's ChainRunner writes the same keys)
-        if !a.dlc.is_empty() {
-            c.set(
-                "nsp_dlc",
-                a.dlc
-                    .iter()
-                    .map(|d| {
-                        fs::canonicalize(d)
-                            .unwrap_or_else(|_| d.clone())
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
-            );
-            if let Some(k) = resolve_keys() {
-                c.set(
-                    "keys",
-                    fs::canonicalize(&k)
-                        .unwrap_or_else(|_| k.clone())
-                        .to_string_lossy(),
-                );
-            }
         }
         c.set(
             "game",
@@ -450,49 +391,15 @@ fn make_config_with_env(
     }
     if let Some(nsp) = &a.nsp {
         // stage 1 reads the container itself (the config keys `nsp` and `keys`; the container is detected, so a .xci is given the same way)
-        c.set(
-            "nsp",
-            fs::canonicalize(nsp)
-                .unwrap_or_else(|_| nsp.clone())
-                .to_string_lossy(),
-        );
-        let keys = resolve_keys();
+        c.set("nsp", canonical(nsp));
         if let Some(t) = a.title {
             c.set("nsp_title", format!("{t:016X}"));
         }
         if let Some(u) = &a.update {
-            c.set(
-                "nsp_update",
-                fs::canonicalize(u)
-                    .unwrap_or_else(|_| u.clone())
-                    .to_string_lossy(),
-            );
-        }
-        if !a.dlc.is_empty() {
-            c.set(
-                "nsp_dlc",
-                a.dlc
-                    .iter()
-                    .map(|d| {
-                        fs::canonicalize(d)
-                            .unwrap_or_else(|_| d.clone())
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect::<Vec<_>>()
-                    .join(&ibuilder_pipeline::config::NSP_DLC_SEP.to_string()),
-            );
+            c.set("nsp_update", canonical(u));
         }
         if a.allow_damaged {
             c.set("allow_damaged", "1");
-        }
-        if let Some(k) = keys {
-            c.set(
-                "keys",
-                fs::canonicalize(&k)
-                    .unwrap_or_else(|_| k.clone())
-                    .to_string_lossy(),
-            );
         }
         c.set(
             "game",
@@ -500,6 +407,17 @@ fn make_config_with_env(
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+    }
+    // the DLC of a container or a dump, and the keys that open them and a .nsp (as the app's ChainRunner writes them)
+    let dlc = !a.dlc.is_empty() && (a.nup.is_some() || a.dump.is_some() || a.nsp.is_some());
+    if dlc {
+        let paths: Vec<String> = a.dlc.iter().map(|d| canonical(d)).collect();
+        c.set("nsp_dlc", paths.join(&NSP_DLC_SEP.to_string()));
+    }
+    if (dlc || a.nsp.is_some())
+        && let Some(k) = resolve_keys()
+    {
+        c.set("keys", canonical(&k));
     }
     if let Some(t) = a.threads {
         c.set("rewrite_jobs", t.to_string());
@@ -520,6 +438,32 @@ fn make_config_with_env(
         c.set(k.as_str(), v.clone());
     }
     c
+}
+
+/// The files given beside the game: `--keys`, `--update` (with `--nsp` only) and every `--dlc`
+fn check_files(a: &CliArgs) -> Result<(), String> {
+    if let Some(k) = &a.keys
+        && !k.is_file()
+    {
+        return Err(format!("--keys {} is not a file", k.display()));
+    }
+    if let Some(u) = &a.update
+        && !u.is_file()
+    {
+        return Err(format!("--update {} is not a file", u.display()));
+    }
+    for d in &a.dlc {
+        if !d.is_file() {
+            return Err(format!("--dlc {} is not a file", d.display()));
+        }
+        if d.to_string_lossy().contains(NSP_DLC_SEP) {
+            return Err(format!(
+                "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
+                d.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Run the chain for `a` and measure it.
@@ -549,24 +493,15 @@ pub fn run_with(
         if !dump.is_dir() {
             return Err(format!("--dump {} is not a directory", dump.display()));
         }
-        if let Some(k) = &a.keys
-            && !k.is_file()
-        {
-            return Err(format!("--keys {} is not a file", k.display()));
+        if a.update.is_some() {
+            return Err(
+                "--update needs --nsp (with --dump the version is chosen by --dump-version)".into(),
+            );
         }
-        for d in &a.dlc {
-            if !d.is_file() {
-                return Err(format!("--dlc {} is not a file", d.display()));
-            }
-            if d.to_string_lossy()
-                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
-            {
-                return Err(format!(
-                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
-                    d.display()
-                ));
-            }
+        if a.title.is_some() {
+            return Err("--title needs --nsp (the container that holds the title)".into());
         }
+        check_files(a)?;
     } else if a.dump_version.is_some() {
         return Err("--dump-version needs --dump".into());
     } else if let Some(nsp) = &a.nsp {
@@ -579,29 +514,7 @@ pub fn run_with(
         if !nsp.is_file() {
             return Err(format!("--nsp {} is not a file", nsp.display()));
         }
-        if let Some(k) = &a.keys
-            && !k.is_file()
-        {
-            return Err(format!("--keys {} is not a file", k.display()));
-        }
-        if let Some(u) = &a.update
-            && !u.is_file()
-        {
-            return Err(format!("--update {} is not a file", u.display()));
-        }
-        for d in &a.dlc {
-            if !d.is_file() {
-                return Err(format!("--dlc {} is not a file", d.display()));
-            }
-            if d.to_string_lossy()
-                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
-            {
-                return Err(format!(
-                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
-                    d.display()
-                ));
-            }
-        }
+        check_files(a)?;
     } else if a.update.is_some() {
         return Err("--update needs --nsp (the base it superposes on)".into());
     } else if a.title.is_some() {
@@ -616,28 +529,24 @@ pub fn run_with(
         if !nup.is_file() {
             return Err(format!("--nup {} is not a file", nup.display()));
         }
-        if let Some(k) = &a.keys
-            && !k.is_file()
-        {
-            return Err(format!("--keys {} is not a file", k.display()));
-        }
-        for d in &a.dlc {
-            if !d.is_file() {
-                return Err(format!("--dlc {} is not a file", d.display()));
-            }
-            if d.to_string_lossy()
-                .contains(ibuilder_pipeline::config::NSP_DLC_SEP)
-            {
-                return Err(format!(
-                    "--dlc {}: the path holds a '|', which separates the config's nsp_dlc list",
-                    d.display()
-                ));
-            }
-        }
+        check_files(a)?;
     } else if !a.dlc.is_empty() {
         return Err("--dlc needs --nsp, --nup or --dump (the game the DLC belongs to)".into());
     } else if !a.exefs.is_dir() {
         return Err(format!("--exefs {} is not a folder", a.exefs.display()));
+    }
+    // what only one kind of input reads (`make_config`) is refused with the others, not dropped in silence; one input is given from here on
+    if a.nup_program.is_some() && a.nup.is_none() && a.dump.is_none() {
+        return Err("--program needs --nup or --dump (the game that holds the programs)".into());
+    }
+    if a.nup_version.is_some() && a.dump.is_some() {
+        return Err("--package needs --nup (with --dump the option is --dump-version)".into());
+    }
+    if a.nup_version.is_some() && a.nup.is_none() {
+        return Err("--package needs --nup (the container that holds the versions)".into());
+    }
+    if a.allow_damaged && a.nsp.is_none() {
+        return Err("--allow-damaged needs --nsp (the only input read with it)".into());
     }
     prepare_extract(a).map_err(|e| format!("laying out {}: {e}", a.out.display()))?;
     let bundle = a.bundle.clone().unwrap_or_else(|| a.out.clone());
@@ -814,55 +723,6 @@ pub fn report_tsv(r: &CliReport) -> String {
             .unwrap_or(0)
     ));
     s
-}
-
-/// The texts of a decisions journal's files (`.1` first), one after the other: a file whose last line has no `'\n'` (the journal is not fsynced, a
-/// crash can cut it) gets one, or that line would run into the next file's first line and replay as a decision it never was.
-pub fn join_journal_files(texts: &[String]) -> String {
-    let mut out = String::with_capacity(texts.iter().map(|t| t.len() + 1).sum());
-    for t in texts {
-        out.push_str(t);
-        if !t.is_empty() && !t.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// `ibuilder replay-decisions FILE...`: the launch lines of a device's decisions journal (`gameapp.decisions.tsv`, its `.1` first), each one decided
-/// again by this code from the facts it recorded.  The text to print, and the number of lines this code would decide otherwise (a regression, or a
-/// device on another version: the `app` field says which).
-pub fn replay_decisions_report(text: &str) -> (String, usize) {
-    let lines = ibuilder_pipeline::state::replay_journal(text);
-    let mut out = String::new();
-    let (mut same, mut differ, mut old) = (0usize, 0usize, 0usize);
-    for r in &lines {
-        let verdict = match r.matches() {
-            Some(true) => {
-                same += 1;
-                "same".to_string()
-            }
-            Some(false) => {
-                differ += 1;
-                format!("DIFFERS: now {}", r.replayed.unwrap_or("?"))
-            }
-            None => {
-                old += 1;
-                "not replayable (no facts recorded)".to_string()
-            }
-        };
-        let from = if r.app.is_empty() && r.device.is_empty() {
-            String::new()
-        } else {
-            format!("  [{} {}]", r.app, r.device)
-        };
-        out.push_str(&format!("{}  {:<13} {verdict}{from}\n", r.at, r.recorded));
-    }
-    out.push_str(&format!(
-        "{} launch line(s): {same} same, {differ} differ, {old} not replayable\n",
-        lines.len()
-    ));
-    (out, differ)
 }
 
 #[cfg(test)]

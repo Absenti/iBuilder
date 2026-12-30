@@ -1,12 +1,8 @@
 #!/usr/bin/env bash
-# bundle-data.sh -- the data the Rust chain reads from inside the app bundle.
+# bundle-data.sh -- the data the Rust chain reads from inside the app bundle: the game tables the profile stage reads, the names of the host's hooks, the
+# shared-font stand-ins, and the build identity the chain stamps into a built game.
 #
 #   scripts/bundle-data.sh <App.app> [device|simulator]
-#
-# Nothing here is code: the game tables the profile stage reads, the host sources the hook set is
-# derived from, the shared-font stand-ins, and the build identity the chain stamps into a built
-# game.  Same inputs the .NET app shipped (scripts/build-app.sh step 5), minus everything that
-# only the managed app used.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -14,12 +10,17 @@ APP="${1:?usage: bundle-data.sh <App.app> [device|simulator]}"
 KIND="${2:-device}"
 [ -d "$APP" ] || { echo "bundle-data.sh: no $APP" >&2; exit 2; }
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
+# The licence texts of what the app embeds, and NOTICE.md (Réglages > Licences; an exported game carries them with the rest of the bundle).
+# Before the engine's data: they are needed with or without it.
+rm -rf "$APP/Licenses"; mkdir -p "$APP/Licenses"
+cp "$ROOT"/licenses/components.tsv "$ROOT"/licenses/*.txt "$ROOT/NOTICE.md" "$APP/Licenses/"
+python3 -I "$ROOT/scripts/licenses.py" check "$APP/Licenses" >&2 || exit 1
 . "$ROOT/scripts/lib-engine-next.sh"   # IBUILDER_ENGINE_NEXT=1: the data of the bundle comes from the patched NEXT tree (and the shipped tree, below, only fills what the next one lacks)
 ENGINE="${IBUILDER_ENGINE_DM:-${DEPS_DIR:-$ROOT/target/deps}/engine}"
 ENGINE="${ENGINE%/}"; [ -d "$ENGINE/dm" ] || ENGINE="$ENGINE/engine"
 OLD_ENGINE=""
 if [ "$ENGINE_NEXT" = 1 ]; then
-  # the game tables, the host sources the hook set is derived from, the settings catalogue and the chain id are the NEXT host's own: the tree build-host.sh patched and linked, not the shipped one's
+  # the game tables, the names of the host's hooks, the settings catalogue and the chain id are the NEXT host's own: the tree build-host.sh patched and linked, not the shipped one's
   OLD_ENGINE="$ENGINE"; ENGINE="${NEXT_ENGINE_TREE%/}"
   [ -d "$ENGINE/dm/games" ] && [ -f "$ENGINE/dm/gfx/nvn/dmsh_chain.h" ] || { echo "bundle-data.sh: IBUILDER_ENGINE_NEXT=1 and no patched next engine tree at $ENGINE: run IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh device first (it leaves the tree in its work folder), or point IBUILDER_ENGINE_NEXT_DM at one" >&2; exit 2; }
   [ -d "$OLD_ENGINE/dm" ] || OLD_ENGINE=""
@@ -35,7 +36,9 @@ if [ ! -d "$ENGINE/dm" ]; then
 fi
 
 say() { printf '  %s\n' "$*" >&2; }
-mkdir -p "$APP/dm/games" "$APP/dm/host" "$APP/dm/gfx/nvn" "$APP/dm/gfx/vk"
+rm -rf "$APP/dm/host" "$APP/dm/gfx"   # a bundle filled before
+mkdir -p "$APP/dm/games" "$APP/dm/host"
+rm -f "$APP/dm/games/pso_lists.tsv"   # a bundle filled before: its index is made again from the lists copied below
 
 [ -f "$ENGINE/dm/games/settings.tsv" ] && cp "$ENGINE/dm/games/settings.tsv" "$APP/dm/games/"
 tables=0; carried=""
@@ -101,9 +104,9 @@ for p in "$ENGINE"/dm/games/*/pso_manifest.tsv.gz; do
   cp "$p" "$APP/dm/games/$d/pso_manifest.tsv.gz"
   pso_only=$((pso_only + 1))
 done
-# RomFS native defaults (upstream build_ipa_from_nsp.py packed_romfs: dm/games/<tid>/{feral,kt,ini,basil,ue3,gro}_defaults.tsv and the static
-# dm/games/<tid>/romfs_defaults/ tree), read by ibuilder_pipeline::romfs_defaults at stage 2. Most of these games have no game.tsv (a derived profile),
-# so they are copied for every folder, not only the registered ones. The next tree's own files win; the shipped tree only fills a folder that has none.
+# RomFS native defaults (dm/games/<tid>/{feral,kt,ini,basil,ue3,gro}_defaults.tsv and the static romfs_defaults/ tree), read by
+# ibuilder_pipeline::romfs_defaults at stage 2. Copied for every folder: most of these games have no game.tsv. The next tree's own files win; the
+# shipped tree only fills a folder that has none.
 defaults_n=0
 for src_engine in "$ENGINE" ${OLD_ENGINE:+"$OLD_ENGINE"}; do
   for gd in "$src_engine"/dm/games/*/; do
@@ -132,12 +135,36 @@ if [ -n "$OLD_ENGINE" ]; then
   done
   say "  carried from the shipped tree (absent in the next one):${carried:- none}"
 fi
+# The pipeline seed lists (68 MB) leave the app for one published file, dist/seed-lists/pso-lists-<fingerprint>.bin; the app keeps its index and downloads the
+# list of a game that needs it (scripts/seed-lists.py). The file has to be online before the IPA is: docs/RELEASE-PIPELINE.md, « Les listes de départ ».
+# SEED_LISTS_IN_IPA=1 leaves them in the app; 0 takes them out whatever is online. Unset: out in CI, whose workflows refuse an app whose lists are not
+# published; on a Mac, out only when the published file answers. An app whose lists are nowhere compiles every pipeline while the game is on screen (Super Mario
+# Odyssey stood still for 31 of its first 65 seconds).
+SEED_LISTS_IN_IPA="${SEED_LISTS_IN_IPA:-$([ -n "${CI:-}" ] && echo 0 || echo auto)}"
+if [ "$SEED_LISTS_IN_IPA" = 1 ]; then
+  say "seed lists: left in the app (SEED_LISTS_IN_IPA=1)"
+else
+  LISTS_KEPT=""
+  if [ "$SEED_LISTS_IN_IPA" = auto ]; then LISTS_KEPT="$(mktemp -d)"; trap 'rm -rf "$LISTS_KEPT"' EXIT; cp -R "$APP/dm/games" "$LISTS_KEPT/games"; fi
+  python3 -I "$ROOT/scripts/seed-lists.py" take "$APP/dm/games" --out "${SEED_LISTS_OUT:-$ROOT/dist/seed-lists}" >&2
+  if [ -n "$LISTS_KEPT" ]; then
+    if ! python3 -I "$ROOT/scripts/seed-lists.py" online "$APP/dm/games" >&2; then
+      rm -rf "$APP/dm/games"; mv "$LISTS_KEPT/games" "$APP/dm/games"
+      say "seed lists: left in the app: their file is not online (SEED_LISTS_IN_IPA=0 takes them out all the same)"
+    fi
+  fi
+fi
 
-cp "$ENGINE/dm/host/"*.c "$APP/dm/host/" 2>/dev/null || true
-cp "$ENGINE/dm/gfx/"*.c "$APP/dm/gfx/" 2>/dev/null || true
-cp "$ENGINE/dm/gfx/nvn/"*.c "$APP/dm/gfx/nvn/" 2>/dev/null || true
-cp "$ENGINE/dm/gfx/vk/"*.m "$APP/dm/gfx/vk/" 2>/dev/null || true
-say "host sources: dm/host $(ls "$APP/dm/host" | wc -l | tr -d ' '), dm/gfx/nvn $(ls "$APP/dm/gfx/nvn" | wc -l | tr -d ' ')"
+# Optional Apple9 (A17 Pro / M3) advisory table read by the app on game sheets.
+if [ -f "$ROOT/app/game-tables/apple9.txt" ]; then
+  cp "$ROOT/app/game-tables/apple9.txt" "$APP/dm/games/apple9.txt"
+fi
+
+# What the profile stage takes from the host's sources (HookSet::from_host_dir) is the names of its hooks: the same function lists them here, in one file it reads back
+# as it would the 79 sources (3.8 MB).
+cargo run -q --manifest-path "$ROOT/Cargo.toml" -p ibuilder-profile --bin ibuilder-profile -- hooks --bundle "$ENGINE" | sed -n 's/^[^#].*/HLE("&")/p' > "$APP/dm/host/hooks.c"
+[ -s "$APP/dm/host/hooks.c" ] || { echo "bundle-data.sh: no host hook in $ENGINE/dm/host" >&2; exit 1; }
+say "host hooks: $(wc -l < "$APP/dm/host/hooks.c" | tr -d ' ') names"
 
 # The shared-font stand-ins: without them a game that waits for the system font never boots.
 FONTS=""

@@ -1,0 +1,308 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative 46f027ba8, with the test of pkg_edges_clean it relies on (from f6a8b4f79, in the form of 89395cc30 and f2eca650f): a small copy deferred in an open pass lands before a segment cut commits its command buffer, and a texture's edge bytes are not compared with memory while a GPU write to them is queued or running; it kept its old picture for good.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 83f5f03..ed01d39 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4964,7 +4964,7 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
+ static size_t arena_alloc(size_t n, __strong id<MTLBuffer> *buf); static inline void args_dirty_all(void); static void ubd_dirty(uint64_t lo, uint64_t hi);
+ typedef struct { uint64_t lo, hi, gpu; size_t off; __unsafe_unretained id<MTLBuffer> buf; } ubd_ent;   // data at buf + off (the ubs ring; a ring block replaced meanwhile lives until this submission completes)
+ enum { UBD_MAX = 512 };
+-static ubd_ent g_ubd[UBD_MAX]; static int g_nubd;
++static ubd_ent g_ubd[UBD_MAX]; static int g_nubd, g_ubd_has_copy;   // g_ubd_has_copy: at least one entry came from sub_copy_defer_ub (landed before sub_cut commits g_cb so it stays in the g_cbgen b2b_note recorded)
+ static uint64_t g_ubd_deferred, g_ubd_conflicts;   // updates deferred, passes ended before a draw that needed more (the residency set line)
+ static int ubd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UB_DEFER=0: uniform updates inside a pass end the pass as before"); } return v; }
+ void mtl_ubd_stats(uint64_t *deferred, uint64_t *conflicts) { *deferred = g_ubd_deferred; *conflicts = g_ubd_conflicts; }
+@@ -5102,7 +5102,7 @@ static uint64_t ubd_shadow_(uint64_t lo, uint64_t hi) {
+ }
+ // Encode the deferred copies in order (rp_end, once the pass has ended)
+ static void ubd_flush(void) {
+-    ubd_pf_reset(); int n = g_nubd; g_nubd = 0; g_ubd_ver++;
++    ubd_pf_reset(); int n = g_nubd; g_nubd = g_ubd_has_copy = 0; g_ubd_ver++;
+     for (int i = 0; i < n; i++) { const ubd_ent *e = &g_ubd[i]; void *db; uint64_t dof;
+         if (!mtl_addr(e->lo, e->hi - e->lo, &db, &dof)) continue;
+         enc_b_copy_buffer(blit_buf(0, 0, e->lo, e->hi), e->buf, e->off, (__bridge id<MTLBuffer>)db, dof, e->hi - e->lo); g_gp_ubd++; }
+@@ -5915,9 +5915,13 @@ static uint64_t sbq_trim(uint64_t idle, unsigned *n_out) {
+ 
+ // For submit-time uniform copies (ub_snap), B2T copies (b2tq), and compute storage copies (sbq): newest fence that wrote each 4 KB page (wide ranges whole), evicted once past ubwp_watermark() so memory stays bounded and
+ // g_ubwp_wide never permanently poisons. Fed from gw_put_in, gw_commit and um_put (replay thread only).
+-static struct { uint64_t page, fence; uint16_t lo, hi; } *g_ubwp; static uint64_t g_ubwp_cap, g_ubwp_n, g_ubwp_all;
++static struct { uint64_t page, fence, mask; uint16_t lo, hi; } *g_ubwp; static uint64_t g_ubwp_cap, g_ubwp_n, g_ubwp_all;
+ static struct { uint64_t lo, hi, fence; } g_ubwp_wide[UBWP_WIDE]; static int g_ubwp_nwide;
+ static inline uint64_t ubwp_slot(uint64_t pg, uint64_t cap) { return ((pg * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1); }
++static inline uint64_t ubwp_mask64(unsigned lo, unsigned hi) {   // the 64-byte chunks of a page a write touches
++    unsigned b0 = lo >> 6, b1 = (hi - 1) >> 6;
++    return (~0ull << b0) & (~0ull >> (63 - b1));
++}
+ static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned hi) {
+     if (g_ubwp_n * 2 >= g_ubwp_cap) {
+         uint64_t wm = g_ubwp_cap ? ubwp_watermark() : 0, live = 0;
+@@ -5933,10 +5937,10 @@ static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned h
+         }
+         free(g_ubwp); g_ubwp = t; g_ubwp_cap = nc; g_ubwp_n = nn;
+     }
+-    uint64_t s = ubwp_slot(pg, g_ubwp_cap);
++    uint64_t m = ubwp_mask64(lo, hi), s = ubwp_slot(pg, g_ubwp_cap);
+     while (g_ubwp[s].fence && g_ubwp[s].page != pg) s = (s + 1) & (g_ubwp_cap - 1);
+-    if (!g_ubwp[s].fence) { g_ubwp[s].page = pg; g_ubwp[s].lo = (uint16_t)lo; g_ubwp[s].hi = (uint16_t)hi; g_ubwp_n++; }
+-    else { if (lo < g_ubwp[s].lo) g_ubwp[s].lo = (uint16_t)lo; if (hi > g_ubwp[s].hi) g_ubwp[s].hi = (uint16_t)hi; }
++    if (!g_ubwp[s].fence) { g_ubwp[s].page = pg; g_ubwp[s].lo = (uint16_t)lo; g_ubwp[s].hi = (uint16_t)hi; g_ubwp[s].mask = m; g_ubwp_n++; }
++    else { if (lo < g_ubwp[s].lo) g_ubwp[s].lo = (uint16_t)lo; if (hi > g_ubwp[s].hi) g_ubwp[s].hi = (uint16_t)hi; g_ubwp[s].mask |= m; }
+     if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
+ }
+ static void ubwp_page(uint64_t pg, uint64_t fence) { ubwp_page_range(pg, fence, 0, 4096); }
+@@ -5981,7 +5985,7 @@ static int ubwp_since_exact(uint64_t lo, uint64_t hi, uint64_t done) {
+         unsigned b = pg == p1 ? (unsigned)((hi - 1) & 4095) + 1 : 4096;
+         uint64_t s = ubwp_slot(pg, g_ubwp_cap);
+         while (g_ubwp[s].fence) {
+-            if (g_ubwp[s].page == pg) { if (g_ubwp[s].fence > done && a < g_ubwp[s].hi && g_ubwp[s].lo < b) return 1; break; }
++            if (g_ubwp[s].page == pg) { if (g_ubwp[s].fence > done && a < g_ubwp[s].hi && g_ubwp[s].lo < b && (g_ubwp[s].mask & ubwp_mask64(a, b))) return 1; break; }
+             s = (s + 1) & (g_ubwp_cap - 1);
+         }
+     }
+@@ -6112,6 +6116,15 @@ static int um_hits(uint64_t lo, uint64_t hi, uint64_t done) {
+         for (uint64_t x = at; x < end; x++) if (m->f[x & 4095] > done) return 1; }
+     return 0;
+ }
++// Sub-page variant of gw_live for ranges that may share a 4 KB page with GPU writes (pkg_edges_clean):
++// hw_live and um_hits are byte-exact, and when g_ubwp is active it refines g_gwx 4 KB page hits to exact byte bounds.
++static int gw_live_exact(uint64_t lo, uint64_t hi) {
++    uint64_t done = g_done;
++    if (hw_live(lo, hi) || um_hits(lo, hi, done)) return 1;
++    if (!gw_live_in(g_gwx, GW_BITS, lo, hi)) return 0;
++    if (mtl_ub_snap_mode() >= 2 || mtl_b2t_snap_on() || mtl_sb_snap_on()) return ubwp_since_exact(lo, hi, done);
++    return 1;
++}
+ // The remembered bytes of submissions still running at `done` (snapshotted before copying memory) over a synchronous copy of memory (d holds [lo, hi)).
+ // Using the pre-copy `done` keeps a fence that completes during the memcpy from skipping the overlay on stale pre-completion bytes. Not left to the copy worker: the next commit changes these bytes
+ static void um_overlay(uint64_t lo, uint64_t hi, uint8_t *d, uint64_t done) {
+@@ -6898,6 +6911,7 @@ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
+ static void cb_seal(void) {
+     if (g_tf_enc) tf_pass_end();
+     if (g_nrtmd) rt_mirror_drain();
++    if (g_ubd_has_copy) ubd_land();
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+     if (g_b2b_n) b2b_flush();
+     up_flush();
+@@ -6977,6 +6991,7 @@ uint64_t mtl_sub_commit(void) {
+     g_alloc_fence[g_alloc_cur] = fence;
+     g_cb = nil; g_cb_enc = nil;
+     atomic_store(&g_sub_open, 0);   // after ++g_fence and the last encoding: a buffer retired from now on waits for this fence at most
++    pend_reset();   // gw_commit(fence) has moved this submission's pending/sbw/hw writes into the fence-tagged tables; clear them so post-commit lookups (pkg_edges_clean) do not see stale submission writes after the fence completes
+     defer_idle_commit();   // a feedback handler that drained since this submission's own commit saw it open
+     g_commit_blocks = nil;
+     g_gml_writebacks = nil;
+@@ -7557,6 +7572,10 @@ static int pkg_inner_written(const NvPkg *pk, const tex_t *t) {   // a page whol
+ }
+ static int pkg_edges_clean(NvPkg *pk, const tex_t *t) {   // the covered pages were written since the upload: 1 = only edge pages, and the texture's bytes there are as uploaded
+     if (!pk->span || (!pk->edge_n[0] && !pk->edge_n[1])) return 0;
++    // Never compare CPU memory while a GPU write (queued or in-flight) targets this texture's storage:
++    // memcmp would read pre-copy bytes, advance pk->stamp, and permanently drop the GPU write.
++    uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
++    if (b2b_texture_dep(t) || pend_hits(lo, t->L.size) || g_sbw_over || sbw_hits_exact(lo, hi) || gw_live_exact(lo, hi)) return 0;
+     uintptr_t r[2][2], ia, ie; pkg_edge_ranges(t, r, &ia, &ie);
+     uint64_t st = nvn_dirty_now(); nvn_dirty_protect(t->mem, t->L.size);   // take the stamp, protect, then read (as pkg_upload): a later write is seen at the next check
+     if (ie > ia && nvn_dirty_since_span(pk->span, (const void *)ia, ie - ia, pk->stamp)) return 0;
+@@ -38548,6 +38567,7 @@ static void sub_cut_(int force) {
+         g_cut_draw0 = g_stat_draw; return; }
+     if (g_tf_enc) tf_pass_end();
+     if (g_nrtmd) rt_mirror_drain();
++    if (g_ubd_has_copy) ubd_land();
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+     if (ts_on()) ts_boundary();
+     if (g_cut_copy) g_copy_cuts++;
+@@ -38844,6 +38864,7 @@ static int sub_copy_defer_ub(uint64_t src, uint64_t dst, uint64_t n) {
+     }
+     g_mdx_epoch++;
+     mtl_sub_update((const uint8_t *)sbuf.contents + so, dst, n);
++    g_ubd_has_copy = 1;
+     nvn_buffer_write_ranges(dst, n, buffer_copy_note);
+     return 1;
+ }
+diff --git a/dm/gfx/tests/t_draw_upload.m b/dm/gfx/tests/t_draw_upload.m
+index 2c9faa5..1d7c953 100644
+--- a/dm/gfx/tests/t_draw_upload.m
++++ b/dm/gfx/tests/t_draw_upload.m
+@@ -1,4 +1,4 @@
+-// Successive indexed draws upload different vertices and indices to the same guest buffers.
++// Successive indexed draws upload different vertices and indices to the same guest buffers. Small copies inside a pass reach the uniform buffers and the textures over them.
+ #include "../nvn/nvn_mtl.m"
+ 
+ void *front_metal_layer(void) { return NULL; }
+@@ -7,7 +7,7 @@
+ void svc_thread_dump(void) {}
+ uint64_t now_ns(void) { return bp_now(); }
+ 
+-static uint8_t commands[1024] __attribute__((aligned(8)));
++static uint8_t commands[8192] __attribute__((aligned(8)));
+ static size_t used;
+ static void record(uint32_t op, const void *data, size_t n) {
+     op_hdr header = {op, (uint32_t)((8 + n + 7) & ~(size_t)7)};
+@@ -20,6 +20,113 @@ static void copy(uint64_t src, uint64_t dst, uint64_t n) {
+     record(OP_COPY_B2B, (uint64_t[]){src, dst, n}, 24);
+ }
+ 
++static tex_t texture(pool_t *pool, int off, int id, uint32_t texel) {   // 32x32 RGBA8, 4 KB of one color
++    tex_t t = {.magic = MAGIC('T','E','X',0), .has_layout = 1, .serial = 730 + (uint64_t)id};
++    t.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=32, .height=32, .depth=1, .levels=1, .samples=1};
++    nvn_tex_layout(&t.d, &t.L); assert(t.L.size == 4096);
++    t.pool = pool; t.off = off; t.mem = pool->mem + off;
++    memset_pattern4(t.mem, &texel, 4096);
++    mtl_reg_tex(id, &t, NULL);
++    return t;
++}
++static void targets(const tex_t *t) { p_set_rt rt = {.n = 1, .color = {t}}; record(OP_SET_RT, &rt, sizeof rt); }
++static void sample(const prog_t *prog, int id, int x) {   // draws texture id over two columns of the target
++    record(OP_BIND_PROGRAM, &(p_bind_program){.prog=prog, .stages=3}, sizeof(p_bind_program));
++    record(OP_BIND_TEX1, &(p_bind_tex1){.stage=1, .slot=2, .h=(uint64_t)id}, sizeof(p_bind_tex1));
++    record(OP_SCISSOR, &(p_scissor){x,0,2,2}, sizeof(p_scissor));
++    record(OP_DRAW, &(p_draw){.prim=4, .count=3}, sizeof(p_draw));
++}
++static void finish(void) {
++    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
++    assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
++}
++// A small copy inside a pass waits in the update ring until a segment cut (sub_cut) commits its command buffer,
++// so any texture upload over its destination (same pass, later pass, or behind a cut) sees the new bytes.
++// Unrelated texture uploads do not split the pass or land the ring, and ordinary inline uniform updates stay deferred across cuts.
++static void copies_over_textures(const tex_t *target, id<MTLTexture> out, NvShader *vs) {
++    enum { OLD = 0xff0000ffu, NEW = 0xff00ff00u, SIZE = 1 << 20 };
++    uint8_t *mem = mmap(NULL, SIZE, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    assert(mem != MAP_FAILED); mtl_pool_add(mem, SIZE); nvn_dirty_add_range(mem, SIZE);
++    static pool_t pool; pool = (pool_t){.magic = MAGIC('P','O','O','L'), .mem = mem, .size = SIZE, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
++        @"#include <metal_stdlib>\nusing namespace metal;\n"
++         "struct A { texture2d<float> t [[id(0)]]; };\n"
++         "fragment float4 f(constant A &a [[buffer(0)]]) { return a.t.read(uint2(0)); }" options:nil error:nil];
++    assert(lib);
++    NvShader *fs = [NvShader new]; NvProg *pr = [NvProg new];
++    fs->fn = [lib newFunctionWithName:@"f"]; fs->stage = 1; fs->rf.color_known = fs->rf.color_mask = 1;
++    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .reg = 2, .dtt = MTLTextureType2D};
++    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
++    pr->sh[0] = vs; pr->sh[1] = fs;
++    prog_t prog = {.magic = MAGIC('P','R','O','G'), .serial = 724}; serial_put(prog.serial, pr);
++    tex_t other = *target; other.serial = 725; other.off = 1 << 30;
++    id<MTLTexture> made = [g_dev newTextureWithDescriptor:tex_desc(&other, 0)]; assert(made);
++    res_add(made); mtl_tex_init(&other); serial_put(other.serial, made);
++    uint64_t src = (uintptr_t)mem + 0xf0000, ubo = src + 8192; uint32_t color = NEW, px[8];
++    memset_pattern4((void *)src, &color, 4096);
++    tex_t t[7]; for (int i = 0; i < 7; i++) t[i] = texture(&pool, i << 16, 10 + i, OLD);
++
++    enum { SAME_PASS, LATER_PASS, BEHIND_CUT, LANDED_BEHIND_CUT, CASES };
++    static const char *const names[] = {"the same pass", "a later pass", "a later pass behind a cut", "a later pass, landed behind a cut"};
++    int bad = 0; used = 0;
++    for (int k = 0; k < CASES; k++) {
++        uint64_t passes = g_stat_pass, landed = g_gp_ubd, cuts = g_b2b_cuts;
++        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
++        targets(target); sample(&prog, 10 + k, 0);
++        if (k >= BEHIND_CUT) {   // a buffer-to-texture copy cuts at the next target change
++            p_copy_b2t b2t = {.src = src, .tex = &other, .r = {0,0,0,4,2,1}}; record(OP_COPY_B2T, &b2t, sizeof b2t);
++            sample(&prog, 10 + k, 0);
++        }
++        copy(src, (uintptr_t)t[k].mem, 4096);
++        if (k != SAME_PASS) { targets(&other); sample(&prog, 15, 0); targets(target); }
++        if (k == LANDED_BEHIND_CUT) copy(src, ubo, 256);   // made outside a pass
++        sample(&prog, 10 + k, 2);
++        finish();
++        [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
++        uint32_t before = px[0], after = px[2];
++        passes = g_stat_pass - passes; landed = g_gp_ubd - landed; cuts = g_b2b_cuts - cuts;
++        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
++        targets(target); sample(&prog, 10 + k, 0); finish();
++        [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
++        printf("t_draw_upload texture, copy read in %s: %08x then %08x, next submission %08x, passes=%llu landed=%llu b2b_cuts=%llu\n",
++               names[k], before, after, px[0], (unsigned long long)passes, (unsigned long long)landed, (unsigned long long)cuts);
++        bad += before != OLD || after != NEW || px[0] != NEW || landed != 1 || (k >= BEHIND_CUT && cuts != 0);
++    }
++    assert(!bad);
++
++    // A copy to other memory waits through the first upload of an unrelated texture (no pass ends),
++    // and lands with the segment when a later cut commits it.
++    mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
++    copy(src, (uintptr_t)t[6].mem, 4096);
++    targets(target); sample(&prog, 15, 0);
++    copy(src, ubo, 256);
++    uint64_t passes = g_stat_pass, cuts = g_b2b_cuts, landed = g_gp_ubd;
++    sample(&prog, 14, 0);
++    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
++    assert(g_stat_pass - passes == 1 && g_b2b_cuts == cuts && g_nubd == 1 && g_ubd_has_copy == 1 && g_gp_ubd == landed);
++    sample(&prog, 16, 2);
++    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
++    assert(g_stat_pass - passes == 2 && g_b2b_cuts == cuts + 1 && g_nubd == 0 && g_ubd_has_copy == 0 && g_gp_ubd == landed + 1);
++    finish();
++    [out getBytes:px bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
++    assert(px[0] == OLD && px[2] == NEW && g_gp_ubd == landed + 1 && !memcmp((void *)ubo, (void *)src, 256));
++
++    // Ordinary inline uniform updates (OP_UPDATE_UB, not sub_copy_defer_ub) stay deferred across sub_cut when lazy.
++    mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
++    targets(target); sample(&prog, 15, 0);
++    p_copy_b2t b2t = {.src = src, .tex = &other, .r = {0,0,0,4,2,1}}; record(OP_COPY_B2T, &b2t, sizeof b2t);
++    sample(&prog, 15, 0);
++    struct { uint64_t dst, n; uint32_t v; } upd = {ubo, 4, 0x12345678u};
++    record(OP_UPDATE_UB, &upd, 2 * sizeof(uint64_t) + 4);
++    landed = g_gp_ubd;
++    targets(&other); sample(&prog, 15, 0);
++    record(OP_END, NULL, 0); mtl_exec(commands); used = 0;
++    if (ubd_lazy()) assert(g_nubd == 1 && g_ubd_has_copy == 0 && g_gp_ubd == landed);
++    else assert(g_nubd == 0 && g_ubd_has_copy == 0 && g_gp_ubd == landed + 1);
++    finish();
++    assert(*(uint32_t *)ubo == 0x12345678u && g_gp_ubd == landed + 1);
++}
++
+ int main(void) { @autoreleasepool {
+     mtl_init(); mtl_pc_claim();
+     uint8_t *mem = mmap(NULL, 65536, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+@@ -158,5 +265,6 @@ int main(void) { @autoreleasepool {
+     assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
+     [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+     assert(g_stat_pass - before == 2 && pixels[0] == 64 && pixels[1] == 128 && pixels[2] == 191);
++    copies_over_textures(&target, tex, uvs);
+     return 0;
+ } }
+diff --git a/dm/gfx/tests/t_pkg_edges_oom.m b/dm/gfx/tests/t_pkg_edges_oom.m
+index 8a5fe55..c85de44 100644
+--- a/dm/gfx/tests/t_pkg_edges_oom.m
++++ b/dm/gfx/tests/t_pkg_edges_oom.m
+@@ -124,6 +124,43 @@ int main(void) { @autoreleasepool {
+         pool[tex_off + tex_size - 16] ^= 0xAA;   // write inside edge1's own bytes
+         EXPECT("happy: write inside edge1 is dirty", 0, pkg_edges_clean(pk, &t));
+ 
++        // 1b. Sub-page in-flight GPU writes (g_um and g_gwx/g_ubwp) on the same 4 KB page as a small packaged texture:
++        //     disjoint neighbor writes on the same 4 KB page must keep pkg_edges_clean() clean, while overlapping writes must bail out.
++        {
++            tex_t sm;
++            memset(&sm, 0, sizeof sm);
++            sm.serial = 1916924;
++            sm.mem = pool + 512;   // [512, 1024) inside page 0
++            sm.L.size = 512;
++            sm.d.width = 4; sm.d.height = 4; sm.d.depth = 1; sm.d.levels = 1; sm.d.format = 0x87;
++            NvPkg *spk = [NvPkg new];
++            spk->span = nvn_dirty_span(sm.mem, sm.L.size);
++            spk->stamp = nvn_dirty_now();
++            nvn_dirty_protect(sm.mem, sm.L.size);
++            pkg_edges_take(spk, &sm);
++            uint64_t base = (uint64_t)(uintptr_t)pool;
++            uint64_t live_fence = atomic_load(&g_done) + 5;
++            uint8_t dummy[256] = {0};
++            // In-flight g_um write at [0, 256) on the same 4 KB page (disjoint from [512, 1024))
++            um_put(base, base + 256, dummy, live_fence, atomic_load(&g_done));
++            pool[0] ^= 0x33;
++            EXPECT("sub-page g_um neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
++            // In-flight g_gwx + g_ubwp write at [2048, 2304) on the same 4 KB page (disjoint from [512, 1024))
++            gw_put(base + 2048, base + 2304, live_fence, atomic_load(&g_done));
++            pool[2048] ^= 0x33;
++            EXPECT("sub-page g_gwx neighbor write keeps pkg_edges_clean clean", 1, pkg_edges_clean(spk, &sm));
++            // In-flight g_um write overlapping [512, 576) inside the texture must bail out
++            um_put(base + 512, base + 576, dummy, live_fence, atomic_load(&g_done));
++            EXPECT("overlapping in-flight g_um write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
++            // Advance g_done past live_fence, then test overlapping g_gwx write
++            atomic_store(&g_done, live_fence);
++            uint64_t live_fence2 = live_fence + 5;
++            gw_put(base + 768, base + 832, live_fence2, live_fence);
++            EXPECT("overlapping in-flight g_gwx write forces pkg_edges_clean bailout", 0, pkg_edges_clean(spk, &sm));
++            atomic_store(&g_done, live_fence2);
++            spk = nil;
++        }
++
+         // 2. Exact #3240 crash shape: edge0 succeeds, edge1 malloc returns NULL.
+         pk->stamp = nvn_dirty_now();
+         nvn_dirty_protect(t.mem, t.L.size);

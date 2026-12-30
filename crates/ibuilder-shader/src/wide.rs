@@ -315,11 +315,13 @@ pub fn wide_loads(src: &str) -> Cow<'_, str> {
         return Cow::Borrowed(src);
     }
     let lines: Vec<&str> = src.split('\n').collect();
+    // the address arithmetic is read without the wrap (same lines, same names); the loads are rewritten in `lines`
+    let plain = plain_signed(src);
     let mut adds: HashMap<&str, (&str, i128)> = HashMap::new();
     let mut idx: HashMap<&str, &str> = HashMap::new();
     let mut signed: HashMap<&str, &str> = HashMap::new();
     let mut inside: HashMap<&str, (&str, &str, &str)> = HashMap::new();
-    for ln in &lines {
+    for ln in plain.split('\n') {
         if let Some((a, b, k)) = add_line(ln) {
             adds.insert(a, (b, k));
             continue;

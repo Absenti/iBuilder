@@ -33,6 +33,9 @@ struct HyperCoreApp: App {
         ChainRunner.recoverInterruptedResignIfNeeded()
         BuildSlots.sweepStaged()
         IPAExport.sweepKilledExport()
+        // Stale progress and system-pause notifications left by a killed session are cleared before any resume runs.
+        ProgressNotification.shared.clearAllProgressNotifications()
+        BuildQueue.clearPausedBySystem()
         // « Préparer les shaders »: the compile function for the Rust core, and the queue the last session left.
         ShaderPrep.shared.launch()
         // Before anything else: a crash or a Jetsam kill can leave tens of gigabytes in tmp/import

@@ -2,13 +2,13 @@
 //! (tools/gen_sync5.py) damaged in 1,300 ways, against what the engine's own lspk.py / casc.py / shader_split.py answered for each (tests/data/vectors-sync5.jsonl.gz,
 //! tools/gen_sync5_vectors.py). No game data.
 
+use crate::common::{damaged, norm_v, sha16, shaders, zmsg};
 use ibuilder_shadersplit::Ruzstd;
 use ibuilder_shadersplit::casc::{self, ReadErr};
 use ibuilder_shadersplit::lspk;
 use ibuilder_shadersplit::pdat;
 use ibuilder_shadersplit::source::MemSource;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,35 +17,10 @@ fn games() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games")
 }
 
-fn h16(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect::<String>()[..16]
-        .to_string()
-}
-
-fn shaders(v: &[ibuilder_shadersplit::scan_types::Shader]) -> Value {
-    Value::Array(
-        v.iter()
-            .map(|s| {
-                json!([
-                    s.label,
-                    s.st.short(),
-                    h16(&[s.ctl.clone(), s.code.clone()].concat())
-                ])
-            })
-            .collect(),
-    )
-}
-
 /// The decoders' own words for a damaged stream are not the port's to copy (as tests/uepak.rs): zlib's fast path words a bad code otherwise than its slow path (zlibx); lz4's error
 /// codes and libzstd's messages are their own.
 fn norm(s: &str) -> String {
-    let mut s = s
-        .replace("invalid literal/length/distance code", "invalid code")
-        .replace("invalid literal/length code", "invalid code")
-        .replace("invalid distance code", "invalid code");
+    let mut s = zmsg(s);
     let m = "Decompression failed: corrupt input or insufficient space in destination buffer";
     if let Some(i) = s.find(m) {
         s.replace_range(i.., "LZ4 refused");
@@ -54,15 +29,6 @@ fn norm(s: &str) -> String {
         s.replace_range(i.., "zstd refused");
     }
     s
-}
-
-fn norm_v(v: &Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(norm(s)),
-        Value::Array(a) => Value::Array(a.iter().map(norm_v).collect()),
-        Value::Object(o) => Value::Object(o.iter().map(|(k, v)| (k.clone(), norm_v(v))).collect()),
-        v => v.clone(),
-    }
 }
 
 fn lspk_outcome(d0: &[u8], d1: &[u8]) -> Value {
@@ -87,7 +53,7 @@ fn lspk_outcome(d0: &[u8], d1: &[u8]) -> Value {
         match lspk::read(&src, e) {
             Err(x) => members.push(json!({"err": x})),
             Ok(data) => {
-                let mut m = json!({"ok": h16(&data)});
+                let mut m = json!({"ok": sha16(&data)});
                 if e.name.to_lowercase().ends_with(".bshd") {
                     m["shaders"] = match lspk::bshd_shaders(&data, &format!("/x/{}", e.name)) {
                         Ok(v) => json!({"ok": shaders(&v)}),
@@ -159,17 +125,6 @@ fn pdat_outcome(d: &[u8], window: u64) -> Value {
     Value::Array(out)
 }
 
-fn damaged(base: &[u8], r: &Value) -> Vec<u8> {
-    let mut b = base.to_vec();
-    for m in r["muts"].as_array().unwrap() {
-        b[m[0].as_u64().unwrap() as usize] = m[1].as_u64().unwrap() as u8;
-    }
-    if let Some(c) = r["cut"].as_u64() {
-        b.truncate(c as usize);
-    }
-    b
-}
-
 #[test]
 fn damaged_lspk_casc_pdat_read_as_the_python_reads_them() {
     let raw = std::fs::read(games().join("../vectors-sync5.jsonl.gz"))
@@ -220,7 +175,7 @@ fn damaged_lspk_casc_pdat_read_as_the_python_reads_them() {
                     good.iter()
                         .filter(|e| e.archive == arch)
                         .map(|e| match casc::read(&MemSource(&d), e) {
-                            Ok(x) => json!({"ok": h16(&x)}),
+                            Ok(x) => json!({"ok": sha16(&x)}),
                             Err(ReadErr::Skip(x)) => json!({"skip": x}),
                             Err(ReadErr::Job(x)) => json!({"job": x}),
                         })
@@ -244,7 +199,7 @@ fn damaged_lspk_casc_pdat_read_as_the_python_reads_them() {
         };
         n += 1;
         *kinds.entry(kind.clone()).or_insert(0) += 1;
-        if norm_v(&got) != norm_v(&r["out"]) {
+        if norm_v(&got, norm) != norm_v(&r["out"], norm) {
             bad.push(format!(
                 "{kind} {} {:?} cut {:?}:\n  python {}\n  rust   {}",
                 r["base"], r["muts"], r["cut"], r["out"], got

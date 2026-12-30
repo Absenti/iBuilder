@@ -72,8 +72,9 @@ fn check(module: &str, threads: usize) {
         r.write_patched(&mut f).unwrap();
         f.flush().unwrap();
     }
+    let fixups = ibuilder_rewrite::detect::game_quality::python_form(&r.fixups);
     let texts: [(&str, &str); 6] = [
-        ("fixups.tsv", &r.fixups),
+        ("fixups.tsv", &fixups),
         ("sites.tsv", &r.sites),
         ("gates.tsv", &r.gates),
         ("cuts.tsv", &r.cuts),
@@ -117,7 +118,8 @@ fn check(module: &str, threads: usize) {
         }
     }
     // the lines the Python printed (stats line, [RED] lines, skipped patches) are part of its behaviour too
-    let log = format!("{}\n", r.log.join("\n"));
+    let log =
+        ibuilder_rewrite::detect::game_quality::python_form(&format!("{}\n", r.log.join("\n")));
     let py_log = fs::read_to_string(format!(
         "{}/out-py/pyrewrite/rewrite_{module}.log",
         ibuilder_testkit::FIXTURES

@@ -337,6 +337,47 @@ fn a_table_that_is_the_bundles_own_is_not_downloaded() {
     assert!(!w.root().join(BUNDLED).join("pso_manifest.tsv").exists());
 }
 
+/// The app downloads its seed lists (docs/UPSTREAM-PROFILES.md): its index speaks for them. Upstream's list is compared with the one the index names, on this phone or not,
+/// and « Jeux compatibles » counts its rows without the list.
+#[test]
+fn a_list_the_app_downloads_is_known_by_its_index() {
+    let list: &[u8] = b"S\t1111111111111111_b\t0\n";
+    let index = |blob: &str| {
+        format!(
+            "file\tx.bin\t9\taa\n{BUNDLED}\t0\t9\tbb\t4711\t{blob}\t-\t-\n{ONLINE}\t0\t9\tbb\t12\t{blob}\t-\t-\n"
+        )
+    };
+    let table = game_tsv("Bundled Game", BUNDLED, "");
+    for (blob, newer) in [(git_blob_sha1(list), false), ("0".repeat(40), true)] {
+        let w = World::new(if newer { "index-newer" } else { "index-same" });
+        w.bundle(BUNDLED, "game.tsv", &table);
+        write(w.bundle_games().join("pso_lists.tsv"), index(&blob));
+        w.gh.set_game(
+            BUNDLED,
+            &[
+                ("game.tsv", table.as_bytes()),
+                ("pso_manifest.tsv.gz", list),
+            ],
+        );
+        // upstream lists a game with a pipeline list and no profile, which the app's index has too
+        w.gh.set_game(ONLINE, &[("pso_manifest.tsv.gz", list)]);
+        let l = games_list(&w.d, &w.bundle_games());
+        assert_eq!(l.games[0].seed_rows, Some(4711));
+        w.pass(&[BUNDLED], T0, false);
+        assert_eq!(
+            w.gh.asked()
+                .iter()
+                .any(|u| u.ends_with("pso_manifest.tsv.gz")),
+            newer,
+            "{:?}",
+            w.gh.asked()
+        );
+        let l = games_list(&w.d, &w.bundle_games());
+        let on = l.games.iter().find(|g| g.id == ONLINE).unwrap();
+        assert_eq!(on.profile, ProfileState::None);
+    }
+}
+
 #[test]
 fn only_the_start_time_tables_are_ever_refreshed() {
     let w = newer_seed_world("which");
@@ -922,6 +963,34 @@ fn the_list_tells_an_online_profile_from_a_pipeline_list_only() {
     w.gh.forget();
     pass(10, T0 + 40);
     assert!(!w.gh.asked().iter().any(|u| u.ends_with("game.tsv")));
+}
+
+/// A `game.tsv` with no usable name is remembered: its folder does not take another's place at every pass.
+#[test]
+fn a_table_without_a_name_is_not_asked_again() {
+    let w = newer_seed_world("title-nameless");
+    w.gh.set_game(ONLINE, &[("game.tsv", b"title_id\t0\nfps_target\t30\n")]);
+    let pass = |now| {
+        w.pass_with(
+            &[],
+            PassOptions {
+                index_only: true,
+                force: true,
+                max_titles: 10,
+                now,
+                ..PassOptions::default()
+            },
+        )
+    };
+    assert_eq!(pass(T0).titles_fetched, 0);
+    assert!(w.gh.asked().iter().any(|u| u.ends_with("game.tsv")));
+    w.gh.forget();
+    assert_eq!(pass(T0 + 10).titles_fetched, 0);
+    assert!(!w.gh.asked().iter().any(|u| u.ends_with("game.tsv")));
+    let l = games_list(&w.d, &w.bundle_games());
+    let g = l.games.iter().find(|g| g.id == ONLINE).unwrap();
+    assert_eq!(g.title, None);
+    assert_eq!(g.profile, ProfileState::Online); // it has a table all the same
 }
 
 #[test]

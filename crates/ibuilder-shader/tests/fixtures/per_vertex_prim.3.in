@@ -1,0 +1,20 @@
+#include <metal_stdlib>
+using namespace metal;
+
+struct main0_out
+{
+    float4 m_0 [[color(0)]];
+};
+
+struct main0_in
+{
+    float4 m_9 [[user(locn31)]];
+    vertex_value<float4> dm_pv5 [[user(locn6)]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]])
+{
+    main0_out out = {};
+    out.m_0 += in.dm_pv5.get(vertex_index::third).x;
+    return out;
+}

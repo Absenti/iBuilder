@@ -1,0 +1,56 @@
+# iBuilderNX (Claude) 2026-12-26: the REDengine 3 rule leaves 2.8125 GiB instead of 2.75 GiB: the base game of The Witcher 3 (0100A0800E9C4000 v0) has a 69 MiB pool the 4.04 build lacks, and its last pool fell 14.7 MiB past the end of the reservation, so the game trapped in nnMain on every boot with a small alias region (iPhone, iPad).
+diff --git a/dm/tools/engine_patches.py b/dm/tools/engine_patches.py
+--- a/dm/tools/engine_patches.py
++++ b/dm/tools/engine_patches.py
+@@ -59,8 +59,8 @@
+             [(
+                 k48 * 4,
+                 struct.pack('<I', fws[k48]).hex(),
+-                '0100b6d2',
+-                'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)',
++                '0180b6d2',
++                'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb4000000 (2.8125 GiB)',
+             )],
+         ))
+     if len(va1_hits) != 1:
+@@ -2644,9 +2644,12 @@
+     # 8 GiB for the small-block slab allocator (which pre-commits exactly 340 x 1 MiB slabs = 340 MiB once and recycles them), 32 GiB for the main TLSF heap (initial commit
+     # 0x6e900000 = 1.7275 GiB, growing in 4 MiB steps, TLSF table sized dynamically from end - start), 33.7 MiB (0x21b0000) for a fixed TLSF pool, and 40 MiB for a 2 x 20 MiB pool.
+     # Nothing places fixed offsets inside the 48 GiB region. On iOS without the extended-virtual-addressing entitlement, the 48 GiB reservation fails and the first 1 MiB commit
+-    # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
+-    # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
+-    # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
++    # traps with 0xe03. Shrinking the reservation to 2.8125 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB in 4.04) leaves >530 MiB of TLSF growth headroom
++    # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~550 MiB of room for separate regions inside the standard 4.375 GiB iPhone
++    # alias region. The base game of 0100A0800E9C4000 (v0, SDK 8.2.0, main 986ce0bb…) puts a fifth sub-range of 69 MiB (0x4500000) before the 2 x 20 MiB pool: 2.765 GiB in all, whose last
++    # commit fell 14.7 MiB past the end of the 2.75 GiB this rule left before (AllocateMemoryPages 0xe03, trap at main+0x1e2b4 in nnMain, on every boot).
++    # Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
++    # The name stays the one the logs and the recorded stub cases know the rule by.
+     {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region',
+      'alias_only': True,
+      'locate': _locate_redengine_va_reserve},
+diff --git a/dm/tools/tests/test_patches.py b/dm/tools/tests/test_patches.py
+--- a/dm/tools/tests/test_patches.py
++++ b/dm/tools/tests/test_patches.py
+@@ -397,15 +397,19 @@
+         mod404, (off48, _), (o8, _), (o32, _) = build(use_movz=True, r8=9, r32=9)
+         hits404 = locate(mod404)
+         self.assertEqual([h[0] for h in hits404], [va1_fn, va2_fn])
+-        self.assertEqual(hits404[0][1][0][:3], (off48, '8101c0d2', '0100b6d2'))
++        self.assertEqual(hits404[0][1][0][:3], (off48, '8101c0d2', '0180b6d2'))
+         self.assertEqual([c[:3] for c in hits404[1][1]], [(o8, '4900c0d2', '0900a3d2'), (o32, '0901c0d2', '0900b2d2')])
+ 
+         # Positive 2: 3.7/3.2 style (orr bitmask encodings, x9 for 8 GiB, x8 for 32 GiB, shifted prologues).
+         mod37, (off48b, _), (o8b, _), (o32b, _) = build(use_movz=False, r8=9, r32=8, pad_va1=2, pad_va2=4)
+         hits37 = locate(mod37)
+         self.assertEqual([h[0] for h in hits37], [va1_fn, va2_fn])
+-        self.assertEqual(hits37[0][1][0][:3], (off48b, 'e1075eb2', '0100b6d2'))
++        self.assertEqual(hits37[0][1][0][:3], (off48b, 'e1075eb2', '0180b6d2'))
+         self.assertEqual([c[:3] for c in hits37[1][1]], [(o8b, 'e9035fb2', '0900a3d2'), (o32b, 'e8035db2', '0800b2d2')])
++
++        # The reservation holds every sub-range of the largest build read so far (0100A0800E9C4000 v0): small blocks, TLSF heap, its fixed pools of 0x21b0000, 0x4500000 and 0x2800000.
++        size = lambda cut: (int.from_bytes(bytes.fromhex(cut[2]), 'little') >> 5 & 0xffff) << 16
++        self.assertGreaterEqual(size(hits37[0][1][0]), sum(map(size, hits37[1][1])) + 0x21b0000 + 0x4500000 + 0x2800000)
+ 
+         for label, bad_mod in (
+             ('wrong_import', build(sym='_ZN2nn2os17FreeAddressRegionEm')[0]),

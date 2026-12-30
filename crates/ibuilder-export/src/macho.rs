@@ -126,16 +126,14 @@ pub fn entitlements_of(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
-/// LiveContainer's `LCPatchExecSlice` (LiveContainer/LCMachOUtils.m) rewrites the executable of every app it installs, in place
-/// and without a backup, so that it can `dlopen` it: `MH_EXECUTE` becomes `MH_DYLIB` (`MH_NO_REEXPORTED_DYLIBS` set, `MH_PIE`
-/// cleared), `__PAGEZERO` shrinks to one page at `0x1_0000_0000 - 0x4000`, an `LC_ID_DYLIB` is inserted (or written over
-/// `LC_LOAD_DYLINKER` when the header has no room) and a `LC_LOAD_DYLIB @loader_path/../../Tweaks/TweakLoader.dylib` (or the
-/// placeholder command `0x114514`) is appended. iBuilderNX running inside LiveContainer exports its own bundle, so the player
-/// inherited that dylib as its main executable, and iOS refuses to open it (« doit être mis à jour »).
+/// LiveContainer's `LCPatchExecSlice` (LiveContainer/LCMachOUtils.m) rewrites the executable of every app it installs so that it
+/// can `dlopen` it: `MH_EXECUTE` becomes `MH_DYLIB` (`MH_NO_REEXPORTED_DYLIBS` set, `MH_PIE` cleared), `__PAGEZERO` shrinks to
+/// one page at `0x1_0000_0000 - 0x4000`, an `LC_ID_DYLIB` is inserted (or written over `LC_LOAD_DYLINKER`) and a `LC_LOAD_DYLIB
+/// @loader_path/../../Tweaks/TweakLoader.dylib` (or the placeholder command `0x114514`) is appended. iBuilderNX running inside it
+/// exports its own bundle, and iOS refuses to open a player with such a main executable.
 ///
-/// This undoes the patch on a thin arm64 file: `Ok(true)` when it was a LiveContainer-patched executable (a `MH_DYLIB` with an
-/// `LC_MAIN`) and is now an `MH_EXECUTE` again, `Ok(false)` when there was nothing to undo. The code signature is left as is: the
-/// export signs the file afterwards.
+/// This undoes the patch on a thin arm64 file: `Ok(true)` when it was a patched executable (a `MH_DYLIB` with an `LC_MAIN`),
+/// `Ok(false)` when there was nothing to undo. The export signs the file afterwards.
 pub fn undo_live_container_patch(path: &Path) -> io::Result<bool> {
     use std::fs::OpenOptions;
     let f = OpenOptions::new().read(true).write(true).open(path)?;

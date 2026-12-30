@@ -1,0 +1,251 @@
+# 0950-xlate-phi-merge-dominance-guard-matching
+#
+# Source: upstream seedds/nxnative 173427ead3b09caa643dca88b713a108c2ac99ea (MIT)
+# Subject: gfx/xlate: enforce phi-merge dominance and reachability in guard matching (#4213)
+#
+# Fixes Resident Evil Requiem (#4213, ~3 fps / ~330 ms GPU frames on persistent work-queue compute kernels) where Utils.BlockConditionsMatch matched an outer guarded block's default value against itself past inner conditional overrides.
+#
+# Changes:
+# - PhiNode.cs / Ssa.cs: record PhiNode.Block (merge block) at Ssa.InsertPhi.
+# - Utils.cs: require queryBranchBlock to strictly dominate both PhiNode.Block and currentBlock, queryBlock to dominate neither, and no competing phi source to be dominated by PhiNode.Block (loop back-edge) or reachable from queryBlock before PhiNode.Block / queryBranchBlock.
+# - dm/gfx/tests/test_dmsh_ampere_mem.py: add test_outer_guard_default_not_matched_past_inner_override and test_matched_arm_not_selected_past_nested_override.
+# - dm/third_party/ryujinx/README.md: document the updated guard-matching invariant.
+#
+# Deviations from upstream:
+# - dmsh_chain.h, dmsh_chain.lock, and dmsh_xlate_bin/dmsh_xlate are not bumped here (the coordinator performs the single Lot 2 shader chain bump at integration time).
+# - Game/reference docs (dm/games/0400A58024718000/README.md, docs/agents/symptoms.md, docs/reference/shaders.md) omitted to avoid cross-part conflicts.
+#
+# Later upstream commits checked (r/): 45c10a7 (Part E commit 4, adds PhiNode.RetainBlocks), b39bfa8 (Part H) and 1970550 (test_dmsh_ampere_mem.py only); no later fix to Utils.cs or Ssa.cs.
+#
+# Tests:
+# - BEFORE (baseline dmsh_xlate ee3e47315192dd59): both new tests FAIL (AssertionError: 1 != 2).
+# - AFTER (rebuilt dmsh_xlate 687109a7171851da): test_dmsh_ampere_mem.py 112/112 OK; neighboring test_dmsh_maxwell_branch_phi.py + test_dmsh_control_flow.py 129/129 OK.
+
+diff --git a/dm/gfx/tests/test_dmsh_ampere_mem.py b/dm/gfx/tests/test_dmsh_ampere_mem.py
+--- a/dm/gfx/tests/test_dmsh_ampere_mem.py
++++ b/dm/gfx/tests/test_dmsh_ampere_mem.py
+@@ -191,6 +191,51 @@ class GuardedWrites(Translated):
+         self.assertNotIn('cb65560', msl)
+         self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in self.res['notes']), self.res['notes'])
+ 
++    def test_outer_guard_default_not_matched_past_inner_override(self):
++        # Resident Evil Requiem #4213: an outer guarded block (past BRA.!P6) initializes R49 to handle A (c[2][0x1b0]),
++        # then an inner @P0 branch overrides R49 with handle B (c[2][0x1b8]) before a downstream read still inside the outer
++        # block. Ssa.InsertPhi records the outer defining block (def.Block) in the inner phi; Utils.BlockConditionsMatch must
++        # not match a dominating outer block against itself and discard the inner override.
++        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
++        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
++        bra_not_p6_7 = (0x000fea0003800000, 0x000000700000e947)
++        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
++        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
++        mov_r49_b_p0 = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x0a02)
++        or_r49_samp_p0 = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x0812)
++        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
++        use = (0x020ea200001ee000, 0x00000c0c030c7593)
++
++        msl = self.translate(b''.join(inst(*c) for c in (
++            isetp_p6, bra_not_p6_7, mov_r49_a, or_r49_samp, isetp_p0, mov_r49_b_p0, or_r49_samp_p0, tld4_pt, use, EXIT)))
++        self.assertEqual(msl.count('.gather('), 2)
++        self.assertIn('cp_t_cb65538_3041006C', msl)
++        self.assertIn('cp_t_cb65538_3041006E', msl)
++
++    def test_matched_arm_not_selected_past_nested_override(self):
++        # Under BRA.!P6 (a non-dominating arm), R49 is set to handle A (c[2][0x1b0]) and then a nested BRA.!P0 arm inside
++        # that branch overrides R49 to handle B (c[2][0x1b8]) before merging at the same phi. A later BRA.!P6 read must not
++        # collapse the phi to handle A alone because the P6 arm can reach the competing P0 override before the merge.
++        mov_r49_c24 = (0x000fe20000000f00, (24 << 54) | (7 << 40) | (49 << 16) | 0x7a02)
++        isetp_p6 = (0x000fe20003fc5070, 0x01000500ff007a0c)
++        isetp_p0 = (0x000fda0003f06070, 0x00c0060005007a0c)
++        bra_not_p6_5 = (0x000fea0003800000, 0x000000500000e947)
++        mov_r49_a = (0x000fe20000000f00, (2 << 54) | (0x6c << 40) | (49 << 16) | 0x7a02)
++        or_r49_samp = (0x000fe200078efcff, (0x10400000 << 32) | (49 << 24) | (49 << 16) | 0x7812)
++        bra_not_p0_2 = (0x000fea0003800000, 0x0000002000008947)
++        mov_r49_b = (0x000fe20000000f00, (2 << 54) | (0x6e << 40) | (49 << 16) | 0x7a02)
++        bra_not_p6_2 = (0x000fea0003800000, 0x000000200000e947)
++        tld4_pt = (0x000f4200001e0f0c, 0x38000031020e7364)
++        use = (0x020ea200001ee000, 0x00000c0c030c7593)
++
++        msl = self.translate(b''.join(inst(*c) for c in (
++            mov_r49_c24, isetp_p6, isetp_p0, bra_not_p6_5, mov_r49_a, or_r49_samp, bra_not_p0_2, mov_r49_b, or_r49_samp,
++            bra_not_p6_2, tld4_pt, use, EXIT)))
++        self.assertEqual(msl.count('.gather('), 2)
++        self.assertIn('cp_t_cb65538_3041006C', msl)
++        self.assertIn('cp_t_cb65538_3041006E', msl)
++        self.assertNotIn('cb65560', msl)
++
+ 
+ class GatherOffsets(Translated):
+     def test_runtime_per_texel_offsets_move_the_coordinates(self):
+diff --git a/dm/third_party/ryujinx/README.md b/dm/third_party/ryujinx/README.md
+--- a/dm/third_party/ryujinx/README.md
++++ b/dm/third_party/ryujinx/README.md
+@@ -7,7 +7,7 @@ Three projects from Ryujinx 1.3.2: `Ryujinx.Graphics.Shader`, `Ryujinx.Common` a
+   - Texture coordinates that are NaN are replaced by 0 (the `nfZero` select). This came with the first import.
+ - `Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs`, `TryGetOperation` / `IsSameOperand`: a bindless handle that reaches the texture instruction through a phi is followed through the phis that feed it (a handle kept in a loop variable comes back through the loop's own phi), and two `constant buffer | constant` handles count as the same value. Upstream compared only the phi's direct inputs, so such handles fell to the texture-pool array of 32 (`*_t2d_cb0_40000000`), which cannot be bound; 218 pixel shaders in Monster Hunter Rise (2026-10-20). Marked `nxnative:` in the code.
+ - The same file, `TryTableHandle` and `IsBindlessHandleAllowed`, with `Translation/Optimizations/Optimizer.cs` (a second sweep) and `Translation/ResourceManager.cs` (`GetTextureTypes`): a handle phi that `GenerateBindlessAccess` refuses, because some inputs are not handles (undefined, or values kept in the same register on paths where the predicated read does not run), takes the c2 handles among its inputs. With one, it takes the phi's place; with several, one read per handle, and the result is chosen by comparing the phi's value with each handle at run time. Upstream removed such reads and wrote 0: 58,122 reads in FINAL FANTASY RESONANCE (2026-10-26, GitHub issue #168). See [Bindless reads whose handle phi also carries other values](../../../docs/reference/shaders.md#bindless-reads-whose-handle-phi-also-carries-other-values). Marked `nxnative:` in the code.
+-- The same file, `TryTableHandle`, with `Translation/Optimizations/Utils.cs` (`FindLastOperation`): a texture word ORed with a sampler word of its bank or a constant sampler counts as a handle in valid NVN handle banks (`c[2]` texture/image tables and `c[3..16]`, excluding `c[0]`, `c[1]`, and `c[24]` push constants), also when only the OR's source is a phi, a c2 word alone that an ORed candidate also takes is no candidate of its own, the rule that a phi's one defined source is its value holds for that phi alone, not for an outer phi around it ([Handles built under a guard](../../../docs/reference/shaders.md#handles-built-under-a-guard-the-reads-guard-cannot-be-tied-to)), `FindLastOperation` matches canonical guards across taken/fallthrough edges, `Copy`/`BitwiseNot`/`LogicalNot` polarity, integer `CompareEqual`/`CompareNotEqual` complements, and dominators (requiring strict dominance of the defining branch) and continues through chained phis guarded by the same condition (with cycle protection), and `IsBindlessHandleAllowed` inspects leaves across nested phis rather than blindly accepting nested `PhiNode`s ([Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time), GitHub issue #3718).
++- The same file, `TryTableHandle`, with `IntermediateRepresentation/PhiNode.cs`, `Translation/Ssa.cs`, and `Translation/Optimizations/Utils.cs` (`FindLastOperation`): a texture word ORed with a sampler word of its bank or a constant sampler counts as a handle in valid NVN handle banks (`c[2]` texture/image tables and `c[3..16]`, excluding `c[0]`, `c[1]`, and `c[24]` push constants), also when only the OR's source is a phi, a c2 word alone that an ORed candidate also takes is no candidate of its own, the rule that a phi's one defined source is its value holds for that phi alone, not for an outer phi around it ([Handles built under a guard](../../../docs/reference/shaders.md#handles-built-under-a-guard-the-reads-guard-cannot-be-tied-to)), `FindLastOperation` matches canonical guards across taken/fallthrough edges, `Copy`/`BitwiseNot`/`LogicalNot` polarity, integer `CompareEqual`/`CompareNotEqual` complements, and dominators (requiring the guard branch to strictly dominate `PhiNode.Block` and `currentBlock`, the source block to dominate neither, and no competing phi source to be reachable from the source block before `PhiNode.Block` or via a loop back-edge) and continues through chained phis guarded by the same condition (with cycle protection), and `IsBindlessHandleAllowed` inspects leaves across nested phis rather than blindly accepting nested `PhiNode`s ([Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time), GitHub issue #3718).
+ - The same file, `UniformHandleWord`, with `Translation/ResourceManager.cs` (`TryGetComputeUniformSlot`) and `Constants.cs`: fixed handle words loaded through compute's canonical c0 uniform-address table retain their uniform-slot binding after global-to-storage lowering. Ordinary reads and dynamic offsets keep their existing paths. See [Compute texture handles loaded through uniform addresses](../../../docs/reference/shaders.md#compute-texture-handles-loaded-through-uniform-addresses), found on Civilization VI (382 deleted buffer fetches in four compute shaders).
+ - The same file, `IsPooled` and `GenerateBindlessAccess`: any non-atomic storage image whose handle cannot be traced to one constant-buffer word (whether loaded from `c2`, a game uniform buffer, memory or computed arithmetic, including buffer images) sizes its fallback array to the texture pool length (`QueryTextureArrayLengthFromPool`), so `dmsh_reflect.py` turns it into an `img_pool` pointer indexed by image ID (`nvn_mtl.m` `img_pool_gpu`) instead of a 32-entry slot array. See [Image handles picked at run time index the image pool](../../../docs/reference/shaders.md#image-handles-picked-at-run-time-index-the-image-pool).
+ 
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/PhiNode.cs
+@@ -15,6 +15,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+ 
+         public int DestsCount => _dest != null ? 1 : 0;
+ 
++        public BasicBlock Block { get; }
++
+         private readonly HashSet<BasicBlock> _blocks;
+ 
+         private class PhiSource
+@@ -33,8 +35,9 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+ 
+         public int SourcesCount => _sources.Count;
+ 
+-        public PhiNode(Operand dest)
++        public PhiNode(BasicBlock block, Operand dest)
+         {
++            Block = block;
+             _blocks = [];
+ 
+             _sources = [];
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/Utils.cs
+@@ -193,31 +193,107 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             return false;
+         }
+ 
+-        private static bool BlockConditionsMatch(BasicBlock currentBlock, BasicBlock queryBlock)
++        private static bool Dominates(BasicBlock candidate, BasicBlock block)
++        {
++            return candidate != null && (candidate == block || StrictlyDominates(candidate, block));
++        }
++
++        private static bool HasCompetingReachableSource(PhiNode phiNode, BasicBlock phiMergeBlock, BasicBlock queryBranchBlock, BasicBlock queryBlock, Operand querySource)
++        {
++            HashSet<BasicBlock> competing = null;
++
++            for (int j = 0; j < phiNode.SourcesCount; j++)
++            {
++                BasicBlock otherBlock = phiNode.GetBlock(j);
++                if (otherBlock == queryBlock || IsSameOperand(phiNode.GetSource(j), querySource))
++                {
++                    continue;
++                }
++
++                // A competing source dominated by phiMergeBlock is a loop back-edge into this phi,
++                // so a later iteration can overwrite querySource even when queryBranchBlock's guard still holds.
++                if (Dominates(phiMergeBlock, otherBlock))
++                {
++                    return true;
++                }
++
++                competing ??= new();
++                competing.Add(otherBlock);
++            }
++
++            if (competing == null)
++            {
++                return false;
++            }
++
++            // Walk forward from queryBlock without crossing phiMergeBlock or re-entering queryBranchBlock:
++            // if any competing phi source block is reachable first (e.g. a nested override inside queryBlock),
++            // taking queryBlock does not guarantee phiNode receives querySource.
++            HashSet<BasicBlock> seen = new() { queryBlock, phiMergeBlock, queryBranchBlock };
++            Stack<BasicBlock> stack = new();
++            stack.Push(queryBlock);
++
++            while (stack.Count > 0)
++            {
++                BasicBlock cur = stack.Pop();
++                for (int edge = 0; edge < 2; edge++)
++                {
++                    BasicBlock succ = edge == 0 ? cur.Next : cur.Branch;
++                    if (succ == null || succ == phiMergeBlock || succ == queryBranchBlock)
++                    {
++                        continue;
++                    }
++
++                    if (competing.Contains(succ))
++                    {
++                        return true;
++                    }
++
++                    if (seen.Add(succ))
++                    {
++                        stack.Push(succ);
++                    }
++                }
++            }
++
++            return false;
++        }
++
++        private static bool BlockConditionsMatch(BasicBlock currentBlock, PhiNode phiNode, BasicBlock queryBlock, Operand querySource)
+         {
+             // Check if queryBlock's direct guard is implied by a guard dominating currentBlock.
+-            // Requiring queryBranchBlock to strictly dominate currentBlock ensures every path reaching
+-            // currentBlock already evaluated queryBranchBlock (excluding loop back-edges and sibling branches).
++            // Because Ssa.InsertPhi stores each operand's defining block (def.Block), queryBlock can be an
++            // enclosing block that dominates phiMergeBlock and currentBlock (e.g. a default value later
++            // overridden by an inner branch): require queryBranchBlock to strictly dominate phiMergeBlock
++            // and currentBlock, queryBlock to dominate neither, and no competing phi source to be reachable
++            // from queryBlock before phiMergeBlock (or via a loop back-edge into phiMergeBlock).
+             if (!TryGetBlockCondition(queryBlock, out BasicBlock queryBranchBlock, out Operand queryCondition, out bool queryExpected))
+             {
+                 return false;
+             }
+ 
+-            if (!StrictlyDominates(queryBranchBlock, currentBlock))
++            BasicBlock phiMergeBlock = phiNode.Block;
++            if (phiMergeBlock == null ||
++                !StrictlyDominates(queryBranchBlock, phiMergeBlock) ||
++                !StrictlyDominates(queryBranchBlock, currentBlock) ||
++                Dominates(queryBlock, phiMergeBlock) ||
++                Dominates(queryBlock, currentBlock))
+             {
+                 return false;
+             }
+ 
++            bool matched = false;
+             for (BasicBlock dom = currentBlock; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+             {
+                 if (TryGetBlockCondition(dom, out _, out Operand currentCondition, out bool currentExpected) &&
+                     ConditionsMatch(currentCondition, currentExpected, queryCondition, queryExpected))
+                 {
+-                    return true;
++                    matched = true;
++                    break;
+                 }
+             }
+ 
+-            return false;
++            return matched && !HasCompetingReachableSource(phiNode, phiMergeBlock, queryBranchBlock, queryBlock, querySource);
+         }
+ 
+         public static Operand FindLastOperation(Operand source, BasicBlock block, bool recurse = true)
+@@ -247,7 +323,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                         BasicBlock phiBlock = phiNode.GetBlock(i);
+                         Operand phiSource = phiNode.GetSource(i);
+ 
+-                        if (BlockConditionsMatch(block, phiBlock))
++                        if (BlockConditionsMatch(block, phiNode, phiBlock, phiSource))
+                         {
+                             // nxnative: continue through chained phis guarded by the same condition (e.g. a predicated handle build followed by a predicated copy).
+                             if (phiSource.AsgOp is PhiNode)
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Ssa.cs
+@@ -341,7 +341,7 @@ namespace Ryujinx.Graphics.Shader.Translation
+             // then use the definition from that Phi.
+             Operand local = Local();
+ 
+-            PhiNode phi = new(local);
++            PhiNode phi = new(block, local);
+ 
+             AddPhi(block, phi);
+ 

@@ -1,0 +1,166 @@
+# iBuilderNX (Claude) 2026-12-26: 32-bit games: a computed jump written by ADD or MOV into the PC in Thumb code stays in Thumb instead of stopping the game, and two rare ARM loads relative to the PC read the right address.
+diff --git a/dm/host/tests/t_arm32_xlate.c b/dm/host/tests/t_arm32_xlate.c
+index c0422ad..6a5f701 100644
+--- a/dm/host/tests/t_arm32_xlate.c
++++ b/dm/host/tests/t_arm32_xlate.c
+@@ -16,6 +16,9 @@
+ 
+ extern char **environ;
+ static int mixed;
++// the records arm32_thumb.py would send for the Thumb code of a `mixed` program
++static const uint32_t (*thumb_records)[4];
++static size_t thumb_record_bytes;
+ static const char *g_xlate_path = "/tmp/arm32_xlate";
+ 
+ int g_is_arm32 = 1;
+@@ -82,12 +85,8 @@ static void run_arm32_prog(const uint32_t *insns, size_t ninsns, arm32_ctx_t *ct
+     posix_spawn_file_actions_init(&actions);
+     int fd[2];
+     if (mixed) {
+-        const uint32_t records[][4] = {
+-            {16, 0, 0, 0xe92d4010}, {18, 0, 0, 0xe2900001}, {20, 2, 4, 28},
+-            {24, 0, 0, 0xe2900004}, {26, 0, 0, 0xe8bd8010},
+-        };
+         assert(pipe(fd) == 0);
+-        assert(write(fd[1], records, sizeof records) == sizeof records);
++        assert(write(fd[1], thumb_records, thumb_record_bytes) == (ssize_t)thumb_record_bytes);
+         close(fd[1]);
+         posix_spawn_file_actions_adddup2(&actions, fd[0], STDIN_FILENO);
+     }
+@@ -600,7 +599,13 @@ int main(int argc, char **argv) {
+         printf("PASS %d structure load/store forms\n", ran);
+     }
+     {
++        static const uint32_t call_records[][4] = {
++            {16, 0, 0, 0xe92d4010}, {18, 0, 0, 0xe2900001}, {20, 2, 4, 28},
++            {24, 0, 0, 0xe2900004}, {26, 0, 0, 0xe8bd8010},
++        };
+         mixed = 1;
++        thumb_records = call_records;
++        thumb_record_bytes = sizeof call_records;
+         arm32_ctx_t ctx = {0};
+         ctx.r[13] = 0x10080000u;
+         const uint32_t prog[] = {
+@@ -671,6 +676,53 @@ int main(int argc, char **argv) {
+         for (int i = 0; i < 4; i++) { assert(sums[i] == s22[i] + s23[i]); assert(high[i] == (2 * s28[i] * s23[i] + 0x8000) >> 16); }
+         printf("PASS test 9 (aes, sha256, saturating and parallel dsp, neon widening and high multiply)\n");
+     }
++    {
++        // In Thumb state `add pc, rm` and `mov pc, rm` stay in Thumb state, whatever bit 0 of the address is (ALUWritePC); the return
++        // sentinel of the host is compared whole
++        static const uint32_t pc_records[][4] = {
++            {16, 0, 0, 0xe92d4000},  // push {lr}
++            {18, 0, 0, 0xe08ff001},  // add pc, r1: to 24
++            {20, 0, 0, 0xe3b00001}, {22, 0, 0, 0xe320f000},
++            {24, 0, 0, 0xe3b02007},  // movs r2, #7
++            {26, 0, 0, 0xe1a0f003},  // mov pc, r3: to 30, an even address
++            {28, 0, 0, 0xe3b00000},
++            {30, 0, 0, 0xe2922001},  // adds r2, #1
++            {32, 0, 0, 0xe1a0e005},  // mov lr, r5
++            {34, 0, 0, 0xe1a0f00e},  // mov pc, lr: back to the host
++        };
++        const uint32_t prog[] = {
++            0xfa000002, 0xe12fff1e, 0, 0,  // blx +16; bx lr
++            0x4487b500, 0xbf002001, 0x469f2207, 0x32012000, 0x46f746ae,
++        };
++        thumb_records = pc_records;
++        thumb_record_bytes = sizeof pc_records;
++        arm32_ctx_t ctx = {0};
++        ctx.r[13] = 0x10080000u;
++        ctx.r[0] = 5; ctx.r[1] = 2; ctx.r[3] = 0x0040001eu; ctx.r[5] = ARM32_RETURN_SENTINEL;
++        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
++        assert(ctx.r[0] == 5 && ctx.r[2] == 8);
++        printf("PASS Thumb add pc / mov pc stay in Thumb\n");
++        mixed = 0;
++    }
++    {
++        // The PC as the base of an ARM load: VLDMIA from a literal pool, and LDR by a register rotated through carry
++        const uint32_t prog[] = {
++            0xec9f0a02u,               // vldmia pc, {s0, s1}: offsets 8 and 12
++            0xea000001u,               // b +16
++            0x11112222u, 0x33334444u,
++            0xe79f0061u,               // ldr r0, [pc, r1, rrx]: C clear, r1 = 8: offset 28
++            0xe12fff1eu,
++            0x55556666u, 0x77778888u,
++        };
++        arm32_ctx_t ctx = {0};
++        ctx.r[13] = 0x10080000u;
++        ctx.r[1] = 8;
++        run_arm32_prog(prog, sizeof prog / 4, &ctx, 0x00400000u);
++        uint32_t s01[2];
++        memcpy(s01, ctx.v, sizeof s01);
++        assert(s01[0] == 0x11112222u && s01[1] == 0x33334444u && ctx.r[0] == 0x77778888u);
++        printf("PASS PC-based vldm and ldr with rrx\n");
++    }
+     printf("ALL ARM32 TRANSLATOR HARDWARE TESTS PASSED!\n");
+     return 0;
+ }
+diff --git a/dm/tools/arm32_xlate.c b/dm/tools/arm32_xlate.c
+index 2866514..0cab3db 100644
+--- a/dm/tools/arm32_xlate.c
++++ b/dm/tools/arm32_xlate.c
+@@ -51,6 +51,7 @@ typedef struct {
+     uint32_t text_size;
+     uint32_t cur_off;      // current guest .text byte offset
+     uint32_t n_lowered, n_fallback;
++    int thumb;             // the words being translated are Thumb instructions (translate_thumb)
+     int oom;
+ } emit_t;
+ 
+@@ -261,6 +262,16 @@ static void emit_indirect_branch(emit_t *e, int reg_with_target) {
+     emit(e, a64_br(REG_DISP));
+ }
+ 
++// In Thumb state a data-processing write of the PC (ADD, MOV) stays in Thumb state (ARM ARM, ALUWritePC: BranchWritePC), and the dispatcher knows a
++// Thumb address by its bit 0: set it on the target in w17. The host's own addresses (0x08xxxxxx: the HLE slots and ARM32_RETURN_SENTINEL, arm32.h)
++// are compared as they are. NZCV is kept.
++static void emit_thumb_pc_target(emit_t *e) {
++    emit(e, a64_ubfm(0, REG_X16, REG_X17, 24, 31));       // w16 = target >> 24
++    emit(e, a64_sub_imm(0, 0, REG_X16, REG_X16, 8, 0));
++    emit(e, a64_cbz(0, REG_X16, 2));
++    emit(e, 0x32000000u | (REG_X17 << 5) | REG_X17);      // orr w17, w17, #1
++}
++
+ static void emit_fallback(emit_t *e, uint32_t raw_word) {
+     e->n_fallback++;
+     emit_load_guest_pc(e, REG_X15, e->cur_off, REG_X16);
+@@ -569,7 +580,9 @@ static int translate_vfp(emit_t *e, uint32_t w) {
+                 emit(e, a64_sub_imm(0, 0, REG_X15, rn, bytes, 0));
+                 if (W) emit(e, a64_mov_w(rn, REG_X15));
+             } else { // IA (VPOP / VLDMIA / VSTMIA)
+-                emit(e, a64_mov_w(REG_X15, rn));
++                // the base may be the PC (VLDMIA from a literal pool, ARM state): w15 is no guest register
++                int rn_reg = read_reg(e, rn, REG_X15, 8);
++                if (rn_reg != REG_X15) emit(e, a64_mov_w(REG_X15, rn_reg));
+                 if (W) emit(e, a64_add_imm(0, 0, rn, rn, bytes, 0));
+             }
+             emit(e, a64_add_uxtw(REG_X15, REG_BASE, REG_X15));
+@@ -2002,6 +2015,8 @@ static void translate_insn(emit_t *e, uint32_t w) {
+                 int rm = (int)(w & 0xF);
+                 int sht = (int)((w >> 5) & 3), sh = (int)((w >> 7) & 0x1F);
+                 emit_shift_reg(e, rm, sht, 0, sh, 0); // w16 = offset
++                // RRX goes through w15, where a PC base was just read
++                if (rn == 15 && sht == 3 && sh == 0) read_reg(e, rn, REG_X15, 8);
+                 if (P) {
+                     if (U) emit(e, a64_add_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
+                     else   emit(e, a64_sub_reg(0, 0, REG_X15, rn_reg, REG_X16, 0, 0));
+@@ -2497,7 +2512,10 @@ static void translate_insn(emit_t *e, uint32_t w) {
+                          if (S) emit(e, a64_sub_imm(0, 1, REG_ZR, dst, 0, 0)); break;                // MVN
+                 }
+                 if (want_c) emit_merge_nz_with_cv_in_x25(e);
+-                if (!is_cmp && rd == 15) emit_indirect_branch(e, REG_X17);
++                if (!is_cmp && rd == 15) {
++                    if (e->thumb) emit_thumb_pc_target(e);
++                    emit_indirect_branch(e, REG_X17);
++                }
+                 ok = 1;
+             }
+         }
+@@ -2568,6 +2586,7 @@ static int thumb_compare(const void *a, const void *b) {
+ static int translate_thumb(emit_t *e, thumb_entry **index, size_t *count) {
+     uint32_t rec[4];
+     size_t cap = 0;
++    e->thumb = 1;
+     while (fread(rec, sizeof rec, 1, stdin)) {
+         uint32_t pc = rec[0], kind = rec[1], arg = rec[2], w = rec[3];
+         if ((pc & 1) || pc >= e->text_size || (*count && (pc | 1) < (*index)[*count-1].pc)) return -1;

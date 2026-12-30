@@ -10,21 +10,13 @@
 //!   staging/                      brouillon d'une installation (vidé au refus comme au succès)
 //! ```
 //!
-//! Le moteur intégré à l'app (`host-prebuilt.dylib` du bundle) n'est jamais un emplacement: il n'est ni installé ni supprimé, et
-//! c'est lui que l'on retrouve quand plus rien ne convient.
-//!
-//! ## États
-//!
-//! Un moteur installé est **`pending`** jusqu'à ce qu'une partie avec lui se termine normalement (alors **`confirmed`**), ou
-//! **`rolled_back`** (avec la raison) quand le retour arrière automatique l'a écarté. « Actif » n'est pas un état: c'est ce que
-//! dit le pointeur `active`.
+//! Le moteur intégré à l'app n'est jamais un emplacement: c'est lui que l'on retrouve quand plus rien ne convient. Un moteur installé est **`pending`** jusqu'à
+//! ce qu'une partie avec lui se termine normalement (**`confirmed`**), ou **`rolled_back`** (avec la raison).
 //!
 //! ## Machine d'états du démarrage ([`Store::reconcile`])
 //!
-//! L'étape 5 écrit `boot.marker` (`host=<sha|bundled>`) avant le `dlopen`; si le démarrage revient, elle y ajoute `ended=`. Une
-//! partie se termine en général **en tuant le processus** (`ibuilder_quit_game`: SIGTERM à soi-même): la fin ne peut donc pas être
-//! enregistrée dans le processus, elle est jugée **au lancement suivant** à partir du marqueur et du verdict de
-//! `ibuilder_classify_previous_run_exit`:
+//! Une partie se termine en général **en tuant le processus**: sa fin est jugée **au lancement suivant**, à partir du marqueur (`host=<sha|bundled>`, plus
+//! `ended=` si le démarrage est revenu) et du verdict de `ibuilder_classify_previous_run_exit`:
 //!
 //! | ce que le lancement trouve | pour le moteur du marqueur |
 //! |---|---|
@@ -34,9 +26,8 @@
 //! | `ended=dlopen-failed` / `no-entry-point` | échec **dur**: compteur +2 |
 //! | verdict 2 (sans sortie propre) ou aucun verdict | **non concluant**: rien ne change |
 //!
-//! Un moteur `pending` dont le compteur atteint 2 est écarté: il devient `rolled_back` et l'actif devient le **dernier moteur
-//! `confirmed`** compatible, sinon le moteur intégré. Un moteur déjà `confirmed` n'est jamais écarté automatiquement (un jeu lourd
-//! peut être tué par Jetsam sans que le moteur y soit pour quelque chose): on le note, l'utilisateur décide.
+//! Un moteur `pending` dont le compteur atteint 2 devient `rolled_back` et l'actif devient le **dernier moteur `confirmed`** compatible, sinon le moteur
+//! intégré. Un moteur déjà `confirmed` n'est jamais écarté automatiquement: un jeu lourd peut être tué par Jetsam sans que le moteur y soit pour quelque chose.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -608,6 +599,13 @@ impl Store {
         write_atomic(&self.root.join(STATE_FILE), &bytes).map_err(|e| HostError::Io(e.to_string()))
     }
 
+    /// Le framework d'identité `id`, assemblé par l'app `base`, contient-il un moteur que le retour arrière a écarté?
+    pub fn is_rolled_back(&self, base: &str, id: &str) -> bool {
+        self.load().entries.iter().any(|e| {
+            e.status == Status::RolledBack && framework_id(base, Some(e.sha.as_str())) == id
+        })
+    }
+
     /// Le pointeur `active`, lu sans rien vérifier d'autre: `bundled` s'il manque ou s'il est illisible.
     pub fn active(&self) -> String {
         match fs::read_to_string(self.root.join(ACTIVE_FILE)) {
@@ -1016,7 +1014,7 @@ impl Store {
         }
         Ok(Installed {
             sha,
-            title: m.title.clone(),
+            title: m.title,
             activated: r.activate,
             sign_mode: mode,
         })
@@ -1074,7 +1072,6 @@ impl Store {
             en.status_reason.clear();
             en.abnormal = 0;
         }
-        self.set_active(id)?;
         st.event(
             now,
             format!(
@@ -1087,7 +1084,9 @@ impl Store {
                 }
             ),
         );
+        // the pointer last, as in `install`: an engine is never active on a history that does not say so (a trial nobody counts is never rolled back)
         self.save(&st)?;
+        self.set_active(id)?;
         Ok(e.title)
     }
 

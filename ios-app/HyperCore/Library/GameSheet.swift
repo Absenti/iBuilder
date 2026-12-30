@@ -2,28 +2,6 @@ import SwiftUI
 import PhotosUI
 import UniformTypeIdentifiers
 
-private struct P12ImportModifier: ViewModifier {
-    @Binding var pickingP12: Bool
-    @Binding var askingPassphrase: Bool
-    @Binding var passphrase: String
-    let onPick: (Result<[URL], Error>) -> Void
-    let onCancel: () -> Void
-    let onCommit: () -> Void
-
-    func body(content: Content) -> some View {
-        content
-            .background(
-                Color.clear
-                    .safeFileImporter(isPresented: $pickingP12, allowedContentTypes: [.data], allowsMultipleSelection: false, onCompletion: onPick)
-            )
-            .alert("Phrase du .p12", isPresented: $askingPassphrase) {
-                SecureField("phrase", text: $passphrase)
-                Button("Annuler", role: .cancel) { onCancel() }
-                Button("Importer") { onCommit() }
-            }
-    }
-}
-
 /// The game's page: header with the cover, Play / Delete, three tiles, the settings the chain really reads,
 /// the accelerations, saves, the update, the cover, the logs.
 struct GameSheet: View {
@@ -48,17 +26,21 @@ struct GameSheet: View {
     @State private var feedback: (text: String, ok: Bool)?
     @State private var reassembling = false
     @State private var nupPrograms: [Engine.NupProgramInfo] = []
+    /// the program id the package's head names: the program a build takes when none is chosen
+    @State private var nupHeadID: UInt64?
+    private var nupAutoProgram: Engine.NupProgramInfo? {
+        PackageMetaLogic.autoProgram(nupPrograms.map(\.programId), head: nupHeadID).map { nupPrograms[$0] }
+    }
     @State private var nupProgramSel: Int? = nil
     @State private var nupVersionSel: UInt32? = nil
     @State private var resigningCert = false
     @ObservedObject private var sideStoreCert = SideStoreCertImport.shared
     @State private var hasIdentity = false
     @State private var pickingP12 = false
-    @State private var pendingP12: Data?
-    @State private var p12Passphrase = ""
-    @State private var askingP12Passphrase = false
     @State private var certHealth: CertTeamCheck.CertHealth = .missing
     @State private var certLabel = ""
+    /// what « Jouer » does first with a game of an earlier engine (iOS 26)
+    @State private var launchStep: OldFrameworkLogic.Step = .play
     @State private var certImportedAfterFailure = false
     @State private var diagnosis: CrashDoctor.Diagnosis?
     @State private var confirmFix = false
@@ -73,6 +55,7 @@ struct GameSheet: View {
     @State private var shaderPlan: ShaderPrep.Plan?
     /// the memory advisory of this game on this device (`ibuilder_memory_fit`); nil until measured, `level == nil` where there is no verdict (the simulator)
     @State private var memoryFit: MemoryFit?
+    @State private var memoryFitGen = 0
     @State private var customProfiles: [CustomProfile] = []
     @State private var captures: [URL] = []
     @State private var captureThumbs: [URL: UIImage] = [:]
@@ -80,12 +63,17 @@ struct GameSheet: View {
     @State private var collectionPrograms: [ProgramSwitch.ProgramOption] = []
     @State private var viewingCapture: URL?
     @State private var perfMetaGen: Int = 0
+    /// Answers of the profiles' match and impact estimator that read the game's files (`loadPerfMeta`), with the game they are of; nil until read.
+    /// Stores the file fact `checked120` rather than a frozen `hz120` so Low Power Mode and external display changes update live.
+    @State private var perfSupports: (id: String, unreal: Bool, checked120: Bool, renderScale: Bool)?
     @State private var reloadGen: Int = 0
     @State private var gfxFeatures = GameGfxFeatures(
         hasRuntimeFile: false,
         shadows: true, trilinear: true, aniso: true,
         tess: false, geo: false, bloom: false, cubemap: false
     )
+    private static let apple9Table: Set<String> = Apple9TableLogic.load(bundleURL: Bundle.main.bundleURL)
+
     @State private var showRemoteBackups = false
     @State private var importingSave = false
     @State private var remoteBackups: [RemoteSourceFile] = []
@@ -102,9 +90,11 @@ struct GameSheet: View {
     @ObservedObject private var upstream = UpstreamRefresh.shared
     /// A save of this game put on the NAS by another device after this one's last change (`SaveSyncCheck`); the person confirms before it replaces anything.
     @ObservedObject private var saveSync = SaveSyncCheck.shared
+    @ObservedObject private var uploads = UploadStore.shared
     @State private var confirmNasSave: SaveSyncCheck.Found?
     /// Unresolved iCloud DMSYNC1 conflict for this game (`CloudSavesBookmark`), resolved via one-shot `DM_SAVE_SYNC_CHOICE`.
     @State private var cloudConflict: CloudSavesBookmark.PendingConflict?
+    @State private var otherCloudConflicts: [(user: Int, conflict: CloudSavesBookmark.PendingConflict)] = []
     @State private var cloudProbeGen: Int = 0
     @State private var snapsGen: Int = 0
     /// the updates / DLCs of this game a source holds and this device does not (failed, skipped or added since): « Disponible sur le NAS »
@@ -165,19 +155,24 @@ struct GameSheet: View {
         let path: String? = item.importEntry?.id
         let external: ExternalGame? = item.external
         guard item.kind == "NUP", path != nil || external != nil else { nupPrograms = []; return }
-        let progs: [Engine.NupProgramInfo] = await Task.detached(priority: .utility) { () -> [Engine.NupProgramInfo] in
-            if let path { return Engine.readNupPrograms(path: path) ?? [] }
-            guard let external else { return [] }
-            let read: [Engine.NupProgramInfo]?? = ExternalLibrary.withURL(external) { Engine.readNupPrograms(path: $0.path) }
-            return (read ?? nil) ?? []
+        let (progs, head): ([Engine.NupProgramInfo], UInt64?) = await Task.detached(priority: .utility) { () -> ([Engine.NupProgramInfo], UInt64?) in
+            func look(_ path: String) -> ([Engine.NupProgramInfo], UInt64?) {
+                guard !FolderScan.isDataless(path: path) else { return ([], nil) }
+                let progs = Engine.readNupPrograms(path: path) ?? []
+                return (progs, progs.count > 1 ? Engine.readNupHead(path: path)?.titleId : nil)
+            }
+            if let path { return look(path) }
+            guard let external else { return ([], nil) }
+            return ExternalLibrary.withURL(external) { look($0.path) } ?? ([], nil)
         }.value
         guard !Task.isCancelled else { return }
         nupPrograms = progs
+        nupHeadID = head
         if let sel = nupProgramSel, !progs.contains(where: { $0.index == sel }) {
             nupProgramSel = nil
             Engine.NupSelectionStore.setProgram(nil, for: nupSelKey)
         }
-        let active = progs.first(where: { $0.index == nupProgramSel }) ?? progs.last
+        let active = progs.first(where: { $0.index == nupProgramSel }) ?? PackageMetaLogic.autoProgram(progs.map(\.programId), head: head).map { progs[$0] }
         clearStaleNupVersion(for: active)
     }
     /// the local file is gone, but a copy of this game still sits on a NAS source
@@ -209,6 +204,7 @@ struct GameSheet: View {
                         AnyView(tabPicker(palette: palette))
                         AnyView(feedbackBanner)
                         AnyView(updateAdviceBanner)
+                        AnyView(apple9NoticeBanner)
                         AnyView(nasSaveBanner)
                         AnyView(cloudConflictBanner)
                         AnyView(glCaptureBanner)
@@ -239,6 +235,7 @@ struct GameSheet: View {
                             if let game, isBuilt { ShaderPrepSection(game: game) }
                             AnyView(savesCard(palette: palette))
                             AnyView(actionsCard)
+                            if !id.isEmpty { GameShaderDevToolsView(id: id, refresh: $tick) }
                             AnyView(diagnosisCard)
                             AnyView(storageCard)
                         }
@@ -259,12 +256,14 @@ struct GameSheet: View {
         .environment(\.gameAccent, palette.bright)
         .environment(\.gameOnAccent, palette.onAccent)
         .onAppear {
+            if !id.isEmpty { GameSettingsFile.cleanRetiredSettings(id) }
             reload()
             loadPerfMeta()
             checkNasSave()
             refreshCloudConflict()
         }
         .onChange(of: item.id) { _, _ in
+            if !id.isEmpty { GameSettingsFile.cleanRetiredSettings(id) }
             feedback = nil
             memoryFit = nil
             certImportedAfterFailure = false
@@ -280,23 +279,37 @@ struct GameSheet: View {
         }
         .task(id: DiagnosisKey(rc: chain.lastRC, running: chain.running, game: chain.lastRunGameID)) { await loadDiagnosis() }
         .task(id: nupSourceKey) { await loadNupPrograms() }
+        // the title of this entry became known: what was read was for none
+        .onChange(of: id) { _, _ in loadPerfMeta() }
         .onChange(of: chain.runEndCount) { _, _ in
             library.refresh()
+            loadPerfMeta()   // a build writes what tells the engine of the game
             reload()
             refreshCloudConflict()
         }
         .onChange(of: chain.running, handleChainRunningChange)
         .onReceive(NotificationCenter.default.publisher(for: CloudSavesBookmark.stateDidChange).receive(on: DispatchQueue.main)) { _ in
             cloudProbeGen &+= 1
-            cloudConflict = (!ExportedGame.isPlayer && CloudSavesBookmark.hasBookmark && !id.isEmpty)
-                ? CloudSavesBookmark.pendingConflict(for: id)
-                : nil
+            if !ExportedGame.isPlayer && CloudSavesBookmark.hasBookmark && !id.isEmpty {
+                let slot = Saves.activeUser(for: id)
+                cloudConflict = CloudSavesBookmark.pendingConflict(for: id)
+                otherCloudConflicts = CloudSavesBookmark.pendingConflicts(for: id, excludingUser: slot)
+            } else {
+                cloudConflict = nil
+                otherCloudConflicts = []
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: .identityDidChange)) { _ in
             refreshIdentityState()
             if hasIdentity && !certHealth.isProblem {
                 certImportedAfterFailure = true
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange).receive(on: DispatchQueue.main)) { _ in
+            tick += 1
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification).receive(on: DispatchQueue.main)) { _ in
+            tick += 1
         }
         .confirmationDialog(diagnosis?.fix?.title ?? "", isPresented: $confirmFix, titleVisibility: .visible) {
             if let fix = diagnosis?.fix {
@@ -318,8 +331,7 @@ struct GameSheet: View {
                     viewingCapture = nil
                     shareURL = url
                 },
-                onDelete: {
-                    _ = GameCaptures.delete(url)
+                onDeleted: {
                     viewingCapture = nil
                     reload()
                 }
@@ -347,17 +359,19 @@ struct GameSheet: View {
         .onChange(of: tick) { _, _ in
             refreshSnapshotsOffMain()
             refreshCloudConflict()
+            loadMemoryFit()   // « Mémoire du jeu sur le stockage » is one of the settings it goes by
         }
         .task(id: updateAdviceKey) { await loadUpdateAdvice(updateAdviceKey) }
         .alert("Restaurer cette sauvegarde ?", isPresented: Binding(get: { restoring != nil }, set: { if !$0 { restoring = nil } }), presenting: restoring) { snap in
             Button("Restaurer") { restoreSnapshot(snap) }
             Button("Annuler", role: .cancel) {}
         } message: { _ in Text("Elle remplace la sauvegarde actuelle ; l'état actuel est d'abord conservé (« avant-restauration »).") }
-        .alert("Supprimer cette copie ?", isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }), presenting: deleteCandidate) { snap in
+        .alert(SaveProfilesLogic.deleteQuestion(profile: deleteCandidate?.profileName, date: "").title,
+               isPresented: Binding(get: { deleteCandidate != nil }, set: { if !$0 { deleteCandidate = nil } }), presenting: deleteCandidate) { snap in
             Button("Supprimer", role: .destructive) { deleteSnapshot(snap) }
             Button("Annuler", role: .cancel) {}
         } message: { snap in
-            Text("La copie du \(Saves.humanStampPrecise.string(from: snap.date)) sera supprimée. Les contenus qu'elle partage avec d'autres copies restent. Cela ne peut pas être annulé.")
+            Text(SaveProfilesLogic.deleteQuestion(profile: snap.profileName, date: Saves.humanStampPrecise.string(from: snap.date)).message)
         }
         .alert("Remplacer la sauvegarde de cet appareil ?", isPresented: Binding(get: { confirmNasSave != nil }, set: { if !$0 { confirmNasSave = nil } }), presenting: confirmNasSave) { found in
             Button("Remplacer") { restoreRemoteBackup(found.zip, pinFirst: true) }
@@ -392,14 +406,7 @@ struct GameSheet: View {
                 }
             }
         }
-        .modifier(P12ImportModifier(
-            pickingP12: $pickingP12,
-            askingPassphrase: $askingP12Passphrase,
-            passphrase: $p12Passphrase,
-            onPick: handleP12Pick,
-            onCancel: { pendingP12 = nil; p12Passphrase = "" },
-            onCommit: commitPickedP12
-        ))
+        .modifier(P12Import(isPresented: $pickingP12) { feedback = ($0, $1) })
     }
 
     // MARK: Parts
@@ -492,7 +499,10 @@ struct GameSheet: View {
         let activePreset = id.isEmpty ? "standard" : GameSettingsFile.preset(id)
 
         if isBuilt && !id.isEmpty, let shaderPlan {
-            GameAirBadgeCard(titleID: id, gameName: item.name, plan: shaderPlan, accent: palette.bright)
+            let shownPlan = ShaderPrep.shared.plan(id) ?? shaderPlan
+            if shownPlan.total > 0 || shownPlan.airCount > 0 {
+                GameAirBadgeCard(titleID: id, gameName: item.name, plan: shaderPlan, accent: palette.bright)
+            }
         }
         if let memoryFit, memoryFit.level != nil {
             MemoryFitView(fit: memoryFit)
@@ -500,18 +510,23 @@ struct GameSheet: View {
         if isBuilt && !id.isEmpty {
             AirStatusCard(titleID: id, flags: game?.flags ?? item.game?.flags ?? 0)
         }
-        let matchedCustomID: String? = id.isEmpty ? nil : customProfiles.first {
+        // until the game's files are read, no profile is said to be the one in use: neither a custom one nor, with custom ones, a built-in one
+        let supports = perfSupports.flatMap { $0.id == id ? $0 : nil }
+        let matchPending = !customProfiles.isEmpty && supports == nil
+        let baseRows = id.isEmpty ? [:] : GameSettingsFile.presetRows(activePreset, for: id)
+        let matchedCustomID: String? = id.isEmpty || supports == nil ? nil : customProfiles.first {
             CustomProfilesStore.matches(
                 profile: $0,
                 basePreset: activePreset,
+                basePresetRows: baseRows,
                 effectiveRows: rows,
                 supports40: GameSettingsFile.supports40(id),
                 supportsSwitch2: GameSettingsFile.supportsSwitch2(id),
-                supportsUnreal: GameSettingsFile.supportsUnreal(id),
+                supportsUnreal: supports?.unreal ?? false,
                 supportsDynRes: GameSettingsFile.supportsDynamicResolution(id),
                 gfxFeatures: gfxFeatures,
                 supportsSupersample: GameSettingsFile.supportsSupersample(id),
-                supports120: GameSettingsFile.supports120(id),
+                supports120: GameSettingsFile.screenIs120Hz && (supports?.checked120 ?? false),
                 accepted: GameSettingsFile.accepted,
                 accepts: GameSettingsFile.accepts(key:value:)
             )
@@ -521,12 +536,26 @@ struct GameSheet: View {
             record: sessionRecord,
             accent: palette.primary,
             onReduceHeat: id.isEmpty ? nil : {
-                GameSettingsFile.set(id, "coolboost", "balanced")
-                var applied = ["CoolBoost"]   // only what this game has
-                if gfxFeatures.shadows { GameSettingsFile.set(id, "skip_shadows", "rate2"); applied.append(String(localized: "Ombres 1/2")) }
-                if gfxFeatures.trilinear { GameSettingsFile.set(id, "no_trilinear", "1"); applied.append(String(localized: "Bilinéaire")) }
+                func now(_ key: String) -> String? { GameSettingsFile.effective(id, key)?.value }
+                let writes = HeatReduceLogic.rows(
+                    thermalCap: now("thermal_cap"),
+                    heatGears: now("heat_gears"),
+                    skipShadows: now("skip_shadows"),
+                    noTrilinear: now("no_trilinear"),
+                    shadows: gfxFeatures.shadows,
+                    trilinear: gfxFeatures.trilinear
+                )
+                let names = [
+                    "thermal_cap": String(localized: "Bridage thermique"),
+                    "heat_gears": String(localized: "Image allégée"),
+                    "skip_shadows": String(localized: "Ombres 1/2"),
+                    "no_trilinear": String(localized: "Bilinéaire"),
+                ]
+                let applied = writes.filter { GameSettingsFile.set(id, $0.key, $0.value) }.compactMap { names[$0.key] }
                 tick += 1
-                feedback = (String(localized: "Réglages anti-chauffe appliqués : \(applied.formatted(.list(type: .and, width: .narrow)))."), true)
+                feedback = writes.isEmpty ? (String(localized: "Les réglages anti-chauffe sont déjà en place : rien n'a été changé."), true)
+                    : applied.isEmpty ? (String(localized: "Le réglage n'a pas pu être écrit : rien n'a changé."), false)
+                    : (String(localized: "Réglages anti-chauffe appliqués : \(applied.formatted(.list(type: .and, width: .narrow)))."), true)
             }
         )
 
@@ -536,12 +565,9 @@ struct GameSheet: View {
                 HStack(spacing: 8) {
                     ForEach([
                         ("standard", String(localized: "Standard")),
-                        ("memory", String(localized: "Mémoire")),
-                        ("performance_8gb", String(localized: "Éco 8 Go")),
-                        ("coolboost", "CoolBoost"),
-                        ("turbo_fps", "Turbo FPS"),
+                        ("memory", String(localized: "Éco / Mémoire")),
                     ] + (GameSettingsFile.supports40(id) ? [("quality_40", String(localized: "Fluide 40"))] : []), id: \.0) { key, title in
-                        let on = matchedCustomID == nil && activePreset == key
+                        let on = !matchPending && matchedCustomID == nil && activePreset == key
                         Button {
                             GameSettingsFile.applyBuiltInPreset(key, to: id)
                             tick += 1
@@ -592,7 +618,8 @@ struct GameSheet: View {
             }
             // optional (Réglages: « Estimations d'impact des réglages »): rough orders of magnitude from the effective rows, not measurements
             if AppSettings.bool("perf_impact_badges", default: true) {
-                let impact = PerfImpactEstimator.estimate(preset: activePreset, rows: rows)
+                let impact = PerfImpactEstimator.estimate(preset: activePreset, rows: rows,
+                                                          honoursRenderScale: perfSupports?.id == id && (perfSupports?.renderScale == true))
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 8) {
                         impactBadgePill(impact.fps, accent: palette.bright)
@@ -604,65 +631,89 @@ struct GameSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
 
-            // 2x2 Tactile Optimization Tiles
-            let shVal = rows["skip_shadows"] ?? "0"
-            let biOn = (rows["no_trilinear"] ?? "0") == "1"
-            let acVal = rows["aniso_cap"] ?? "auto"
-            let cbVal = rows["coolboost"] ?? "off"
+            // 2x2 Tactile Optimization Tiles (matching the merged Option B settings)
+            let reliefMode = MergedSettings.GpuEffectsReliefMode.read(
+                skipShadows: rows["skip_shadows"],
+                noTrilinear: rows["no_trilinear"],
+                skipTess: rows["skip_tess"],
+                skipGeo: rows["skip_geo"],
+                skipBloom: rows["skip_bloom"],
+                skipCubemap: rows["skip_cubemap"]
+            )
+            let anisoMode = MergedSettings.AnisoMode.read(aniso: rows["aniso"], anisoCap: rows["aniso_cap"])
+            let texMode = MergedSettings.TextureQualityMode.read(
+                mipSkip: rows["mip_skip"],
+                lodBias: rows["lod_bias"],
+                lodBiasAuto: rows["lod_bias_auto"],
+                ueLodBias: rows["ue_lod_bias"]
+            )
+            let thermalMode = MergedSettings.ThermalMode.read(
+                thermalCap: rows["thermal_cap"],
+                heatGears: rows["heat_gears"]
+            )
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)], spacing: 10) {
-                if gfxFeatures.shadows || shVal != "0" {
+                if GameSettingsFile.nvnOnly(id, "skip_shadows") != .hidden {
                     tactileTile(
-                        title: "Ombres",
-                        state: shVal == "0" ? String(localized: "Auto") : shVal == "rate2" ? "1/2" : shVal == "rate3" ? "1/3" : String(localized: "Off"),
+                        title: "Effets GPU",
+                        state: reliefMode == .off ? String(localized: "Auto") : reliefMode == .light ? String(localized: "Léger") : String(localized: "Fort"),
                         impact: String(localized: "GPU −25 %"),
                         symbol: "shadow",
-                        active: shVal != "0",
+                        active: reliefMode != .off,
                         tint: palette.primary
                     ) {
-                        let next = shVal == "0" ? "rate2" : shVal == "rate2" ? "1" : "0"
-                        GameSettingsFile.set(id, "skip_shadows", next)
+                        let next: MergedSettings.GpuEffectsReliefMode = reliefMode == .off ? .light : reliefMode == .light ? .strong : .off
+                        let plan = MergedSettings.GpuEffectsReliefMode.write(next)
+                        if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
+                        for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
                         tick += 1
                     }
                 }
-                if gfxFeatures.trilinear || biOn {
+                if (supports?.unreal ?? false) || GameSettingsFile.nvnOnly(id, "mip_skip") != .hidden {
                     tactileTile(
-                        title: "Bilinéaire",
-                        state: biOn ? String(localized: "Activé") : String(localized: "Non"),
-                        impact: String(localized: "BP −50 %"),
+                        title: "Textures",
+                        state: texMode == .auto ? String(localized: "Auto") : texMode == .high ? String(localized: "Haute") : texMode == .normal ? String(localized: "Normale") : String(localized: "Basse"),
+                        impact: String(localized: "Mémoire −"),
                         symbol: "square.grid.3x3.topleft.filled",
-                        active: biOn,
+                        active: texMode != .auto,
                         tint: palette.primary
                     ) {
-                        GameSettingsFile.set(id, "no_trilinear", biOn ? "0" : "1")
+                        let next: MergedSettings.TextureQualityMode = texMode == .auto ? .normal : texMode == .normal ? .low : .auto
+                        let forces = GameSettingsFile.presetRows(activePreset, for: id)["mip_skip"] != nil
+                        let plan = MergedSettings.TextureQualityMode.write(next, isUnreal: supports?.unreal ?? false, profileForcesMipSkip: forces)
+                        if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
+                        for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
                         tick += 1
                     }
                 }
-                if gfxFeatures.aniso || acVal != "auto" {
+                if (gfxFeatures.aniso || anisoMode != .auto) && GameSettingsFile.nvnOnly(id, "aniso") != .hidden {
                     tactileTile(
                         title: "Anisotropie",
-                        state: acVal == "auto" ? String(localized: "Jeu") : "≤ \(acVal)×",
-                        impact: String(localized: "Mémoire −"),
+                        state: anisoMode == .auto ? String(localized: "Auto") : "\(anisoMode.rawValue)×",
+                        impact: String(localized: "Netteté / BP"),
                         symbol: "lines.measurement.horizontal",
-                        active: acVal != "auto",
+                        active: anisoMode != .auto,
                         tint: palette.primary
                     ) {
-                        let next = acVal == "auto" ? "2" : acVal == "2" ? "1" : "auto"
-                        GameSettingsFile.set(id, "aniso_cap", next)
-                        if next != "auto" { GameSettingsFile.remove(id, keys: ["aniso"]) }
+                        let next: MergedSettings.AnisoMode = anisoMode == .auto ? .x2 : anisoMode == .x2 ? .x1 : .auto
+                        let plan = MergedSettings.AnisoMode.write(next)
+                        if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
+                        for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
                         tick += 1
                     }
                 }
                 tactileTile(
-                    title: "CoolBoost",
-                    state: (cbVal == "off" || cbVal == "0") ? String(localized: "Non") : cbVal == "max" ? String(localized: "Max") : String(localized: "Équilibré"),
-                    impact: String(localized: "Chauffe −15 %"),
+                    title: "Chaleur",
+                    state: thermalMode == .auto ? String(localized: "Auto") : thermalMode == .pictureOnly ? String(localized: "Image seule") : String(localized: "Coupée"),
+                    impact: String(localized: "Thermique"),
                     symbol: "snowflake",
-                    active: cbVal != "off" && cbVal != "0",
+                    active: thermalMode != .auto,
                     tint: Theme.ok
                 ) {
-                    let next = (cbVal == "off" || cbVal == "0") ? "balanced" : cbVal == "balanced" ? "max" : "off"
-                    GameSettingsFile.set(id, "coolboost", next)
+                    let next: MergedSettings.ThermalMode = thermalMode == .auto ? .pictureOnly : thermalMode == .pictureOnly ? .off : .auto
+                    let plan = MergedSettings.ThermalMode.write(next)
+                    if !plan.remove.isEmpty { GameSettingsFile.remove(id, keys: plan.remove) }
+                    for (k, v) in plan.set { GameSettingsFile.set(id, k, v) }
                     tick += 1
                 }
             }
@@ -751,14 +802,7 @@ struct GameSheet: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .fill(Theme.surface)
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 16, style: .continuous)
-                            .strokeBorder(active ? tint.opacity(0.5) : Theme.line, lineWidth: 1)
-                    )
-            )
+            .cardSurface(border: active ? tint.opacity(0.5) : Theme.line)
         }
         .buttonStyle(.plain)
     }
@@ -795,7 +839,8 @@ struct GameSheet: View {
             let stamp = UpdateSelectionLogic.BuiltUpdateStamp.stampURL(gameDir: Engine.gameDir(key.id))
             let builtWithUpdate = key.built && FileManager.default.fileExists(atPath: stamp.path)
             let metas: [PackageMeta]? = Engine.loadDirectKeys(reason: "mise à jour recommandée")
-                ? (path.flatMap { Engine.readContentMetas(path: $0) } ?? external.flatMap { ExternalLibrary.withURL($0) { Engine.readContentMetas(path: $0.path) } ?? nil })
+                ? (path.flatMap { FolderScan.isDataless(path: $0) ? nil : Engine.readContentMetas(path: $0) }
+                    ?? external.flatMap { ExternalLibrary.withURL($0) { FolderScan.isDataless(path: $0.path) ? nil : Engine.readContentMetas(path: $0.path) } ?? nil })
                 : nil
             let fileHasUpdate = metas.flatMap { m in m.isEmpty ? nil : m.contains { $0.kind == .patch && $0.applicationHex == key.id.uppercased() } }
             return UpdateSelectionLogic.recommendation(gameTsv: RemoteCovers.knownGameTable(titleId: key.id),
@@ -844,13 +889,13 @@ struct GameSheet: View {
             }
             DLCRow(item: item, id: id); Hairline()
             if item.kind == "NUP", !nupPrograms.isEmpty {
-                let activeProg = nupPrograms.first(where: { $0.index == nupProgramSel }) ?? nupPrograms.last
+                let activeProg = nupPrograms.first(where: { $0.index == nupProgramSel }) ?? nupAutoProgram
                 if nupPrograms.count > 1 {
                     Menu {
                         Button(String(localized: "Auto")) {
                             nupProgramSel = nil
                             Engine.NupSelectionStore.setProgram(nil, for: nupSelKey)
-                            clearStaleNupVersion(for: nupPrograms.last)
+                            clearStaleNupVersion(for: nupAutoProgram)
                         }
                         ForEach(nupPrograms, id: \.index) { p in
                             Button("p\(p.index) · \(p.programId)") {
@@ -952,30 +997,36 @@ struct GameSheet: View {
             }
             if !id.isEmpty {
                 let airOff = GameSettingsFile.value(id, "air_emit") == "0"
+                let globalAirOn = AppSettings.bool("shader_air_emit", default: true)
+                let airValue: String = airOff
+                    ? String(localized: "Forcé .metal")
+                    : globalAirOn ? String(localized: "Auto") : String(localized: "Auto (coupé dans Réglages)")
+                let airTint: Color = (airOff || !globalAirOn) ? Theme.warn : Theme.ok
                 Hairline()
                 HStack(spacing: 8) {
                     Button {
                         if airOff {
                             _ = GameSettingsFile.remove(id, keys: ["air_emit"])
-                            feedback = (String(localized: "Compilateur AIR automatique réactivé pour ce jeu."), true)
+                            feedback = (String(localized: "Compilateur AIR automatique réactivé pour ce jeu. Effet au prochain build."), true)
                         } else {
                             _ = GameSettingsFile.set(id, "air_emit", "0")
-                            feedback = (String(localized: "Compilateur AIR désactivé pour ce jeu : reconstruit en .metal au prochain build."), true)
+                            feedback = (String(localized: "Compilateur AIR désactivé pour ce jeu. Effet au prochain build."), true)
                         }
                         tick += 1
                     } label: {
                         ListRow(
                             title: "Compilateur AIR",
-                            value: airOff ? String(localized: "Forcé .metal") : String(localized: "Auto"),
-                            valueTint: airOff ? Theme.warn : Theme.ok,
+                            value: airValue,
+                            valueTint: airTint,
                             symbol: "cpu",
-                            chevron: false
+                            chevron: false,
+                            caption: "Effet au prochain build."
                         )
                     }
                     .buttonStyle(.plain)
                     InfoHintButton(
                         title: "Compilateur AIR (par jeu)",
-                        message: "Auto compile en binaire AIR sur \(DeviceCompat.deviceWord) avec repli .metal automatique. Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR."
+                        message: "Auto compile en binaire AIR sur \(DeviceCompat.deviceWord) avec repli .metal automatique (ou en .metal si AIR est coupé dans Réglages). Bascule sur Forcé .metal uniquement si ce jeu présente un bug visuel ou graphique avec AIR. Effet au prochain build."
                     )
                     .padding(.trailing, 14)
                 }
@@ -1042,11 +1093,7 @@ struct GameSheet: View {
         let sourceMissing = (resolvedItem.state == .notBuilt && remoteFallback == nil) ? buildBlockedReason : nil
         // signed ad hoc for export only (no .p12 at build time): the boot refuses it, so « Jouer » is greyed and says why (FrameworkCheck.exportOnly)
         let exportOnly = resolvedItem.state == .built && !ExportedGame.isPlayer && isExportOnly
-        let certBuildFailure = !ExportedGame.isPlayer
-            && !id.isEmpty
-            && (chain.lastRunGameID ?? "").caseInsensitiveCompare(id) == .orderedSame
-            && (chain.lastRC ?? 0) != 0
-            && (chain.lastResult.localizedCaseInsensitiveContains(".p12") || chain.lastResult.localizedCaseInsensitiveContains("signature"))
+        let certBuildFailure = !ExportedGame.isPlayer && diagnosis?.certificate == true
         return VStack(spacing: 8) {
         if exportOnly {
             let canResignNow = hasIdentity && !certHealth.isProblem && !id.isEmpty
@@ -1086,6 +1133,16 @@ struct GameSheet: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
             certQuickImportRow()
+        } else if certBuildFailure && certImportedAfterFailure && isBuilt && resolvedItem.state == .built && hasIdentity && !certHealth.isProblem && !id.isEmpty {
+            Button { resigningCert = true; reassembling = true; chain.resignFramework(for: id) } label: {
+                Label(chain.running && resigningCert ? "Re-signature en cours…" : "Re-signer le jeu (nouveau .p12)", systemImage: "signature")
+                    .font(Theme.body(13, .semibold))
+                    .foregroundStyle(Theme.text)
+                    .frame(maxWidth: .infinity).padding(.vertical, 8)
+                    .background(RoundedRectangle(cornerRadius: 10).fill(Theme.tint.opacity(0.24)))
+            }
+            .buttonStyle(.plain).disabled(chain.running)
+            .accessibilityIdentifier("game-cert-resign")
         }
         if let sourceMissing {
             Label(sourceMissing, systemImage: "doc.badge.ellipsis")
@@ -1116,75 +1173,47 @@ struct GameSheet: View {
             case .built:
                 let canPlay = !chain.running && DeviceCompat.canRun && !exportOnly
                 Button { dismiss(); shelf.play(resolvedItem) } label: {
-                    Label(chain.running ? "Build en cours…" : "Jouer", systemImage: "play.fill")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(canPlay ? palette.onPrimary : Theme.dim)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(canPlay ? palette.primary : Theme.raised))
+                    CTALabel(title: chain.running ? "Build en cours…" : "Jouer", symbol: "play.fill", ink: canPlay ? palette.onPrimary : Theme.dim, fill: canPlay ? palette.primary : Theme.raised)
                 }
                 .buttonStyle(.plain).disabled(!canPlay)
             case .notBuilt:
                 if let remote = remoteFallback {
                     let downloading = sources.downloads[remote.id] != nil
                     Button { sources.download(remote); dismiss() } label: {
-                        Label(downloading ? "Téléchargement en cours…" : "Télécharger depuis la NAS", systemImage: "icloud.and.arrow.down")
-                            .font(Theme.display(16, .bold))
-                            .foregroundStyle(downloading ? Theme.dim : palette.onPrimary)
-                            .frame(maxWidth: .infinity).frame(height: 50)
-                            .background(Capsule().fill(downloading ? Theme.raised : palette.primary))
+                        CTALabel(title: downloading ? "Téléchargement en cours…" : "Télécharger depuis la NAS", symbol: "icloud.and.arrow.down", ink: downloading ? Theme.dim : palette.onPrimary, fill: downloading ? Theme.raised : palette.primary)
                     }
                     .buttonStyle(.plain).disabled(downloading)
                 } else {
                     let ok = hasSource && (library.keysPresent || !item.needsProdKeys) && DeviceCompat.canRun
                     Button { dismiss(); shelf.build(item, library: library, chain: chain, queue: queue) } label: {
-                        Label(chain.running ? "Mettre en file" : "Build", systemImage: chain.running ? "list.number" : "hammer.fill")
-                            .font(Theme.display(16, .bold))
-                            .foregroundStyle(ok ? palette.onPrimary : Theme.dim)
-                            .frame(maxWidth: .infinity).frame(height: 50)
-                            .background(Capsule().fill(ok ? palette.primary : Theme.raised))
+                        CTALabel(title: chain.running ? "Mettre en file" : "Build", symbol: chain.running ? "list.number" : "hammer.fill", ink: ok ? palette.onPrimary : Theme.dim, fill: ok ? palette.primary : Theme.raised)
                     }
                     .buttonStyle(.plain).disabled(!ok)
                 }
             case .paused:
                 let canResume = !chain.running && DeviceCompat.canRun
                 Button { dismiss(); shelf.resume(item, library: library, chain: chain, queue: queue) } label: {
-                    Label("Reprendre", systemImage: "play.fill")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(canResume ? Theme.onAccent : Theme.dim)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(canResume ? Theme.warn : Theme.raised))
+                    CTALabel(title: "Reprendre", symbol: "play.fill", ink: canResume ? Theme.onAccent : Theme.dim, fill: canResume ? Theme.warn : Theme.raised)
                 }
                 .buttonStyle(.plain).disabled(!canResume)
             case .building:
                 Button { dismiss(); shelf.requestedBuildTab = "builds"; shelf.requestedTab = "Build" } label: {
-                    Label("Voir le build", systemImage: "list.bullet.rectangle")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(Theme.text)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(Theme.raised))
+                    CTALabel(title: "Voir le build", symbol: "list.bullet.rectangle", ink: Theme.text, fill: Theme.raised)
                 }
                 .buttonStyle(.plain)
             case .cloudOnly:
                 let paused = item.remote.map(sources.isPaused) ?? false
                 Button { if let r = item.remote { sources.download(r) }; dismiss() } label: {
-                    Label(paused ? "Reprendre" : "Télécharger", systemImage: paused ? "play.fill" : "icloud.and.arrow.down")
-                        .font(Theme.display(16, .bold))
-                        .foregroundStyle(palette.onPrimary)
-                        .frame(maxWidth: .infinity).frame(height: 50)
-                        .background(Capsule().fill(palette.primary))
+                    CTALabel(title: paused ? "Reprendre" : "Télécharger", symbol: paused ? "play.fill" : "icloud.and.arrow.down", ink: palette.onPrimary, fill: palette.primary)
                 }
                 .buttonStyle(.plain)
             case .downloading:
-                let canCancel = sources.downloads[item.remote?.id ?? ""]?.cancellable ?? false
+                let canCancel = sources.downloads[item.remote?.id ?? ""] != nil
                 let canPause = item.remote.map(sources.canPause) ?? false
                 let isPausing = item.remote.map(sources.isPausing) ?? false
                 if canPause || isPausing {
                     Button { if let r = item.remote { sources.pause(r) } } label: {
-                        Label(isPausing ? "Mise en pause…" : "Pause", systemImage: "pause.fill")
-                            .font(Theme.display(16, .bold))
-                            .foregroundStyle(Theme.text)
-                            .frame(maxWidth: .infinity).frame(height: 50)
-                            .background(Capsule().fill(Theme.raised))
+                        CTALabel(title: isPausing ? "Mise en pause…" : "Pause", symbol: "pause.fill", ink: Theme.text, fill: Theme.raised)
                     }
                     .buttonStyle(.plain).disabled(!canPause || isPausing)
                 }
@@ -1286,42 +1315,27 @@ struct GameSheet: View {
         var len = 0
         let present = gameapp_identity_status(&len) == 1
         hasIdentity = present
-        let eval = CertTeamCheck.evaluate(identityPresent: present, metadata: CertTeamCheck.loadMetadata())
+        let eval = CertTeamCheck.evaluate(identityPresent: present, metadata: CertTeamCheck.loadMetadata(), inProfile: CertProfileCheck.current)
         certHealth = eval.health
         certLabel = eval.label
+        launchStep = resolvedItem.previousEngineNote != nil && !id.isEmpty ? FrameworkCheck.launchStep(titleID: id, flags: Engine.flags(titleId: id)) : .play
     }
 
-    private func handleP12Pick(_ result: Result<[URL], Error>) {
-        if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
-            feedback = (String(localized: "Le fichier .p12 n'a pas pu être ouvert : \(error.localizedDescription)"), false)
-        }
-        if case .success(let urls) = result, let url = urls.first {
-            Task { @MainActor in
-                let (data, _) = await SideStoreCertImport.readPickedP12(at: url)
-                guard let data else {
-                    feedback = (String(localized: "Le fichier .p12 n'a pas pu être lu."), false)
-                    return
-                }
-                pendingP12 = data
-                p12Passphrase = ""
-                if CertTeamCheck.opensWithEmptyPassphrase(data) {
-                    let res = SideStoreCertImport.storeManualP12(data, passphrase: "")
-                    feedback = (res.message, res.ok)
-                    pendingP12 = nil
-                } else {
-                    askingP12Passphrase = true
-                }
+    /// The memory advisory: the core reads the game's table and its settings and measures this device (os_proc_available_memory, the address space), off the main thread.
+    private func loadMemoryFit() {
+        memoryFitGen &+= 1
+        let gen = memoryFitGen
+        let tid = id
+        let docs = Engine.documents
+        let bundle = Bundle.main.bundleURL
+        guard !tid.isEmpty else { return }
+        Task.detached(priority: .utility) {
+            let fit = MemoryFitView.load(titleID: tid, documents: docs, bundle: bundle)
+            await MainActor.run {
+                guard self.memoryFitGen == gen else { return }
+                self.memoryFit = fit
             }
         }
-    }
-
-    private func commitPickedP12() {
-        if let data = pendingP12 {
-            let res = SideStoreCertImport.storeManualP12(data, passphrase: p12Passphrase)
-            feedback = (res.message, res.ok)
-        }
-        pendingP12 = nil
-        p12Passphrase = ""
     }
 
     private func loadPerfMeta() {
@@ -1332,24 +1346,26 @@ struct GameSheet: View {
         let built = isBuilt
         let docs = Engine.documents
         let bundle = Bundle.main.bundleURL
-        if !tid.isEmpty {
-            // the memory advisory: the core reads the game's table and measures this device (os_proc_available_memory, the address space), off the main thread
-            Task.detached(priority: .utility) {
-                let fit = MemoryFitView.load(titleID: tid, documents: docs, bundle: bundle)
-                await MainActor.run {
-                    guard self.perfMetaGen == gen else { return }
-                    self.memoryFit = fit
-                }
-            }
-        }
+        loadMemoryFit()
         Task.detached(priority: .userInitiated) {
             let rec = tid.isEmpty ? nil : SessionTelemetryStore.load(titleID: tid, documentsDir: docs)
             let gfx = GameGfxFeatureDetector.detect(titleID: tid, documentsDir: docs, bundleDir: bundle)
+            // as `GameSettingsFile.supportsUnreal` / `supports120`, which read files: once here, not at each drawing for each custom profile
+            let unreal = !tid.isEmpty && UnrealGameDetector.isUnreal(titleID: tid, documentsDir: docs, bundleDir: bundle)
+            let checked120 = !tid.isEmpty
+                && (UnrealGameDetector.gameTsvText(titleID: tid, documentsDir: docs, bundleDir: bundle).map(UnrealGameDetector.gameTsvChecked120) ?? false)
+            let renderScale = !tid.isEmpty
+                && (UnrealGameDetector.fixupsHeader(titleID: tid, documentsDir: docs).flatMap(UnrealGameDetector.fixupsRenderScaleMax) != nil)
+            // with `gfxFeatures`: the match reads both
+            await MainActor.run {
+                guard self.perfMetaGen == gen else { return }
+                self.gfxFeatures = gfx
+                self.perfSupports = (tid, unreal, checked120, renderScale)
+            }
             let plan = (!tid.isEmpty && built) ? await ShaderPrep.shared.planNow(tid) : nil
             await MainActor.run {
                 guard self.perfMetaGen == gen else { return }
                 self.sessionRecord = rec
-                self.gfxFeatures = gfx
                 self.shaderPlan = plan
             }
         }
@@ -1379,6 +1395,7 @@ struct GameSheet: View {
         let banner = EngineRebuildBannerLogic.banner(
             staleReason: state == .notBuilt ? item.staleReason : nil,
             previousEngineNote: state == .built ? (resolvedItem.previousEngineNote ?? item.previousEngineNote) : nil,
+            launch: launchStep,
             busy: state == .building || state == .paused,
             isPlayer: ExportedGame.isPlayer)
         return Group {
@@ -1485,37 +1502,54 @@ struct GameSheet: View {
     /// C-3.16: unresolved iCloud save conflict (`DMSYNC1`), letting the player choose local or iCloud for the next launch.
     private var cloudConflictBanner: some View {
         Group {
-            if !ExportedGame.isPlayer, let conflict = cloudConflict {
-                let r = conflict.report
+            if !ExportedGame.isPlayer, cloudConflict != nil || !otherCloudConflicts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(
-                        conflict.cloudMissing
-                            ? String(localized: "Conflit de sauvegarde iCloud : la sauvegarde iCloud a disparu, alors que cet appareil en a une (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))).")
-                            : String(localized: "Conflit de sauvegarde iCloud : cet appareil (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))) et \(r.cloudDeviceKind) (\(CloudSaveSyncReport.formatDate(r.cloudSaved)), \(CloudSaveSyncReport.formatSize(r.cloudSize))) ont tous deux modifié la sauvegarde."),
-                        systemImage: "exclamationmark.icloud"
-                    )
-                    .font(Theme.body(13, .medium)).foregroundStyle(Theme.warn)
-                    .fixedSize(horizontal: false, vertical: true)
-                    HStack(spacing: 16) {
-                        Button("Garder local") {
-                            cloudProbeGen &+= 1
-                            CloudSavesBookmark.setOneShotChoice(conflict.localChoice, for: id)
-                            cloudConflict = nil
-                            feedback = (String(localized: "Sauvegarde locale choisie : elle sera envoyée sur iCloud au prochain lancement."), true)
-                        }
-                        .font(Theme.body(13, .semibold)).foregroundStyle(Theme.warn)
-                        .disabled(chain.running)
-                        .accessibilityIdentifier("game-icloud-keep-local")
-                        if let cloudChoice = conflict.cloudChoice {
-                            Button("Garder iCloud") {
+                    if let conflict = cloudConflict {
+                        let r = conflict.report
+                        Label(
+                            conflict.cloudMissing
+                                ? String(localized: "Conflit de sauvegarde iCloud : la sauvegarde iCloud a disparu, alors que cet appareil en a une (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))).")
+                                : r.localErased
+                                ? String(localized: "La sauvegarde a été effacée sur cet appareil. iCloud garde la dernière (\(CloudSaveSyncReport.formatDate(r.cloudSaved)), \(CloudSaveSyncReport.formatSize(r.cloudSize))) : touche « Garder iCloud » pour la reprendre.")
+                                : String(localized: "Conflit de sauvegarde iCloud : cet appareil (\(CloudSaveSyncReport.formatDate(r.localSaved)), \(CloudSaveSyncReport.formatSize(r.localSize))) et \(r.cloudDeviceKind) (\(CloudSaveSyncReport.formatDate(r.cloudSaved)), \(CloudSaveSyncReport.formatSize(r.cloudSize))) ont tous deux modifié la sauvegarde."),
+                            systemImage: "exclamationmark.icloud"
+                        )
+                        .font(Theme.body(13, .medium)).foregroundStyle(Theme.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                        HStack(spacing: 16) {
+                            Button("Garder local") {
                                 cloudProbeGen &+= 1
-                                CloudSavesBookmark.setOneShotChoice(cloudChoice, for: id)
+                                CloudSavesBookmark.setOneShotChoice(conflict.localChoice, for: id)
                                 cloudConflict = nil
-                                feedback = (String(localized: "Sauvegarde iCloud choisie : elle sera chargée au prochain lancement."), true)
+                                feedback = (r.localErased ? String(localized: "Rien n'est repris d'iCloud : ta prochaine sauvegarde y remplacera l'ancienne.")
+                                    : String(localized: "Sauvegarde locale choisie : elle sera envoyée sur iCloud au prochain lancement."), true)
                             }
-                            .font(Theme.body(13, .semibold)).foregroundStyle(Theme.accent)
+                            .font(Theme.body(13, .semibold)).foregroundStyle(Theme.warn)
                             .disabled(chain.running)
-                            .accessibilityIdentifier("game-icloud-keep-cloud")
+                            .accessibilityIdentifier("game-icloud-keep-local")
+                            if let cloudChoice = conflict.cloudChoice {
+                                Button("Garder iCloud") {
+                                    cloudProbeGen &+= 1
+                                    CloudSavesBookmark.setOneShotChoice(cloudChoice, for: id)
+                                    cloudConflict = nil
+                                    feedback = (String(localized: "Sauvegarde iCloud choisie : elle sera chargée au prochain lancement."), true)
+                                }
+                                .font(Theme.body(13, .semibold)).foregroundStyle(Theme.accent)
+                                .disabled(chain.running)
+                                .accessibilityIdentifier("game-icloud-keep-cloud")
+                            }
+                        }
+                    }
+                    if !otherCloudConflicts.isEmpty {
+                        let reg = AccountUsersLogic.readRegistry(gameDir: Engine.gameDir(id)) ?? .defaultSingle
+                        ForEach(otherCloudConflicts, id: \.user) { other in
+                            let accountName = AccountUsersLogic.displayName(for: other.user, in: reg)
+                            Label(
+                                String(localized: "Conflit iCloud sur le compte \(accountName) : ouvre ce compte pour choisir quelle sauvegarde garder."),
+                                systemImage: "exclamationmark.icloud"
+                            )
+                            .font(Theme.body(13, .medium)).foregroundStyle(Theme.warn)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                 }
@@ -1538,9 +1572,12 @@ struct GameSheet: View {
         let tid = id
         guard !ExportedGame.isPlayer, CloudSavesBookmark.hasBookmark, !tid.isEmpty else {
             cloudConflict = nil
+            otherCloudConflicts = []
             return
         }
+        let activeSlot = Saves.activeUser(for: tid)
         cloudConflict = CloudSavesBookmark.pendingConflict(for: tid)
+        otherCloudConflicts = CloudSavesBookmark.pendingConflicts(for: tid, excludingUser: activeSlot)
         guard !chain.running, shelf.playing == nil else { return }
         Task.detached(priority: .utility) {
             let slot = Saves.activeUser(for: tid)
@@ -1548,7 +1585,9 @@ struct GameSheet: View {
             _ = CloudSavesBookmark.probeAndRecordConflict(saveDir: Saves.liveSave(tid, user: slot).path, titleID: tid, userSlot: Int32(slot - 1), waitMs: 5_000)
             await MainActor.run {
                 guard self.cloudProbeGen == gen, self.id == tid else { return }
+                let currentSlot = Saves.activeUser(for: tid)
                 self.cloudConflict = CloudSavesBookmark.pendingConflict(for: tid)
+                self.otherCloudConflicts = CloudSavesBookmark.pendingConflicts(for: tid, excludingUser: currentSlot)
             }
         }
     }
@@ -1571,6 +1610,25 @@ struct GameSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warn.opacity(0.28), lineWidth: 1))
                     )
                     .accessibilityIdentifier("game-update-recommended")
+            }
+        }
+    }
+
+    private var apple9NoticeBanner: some View {
+        Group {
+            if !id.isEmpty, Apple9TableLogic.needsNotice(titleID: id, table: Self.apple9Table, supportsApple9: DeviceCompat.supportsApple9) {
+                Label("Ce jeu demande une puce A17 Pro ou M3. Sur une puce plus ancienne, des objets peuvent manquer.", systemImage: "exclamationmark.triangle.fill")
+                    .font(Theme.body(12))
+                    .foregroundStyle(Theme.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 14).padding(.vertical, 10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(Theme.warn.opacity(0.12))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Theme.warn.opacity(0.28), lineWidth: 1))
+                    )
+                    .accessibilityIdentifier("game-apple9-notice")
             }
         }
     }
@@ -1686,7 +1744,7 @@ struct GameSheet: View {
         let reloadRefused = wasPlay && ibuilder_boot_refused_reload() != 0
         // the app must be opened again before a game can start: the game screen said so, nothing of this game failed
         if reloadRefused { diagnosis = nil; return }
-        diagnosis = await CrashDoctor.diagnose(rc: rc, container: chain.lastRunContainer, wasPlay: wasPlay)
+        diagnosis = await CrashDoctor.diagnose(rc: rc, container: chain.lastRunContainer, wasPlay: wasPlay, refusedReason: chain.lastResult)
         // « plante » is said of a game that ran: not of a failed build nor of a launch refused before its start
         guard diagnosis?.gameStarted != false,
               CrashDoctorLogic.gameRan(wasPlay: wasPlay, hostSpent: ibuilder_host_spent() != 0, reloadRefused: reloadRefused) else { return }
@@ -1765,6 +1823,40 @@ struct GameSheet: View {
         }.buttonStyle(.plain).disabled(id.isEmpty || savesActionBusy)
     }
 
+    private func snapshotTexts(_ s: Saves.Snapshot, beside: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(Self.relativeDateText(s.date))
+                .font(Theme.body(14, .semibold))
+                .foregroundStyle(Theme.text)
+            Text(verbatim: "\(Saves.humanStamp.string(from: s.date)) · \(SaveProfilesLogic.rowText(s.origin.label, profile: s.profileName)) · \(byteText(s.bytes))")
+                .font(Theme.body(11))
+                .foregroundStyle(Theme.muted)
+                .frame(idealWidth: beside ? 80 : nil, alignment: .leading)   // this line may wrap, but stays legible when the relative date above it is short ("hier", "gestern")
+        }
+    }
+
+    @ViewBuilder private func snapshotActions(_ s: Saves.Snapshot, _ accentColor: Color) -> some View {
+        Button("Restaurer") { restoring = s }.font(Theme.body(13, .semibold)).foregroundStyle(savesActionBusy ? Theme.dim : accentColor)
+            .lineLimit(1).fixedSize()
+            .disabled(savesActionBusy)
+        Button { exportSnapshotArchive(s) } label: {
+            Image(systemName: "square.and.arrow.up").foregroundStyle(savesActionBusy ? Theme.dim : Theme.muted)
+        }
+        .disabled(savesActionBusy)
+        SendToSourceMenu(file: s.payload, kind: .save, title: s.folder, components: UploadStore.components(for: s)) {
+            HStack(spacing: 4) {
+                Image(systemName: "icloud.and.arrow.up").font(.system(size: 11, weight: .semibold))
+                Text("Envoyer").font(Theme.body(11, .semibold)).lineLimit(1).fixedSize()
+            }
+            .foregroundStyle(accentColor)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(accentColor.opacity(0.16)))
+        }
+        Button { deleteCandidate = s } label: { Image(systemName: "trash").foregroundStyle(savesActionBusy ? Theme.dim : Theme.error.opacity(0.8)) }
+            .disabled(savesActionBusy)
+    }
+
     private func savesCard(palette: CoverPalette) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             // five actions do not fit beside the title on a 375–393 pt iPhone: the title goes above them, then they split in two rows.
@@ -1791,6 +1883,11 @@ struct GameSheet: View {
                     HStack(spacing: 16) { copySaveAction(palette.bright); shareSaveAction(palette.bright) }
                     remoteSaveAction(palette.bright)
                 }
+                // the largest text sizes: two do not fit side by side either
+                VStack(alignment: .leading, spacing: 10) {
+                    SectionLabel(title: "Sauvegardes")
+                    importSaveAction(palette.bright); saveTimelineAction(); copySaveAction(palette.bright); shareSaveAction(palette.bright); remoteSaveAction(palette.bright)
+                }
             }
             if saveBusy {
                 ProgressView().controlSize(.small)
@@ -1799,36 +1896,30 @@ struct GameSheet: View {
                 Text("Aucune copie. Une copie se fait toute seule avant chaque partie, et au lancement suivant si la sauvegarde a changé ; la frise garde tout sur 24 h, puis une copie par jour pendant 2 semaines, puis une par semaine.").font(Theme.body(12)).foregroundStyle(Theme.muted)
             }
             ForEach(snaps.prefix(5)) { s in
-                HStack(spacing: 10) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(Self.relativeDateText(s.date))
-                            .font(Theme.body(14, .semibold))
-                            .foregroundStyle(Theme.text)
-                        Text(verbatim: "\(Saves.humanStamp.string(from: s.date)) · \(s.origin.label) · \(byteText(s.bytes))")
-                            .font(Theme.body(11))
-                            .foregroundStyle(Theme.muted)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button("Restaurer") { restoring = s }.font(Theme.body(13, .semibold)).foregroundStyle(savesActionBusy ? Theme.dim : palette.bright)
-                        .lineLimit(1).fixedSize()
-                        .disabled(savesActionBusy)
-                    Button { exportSnapshotArchive(s) } label: {
-                        Image(systemName: "square.and.arrow.up").foregroundStyle(savesActionBusy ? Theme.dim : Theme.muted)
-                    }
-                    .disabled(savesActionBusy)
-                    SendToSourceMenu(file: s.payload, kind: .save, title: s.folder, components: UploadStore.components(for: s)) {
-                        HStack(spacing: 4) {
-                            Image(systemName: "icloud.and.arrow.up").font(.system(size: 11, weight: .semibold))
-                            Text("Envoyer").font(Theme.body(11, .semibold)).lineLimit(1).fixedSize()
+                let uploadKey = UploadStore.key(file: s.payload, kind: .save)
+                let uploadStacked = !uploads.running(uploadKey).isEmpty || uploads.last?.key == uploadKey
+                // the date on one line beside the buttons; when there is no room for it (large text, German), or while an upload / its result alert for this snapshot is active, the buttons stay under the texts
+                Group {
+                    if uploadStacked {
+                        VStack(alignment: .leading, spacing: 6) {
+                            snapshotTexts(s, beside: false)
+                            FlowLayout(spacing: 10) { snapshotActions(s, palette.bright) }
                         }
-                        .foregroundStyle(palette.bright)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Capsule().fill(palette.bright.opacity(0.16)))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 10) {
+                                snapshotTexts(s, beside: true)
+                                Spacer()
+                                snapshotActions(s, palette.bright)
+                            }
+                            VStack(alignment: .leading, spacing: 6) {
+                                snapshotTexts(s, beside: false)
+                                FlowLayout(spacing: 10) { snapshotActions(s, palette.bright) }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
-                    Button { deleteCandidate = s } label: { Image(systemName: "trash").foregroundStyle(savesActionBusy ? Theme.dim : Theme.error.opacity(0.8)) }
-                        .disabled(savesActionBusy)
                 }
                 .buttonStyle(.plain)
             }
@@ -2074,7 +2165,7 @@ struct GameSheet: View {
         var total: Int64 = 0
         let direct = root.appendingPathComponent(tid, isDirectory: true)
         if fm.fileExists(atPath: direct.path) {
-            total += Storage.sizeOffMain(direct)
+            total += Storage.size(of: direct)
         }
         if let profiles = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) {
             for profileDir in profiles {
@@ -2083,7 +2174,7 @@ struct GameSheet: View {
                 guard isDir else { continue }
                 let candidate = profileDir.appendingPathComponent(tid, isDirectory: true)
                 if fm.fileExists(atPath: candidate.path) {
-                    total += Storage.sizeOffMain(candidate)
+                    total += Storage.size(of: candidate)
                 }
             }
         }
@@ -2129,54 +2220,23 @@ struct GameSheet: View {
         restoreCancel = cancel
         remoteBackupError = nil
         Task {
-            let tmp = FileManager.default.temporaryDirectory
-                .appendingPathComponent("nas-save-\(UUID().uuidString).zip")
-            let dl = await SourceRemoteFiles.download(remote, to: tmp, cancel: cancel) { done, total in
-                let fraction = total > 0 ? min(1, Double(done) / Double(total)) : 0
-                Task { @MainActor in if restoringBackupID == remote.id { restoreProgress = fraction } }
-            }
-            if case .failure(let err) = dl {
-                try? FileManager.default.removeItem(at: tmp)
-                restoringRemoteBackup = false
-                restoringBackupID = nil
-                restoreCancel = nil
-                // the list stays open with the reason: another backup (or another try) is one tap away
-                remoteBackupError = err.isCancelled ? nil : err.text
-                if pinFirst { feedback = remoteBackupError.map { ($0, false) }; remoteBackupError = nil }
-                return
-            }
-            // the download took time: a build (or a hot re-assembly) may have started meanwhile and now reads that save folder
-            if chain.running || cancel.isSet {
-                try? FileManager.default.removeItem(at: tmp)
-                restoringRemoteBackup = false
-                restoringBackupID = nil
-                restoreCancel = nil
-                remoteBackupError = cancel.isSet ? nil
-                    : String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant.")
-                if pinFirst { feedback = remoteBackupError.map { ($0, false) }; remoteBackupError = nil }
-                return
-            }
-            // nothing is lost: the current save is kept (manual, pinned) off the main thread before the NAS one takes its place; no snapshot, no replacement
-            let outcome: (String, Bool) = await Task.detached(priority: .userInitiated) {
-                defer { try? FileManager.default.removeItem(at: tmp) }
-                if pinFirst, Saves.hasLiveSaveData(tid, user: user) {
-                    guard let kept = Saves.snapshot(titleID: tid, user: user, origin: .manuelle, label: "avant-sync-nas") else {
-                        return (String(localized: "Impossible de garder la sauvegarde actuelle : restauration annulée."), false)
-                    }
-                    if !Saves.setPinned(kept, true) { RunJournal.app("sync NAS : snapshot \(kept.folder) créé mais non épinglé (\(tid))") }
+            let outcome = await SourceRemoteFiles.restoreSave(remote, titleID: tid, gameName: gameName, user: user, cancel: cancel, before: { [chain] in
+                // the download took time: a build (or a hot re-assembly) may have started meanwhile and now reads that save folder
+                if await chain.running { return String(localized: "Un build est en cours : la sauvegarde ne peut pas être remplacée maintenant.") }
+                // nothing is lost: the current save is kept (manual, pinned) before the NAS one takes its place; no snapshot, no replacement
+                guard pinFirst, Saves.hasLiveSaveData(tid, user: user) else { return nil }
+                guard let kept = Saves.snapshot(titleID: tid, user: user, origin: .manuelle, label: "avant-sync-nas") else {
+                    return String(localized: "Impossible de garder la sauvegarde actuelle : restauration annulée.")
                 }
-                switch dl {
-                case .success(let zipURL):
-                    let res = JKSV.importBackup(from: zipURL, titleID: tid, gameName: gameName, user: user)
-                    return (res.message, res.ok)
-                case .failure(let err):
-                    return (err.text, false)
-                }
-            }.value
+                if !Saves.setPinned(kept, true) { RunJournal.app("sync NAS : snapshot \(kept.folder) créé mais non épinglé (\(tid))") }
+                return nil
+            }) { fraction in
+                if restoringBackupID == remote.id { restoreProgress = fraction }
+            }
             restoringRemoteBackup = false
             restoringBackupID = nil
             restoreCancel = nil
-            if outcome.1 {
+            if outcome?.ok == true {
                 showRemoteBackups = false
                 feedback = outcome
                 if user == 1 { SaveSyncCheck.shared.clear(titleID: tid) }
@@ -2184,7 +2244,8 @@ struct GameSheet: View {
             } else if pinFirst {
                 feedback = outcome
             } else {
-                remoteBackupError = outcome.0
+                // the list stays open with the reason: another backup (or another try) is one tap away
+                remoteBackupError = outcome?.text
             }
             reload()
         }
@@ -2210,14 +2271,17 @@ struct GameSheet: View {
             .accessibilityIdentifier("game-pack-progress")
         } else {
             let packExt = ".shaders.tar"
+            let buildingThisGame = resolvedItem.state == .building || (chain.buildRunning && chain.lastRunGameID?.caseInsensitiveCompare(id) == .orderedSame)
             Button { packShare.start(titleID: id, flags: game?.flags ?? 0) } label: {
                 ListRow(title: "Partager le pack de shaders", value: packExt, symbol: "square.and.arrow.up",
-                        caption: packShare.running == nil
-                            ? "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre \(DeviceCompat.deviceWord) (aucun fichier du jeu)."
-                            : "Un autre pack de shaders est en préparation.")
+                        caption: buildingThisGame
+                            ? "Build en cours pour ce jeu : attends la fin avant de partager le pack de shaders."
+                            : packShare.running == nil
+                                ? "Exporte les shaders déjà traduits via AirDrop ou Fichiers pour un autre \(DeviceCompat.deviceWord) (aucun fichier du jeu)."
+                                : "Un autre pack de shaders est en préparation.")
             }
             .buttonStyle(.plain)
-            .disabled(packShare.running != nil)
+            .disabled(packShare.running != nil || buildingThisGame)
         }
     }
 
@@ -2268,20 +2332,6 @@ struct GameSheet: View {
 
 extension URL: Identifiable { public var id: String { absoluteString } }
 
-extension Storage {
-    /// `size(of:)` is main-actor in `Storage`; the sheet measures big folders off the main thread.
-    nonisolated static func sizeOffMain(_ url: URL) -> Int64 {
-        let fm = FileManager.default
-        var total: Int64 = 0
-        let e = fm.enumerator(at: url, includingPropertiesForKeys: [.fileSizeKey, .totalFileAllocatedSizeKey], options: [], errorHandler: nil)
-        while let f = e?.nextObject() as? URL {
-            let v = try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            total += Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
-        }
-        return total
-    }
-}
-
 struct ShareSheet: UIViewControllerRepresentable {
     let url: URL
     func makeUIViewController(context: Context) -> UIActivityViewController {
@@ -2290,9 +2340,7 @@ struct ShareSheet: UIViewControllerRepresentable {
         // emptied tmp/, hundreds of megabytes for a shader pack. The user's own files (captures, IPAs in Documents) are never touched.
         let url = self.url
         vc.completionWithItemsHandler = { _, _, _, _ in
-            if TempSweepLogic.removeAfterShare(url, tmpRoot: FileManager.default.temporaryDirectory) {
-                try? FileManager.default.removeItem(at: url)
-            }
+            TempSweepLogic.shared([url])
         }
         return vc
     }
@@ -2303,8 +2351,11 @@ struct ShareSheet: UIViewControllerRepresentable {
 struct CapturePreviewSheet: View {
     let url: URL
     let onShare: () -> Void
-    let onDelete: () -> Void
+    /// The file is gone: the caller closes this and reads its list again.
+    let onDeleted: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var confirmDelete = false
+    @State private var deleteFailed = false
 
     var body: some View {
         NavigationStack {
@@ -2317,14 +2368,30 @@ struct CapturePreviewSheet: View {
                         .padding()
                 }
             }
+            .safeAreaInset(edge: .bottom) {
+                if deleteFailed {
+                    Text("La capture n'a pas pu être supprimée.")
+                        .font(Theme.body(13, .medium)).foregroundStyle(Theme.error)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding()
+                        .accessibilityIdentifier("capture-delete-failed")
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Fermer") { dismiss() }
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button(action: onShare) { Image(systemName: "square.and.arrow.up") }
-                    Button(role: .destructive, action: onDelete) { Image(systemName: "trash") }
+                    Button(role: .destructive) { deleteFailed = false; confirmDelete = true } label: { Image(systemName: "trash") }
                 }
+            }
+            // there is no way back from a deleted capture
+            .alert("Supprimer cette capture ?", isPresented: $confirmDelete) {
+                Button("Supprimer", role: .destructive) {
+                    if GameCaptures.delete(url) { onDeleted() } else { deleteFailed = true }
+                }
+                Button("Annuler", role: .cancel) {}
             }
         }
         .preferredColorScheme(.dark)
@@ -2457,6 +2524,8 @@ private struct GameAirBadgeCard: View {
     @Environment(\.gameOnAccent) private var gameOnAccent
 
     var body: some View {
+        // the preparation's own plan, which it keeps up to date: the sheet's is read when the page appears, and a run that ends (or « Refaire ») does not read it again
+        let plan = prep.plan(titleID) ?? self.plan
         let totalAll = plan.airCount + plan.total
         let airPct = totalAll > 0 ? Int((Double(plan.airCount) * 100.0 / Double(totalAll)).rounded()) : 0
         let running = prep.isCurrent(titleID)
@@ -2523,11 +2592,7 @@ private struct GameAirBadgeCard: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface()
     }
 }
 

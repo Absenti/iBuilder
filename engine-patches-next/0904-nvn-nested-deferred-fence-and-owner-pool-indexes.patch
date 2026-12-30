@@ -1,0 +1,2411 @@
+# 0904-nvn-nested-deferred-fence-and-owner-pool-indexes
+#
+# Port upstream seedds/nxnative (MIT):
+# - 1de6f8f48 (gfx/nvn: inherit completed fence for nested deferred releases)
+# - 8be2d719f (nvn/owner: index pool-finalize tables and use os_unfair_lock for g_smu)
+#
+# Summary:
+# - Inherit the draining wrapper's completed fence (t_defer_in / t_defer_fence) in
+#   defer_obj_release / defer_obj_unref during defer_drain and defer_drain_buffers,
+#   add defer_drain_wait(), and mark retired NvPkg instances so pkg_shared() cannot
+#   hand out a retiring package.
+# - Index g_image_desc (g_image_desc_pool), g_treg (g_treg_pool), g_vc (g_vc_pool),
+#   and g_alias (g_alias_pool) by memory pool for O(k) pool finalization; add fast
+#   empty guard to tb2_gone_clear() and object_getClass() fast check in
+#   mtl_alias_drop_pool().
+# - Convert g_smu and g_cpu_tex_mu from pthread_mutex_t to os_unfair_lock (with
+#   os_unfair_lock_trylock in defer_drain()) after auditing lock order (g_rmu ->
+#   g_smu -> g_cpu_tex_mu, zero recursive acquisition).
+#
+# iBuilderNX adaptations & teardown:
+# - Converted iBuilderNX-only g_smu call sites: mlz_release() in nvn_mtl.m,
+#   rh_mem_trim_sub_begin() in nvn_rt_recycle.inc (also clearing g_vc_pool before
+#   g_vc to prevent dangling pointers), t_memless.m, and t_memless_ab.m.
+# - Added full teardown cleanup of g_vc_pool, g_treg_pool, g_image_desc_pool in
+#   nvn_teardown.inc and g_alias_pool + g_ghost_names in own_teardown().
+# - Preserved rows_src check in big_drop_chunk_textures() and our fam_decompress()
+#   signature; fixed a drain race in t_pool_cow_residency.m line 162 under
+#   DM_NVN_FAST_WAKE=1 by switching defer_drain() to defer_drain_wait() (matching
+#   1de6f8f48's pattern in t_pkg_evict.m / t_sparse_seg.m).
+#
+# Tests:
+# - BEFORE 1de6f8f48: t_pkg_evict (MTL_DEBUG_LAYER=1): 94 checks, 1 failed
+#   (FAIL: the freed copy left the residency set).
+# - AFTER 1de6f8f48 + 8be2d719f (MTL_DEBUG_LAYER=1):
+#   - t_serial_owner: 261/261
+#   - t_pool_cow_residency: 63/63 (10/10 consecutive runs, default + FAST_WAKE=0)
+#   - t_pkg_evict: 94/94 (FAST_WAKE=1 & 0)
+#   - t_pkg_share: 13/13
+#   - t_cpu_tex: 30/30
+#   - t_sparse_seg: 190/190 (FAST_WAKE=1 & 0)
+#   - t_alias_takeover: 69/69
+#   - t_vc_lifetime: 32/32
+#   - t_dead_targets: 56/56
+#   - t_pool_notes: 163/163
+#   - t_rt_recycle: 74/74
+#   - t_srgb_alias: 15/15
+#   - t_storage_pair: 87/87
+#   - t_upgrade_alias: 46/46
+#   - t_present_lifetime: 81/81
+#   - t_view_reuse: 38/38
+#   - t_img_pool: 109/109
+#   - t_mtl_teardown: passed
+#   - nvn_replay: builds cleanly
+#   - t_memless: builds and runs without lock issues (990 checks, 1 pre-existing
+#     unrelated failure in D24S8 stencil check line 291)
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -1967,8 +1967,11 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
+     // After the entry is in: a feedback handler stores g_done before it drains, so either its drain finds the entry or this load sees its fence
+     if (fence <= atomic_load(&g_done)) defer_kick();
+ }
+-static void defer_obj_release(id obj) { defer_obj_at(obj, 0, g_fence + 1); }
+-static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, g_fence + 1); }
++static _Thread_local int t_defer_in;
++static _Thread_local uint64_t t_defer_fence;
++// Nested retirements from a deferred wrapper's -dealloc (e.g. NvPkg, NvSparseTbuf) inherit the wrapper's already-completed fence instead of re-deferring behind g_fence + 1.
++static void defer_obj_release(id obj) { defer_obj_at(obj, 0, t_defer_in ? t_defer_fence : g_fence + 1); }
++static void defer_obj_unref(id obj) { defer_obj_at(obj, 1, t_defer_in ? t_defer_fence : g_fence + 1); }
+ // Its own autorelease pool: mtl_sub_begin drains before it pushes the submission's pool, on the guest submit thread, whose implicit pool is never drained. The weak-table lookups and the residency-set removal
+ // autorelease the retired object, so whatever that thread drained (instead of the completion handler, which wins the race only when the CPU is idle) stayed alive for good: in Metroid Dread every
+ // re-upload of its map mask kept the old texture and its 32 MB upload staging block, and GPU memory grew by several GB within minutes under CPU load.
+@@ -1993,9 +1996,9 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
+         if (!d->keep_resident && [d->object conformsToProtocol:@protocol(MTLResource)]) { if (!res_ready) res_ready = [NSMutableArray array]; [res_ready addObject:d]; }
+         else [rest addObject:d];
+     }
+-    if (res_ready && !pthread_mutex_trylock(&g_smu)) {
++    if (res_ready && os_unfair_lock_trylock(&g_smu)) {
+         for (NvDeferredRelease *d in res_ready) if (!own_retire_locked(d->object)) d->keep_resident = 1;
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+     } else if (res_ready) {
+         ready = rest; back = (int)res_ready.count;
+         pthread_mutex_lock(&g_deferred_mu); [g_deferred addObjectsFromArray:res_ready]; pthread_mutex_unlock(&g_deferred_mu);
+@@ -2013,7 +2016,11 @@ static void defer_obj_at(id obj, int keep_resident, uint64_t fence) {
+             pthread_mutex_unlock(&g_res_mu);
+             if (registered) res_remove((id<MTLResource>)obj);
+         }
++        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
++        t_defer_in = 1; t_defer_fence = d->fence;
+         d->object = nil;
++        obj = nil;   // drop the strong local inside the scope so ARC runs -dealloc while t_defer_in is set
++        t_defer_in = prev_in; t_defer_fence = prev_f;
+     }
+ } if (draining) { pthread_mutex_lock(&g_deferred_mu); if (!--g_deferred_draining) pthread_cond_broadcast(&g_deferred_cv); pthread_mutex_unlock(&g_deferred_mu); } return back; }
+ // Drain every entry ready up to g_done and wait for any concurrent defer_drain() (a feedback handler or defer_kick()) to finish releasing the entries it took. Caller holds no locks.
+@@ -2065,17 +2072,21 @@ static void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
+     }
+     pthread_mutex_unlock(&g_deferred_mu);
+     if (!ready.count) return;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     for (NvDeferredRelease *d in ready) {
+         id obj = d->object;
+         if (obj && [obj conformsToProtocol:@protocol(MTLResource)] && !own_retire_locked(obj)) d->keep_resident = 1;
+         else if (obj && [obj conformsToProtocol:@protocol(MTLTexture)]) d->keep_resident = 0;
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     for (NvDeferredRelease *d in ready) {
+         id obj = d->object;
+         if (!d->keep_resident && [obj conformsToProtocol:@protocol(MTLResource)]) res_remove((id<MTLResource>)obj);
++        int prev_in = t_defer_in; uint64_t prev_f = t_defer_fence;
++        t_defer_in = 1; t_defer_fence = atomic_load(&g_done);
+         d->object = nil;
++        obj = nil;
++        t_defer_in = prev_in; t_defer_fence = prev_f;
+     }
+ } }
+ // A drain off the submit thread for entries whose fence had passed when they were queued. Between submissions no feedback handler comes: Ocarina of Time out of focus waits in
+@@ -7335,7 +7346,10 @@ static int tex_need_pfv(MTLPixelFormat base, MTLPixelFormat view) {
+ static nvn_hmap g_pkg_share = {.klen = 8};   // pool address → malloc'ed nvn_hmap (alias_key → NvPkgRef)
+ // Live GPU-only image descriptions, including those not used yet. A dynamic-resolution family declares its largest image before any particular resolution is used.
+ // Keeping only descriptions here lets its first allocation cover that family exactly, without allocating every resolution or rounding to a power of two.
+-static nvn_hmap g_image_desc = {.klen = 8};   // serial → malloc'ed tex_t, under g_smu
++// Indexed by both serial (for O(1) delete on Finalize) and pool (for O(k) pool finalize and resolution-family lookup) under g_smu.
++typedef struct image_desc_ent { tex_t t; struct image_desc_ent *prev, *next; } image_desc_ent;
++static nvn_hmap g_image_desc = {.klen = 8};        // serial → malloc'ed image_desc_ent, under g_smu
++static nvn_hmap g_image_desc_pool = {.klen = 8};   // pool → head of image_desc_ent list, under g_smu
+ // GPU-written compressible images and render targets, with or without the image flag: Ocarina of Time's dynamic-resolution depth buffer (COMPRESSIBLE alone, a VIRTUAL pool) made
+ // 15 live Depth32Float descriptions of 1,882-1,920 pixels at one offset, 14.5 MB each, until they shared a heap. Display, video, linear and sparse images keep their own path
+ enum { IMAGE_NOT_SHARED = NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET };
+@@ -7343,12 +7357,36 @@ static int image_shape(const tex_t *t) {
+     return t && t->pool && !t->has_layout && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && !(t->d.flags & IMAGE_NOT_SHARED)
+         && t->d.target == NVN_TEXTURE_TARGET_2D && t->d.depth == 1 && t->d.levels == 1 && t->d.samples <= 1 && !t->d.stride;
+ }
++static void image_desc_unlink_locked(image_desc_ent *e) {
++    uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
++    if (e->prev) e->prev->next = e->next;
++    else if (e->next) nvn_hm_put(&g_image_desc_pool, &pk, e->next);
++    else nvn_hm_del(&g_image_desc_pool, &pk);
++    if (e->next) e->next->prev = e->prev;
++    e->prev = e->next = NULL;
++}
++static void image_desc_put_locked(image_desc_ent *e) {
++    image_desc_ent *old = nvn_hm_put(&g_image_desc, &e->t.serial, e);
++    if (old) { image_desc_unlink_locked(old); free(old); }
++    uint64_t pk = (uint64_t)(uintptr_t)e->t.pool;
++    image_desc_ent *head = nvn_hm_get(&g_image_desc_pool, &pk);
++    e->prev = NULL; e->next = head;
++    if (head) head->prev = e;
++    nvn_hm_put(&g_image_desc_pool, &pk, e);
++}
++static void image_desc_del_locked(uint64_t serial) {
++    image_desc_ent *e = nvn_hm_del(&g_image_desc, &serial);
++    if (!e) return;
++    image_desc_unlink_locked(e);
++    free(e);
++}
+ static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
+-    for (uint32_t i = 0; i < g_image_desc.cap;) {
+-        if (g_image_desc.vals[i] && ((tex_t *)g_image_desc.vals[i])->pool == pool) {
+-            uint64_t serial; memcpy(&serial, g_image_desc.keys + (size_t)i * 8, 8);
+-            free(nvn_hm_del(&g_image_desc, &serial));   // deletion shifts entries: examine this slot again
+-        } else i++;
++    uint64_t pk = (uint64_t)(uintptr_t)pool;
++    for (image_desc_ent *e = nvn_hm_del(&g_image_desc_pool, &pk); e;) {
++        image_desc_ent *nx = e->next;
++        nvn_hm_del(&g_image_desc, &e->t.serial);
++        free(e);
++        e = nx;
+     }
+ }
+ // On memory pool Finalize, the pool's textures and the serial entries that name them go (own_pool_finalize_locked says why), its image descriptions go, then its texture IDs
+@@ -7364,18 +7402,19 @@ static void image_desc_drop_pool(const void *pool) {   // caller holds g_smu
+ static void ua_upgrade(id<MTLTexture> old_base, id<MTLTexture> new_base);
+ static void ua_note_write(const tex_t *t, id<MTLTexture> mt, int is_clear, int zero_clear);
+ static void ua_note_cpu_write(const tex_t *t, id<MTLTexture> mt);
++static void pkg_mark_retired_locked(id o);
+ // The serial tables, the sharing table, the change generation and retirement's eligibility are nvn_owner.m's (nvn_owner.h). What it asks of the replay layer:
+-void own_hook_drop(id o, int keep_resident) { if (keep_resident) defer_obj_unref(o); else defer_obj_release(o); }   // released once the submission in flight completes
++void own_hook_drop(id o, int keep_resident) { if (!keep_resident) pkg_mark_retired_locked(o); if (keep_resident) defer_obj_unref(o); else defer_obj_release(o); }   // released once the submission in flight completes
+ uint64_t own_hook_submission(void) { return g_fence + 1; }
+ uint64_t own_hook_frame(void) { return atomic_load(&g_cur_frame); }
+ void mtl_tex_init(const tex_t *t) {
+     if (!t->serial) return;
+     movie_tex_reinit(t);
+-    tex_t *desc = image_shape(t) ? malloc(sizeof *desc) : NULL; if (desc) *desc = *t;
+-    pthread_mutex_lock(&g_smu);
++    image_desc_ent *desc = image_shape(t) ? calloc(1, sizeof *desc) : NULL; if (desc) desc->t = *t;
++    os_unfair_lock_lock(&g_smu);
+     own_tex_live_put_locked(t);
+-    if (desc) free(nvn_hm_put(&g_image_desc, &t->serial, desc));
+-    pthread_mutex_unlock(&g_smu);
++    if (desc) image_desc_put_locked(desc);
++    os_unfair_lock_unlock(&g_smu);
+     if (t->pool && !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && t->mem && t->L.size) {
+         int block_linear = t->d.target != NVN_TEXTURE_TARGET_BUFFER &&
+                            !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET));
+@@ -7414,7 +7453,7 @@ int mtl_tex_init_gl(tex_t *t, uint32_t name) {
+ static void vc_set_free(void *p);
+ @class NvWtAlias;
+ struct nvn_sparse_runs;
+-@interface NvPkg : NSObject { @public struct nvn_sparse_runs *runs; id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t mip_skip, sp_untracked; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
++@interface NvPkg : NSObject { @public struct nvn_sparse_runs *runs; id<MTLTexture> tex, spare, view; vc_set *tex_views, *sample_views; uint64_t stamp, seen, hash, spare_fence, spare_t, vgen, vseen, wseen, sub, own, lost_gen, size, movie_gen; uintptr_t mem; const void *pool; uint32_t used_tu; const void *span; int sparse, vbase, part; uint8_t mip_skip, sp_untracked, retired; uint8_t *edge[2]; uint32_t edge_n[2], stored; id ps; id<MTLBuffer> eb; uint64_t *ph, up_frame, up_sub; uint32_t nph, missed; _Atomic int wt_ok; _Atomic uint64_t wt_gen, wt_own_gen, wt_stamp; uint64_t wt_flushed, wt_own_flushed; tex_t *wt_t; NvWtAlias *wt_alias; } @end   // hash: full hash of the uploaded content under DM_NVN_DIRTYCHECK; span: its tracked range (nvn_dirty_span, NULL = untracked);
+ // sparse: in a sparse virtual pool, read through its page table (hle_nvn.c nvn_sparse_*), vgen the page table's generation at the upload and vseen at the last look; view: what it is bound as (sparse_view)
+ // runs: the physical memory behind it, kept between looks (nvn_sparse_since_kept)
+ // ps: its placement sparse texture (NvSparse, sparse_make), which tex is: mapped and uploaded tile by tile (sparse_sync)
+@@ -7439,6 +7478,9 @@ static void pkg_edge_heap_sub(size_t n) {
+ @implementation NvPkg
+ - (void)dealloc { free(runs); vc_set_free(tex_views); vc_set_free(sample_views); defer_obj_release(tex); if (view) defer_obj_unref(view); defer_obj_release(spare); if (eb) defer_obj_release(eb); else { for (int i = 0; i < 2; i++) if (edge[i]) { pkg_edge_heap_sub(edge_n[i]); free(edge[i]); } } free(ph); free(wt_t); }
+ @end
++static void pkg_mark_retired_locked(id o) {
++    if ([o isKindOfClass:[NvPkg class]] && !own_holds_locked((__bridge const void *)o)) ((NvPkg *)o)->retired = 1;
++}
+ // On the object of a texture that holds, without BC formats, blocks its storage lacks (set by gsb_missed): its storage is no source for another texture's (gsb_copy_blocks)
+ static char g_gsb_lacks_key;
+ static void gsb_lacks_clear(NvPkg *pk) { if (no_bc()) objc_setAssociatedObject(pk, &g_gsb_lacks_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }   // uploaded whole from its storage: they hold the same again
+@@ -7505,7 +7547,7 @@ void mtl_alias_drop_pool(const void *pool) {
+     // a concurrent replay lookup cannot re-create and re-publish a host texture on the finalizing pool between own_pool_finalize_locked and treg_gone,
+     // nor see CPU-written classification dropped before the ID is marked gone ("-[NvPkg buffer]: unrecognized selector", reference/nvn-objects.md).
+     treg_finalize_pool(pool, ^(const uint64_t *gone_sers, size_t ngone) { @autoreleasepool {
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         image_desc_drop_pool(pool);
+         NSMutableSet *pkgs = [NSMutableSet set];   // the pool's packaged textures and any finalized-serial ghost entries of this pool: they end with the pool as its live textures do
+         { uint64_t pkey = (uint64_t)(uintptr_t)pool;   // a later pool at this address holds other bytes (g_pkg_share)
+@@ -7523,12 +7565,13 @@ void mtl_alias_drop_pool(const void *pool) {
+             id go = (__bridge id)own_ghost_ref_locked(gone_sers[i]);
+             if (go) [pkgs addObject:go];
+         }
++        Class pkg_cls = [NvPkg class];
+         own_ghost_each_locked(^(uint64_t serial, id o) {
+             (void)serial;
+-            if ([o isKindOfClass:[NvPkg class]] && ((NvPkg *)o)->pool == pool) [pkgs addObject:o];
++            if (object_getClass(o) == pkg_cls && ((NvPkg *)o)->pool == pool) [pkgs addObject:o];
+         });
+         own_pool_finalize_locked(pool, (__bridge CFSetRef)pkgs);   // the pool's textures and every serial entry that names one (nvn_owner.m; a new epoch: every texture ID takes the slow path once)
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+     } });
+     cpu_tex_drop_pool(pool);
+     movie_tex_drop_pool(pool);
+@@ -7545,9 +7588,9 @@ void mtl_alias_drop_range(const void *pool, const void *base, uint64_t off, uint
+         if (hi > lo) gws_drop_range(lo, hi);
+     }
+     uint64_t *sers = NULL; uint32_t nser = 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_pool_unmap_range_locked(pool, (int64_t)off, (int64_t)(off + size), &sers, &nser);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (nser) {
+         treg_drop_serial_views(sers, nser);
+         free(sers);
+@@ -7568,20 +7611,20 @@ static alias_key tex_alias_key(const tex_t *t) {
+ }
+ static NvPkg *pkg_shared(const tex_t *t) {
+     uint64_t pkey = (uint64_t)(uintptr_t)t->pool; NvPkg *pk = nil;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &pkey);
+     if (pm) {
+         alias_key k = tex_alias_key(t);
+         NvPkgRef *r = hm_get_id(pm, &k);
+-        if (r) { pk = r->pkg; if (!pk) hm_del_id(pm, &k); }   // a dead entry reads as a missing one
++        if (r) { pk = r->pkg; if (!pk || pk->retired) { pk = nil; hm_del_id(pm, &k); } }   // a dead or retired entry reads as a missing one
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return pk;
+ }
+ static void pkg_share_put(const tex_t *t, NvPkg *pk) {
+     alias_key k = tex_alias_key(t); NvPkgRef *r = [NvPkgRef new]; r->pkg = pk;
+     uint64_t pkey = (uint64_t)(uintptr_t)t->pool;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &pkey);
+     if (!pm) {
+         pm = calloc(1, sizeof *pm);
+@@ -7592,7 +7635,7 @@ static void pkg_share_put(const tex_t *t, NvPkg *pk) {
+         pkg_share_compact(pm);
+     }
+     hm_put_id(pm, &k, r);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ // A sparse texture's CPU-write check walks its page table (nvn_sparse_since). A submission sees the CPU writes and the mappings made before it (as NVN's: a map is a CPU call,
+ // not a command), so the replay checks each one once a submission (sub: the submission, g_sub_serial, of its last check). Games remap streamed pages all the time, so the
+@@ -10179,7 +10222,7 @@ static int linear_storage_ok(const tex_t *t) {
+ // retired entries under g_cpu_tex_mu (Ocarina of Time: 2.3 million retired entries in permanent texture heaps after 160 loads from the pause menu). Under g_cpu_tex_mu
+ typedef struct { uintptr_t lo, hi; } cpu_unc;
+ typedef struct { nvn_hmap live, retired, unc; } cpu_pool;
+-static pthread_mutex_t g_cpu_tex_mu = PTHREAD_MUTEX_INITIALIZER;
++static os_unfair_lock g_cpu_tex_mu = OS_UNFAIR_LOCK_INIT;
+ static nvn_hmap g_cpu_pools = {.klen = 8};   // pool key (t->pool, or (void *)1 for a pool-less test texture) → malloc'ed cpu_pool
+ static unsigned g_cpu_tex_n;                 // total live entries across all pools (mtl_cpu_tex_count)
+ static inline uint64_t cpu_pool_key(const void *pool) { return (uint64_t)(uintptr_t)(pool ? pool : (const void *)1); }
+@@ -10195,7 +10238,7 @@ static int linear_storage_ok(const tex_t *t) {
+ }
+ static void cpu_tex_drop_pool(const void *pool) {
+     if (!pool) return;
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     uint64_t k = cpu_pool_key(pool);
+     cpu_pool *cp = nvn_hm_del(&g_cpu_pools, &k);
+     if (cp) {
+@@ -10206,7 +10249,7 @@ static void cpu_tex_drop_pool(const void *pool) {
+         free(cp->unc.keys); free(cp->unc.vals);
+         free(cp);
+     }
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+ }
+ // Storage the GPU writes, by address range: a render target, a texture clear, a copy into a texture or a shader image recorded over it (mtl_tex_gpu_written). tex_cpu_content takes an
+ // uncompressed 2D texture from its storage unless the GPU wrote that storage and the CPU has not written it since. The rule was per pool: Ocarina of Time draws its terrain tiles' normal
+@@ -10440,8 +10483,8 @@ void mtl_tex_cpu_written(const tex_t *t) {
+     uint64_t serial = t->serial;
+     if (!serial) return;
+     // nvn_ft_poll can mark a snapshot after Finalize. Serialize the live check with release (g_smu → g_cpu_tex_mu), so that mark goes straight to retired metadata.
+-    pthread_mutex_lock(&g_smu);
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_smu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     int live = own_tex_live_locked(serial);
+     if (live || (t->pool && t->mem)) {
+         cpu_pool *cp = cpu_pool_get(t->pool, 1);
+@@ -10452,17 +10495,17 @@ void mtl_tex_cpu_written(const tex_t *t) {
+             static int n; if (n++ < 16) MLOG("CPU-written texture ser=%llu %ux%ux%u format %#x target %d levels %u: uploaded / re-uploaded like a swizzled texture", (unsigned long long)serial, t->d.width, t->d.height, t->d.depth, t->d.format, t->d.target, t->d.levels);
+         }
+     }
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+-unsigned mtl_cpu_tex_count(void) { pthread_mutex_lock(&g_cpu_tex_mu); unsigned n = g_cpu_tex_n; pthread_mutex_unlock(&g_cpu_tex_mu); return n; }
++unsigned mtl_cpu_tex_count(void) { os_unfair_lock_lock(&g_cpu_tex_mu); unsigned n = g_cpu_tex_n; os_unfair_lock_unlock(&g_cpu_tex_mu); return n; }
+ static int tex_cpu_written(const tex_t *t) {
+     if (!t || !t->serial) return 0;
+     uint64_t serial = t->serial;
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     const cpu_pool *cp = cpu_pool_get(t->pool, 0);
+     int r = cp && (nvn_hm_get(&cp->live, &serial) != NULL || nvn_hm_get(&cp->retired, &serial) != NULL);
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     return r;
+ }
+ // Whether the host takes a texture's content from its storage (tex_mtl_'s packaged path): a packaged layout, CPU-written, or a sampled texture in a sparse virtual pool, which holds what
+@@ -10521,10 +10564,10 @@ static void cpu_unc_take(const tex_t *t) {   // an uncompressed texture is taken
+     *u = (cpu_unc){lo, hi};
+ 
+     uint64_t s = t->serial;
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     cpu_pool *cp = cpu_pool_get(t->pool, 1);
+     free(nvn_hm_put(&cp->unc, &s, u));
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     gws_take(lo, hi);
+ }
+ static int tex_cpu_content(const tex_t *t) {
+@@ -10591,7 +10634,7 @@ void mtl_tex_linear_cpu_written(const tex_t *t) {
+ static void cpu_unc_drop(void) {
+     if (!atomic_load_explicit(&g_gws_new, memory_order_relaxed) || !atomic_exchange(&g_gws_new, 0)) return;
+     uint64_t *ser = NULL; uint32_t n = 0, cap = 0;
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     for (uint32_t p = 0; p < g_cpu_pools.cap; p++) {
+         cpu_pool *cp = g_cpu_pools.vals[p];
+         if (!cp || !cp->unc.n) continue;
+@@ -10610,7 +10653,7 @@ static void cpu_unc_drop(void) {
+             free(u);
+         }
+     }
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     for (uint32_t i = 0; i < n; i++) {
+         __unsafe_unretained id o = tex_get(ser[i]);
+         if ([o isKindOfClass:[NvPkg class]]) {
+@@ -11759,11 +11802,11 @@ static int pair_layout_ok(MTLTextureDescriptor *a, MTLTextureDescriptor *b, uint
+ static id<MTLTexture> pair_texture(const tex_t *t, MTLTextureDescriptor *d0) {
+     if (!pair_shape(t)) return nil;
+     __block id<MTLTexture> other = nil;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {   // the shared textures that start at this offset
+         if (!other && pair_of(&t->d, &k->d) && [shared conformsToProtocol:@protocol(MTLTexture)]) other = shared;
+     });
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (!other) return nil;
+     char *key = &g_image_heap_owner_key; id owner = objc_getAssociatedObject(other, key);
+     if (!owner) { key = &g_rh_owner_key; owner = objc_getAssociatedObject(other, key); }
+@@ -11853,7 +11896,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+     NSMutableArray<id<MTLTexture>> *old_list = [NSMutableArray new];
+     __block MTLTextureDescriptor *largest = nil;
+     __block NSUInteger capacity = 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {
+         (void)k;
+         if (![shared conformsToProtocol:@protocol(MTLTexture)]) return;
+@@ -11871,15 +11914,16 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+         MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:d];
+         if (sz.size > capacity) { capacity = sz.size; largest = d; }
+     });
+-    for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
+-        const tex_t *other = g_image_desc.vals[i];
+-        if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
+-        MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+-        od.allowGPUOptimizedContents = NO;
+-        MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
+-        if (sz.size > capacity) { capacity = sz.size; largest = od; }
+-    }
+-    pthread_mutex_unlock(&g_smu);
++    { uint64_t pk = (uint64_t)(uintptr_t)t->pool;
++      for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
++          const tex_t *other = &e->t;
++          if (other->off != t->off || other->d.format != t->d.format) continue;
++          MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
++          od.allowGPUOptimizedContents = NO;
++          MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
++          if (sz.size > capacity) { capacity = sz.size; largest = od; }
++      } }
++    os_unfair_lock_unlock(&g_smu);
+     if (!old_list.count || !capacity || !largest) return;
+     int reused;
+     id<MTLHeap> heap = rh_heap(capacity, base.storageMode, base.cpuCacheMode, base.hazardTrackingMode, &reused);
+@@ -11923,10 +11967,10 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+                 enc_b_copy_texture(b, old_mt, s, l, MTLOriginMake(0, 0, 0), MTLSizeMake(w, h, 1), new_mt, s, l, MTLOriginMake(0, 0, 0));
+         }
+     }
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     for (NSUInteger i = 0; i < old_list.count; i++) own_rename_locked(old_list[i], new_list[i], 0);
+     own_epoch();
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (o->compressed) { o->compressed = 0; comp_fam_del((__bridge void *)o); atomic_fetch_sub(&g_image_heap_comp_n, 1); }
+     for (NSUInteger i = 0; i < old_list.count; i++) {
+         ua_upgrade(old_list[i], new_list[i]);
+@@ -11952,7 +11996,7 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+     if (!need.size) return nil;
+     __block MTLTextureDescriptor *du = nil; __block NSUInteger need_u = 0;
+     __block NvImageHeap *owner = nil; MTLTextureDescriptor *largest = d; NSUInteger capacity = need.size; int family = 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {   // the shared textures that start at this offset (the owner's index)
+         if (k->d.format != t->d.format) return;
+         id<MTLTexture> other = shared;
+@@ -11968,16 +12012,19 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0) {
+         if (req && o->heap.size >= req && (!owner || o->heap.size < owner->heap.size)) owner = o;
+     });
+     if (owner && !nocomp && !owner->compressed && du) d = du;
+-    if (!owner) for (uint32_t i = 0; i < g_image_desc.cap; i++) if (g_image_desc.vals[i]) {
+-        const tex_t *other = g_image_desc.vals[i];
+-        if (other->pool != t->pool || other->off != t->off || other->d.format != t->d.format) continue;
+-        family |= other->d.width != t->d.width || other->d.height != t->d.height;
+-        MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
+-        if (nocomp) od.allowGPUOptimizedContents = NO;
+-        MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
+-        if (sz.size > capacity) { capacity = sz.size; largest = od; }
+-    }
+-    pthread_mutex_unlock(&g_smu);
++    if (!owner) {
++        uint64_t pk = (uint64_t)(uintptr_t)t->pool;
++        for (const image_desc_ent *e = nvn_hm_get(&g_image_desc_pool, &pk); e; e = e->next) {
++            const tex_t *other = &e->t;
++            if (other->off != t->off || other->d.format != t->d.format) continue;
++            family |= other->d.width != t->d.width || other->d.height != t->d.height;
++            MTLTextureDescriptor *od = tex_desc(other, 0); if (!od) continue;
++            if (nocomp) od.allowGPUOptimizedContents = NO;
++            MTLSizeAndAlign sz = [g_dev heapTextureSizeAndAlignWithDescriptor:od];
++            if (sz.size > capacity) { capacity = sz.size; largest = od; }
++        }
++    }
++    os_unfair_lock_unlock(&g_smu);
+     int fresh = !owner;
+     if (fresh) {
+         if (!family) return nil;
+@@ -12078,7 +12125,7 @@ static void tex_mip_skip_harden(const tex_t *t) {
+     NSUInteger levels = MAX(t->d.levels, 1u);
+     __block id<MTLTexture> parent = nil;
+     __block alias_key parent_key;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_alias_at_locked(t->pool, t->off, ^(const alias_key *k, id shared) {
+         if (parent || k->d.levels <= levels) return;
+         nvn_texdesc d = k->d;
+@@ -12092,7 +12139,7 @@ static void tex_mip_skip_harden(const tex_t *t) {
+         parent = base;
+         parent_key = *k;
+     });
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (!parent) return nil;
+ 
+     id<MTLTexture> view = [parent newTextureViewWithPixelFormat:parent.pixelFormat textureType:parent.textureType
+@@ -12675,9 +12722,9 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
+     pthread_mutex_lock(&g_deferred_mu); unsigned long nd = (unsigned long)g_deferred.count; pthread_mutex_unlock(&g_deferred_mu);
+     pthread_mutex_lock(&g_res_mu); unsigned long nr = (unsigned long)g_res_objects.count; pthread_mutex_unlock(&g_res_mu);
+     int live = 0, peak = 0, cap = 0; nvn_dirty_stat(&live, &peak, &cap);
+-    pthread_mutex_lock(&g_smu); own_stats os = own_stats_locked(); own_alias_stats as = own_alias_stats_locked(); unsigned ns = os.live, ashared = as.n, nghost = os.ghost, nwait = os.retire_wait; uint64_t ghost_puts = os.ghost_puts;
++    os_unfair_lock_lock(&g_smu); own_stats os = own_stats_locked(); own_alias_stats as = own_alias_stats_locked(); unsigned ns = os.live, ashared = as.n, nghost = os.ghost, nwait = os.retire_wait; uint64_t ghost_puts = os.ghost_puts;
+     own_alias_unheld au = own_alias_unheld_locked();   // shared textures nothing but the sharing table keeps: kept until their storage is taken over or their pool goes
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     unsigned long dead_n = 0; unsigned long long dead_mb = 0;
+     // Objects read from a weak table come back retained + autoreleased: the frame hook runs on a guest thread with no autorelease pool that drains, so without this wrapper every buffer counted would be pinned for good (the readout creating the leak itself)
+     int pres = 0; @autoreleasepool { pthread_mutex_lock(&g_mu); pres = g_pool_res_n; for (id<MTLBuffer> b in g_dead_pools) { dead_n++; dead_mb += b.length; } pthread_mutex_unlock(&g_mu); } dead_mb >>= 20;   // host objects held by serial (textures / packaged textures / programs): if it climbs along with GPU allocated, textures are not being released
+@@ -12755,11 +12802,11 @@ void mtl_pkg_edge_stats(uint64_t *allocs, uint64_t *bytes, uint64_t *peak_bytes,
+ static void treg_retire_serial(uint64_t ser);
+ int mtl_tex_release(tex_t *t) {
+     if (!t->serial) return 1;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int was_live = own_tex_end_locked(t);   // -1: a copy's Finalize, the texture's own object still holds it (nvn_owner.m)
+-    if (was_live < 0) { pthread_mutex_unlock(&g_smu); return 0; }
+-    free(nvn_hm_del(&g_image_desc, &t->serial));
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    if (was_live < 0) { os_unfair_lock_unlock(&g_smu); return 0; }
++    image_desc_del_locked(t->serial);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     cpu_pool *cp = cpu_pool_get(t->pool, 0);
+     if (cp) {
+         void *pool = nvn_hm_del(&cp->live, &t->serial);
+@@ -12768,8 +12815,8 @@ int mtl_tex_release(tex_t *t) {
+             if (t->pool && t->mem) nvn_hm_put(&cp->retired, &t->serial, pool);
+         }
+     }
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_smu);
+     vtex_del(t->serial);   // do not dereference t->pool: a game may finalize a texture after its pool was freed
+     serial_del(t->serial);
+     { uint64_t sk = t->serial; pthread_mutex_lock(&g_keep_mu); nvn_hm_del(&g_keep_dec, &sk); pthread_mutex_unlock(&g_keep_mu); }
+@@ -15703,13 +15750,14 @@ void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
+                  void *palt[5], *palt_of[5]; uint64_t palt_rid[5];   // Four layered views (pool_lk) and the sampled buffer's float view. Pool snapshots can keep all of them at once.
+                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
+                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
+-                 int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient
++                 int prev, next, pool_prev, pool_next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient, in_pool;   // prev / next: descriptor index + 1, by texture serial; pool_prev / pool_next: descriptor index + 1, by memory pool (g_treg_pool); gone: its memory pool was finalized (treg_finalize_pool); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient; in_pool: linked in g_treg_pool
+                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
+                  uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi; uint64_t used_sub; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration; used_sub: g_sub_serial of last direct non-walk bind (for retired ghost LRU refresh)
+ _Static_assert(offsetof(treg_t, view_nl) + sizeof(((treg_t *)0)->view_nl) <= 128, "treg_t hot lookup fields fit within one 128-byte cache line");
+ enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
+ static treg_t *g_treg; static int g_ntreg;
+ static nvn_hmap g_treg_serial = {.klen = 8};   // serial → first registered descriptor index + 1; mutated under g_rmu + g_treg_ser_lk (readers holding either lock are excluded from writers)
++static nvn_hmap g_treg_pool = {.klen = 8};     // pool → first registered descriptor index + 1; under g_rmu, so treg_finalize_pool avoids scanning all g_ntreg slots
+ static int treg_serial_held(uint64_t serial) { return nvn_hm_get(&g_treg_serial, &serial) != NULL; }   // a pool ID registers it; caller holds g_rmu or g_treg_ser_lk
+ // Texture ID views are valid for an epoch (view_ser), not for every serial table change: ser_sync takes the notes (own_note) and sends only the IDs registered with a noted serial
+ // down the slow path; a change without a note starts a new epoch, which sends them all (what every g_ser_gen bump did before). A battle map in Fire Emblem: Fortune's Weave changes a
+@@ -16184,10 +16232,30 @@ static void treg_finish_submission(void) {
+ // own_gone_take_locked), when its pool is finalized (treg_drop_pool_views), and with all the others past VC_MAX textures. Under g_rmu
+ typedef struct { uint32_t pf, l0, nl, s0, ns; uint8_t tt, sw[4], pad[3]; } vc_key;
+ enum { VC_WAYS = 8, VC_WAYS_MAX = 64, VC_MAX = 16384 };   // inline 8 ways, grown up to 64 when a mip chain or array texture holds more distinct views (avoids FIFO thrashing on retired registrations)
+-struct vc_set { const void *pool; unsigned n, cap, next; vc_key *k; void **view; vc_key k0[VC_WAYS]; void *v0[VC_WAYS];   // view: retained
++struct vc_set { const void *pool; uint64_t key; struct vc_set *pool_prev, *pool_next; uint8_t in_pool; unsigned n, cap, next; vc_key *k; void **view; vc_key k0[VC_WAYS]; void *v0[VC_WAYS];   // view: retained
+                 void *rows, *rows_src; uint64_t rows_rid, rows_n, rows_off; };   // rows: a texture buffer as 2D rows (tbuf_as_2d; retained, resident), rows_n: its element count, rows_src, rows_off: the pool's buffer and the offset in it
+-static nvn_hmap g_vc = {.klen = 8};   // the Metal texture's address → vc_set
++static nvn_hmap g_vc = {.klen = 8};        // the Metal texture's address → vc_set
++static nvn_hmap g_vc_pool = {.klen = 8};   // pool → head of vc_set list, under g_rmu, so vc_drop_pool avoids scanning g_vc
+ static uint64_t g_vc_hit, g_vc_new, g_vc_uncached;
++static void vc_pool_link(vc_set *s) {
++    if (!s || !s->pool || s->in_pool) return;
++    uint64_t pk = (uint64_t)(uintptr_t)s->pool;
++    vc_set *head = nvn_hm_get(&g_vc_pool, &pk);
++    s->pool_prev = NULL; s->pool_next = head;
++    if (head) head->pool_prev = s;
++    nvn_hm_put(&g_vc_pool, &pk, s);
++    s->in_pool = 1;
++}
++static void vc_pool_unlink(vc_set *s) {
++    if (!s || !s->in_pool) return;
++    uint64_t pk = (uint64_t)(uintptr_t)s->pool;
++    if (s->pool_prev) s->pool_prev->pool_next = s->pool_next;
++    else if (s->pool_next) nvn_hm_put(&g_vc_pool, &pk, s->pool_next);
++    else nvn_hm_del(&g_vc_pool, &pk);
++    if (s->pool_next) s->pool_next->pool_prev = s->pool_prev;
++    s->pool_prev = s->pool_next = NULL;
++    s->in_pool = 0;
++}
+ static inline uint64_t vc_addr(id<MTLTexture> t) { return (uint64_t)(uintptr_t)(__bridge void *)t; }
+ // Lets a texture buffer's rows go, with the second mapping they view when it is not the pool's own buffer src (nvn_rows_alias)
+ static void tb2_retire(void *rows, const void *src) {
+@@ -16223,11 +16291,13 @@ static void vc_set_free(void *p) {
+ }
+ static vc_set *vc_set_for(id<MTLTexture> base, const void *pool) {   // base's entry, made if the owner holds base
+     uint64_t a = vc_addr(base); vc_set *s = nvn_hm_get(&g_vc, &a); if (s) return s;
+-    pthread_mutex_lock(&g_smu); int held = own_holds_locked((__bridge const void *)base); pthread_mutex_unlock(&g_smu);   // lock order g_rmu, then g_smu
++    os_unfair_lock_lock(&g_smu); int held = own_holds_locked((__bridge const void *)base); os_unfair_lock_unlock(&g_smu);   // lock order g_rmu, then g_smu
+     if (!held) return NULL;
+-    if (g_vc.n >= VC_MAX) nvn_hm_clear(&g_vc, vc_set_free);
++    if (g_vc.n >= VC_MAX) { nvn_hm_clear(&g_vc_pool, NULL); nvn_hm_clear(&g_vc, vc_set_free); }
+     if (!(s = vc_set_new(pool))) return NULL;
++    s->key = a;
+     nvn_hm_put(&g_vc, &a, s);
++    vc_pool_link(s);
+     return s;
+ }
+ // The owner tables hold an uploaded texture's package, so the package keeps views of its backing and
+@@ -16288,22 +16358,22 @@ static void vc_put(id<MTLTexture> base, const void *pool, const vc_key *k, id<MT
+ static void vc_commit(void) {
+     static vc_set **drop; static unsigned drop_cap;
+     os_unfair_lock_lock(&g_rmu);
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     const void *const *gone; unsigned n, nd = 0;
+     int over = own_gone_take_locked(&gone, &n);
+     if (g_vc.n && (over || n)) {
+         if (drop_cap < g_vc.n) { drop_cap = g_vc.cap; drop = realloc_or_die(drop, drop_cap * sizeof *drop, "the texture views of released textures"); }
+         if (over) for (uint32_t i = 0; i < g_vc.cap;) {   // a deletion shifts later entries back into slot i: look at it again
+             vc_set *s = g_vc.vals[i]; uint64_t a; memcpy(&a, g_vc.keys + (size_t)i * 8, 8);
+-            if (s && !own_holds_locked((const void *)(uintptr_t)a)) { nvn_hm_del(&g_vc, &a); drop[nd++] = s; }
++            if (s && !own_holds_locked((const void *)(uintptr_t)a)) { vc_pool_unlink(s); nvn_hm_del(&g_vc, &a); drop[nd++] = s; }
+             else i++;
+         }
+         else for (unsigned j = 0; j < n; j++) {
+             uint64_t a = (uintptr_t)gone[j]; vc_set *s = nvn_hm_get(&g_vc, &a);
+-            if (s && !own_holds_locked(gone[j])) { nvn_hm_del(&g_vc, &a); drop[nd++] = s; }
++            if (s && !own_holds_locked(gone[j])) { vc_pool_unlink(s); nvn_hm_del(&g_vc, &a); drop[nd++] = s; }
+         }
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     for (unsigned i = 0; i < nd; i++) vc_set_free(drop[i]);   // the views' releases outside g_smu
+     os_unfair_lock_unlock(&g_rmu);
+ }
+@@ -16315,10 +16385,14 @@ void mtl_vc_stats(unsigned *n, uint64_t *hit, uint64_t *made, uint64_t *uncached
+ static void tb2_gone_clear(void);
+ static void vc_drop_pool(const void *pool) {   // caller holds g_rmu
+     tb2_gone_clear();
+-    for (uint32_t i = 0; i < g_vc.cap;) {   // a deletion shifts later entries back into slot i: look at it again
+-        vc_set *s = g_vc.vals[i];
+-        if (s && s->pool == pool) { uint64_t a; memcpy(&a, g_vc.keys + (size_t)i * 8, 8); nvn_hm_del(&g_vc, &a); vc_set_free(s); }
+-        else i++;
++    uint64_t pk = (uint64_t)(uintptr_t)pool;
++    for (vc_set *s = nvn_hm_del(&g_vc_pool, &pk); s;) {
++        vc_set *nx = s->pool_next;
++        s->pool_prev = s->pool_next = NULL;
++        s->in_pool = 0;
++        nvn_hm_del(&g_vc, &s->key);
++        vc_set_free(s);
++        s = nx;
+     }
+ }
+ // A texture buffer bound to a slot whose 1D integer fetches the translator made 2D reads of rows of NVN_TBUF_ROW texels (nvn_refl f1d; Program.cs RecordTexelFetch1D): a linear 2D texture of
+@@ -16373,6 +16447,7 @@ static MTLPixelFormat tbuf_view_format(MTLPixelFormat pf, int dpf) {
+ static struct { void *buf; uint64_t off, n, vf, rid; void *v; } g_tb2_gone[TB2_WAYS];
+ static int g_tb2_gone_n;
+ static void tb2_gone_clear(void) {
++    if (!g_tb2_gone_n) return;
+     for (int i = 0; i < TB2_WAYS; i++) if (g_tb2_gone[i].v) { tb2_retire(g_tb2_gone[i].v, g_tb2_gone[i].buf); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); }
+     g_tb2_gone_n = 0;
+ }
+@@ -16406,7 +16481,7 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
+     CFMutableSetRef dropped_objs = CFSetCreateMutable(NULL, 0, NULL);
+     nvn_hmap gone_ser = {.klen = 8}, *gs = &gone_ser;
+     os_unfair_lock_lock(&g_rmu);
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_drop_where_locked(^int(id o) {
+         id<MTLBuffer> rb = tex_root_buf(o);
+         if (!rb || !CFSetContainsValue(buf_set, (__bridge const void *)rb) || tex_object_pinned(o)) return 0;
+@@ -16427,7 +16502,7 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
+     });
+     for (uint32_t j = 0; j < naks; j++) own_alias_del_locked(&aks[j]);
+     free(aks);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     for (int i = 0; i < g_ntreg; i++) {
+         treg_t *r = &g_treg[i];
+         if (!r->ok) continue;
+@@ -16444,6 +16519,7 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
+         uint64_t a; memcpy(&a, g_vc.keys + (size_t)i * 8, 8);
+         const void *rb = s->rows ? s->rows_src : NULL;
+         if ((dropped_objs && CFSetContainsValue(dropped_objs, (const void *)(uintptr_t)a)) || (rb && CFSetContainsValue(buf_set, rb))) {
++            vc_pool_unlink(s);
+             nvn_hm_del(&g_vc, &a);
+             vc_set_free(s);
+             continue;
+@@ -16689,14 +16765,40 @@ static void treg_gone(treg_t *r) {
+     treg_drop_views(r);
+     treg_drop_stand(r);
+ }
++static void treg_pool_unlink(int id_) {
++    treg_t *r = &g_treg[id_];
++    if (!r->in_pool) return;
++    uint64_t pk = (uint64_t)(uintptr_t)r->t.pool;
++    if (r->pool_prev) g_treg[r->pool_prev - 1].pool_next = r->pool_next;
++    else if (r->pool_next) nvn_hm_put(&g_treg_pool, &pk, (void *)(uintptr_t)r->pool_next);
++    else nvn_hm_del(&g_treg_pool, &pk);
++    if (r->pool_next) g_treg[r->pool_next - 1].pool_prev = r->pool_prev;
++    r->pool_prev = r->pool_next = 0;
++    r->in_pool = 0;
++}
++static void treg_pool_link(int id_) {
++    treg_t *r = &g_treg[id_];
++    if (!r->ok || r->gone || !r->t.pool || r->in_pool) return;
++    uint64_t pk = (uint64_t)(uintptr_t)r->t.pool;
++    int head = (int)(uintptr_t)nvn_hm_get(&g_treg_pool, &pk);
++    r->pool_prev = 0; r->pool_next = head;
++    if (head) g_treg[head - 1].pool_prev = id_ + 1;
++    nvn_hm_put(&g_treg_pool, &pk, (void *)(uintptr_t)(id_ + 1));
++    r->in_pool = 1;
++}
+ static void treg_finalize_pool(const void *pool, void (^drop_owner)(const uint64_t *gone_sers, size_t ngone)) {
+     uint64_t stack_sers[64], *sers = stack_sers;
+     size_t ns = 0, cap = sizeof stack_sers / sizeof stack_sers[0];
+     os_unfair_lock_lock(&g_rmu);
+     vc_drop_pool(pool);
+-    for (int i = 0; i < g_ntreg; i++) {
+-        if (!g_treg[i].ok || (const void *)g_treg[i].t.pool != pool) continue;
+-        if (g_treg[i].t.serial) {
++    uint64_t pk = (uint64_t)(uintptr_t)pool;
++    for (int k = (int)(uintptr_t)nvn_hm_del(&g_treg_pool, &pk); k;) {
++        treg_t *r = &g_treg[k - 1];
++        k = r->pool_next;
++        r->pool_prev = r->pool_next = 0;
++        r->in_pool = 0;
++        if (!r->ok || (const void *)r->t.pool != pool) continue;
++        if (r->t.serial) {
+             if (ns == cap) {
+                 size_t nc = cap * 2;
+                 uint64_t *nb = sers == stack_sers ? malloc(nc * sizeof *nb) : realloc(sers, nc * sizeof *nb);
+@@ -16704,9 +16806,9 @@ static void treg_finalize_pool(const void *pool, void (^drop_owner)(const uint64
+                 if (sers == stack_sers) memcpy(nb, stack_sers, ns * sizeof *nb);
+                 sers = nb; cap = nc;
+             }
+-            sers[ns++] = g_treg[i].t.serial;
++            sers[ns++] = r->t.serial;
+         }
+-        treg_gone(&g_treg[i]);
++        treg_gone(r);
+     }
+     if (drop_owner) drop_owner(sers, ns);
+     os_unfair_lock_unlock(&g_rmu);
+@@ -16784,7 +16886,7 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+     treg_t *rr = &g_treg[id_];
+     int same = t && rr->ok && rr->has_v == (v != NULL) && !memcmp(&rr->t, t, sizeof *t) && (!v || !memcmp(&rr->v, v, sizeof *v));
+     int was_gone = rr->gone;
+-    if (was_gone) { rr->gone = 0; reg_bump(id_, 0); if (rr->ok) { bcp_idx(id_, &rr->t, 1); ua_reg_idx(id_, &rr->t, 1); imshape_treg_idx(id_, &rr->t, 1); } }   // registered again (pool storage made anew), even with the same data; a pair side again
++    if (was_gone) { rr->gone = 0; reg_bump(id_, 0); if (rr->ok) { bcp_idx(id_, &rr->t, 1); ua_reg_idx(id_, &rr->t, 1); imshape_treg_idx(id_, &rr->t, 1); if (same) treg_pool_link(id_); } }   // registered again (pool storage made anew), even with the same data; a pair side again
+     if (!same) {
+         // The read mark (pool_seen) is the ID's: shaders read an ID, whatever texture the game puts into it, so the mark stays while the ID holds a texture and the next walk makes the new
+         // one under the read budget (POOL_REQ_BYTES). Cleared on every change, it left a streamed replacement to the walk's room (pool_room), which is 0 once pool_budget() is spent:
+@@ -16792,10 +16894,11 @@ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+         // each step registered twice, 4-5 frames apart), each registration's first read found the dummy, and the wall, the rocks and the trees drew black for one frame, twice (PR #2022).
+         // A render target no pass has written stays the dummy all the same (pool_unwritten_target). A texture streamed into an ID no shader has read yet holds its stand-in until its first read (pool_stand, issue #1969)
+         reg_bump(id_, 0); if (!t) pool_seen_clear(id_); else if (rr->ok && tex_reg_target(rr) != tex_reg_target_of(t, v)) pool_seen_retype(id_);
+-        treg_unlink(id_); treg_drop_views(rr); treg_drop_stand(rr);
++        treg_unlink(id_); treg_pool_unlink(id_); treg_drop_views(rr); treg_drop_stand(rr);
+         rr->tt1 = 0; rr->reg_frame = atomic_load(&g_cur_frame);
+         if (rr->ok) { bcp_idx(id_, &rr->t, 0); ua_reg_idx(id_, &rr->t, 0); imshape_treg_idx(id_, &rr->t, 0); }
+         rr->ok = t != NULL; if (t) rr->t = *t; rr->has_v = v != NULL; if (v) rr->v = *v;
++        if (t) treg_pool_link(id_);
+         if (t && tex_reg_target_of(t, v) == NVN_TEXTURE_TARGET_RECTANGLE) atomic_store_explicit(&g_has_rect_tex, 1, memory_order_relaxed);
+         if (t) { bcp_idx(id_, t, 1); ua_reg_idx(id_, t, 1); imshape_treg_idx(id_, t, 1); }   // a side of a compressed-alias pair, found by its storage
+         rr->retired = 0; rr->transient_sub = 0; rr->evicted = 0; rr->used = 0; rr->used_sub = 0;
+@@ -27038,7 +27141,7 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
+     NSMutableArray<NvPkg *> *pkgs = [NSMutableArray array]; NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
+     nvn_hmap last = {.klen = sizeof(uintptr_t)};   // package address → newest use + 1
+     nvn_hmap byser_m = {.klen = 8}, *byser = &byser_m, *lastp = &last;   // serial → its package (live before ghost), not retained: tables hold them under g_smu
+-    os_unfair_lock_lock(&g_rmu); pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_rmu); os_unfair_lock_lock(&g_smu);
+     seen_stamp_used(now, 0);
+     own_each_locked(^(uint64_t serial, id o, int ghost) {
+         if (![o isKindOfClass:[NvPkg class]]) return;
+@@ -27050,7 +27153,7 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
+         if (!o) continue;
+         uintptr_t k = (uintptr_t)(__bridge void *)o, u = (uintptr_t)nvn_hm_get(&last, &k);
+         if (u && r->used + 1ull > u) nvn_hm_put(&last, &k, (void *)(uintptr_t)(r->used + 1ull)); }
+-    pthread_mutex_unlock(&g_smu); os_unfair_lock_unlock(&g_rmu);
++    os_unfair_lock_unlock(&g_smu); os_unfair_lock_unlock(&g_rmu);
+     free(byser_m.keys); free(byser_m.vals);
+     NSHashTable *victims = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
+     memset(g_evict_why, 0, sizeof g_evict_why); g_evict_why[0] = (unsigned)pkgs.count;
+@@ -27064,14 +27167,14 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
+     if (!victims.count) return 0;
+     // Let go of them together. g_rmu before g_smu, as everywhere
+     nvn_hmap gone_ser = {.klen = 8};
+-    os_unfair_lock_lock(&g_rmu); pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_rmu); os_unfair_lock_lock(&g_smu);
+     { NSUInteger was = victims.count;   // a pin, the sharing table or a serial that took its texture over (cpu_unc_drop) holds it (nvn_owner.m)
+       for (NvPkg *pk in victims.allObjects)
+           if (tex_object_pinned(pk) || own_shared_locked(pk->tex) || entry_holds((__bridge void *)pk->tex) ||
+               (pk->view && (tex_object_pinned(pk->view) || own_shared_locked(pk->view) || entry_holds((__bridge void *)pk->view))))
+               [victims removeObject:pk];
+       g_evict_why[4] = (unsigned)(was - victims.count); }
+-    if (!victims.count) { pthread_mutex_unlock(&g_smu); os_unfair_lock_unlock(&g_rmu); return 0; }
++    if (!victims.count) { os_unfair_lock_unlock(&g_smu); os_unfair_lock_unlock(&g_rmu); return 0; }
+     nvn_hmap *gs = &gone_ser;
+     own_drop_where_locked(^int(id o) { return [victims containsObject:o]; }, ^(uint64_t serial) { nvn_hm_put(gs, &serial, (void *)1); });
+     for (uint32_t i = 0; i < g_pkg_share.cap; i++) {
+@@ -27087,10 +27190,10 @@ static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autorelease
+         free(ks);
+     }
+     for (NvPkg *pk in victims) { atomic_store_explicit(&pk->wt_ok, 0, memory_order_release); n++; bytes += pk->tex.allocatedSize + (pk->spare && !pk->spare.heap ? pk->spare.allocatedSize : 0); }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     for (int i = 0; i < g_ntreg; i++) { treg_t *r = &g_treg[i]; if (!r->ok || !r->t.serial || !nvn_hm_get(&gone_ser, &r->t.serial)) continue;
+         treg_drop_views(r); r->evicted = 1; reg_bump(i, 0); pool_seen_clear(i); }
+-    for (uint32_t i = 0; i < gone_ser.cap; i++) if (gone_ser.vals[i]) { uint64_t ser; memcpy(&ser, gone_ser.keys + (size_t)i * 8, 8); vc_set *v = nvn_hm_del(&g_vc, &ser); if (v) vc_set_free(v); }
++    for (uint32_t i = 0; i < gone_ser.cap; i++) if (gone_ser.vals[i]) { uint64_t ser; memcpy(&ser, gone_ser.keys + (size_t)i * 8, 8); vc_set *v = nvn_hm_del(&g_vc, &ser); if (v) { vc_pool_unlink(v); vc_set_free(v); } }
+     os_unfair_lock_unlock(&g_rmu);
+     free(gone_ser.keys); free(gone_ser.vals);
+     atomic_fetch_add(&g_evict_n, n); atomic_fetch_add(&g_evict_bytes, bytes);
+@@ -27441,9 +27544,9 @@ static void tu_pass(void) { @autoreleasepool {
+     os_unfair_lock_unlock(&g_rmu);
+     if (!g_tu.n) return;
+     uint64_t *sers = NULL; uint32_t nser = 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_dead_stats st = own_alias_dead_locked(now, tu_idle(), tu_use_of, TU_MAX, &sers, &nser);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (nser) {
+         os_unfair_lock_lock(&g_rmu);
+         for (uint32_t i = 0; i < nser; i++) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next) treg_drop_views(&g_treg[k - 1]);
+@@ -34480,10 +34583,10 @@ static int mlz_new(const tex_t *t, int kind) {   // the submit thread: a range s
+ // -> its bytes; 0 when none is registered (already released); -1 when the release is refused (a pin holds it)
+ static int64_t mlz_release(const alias_key *ak) {
+     uint64_t *sers = NULL; uint32_t n = 0; int64_t bytes = 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     id o = own_alias_get_locked(ak);
+     if (o) { bytes = [o respondsToSelector:@selector(allocatedSize)] ? (int64_t)((id<MTLResource>)o).allocatedSize : 0; if (!own_alias_release_locked(ak, o, &sers, &n)) bytes = -1; }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (n) { os_unfair_lock_lock(&g_rmu);
+         for (uint32_t i = 0; i < n; i++) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &sers[i]); k; k = g_treg[k - 1].next) treg_drop_views(&g_treg[k - 1]);
+         os_unfair_lock_unlock(&g_rmu); }
+@@ -40253,9 +40356,9 @@ void mtl_res_snapshot(mtl_res_count *out) {
+     os_unfair_lock_lock(&g_c1_lock);
+     out->c1_bufs = (uint32_t)g_c1_banks.count; out->c1_alloc = g_c1_alloc_bytes; out->c1_data = g_c1_data_bytes;
+     os_unfair_lock_unlock(&g_c1_lock);
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     out->live_tex = own_stats_locked().live;
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     pthread_mutex_lock(&g_mu);
+     out->pools = (uint32_t)g_npool;
+     out->pool_adds = g_pool_adds;
+@@ -43732,7 +43835,7 @@ void mem_census(const char *why) { @autoreleasepool {
+     // of one freed meanwhile and crashed in objc_msgSend). Each is retained under the lock that names it, and kept until the census returns, so every texture it reads stays valid
+     NSMutableSet *keep = [NSMutableSet set];
+     #define CN_ADD(o) do { id<MTLTexture> b_ = census_base(o); if (b_) { [named addObject:(__bridge id)(__bridge void *)b_]; [primaries addObject:(__bridge id)(__bridge void *)b_]; [keep addObject:b_]; } } while (0)
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     void (^census_one)(id o) = ^(id o) {
+         CN_ADD(o);
+         if ([o isKindOfClass:[NvPkg class]] && ((NvPkg *)o)->spare) {
+@@ -43742,7 +43845,7 @@ void mem_census(const char *why) { @autoreleasepool {
+     };
+     own_each_locked(^(uint64_t serial, id o, int ghost) { (void)serial; (void)ghost; census_one(o); });   // the serial tables (nvn_owner.m), then the sharing table
+     own_alias_each_locked(^(const alias_key *k, id o) { (void)k; census_one(o); });
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     // registered descriptors: their views' bases, and per storage address the distinct bases
+     NSMapTable *by_mem = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];
+     NSMapTable *by_flags = [NSMapTable mapTableWithKeyOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality valueOptions:NSPointerFunctionsStrongMemory];   // texture flags | pool flags << 32
+diff --git a/dm/gfx/nvn/nvn_owner.h b/dm/gfx/nvn/nvn_owner.h
+--- a/dm/gfx/nvn/nvn_owner.h
++++ b/dm/gfx/nvn/nvn_owner.h
+@@ -38,6 +38,7 @@
+ // g_pkg_share, the image descriptions), and calls the _locked functions under it.
+ #pragma once
+ #import <Foundation/Foundation.h>
++#include <os/lock.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
+ #include <stdint.h>
+@@ -59,7 +60,7 @@ static inline void hm_put_id(nvn_hmap *m, const void *k, id o) {   // the map ow
+ }
+ static inline void hm_del_id(nvn_hmap *m, const void *k) { void *old = nvn_hm_del(m, k); if (old) CFRelease(old); }
+ 
+-extern pthread_mutex_t g_smu;
++extern os_unfair_lock g_smu;
+ enum { NGHOST = 512,             // ghost entries kept once idle
+        GHOST_IDLE = 16,          // frames without a use that make a ghost entry idle (frames: a game makes many submissions a frame, Ocarina of Time about 25)
+        GHOST_IDLE_SUBS = 1024,   // or submissions without one, so a stretch with no present (the frame stands still) does not keep every entry
+diff --git a/dm/gfx/nvn/nvn_owner.m b/dm/gfx/nvn/nvn_owner.m
+--- a/dm/gfx/nvn/nvn_owner.m
++++ b/dm/gfx/nvn/nvn_owner.m
+@@ -9,7 +9,7 @@
+ 
+ #define ODIE(...) do { dm_log("[dm] [nvn-mtl] FATAL " __VA_ARGS__); abort(); } while (0)
+ 
+-pthread_mutex_t g_smu = PTHREAD_MUTEX_INITIALIZER;
++os_unfair_lock g_smu = OS_UNFAIR_LOCK_INIT;
+ 
+ // The change generation of what serials resolve to: +1 when an entry is added, replaced or removed, a shared texture goes or is renamed, or the replay layer changes what a serial's
+ // object stands for (a packaged texture's upload replaced, own_note / own_epoch). Downstream caches (texture views, programs, pool tables) record it at fetch time and use what they
+@@ -108,7 +108,7 @@ static int treg_table_holds(const void *o) {
+ int serial_table_holds(const void *o) { uintptr_t k = (uintptr_t)o; return nvn_hm_get(&g_by_serial_held, &k) != NULL; }
+ int entry_holds(const void *o) { uintptr_t k = (uintptr_t)o; return serial_table_holds(o) || (g_ghost_held.n && nvn_hm_get(&g_ghost_held, &k)); }
+ int tex_object_pinned(id o) { uintptr_t key = (uintptr_t)(__bridge void *)o; return o && nvn_hm_get(&g_tex_pin_objects, &key) != NULL; }
+-int own_object_free(id o) { pthread_mutex_lock(&g_smu); int r = !entry_holds((__bridge void *)o); pthread_mutex_unlock(&g_smu); return r; }
++int own_object_free(id o) { os_unfair_lock_lock(&g_smu); int r = !entry_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
+ static CFMutableSetRef g_alias_set;   // the sharing table's textures (below)
+ // By address alone (no message to the object: gone_note may ask after the last reference went)
+ int own_holds_locked(const void *o) { uintptr_t k = (uintptr_t)o; return o && (entry_holds(o) || nvn_hm_get(&g_tex_pin_objects, &k) || (g_alias_set && CFSetContainsValue(g_alias_set, o))); }
+@@ -232,7 +232,34 @@ static void alias_index(const alias_key *k, int add) {
+ static inline uint32_t alias_seen_sub(uintptr_t v) { return (uint32_t)v; }
+ static inline uint32_t alias_seen_frame(uintptr_t v) { return (uint32_t)((v >> 32) & 0x7fffffffull); }
+ static CFMutableSetRef g_alias_set;                           // the textures in the sharing table (non-owning; "is this shared")
++static nvn_hmap g_alias_pool = {.klen = 8};                   // pool → malloc'ed nvn_hmap of that pool's alias_keys, so own_pool_finalize_locked avoids scanning g_alias
+ static uint64_t g_alias_evicted, g_alias_taken, g_alias_pool_entries, g_alias_looks;   // shared textures evicted on pool Finalize / when another texture took over their storage, serial entries that went with their pool, and entries takeovers looked at, in total (the memory report)
++static void alias_pool_add(const alias_key *k) {
++    uint64_t pk = k->pool;
++    nvn_hmap *pm = nvn_hm_get(&g_alias_pool, &pk);
++    if (!pm) {
++        pm = calloc(1, sizeof *pm);
++        if (!pm) ODIE("the sharing table's pool index");
++        pm->klen = sizeof(alias_key);
++        nvn_hm_put(&g_alias_pool, &pk, pm);
++    }
++    nvn_hm_put(pm, k, (void *)1);
++}
++static void alias_pool_del(const alias_key *k) {
++    uint64_t pk = k->pool;
++    nvn_hmap *pm = nvn_hm_get(&g_alias_pool, &pk);
++    if (!pm) return;
++    nvn_hm_del(pm, k);
++    if (!pm->n) {
++        nvn_hm_del(&g_alias_pool, &pk);
++        free(pm->keys); free(pm->vals); free(pm);
++    }
++}
++static void alias_pool_free(void *v) {
++    nvn_hmap *pm = v;
++    if (!pm) return;
++    free(pm->keys); free(pm->vals); free(pm);
++}
+ int own_shared_locked(id o) { return g_alias_set && o && CFSetContainsValue(g_alias_set, (__bridge const void *)o); }
+ int own_keeps_locked(id o) { return tex_object_pinned(o) || own_shared_locked(o); }
+ static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // caller holds g_smu
+@@ -252,7 +279,7 @@ static int alias_del(const alias_key *k) {
+     void *old = nvn_hm_del(&g_alias, k);
+     if (!old) return 0;
+     atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed);
+-    alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
++    alias_index(k, 0); alias_pool_del(k); nvn_hm_del(&g_alias_seen, k);
+     id o = CFBridgingRelease(old);
+     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
+     gone_note((__bridge const void *)o);
+@@ -262,13 +289,13 @@ static int alias_del(const alias_key *k) {
+ static void alias_put(const alias_key *k, id o, uint64_t frame, uint64_t seen) {   // an entry k had is retired first: replaced in the map alone, it stayed in g_alias_set and was released at once
+     if (nvn_hm_get(&g_alias, k)) alias_del(k);
+     if (!g_alias_set) g_alias_set = CFSetCreateMutable(NULL, 0, NULL);
+-    hm_put_id(&g_alias, k, o); atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, frame, seen);
++    hm_put_id(&g_alias, k, o); atomic_store_explicit(&g_alias_n, g_alias.n, memory_order_relaxed); alias_index(k, 1); alias_pool_add(k); CFSetAddValue(g_alias_set, (__bridge const void *)o); if (seen) alias_seen(k, frame, seen);
+ }
+ id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
+-id own_alias_peek(const alias_key *k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_alias, k); pthread_mutex_unlock(&g_smu); return o; }
++id own_alias_peek(const alias_key *k) { os_unfair_lock_lock(&g_smu); id o = hm_get_id(&g_alias, k); os_unfair_lock_unlock(&g_smu); return o; }
+ int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+     if (!k || !k->pool) return 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int ok = nvn_hm_get(&g_alias, k) != NULL;
+     if (!ok && twins) {
+         alias_key tk; memcpy(&tk, k, sizeof tk);
+@@ -277,7 +304,7 @@ int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+             ok = nvn_hm_get(&g_alias, &tk) != NULL;
+         }
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return ok;
+ }
+ int own_alias_overlaps(const alias_key *nk) {
+@@ -286,7 +313,7 @@ int own_alias_overlaps(const alias_key *nk) {
+     if (!L.size) return 0;
+     int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
+     if (hi <= lo) return 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int hit = 0;
+     for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !hit; c++) {
+         uint64_t ck[2] = {nk->pool, (uint64_t)c};
+@@ -299,7 +326,7 @@ int own_alias_overlaps(const alias_key *nk) {
+             if (nvn_hm_get(&g_alias, k)) { hit = 1; break; }
+         }
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return hit;
+ }
+ void own_alias_put_locked(const alias_key *k, id o, uint64_t seen) { alias_put(k, o, own_hook_frame(), seen); }
+@@ -378,9 +405,9 @@ static uint32_t alias_take_over(const alias_key *nk, uint64_t frame, uint64_t su
+ }
+ uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi) {
+     if (!pool || hi <= lo || !atomic_load_explicit(&g_alias_n, memory_order_relaxed)) return 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     uint32_t n = alias_take_over_span((uint64_t)(uintptr_t)pool, lo, hi, NULL, 1, own_hook_frame(), own_hook_submission());
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return n;
+ }
+ uint32_t own_alias_take_over_locked(const alias_key *k) { return alias_take_over(k, own_hook_frame(), own_hook_submission()); }
+@@ -398,25 +425,25 @@ void own_alias_each_locked(void (^fn)(const alias_key *k, id o)) {
+ 
+ static void prog_retired_clear_unpinned(uint64_t serial);
+ const void *own_live_ref_locked(uint64_t k) { return nvn_hm_get(&g_by_serial, &k); }
+-const void *own_live_ref(uint64_t k) { pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k); pthread_mutex_unlock(&g_smu); return o; }
++const void *own_live_ref(uint64_t k) { os_unfair_lock_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k); os_unfair_lock_unlock(&g_smu); return o; }
+ void serial_put(uint64_t k, id o) {
+-    pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); os_unfair_lock_unlock(&g_smu);
+     prog_retired_clear_unpinned(k);
+ }
+ static void live_del_locked(uint64_t k) { id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); own_note(k); atomic_fetch_add(&g_prog_ser_gen, 1); } }   // nothing to drop: the texture
+-void serial_del(uint64_t k) { pthread_mutex_lock(&g_smu); live_del_locked(k); pthread_mutex_unlock(&g_smu); }
++void serial_del(uint64_t k) { os_unfair_lock_lock(&g_smu); live_del_locked(k); os_unfair_lock_unlock(&g_smu); }
+ void prog_serial_put(uint64_t k, id o) {
+-    pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); atomic_fetch_add(&g_prog_ser_gen, 1); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); } hm_put_id(&g_by_serial, &k, o); held_add((__bridge void *)o, 1); atomic_fetch_add(&g_prog_ser_gen, 1); os_unfair_lock_unlock(&g_smu);
+     prog_retired_clear_unpinned(k);
+ }
+ void prog_serial_del(uint64_t k) {
+-    pthread_mutex_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); atomic_fetch_add(&g_prog_ser_gen, 1); } pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); id old = hm_get_id(&g_by_serial, &k); if (old) { held_add((__bridge void *)old, -1); obj_drop(old); hm_del_id(&g_by_serial, &k); atomic_fetch_add(&g_prog_ser_gen, 1); } os_unfair_lock_unlock(&g_smu);
+ }
+ id own_ext_take(uint64_t k) {   // not retired through the deferred-release queue, which only NVN submissions drain: the present path retires it (mtl_ext_tex_release)
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     void *v = nvn_hm_del(&g_by_serial, &k); id o = v ? CFBridgingRelease(v) : nil;
+     if (o) { held_add((__bridge void *)o, -1); own_note(k); }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return o;
+ }
+ 
+@@ -430,7 +457,7 @@ void own_tex_live_put_locked(const tex_t *t) {
+     CFSetAddValue(set, (const void *)(uintptr_t)t->serial); nvn_hm_put(&g_tex_pool, &t->serial, (void *)t->pool);
+ }
+ int own_tex_live_locked(uint64_t serial) { return nvn_hm_get(&g_tex_live, &serial) != NULL; }
+-int own_tex_live(uint64_t serial) { pthread_mutex_lock(&g_smu); int r = own_tex_live_locked(serial); pthread_mutex_unlock(&g_smu); return r; }
++int own_tex_live(uint64_t serial) { os_unfair_lock_lock(&g_smu); int r = own_tex_live_locked(serial); os_unfair_lock_unlock(&g_smu); return r; }
+ int own_tex_end_locked(tex_t *t) {
+     // NVNtexture is plain data, and engines finalize copies of it (Breath of the Wild about 100 a frame, Ocarina of Time every few frames, for textures whose own object lives on). A copy's Finalize ends
+     // only the copy. Taken for the texture's end, it deleted the host texture, which the next read made and uploaded again: with a pool walk touching every ID (pool_gpu), 5,500 uploads and 500 MB to 1 GB
+@@ -458,17 +485,17 @@ static void tex_pin_set(tex_pin *pin, id object) {   // g_smu held
+     }
+ }
+ void mtl_tex_pin(uint64_t serial) {
+-    if (!serial) return; pthread_mutex_lock(&g_smu);
++    if (!serial) return; os_unfair_lock_lock(&g_smu);
+     tex_pin *pin = nvn_hm_get(&g_tex_pins, &serial);
+     if (!pin) { pin = calloc(1, sizeof *pin); if (!pin) ODIE("texture retention allocation failed"); nvn_hm_put(&g_tex_pins, &serial, pin); }
+     pin->refs++;
+     if (!pin->object) { id o = hm_get_id(&g_by_serial, &serial); if (!o) o = hm_get_id(&g_ghost, &serial); tex_pin_set(pin, o); }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ void mtl_tex_unpin(uint64_t serial) {
+-    if (!serial) return; pthread_mutex_lock(&g_smu); tex_pin *pin = nvn_hm_get(&g_tex_pins, &serial);
++    if (!serial) return; os_unfair_lock_lock(&g_smu); tex_pin *pin = nvn_hm_get(&g_tex_pins, &serial);
+     if (pin && !--pin->refs) { nvn_hm_del(&g_tex_pins, &serial); tex_pin_set(pin, nil); free(pin); }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ // The ghost table's order of use. Caller holds g_smu
+ static void use_unlink(ghost_use *u) {
+@@ -503,19 +530,19 @@ static void ghost_trim(unsigned budget) {
+         ghost_del_locked(u->serial, 1);
+     }
+ }
+-void own_ghost_trim(void) { pthread_mutex_lock(&g_smu); ghost_trim(GHOST_TRIM); pthread_mutex_unlock(&g_smu); }
++void own_ghost_trim(void) { os_unfair_lock_lock(&g_smu); ghost_trim(GHOST_TRIM); os_unfair_lock_unlock(&g_smu); }
+ int own_ghost_any(void) { return atomic_load_explicit(&g_ghost_n, memory_order_relaxed) != 0; }
+ int own_ghost_over_cap(void) { return atomic_load_explicit(&g_ghost_n, memory_order_relaxed) > atomic_load_explicit(&g_ghost_limit, memory_order_relaxed); }
+ void own_ghost_touch_batch(const uint64_t *serials, size_t n) {
+     if (!n || !own_ghost_any()) return;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     if (g_ghost.n) {
+         for (size_t i = 0; i < n; i++) {
+             uint64_t k = serials[i];
+             if (k && nvn_hm_get(&g_ghost, &k)) ghost_used(k);
+         }
+     }
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ const void *own_ghost_ref_locked(uint64_t k) { return g_ghost.n ? nvn_hm_get(&g_ghost, &k) : NULL; }
+ void own_ghost_each_locked(void (^fn)(uint64_t serial, id o)) {
+@@ -540,16 +567,16 @@ unsigned own_ghost_enforce_locked(void (^each)(id o)) {
+     return dropped;
+ }
+ const void *own_resolve_ref(uint64_t k) {
+-    pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
++    os_unfair_lock_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
+     if (!o && g_ghost.n && (o = nvn_hm_get(&g_ghost, &k))) ghost_used(k);
+     if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = pin->object; }
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ const void *own_peek_ref(uint64_t k) {
+-    pthread_mutex_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
++    os_unfair_lock_lock(&g_smu); const void *o = nvn_hm_get(&g_by_serial, &k);
+     if (!o && g_ghost.n) o = nvn_hm_get(&g_ghost, &k);
+     if (!o) { tex_pin *pin = nvn_hm_get(&g_tex_pins, &k); if (pin) o = pin->object; }
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are external textures (mtl_ext_tex), never initialized by the game
+     nvn_hmap *m = k >= (1ull << 62) || nvn_hm_get(&g_tex_live, &k) ? &g_by_serial : &g_ghost;
+@@ -562,36 +589,36 @@ static void tex_put_locked(uint64_t k, id o) {   // serials from 2^62 up are ext
+     count_add(m == &g_by_serial ? &g_by_serial_held : &g_ghost_held, (__bridge void *)o, 1);
+     if (m == &g_ghost) { atomic_store_explicit(&g_ghost_n, g_ghost.n, memory_order_relaxed); ghost_name(k, (__bridge void *)o, 1); ghost_used(k); ghost_trim(2); }   // two per put: idle entries drain faster than new ones come (down to g_ghost_limit); in-use entries always stay
+ }
+-void tex_put(uint64_t k, id o) { pthread_mutex_lock(&g_smu); tex_put_locked(k, o); pthread_mutex_unlock(&g_smu); }
++void tex_put(uint64_t k, id o) { os_unfair_lock_lock(&g_smu); tex_put_locked(k, o); os_unfair_lock_unlock(&g_smu); }
+ 
+ // A serial's shared texture is found and published in one hold: a pool's Finalize on the game's thread between the two (as when tex_mtl_ looked up, let g_smu go and then called
+ // tex_put) gave the serial a texture already evicted and retired
+ id own_alias_take(uint64_t serial, const alias_key *k) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     id o = hm_get_id(&g_alias, k); if (o) { alias_seen(k, own_hook_frame(), own_hook_submission()); tex_put_locked(serial, o); }
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ // The takeover, the entry and the serial's publication in one hold. A texture another thread registered under the key since the caller's lookup missed is the one the storage's
+ // serials share: the serial takes it, and the caller retires its own (replacing it instead, as the table did, left the first serial a texture no longer shared)
+ id own_alias_publish(uint64_t serial, const alias_key *k, id o) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     uint64_t frame = own_hook_frame(), now = own_hook_submission(); id cur = hm_get_id(&g_alias, k);
+     if (cur) { alias_seen(k, frame, now); o = cur; }
+     else { alias_take_over(k, frame, now); alias_put(k, o, frame, now); }
+     tex_put_locked(serial, o);
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ id own_alias_take_retired(const alias_key *k) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     id o = hm_get_id(&g_alias, k); if (o) alias_seen(k, own_hook_frame(), own_hook_submission());
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ id own_alias_publish_retired(const alias_key *k, id o) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     uint64_t frame = own_hook_frame(), now = own_hook_submission(); id cur = hm_get_id(&g_alias, k);
+     if (cur) { alias_seen(k, frame, now); o = cur; }
+     else { alias_take_over(k, frame, now); alias_put(k, o, frame, now); }
+-    pthread_mutex_unlock(&g_smu); return o;
++    os_unfair_lock_unlock(&g_smu); return o;
+ }
+ 
+ // sRGB / linear views (tex_mtl_'s twin of a shared texture). A view shares its parent's bytes only while the parent is in the sharing table: a parent that left it (evicted with its
+@@ -601,20 +628,20 @@ id own_alias_publish_retired(const alias_key *k, id o) {
+ static id view_parent(id o) { return [o respondsToSelector:@selector(parentTexture)] ? ((id<MTLTexture>)o).parentTexture : nil; }
+ static int view_kept(id o) { return own_keeps_locked(o); }   // a pinned or shared object keeps its view valid
+ int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     id p = view_parent(view); int ok = p && hm_get_id(&g_alias, pk) == p;
+     if (ok) { alias_seen(pk, own_hook_frame(), own_hook_submission()); tex_put_locked(k, view); }
+-    pthread_mutex_unlock(&g_smu); return ok;
++    os_unfair_lock_unlock(&g_smu); return ok;
+ }
+ int own_view_drop_stale(uint64_t k, id view) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     id p = view_parent(view); int stale = p && !view_kept(view) && !view_kept(p);
+     if (stale) {
+         id live = hm_get_id(&g_by_serial, &k);
+         if (live == view) live_del_locked(k);
+         else if (!live && hm_get_id(&g_ghost, &k) == view) ghost_del_locked(k, 0);   // an entry another thread changed meanwhile is not this view's: it stays
+     }
+-    pthread_mutex_unlock(&g_smu); return stale;
++    os_unfair_lock_unlock(&g_smu); return stale;
+ }
+ 
+ int own_rename_locked(id from, id to, uint64_t serial) {
+@@ -652,11 +679,11 @@ int own_rename_locked(id from, id to, uint64_t serial) {
+ // The rename and the asking serial's new object in one hold: published after g_smu was let go (as the upgrade did), a reader in between found the serial's old view, of a parent no
+ // longer shared
+ int own_upgrade(id from, id to, uint64_t serial, id put) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int named = own_rename_locked(from, to, serial);
+     own_epoch();   // every serial that named `from` resolves to `to` now: no one note
+     if (put && !(named && put == to)) tex_put_locked(serial, put);
+-    pthread_mutex_unlock(&g_smu); return named;
++    os_unfair_lock_unlock(&g_smu); return named;
+ }
+ 
+ // Shared textures another one drew over. On NVN a texture object only describes memory: once the GPU writes another texture over the same bytes, they belong to that one, and what the
+@@ -738,11 +765,14 @@ static void drop_entries_naming_locked(CFSetRef gone, int live, int ghost, uint6
+ static void gone_add(CFMutableSetRef gone, id o) { if (!o) return; CFSetAddValue(gone, (__bridge const void *)o); own_hook_parts(o, ^(id part) { if (part) CFSetAddValue(gone, (__bridge const void *)part); }); }
+ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also) {
+     uint32_t n = 0; alias_key *ks = NULL;
+-    for (uint32_t i = 0; i < g_alias.cap; i++) {
+-        if (!g_alias.vals[i]) continue;
+-        alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
+-        if (k.pool != (uint64_t)(uintptr_t)pool) continue;
+-        alias_key *nk = realloc(ks, (n + 1) * sizeof *ks); if (!nk) ODIE("the finalized pool's shared textures"); ks = nk; ks[n++] = k;
++    uint64_t ap = (uint64_t)(uintptr_t)pool;
++    const nvn_hmap *pm = nvn_hm_get(&g_alias_pool, &ap);
++    if (pm && pm->n) {
++        ks = malloc(pm->n * sizeof *ks); if (!ks) ODIE("the finalized pool's shared textures");
++        for (uint32_t i = 0; i < pm->cap; i++) {
++            if (!pm->vals[i]) continue;
++            memcpy(&ks[n++], pm->keys + (size_t)i * pm->klen, sizeof *ks);
++        }
+     }
+     CFMutableSetRef gone = CFSetCreateMutable(NULL, 0, NULL); if (!gone) ODIE("the finalized pool's textures");
+     for (uint32_t j = 0; j < n; j++) gone_add(gone, hm_get_id(&g_alias, &ks[j]));
+@@ -1089,7 +1119,7 @@ uint32_t own_drop_where_locked(int (^gone)(id o), void (^each)(uint64_t serial))
+ }
+ void own_drop_object(id obj) {
+     if (!obj) return;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     CFMutableSetRef gone = CFSetCreateMutable(NULL, 0, NULL);
+     if (!gone) ODIE("the dropped texture set");
+     CFSetAddValue(gone, (__bridge const void *)obj);
+@@ -1110,7 +1140,7 @@ void own_drop_object(id obj) {
+     }
+     if (dropped_held_buf) own_epoch();
+     free(ks);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ static void expect_one(CFMutableDictionaryRef want, id o) {   // o, each texture it is a view of, and any backing buffer, once more
+     id last = nil;
+@@ -1191,6 +1221,8 @@ int own_check_locked(char *why, size_t n) {
+         const alias_key *k = (const alias_key *)(const void *)(g_alias.keys + (size_t)i * g_alias.klen);
+         CFSetAddValue(vals, g_alias.vals[i]);
+         if (!own_shared_locked((__bridge id)g_alias.vals[i])) { snprintf(why, n, "shared texture %p (pool %#llx offset %#llx) is not in the set of shared textures", g_alias.vals[i], (unsigned long long)k->pool, (unsigned long long)k->off); ok = 0; break; }
++        { const nvn_hmap *pm = nvn_hm_get(&g_alias_pool, &k->pool);
++          if (!pm || !nvn_hm_get(pm, k)) { snprintf(why, n, "shared entry (pool %#llx offset %#llx) is missing from the pool index", (unsigned long long)k->pool, (unsigned long long)k->off); ok = 0; break; } }
+         nvn_texlayout L; nvn_tex_layout(&k->d, &L);
+         int64_t end = k->off + (int64_t)L.size, c1 = (end > k->off ? end - 1 : k->off) >> ALIAS_CELL;
+         for (int64_t c = k->off >> ALIAS_CELL; ok && c <= c1; c++) {
+@@ -1203,6 +1235,13 @@ int own_check_locked(char *why, size_t n) {
+     uint64_t ents = 0;
+     for (uint32_t i = 0; ok && i < g_alias_cells.cap; i++) if (g_alias_cells.vals[i]) ents += ((const alias_cell *)g_alias_cells.vals[i])->n;
+     if (ok && ents != want_ents) { snprintf(why, n, "%llu index entries for the %llu cells the shared entries reach", (unsigned long long)ents, (unsigned long long)want_ents); ok = 0; }
++    uint64_t pool_ents = 0;
++    for (uint32_t i = 0; ok && i < g_alias_pool.cap; i++) {
++        const nvn_hmap *pm = g_alias_pool.vals[i]; if (!pm) continue;
++        if (!pm->n) { snprintf(why, n, "shared pool index has an empty pool map"); ok = 0; break; }
++        pool_ents += pm->n;
++    }
++    if (ok && pool_ents != g_alias.n) { snprintf(why, n, "%llu entries in the shared pool index, %u in the sharing table", (unsigned long long)pool_ents, g_alias.n); ok = 0; }
+     CFIndex nset = g_alias_set ? CFSetGetCount(g_alias_set) : 0;
+     if (ok && nset != CFSetGetCount(vals)) { snprintf(why, n, "%ld textures in the set of shared textures, %ld in the table", (long)nset, (long)CFSetGetCount(vals)); ok = 0; }
+     for (uint32_t i = 0; ok && i < g_alias_seen.cap; i++)
+@@ -1219,11 +1258,12 @@ int own_check_locked(char *why, size_t n) {
+ static void tex_pin_free(void *v) { tex_pin *p = v; if (!p) return; if (p->object) CFRelease(p->object); free(p); }
+ 
+ void own_teardown(void) {
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     nvn_hm_clear(&g_by_serial, hm_rel_own);
+     nvn_hm_clear(&g_by_serial_held, NULL);
+     nvn_hm_clear(&g_ghost, hm_rel_own);
+     nvn_hm_clear(&g_ghost_held, NULL);
++    nvn_hm_clear(&g_ghost_names, hm_rel_own);
+     nvn_hm_clear(&g_ghost_use, free);
+     g_ghost_lru = g_ghost_mru = NULL;
+     g_ghost_puts = 0;
+@@ -1236,6 +1276,7 @@ void own_teardown(void) {
+     nvn_hm_clear(&g_tex_pin_objects, NULL);
+     nvn_hm_clear(&g_retire_wait, hm_rel_own);
+     nvn_hm_clear(&g_alias, hm_rel_own);
++    nvn_hm_clear(&g_alias_pool, alias_pool_free);
+     atomic_store_explicit(&g_alias_n, 0, memory_order_relaxed);
+     nvn_hm_clear(&g_alias_cells, free);
+     nvn_hm_clear(&g_alias_seen, NULL);
+@@ -1246,7 +1287,7 @@ void own_teardown(void) {
+     memset(g_ser_log, 0, sizeof g_ser_log);
+     atomic_store(&g_ser_gen, 1);
+     os_unfair_lock_unlock(&g_snote_lk);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     os_unfair_lock_lock(&g_prog_pin_lk);
+     nvn_hm_clear(&g_prog_pins, free);
+     nvn_hm_clear(&g_prog_retired, NULL);
+diff --git a/dm/gfx/nvn/nvn_rt_recycle.inc b/dm/gfx/nvn/nvn_rt_recycle.inc
+--- a/dm/gfx/nvn/nvn_rt_recycle.inc
++++ b/dm/gfx/nvn/nvn_rt_recycle.inc
+@@ -87,9 +87,9 @@ static void rh_mem_trim_sub_begin(void) { @autoreleasepool {
+     int tier = atomic_exchange_explicit(&g_rh_tex_trim_req, 0, memory_order_acq_rel);
+     if (!tier) {
+         if (g_rh_tex_pressured && !atomic_load_explicit(&g_rh_pressure, memory_order_acquire)) {
+-            pthread_mutex_lock(&g_smu);
++            os_unfair_lock_lock(&g_smu);
+             own_ghost_limit_set_locked(NGHOST);
+-            pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_unlock(&g_smu);
+             g_rh_tex_pressured = 0;
+         }
+         return;
+@@ -100,7 +100,7 @@ static void rh_mem_trim_sub_begin(void) { @autoreleasepool {
+     __block uint64_t spb = 0;
+     uint32_t orn = 0; uint64_t orb = 0;
+     NSMutableArray *spares = [NSMutableArray array];
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     own_ghost_limit_set_locked(RH_MEM_GHOST_CAP);
+     gn = own_ghost_enforce_locked(NULL);
+     if (!still_pressured) own_ghost_limit_set_locked(NGHOST);
+@@ -116,13 +116,14 @@ static void rh_mem_trim_sub_begin(void) { @autoreleasepool {
+         }
+     });
+     orn = own_alias_evict_idle_locked(tier >= 2 ? 16 : 64, &orb);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     for (id sp in spares) defer_obj_release(sp);
+     [spares removeAllObjects];
+     spares = nil;
+     unsigned ovn = 0;
+     os_unfair_lock_lock(&g_rmu);
+     ovn = g_vc.n;
++    nvn_hm_clear(&g_vc_pool, NULL);
+     nvn_hm_clear(&g_vc, vc_set_free);
+     os_unfair_lock_unlock(&g_rmu);
+     unsigned blk_n = 0; uint64_t blkb = 0;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -199,8 +199,10 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_samp_zero = nil; g_samp_zero_rid = 0; g_samp_zero_u = nil; g_samp_zero_u_rid = 0;
+     memset(g_tb2_stage, 0, sizeof g_tb2_stage);
+     tb2_gone_clear();
++    nvn_hm_clear(&g_vc_pool, NULL);
+     nvn_hm_clear(&g_vc, vc_set_free);
+     nvn_hm_clear(&g_treg_serial, NULL);
++    nvn_hm_clear(&g_treg_pool, NULL);
+     nvn_hm_clear(&g_imshape_treg, imshape_bucket_free);
+     os_unfair_lock_unlock(&g_rmu);
+ 
+@@ -218,10 +220,11 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+ 
+     own_teardown();
+ 
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     nvn_hm_clear(&g_pkg_share, pkg_share_pool_free);
++    nvn_hm_clear(&g_image_desc_pool, NULL);
+     nvn_hm_clear(&g_image_desc, free);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ 
+     g_tpool_n = 0;
+     g_stat_tex_oob = 0;
+@@ -230,10 +233,10 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_nsps = 0; g_sps_lost = 0;
+     memset(g_sp_src, 0, sizeof g_sp_src); g_nsp_src = 0; g_sp_src_seq = 0;
+ 
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     nvn_hm_clear(&g_cpu_pools, cpu_pool_free_cb);
+     g_cpu_tex_n = 0;
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     nvn_hm_clear(&g_vbuf_unaligned, free);
+     nvn_hm_clear(&g_vk, vk_free);
+     memset(g_vk_list, 0, sizeof g_vk_list);
+diff --git a/dm/gfx/tests/nvn_replay.m b/dm/gfx/tests/nvn_replay.m
+--- a/dm/gfx/tests/nvn_replay.m
++++ b/dm/gfx/tests/nvn_replay.m
+@@ -459,13 +459,13 @@ int main(int argc, char **argv) { @autoreleasepool {
+         if (g_td_frame == (long)frame_no && !g_td_done) td_dump();
+         if (rep == 0) {   // textures the GPU writes that the frame made itself (no captured content): a second replay starts from what this one left in them
+             __block uint64_t n = 0, bytes = 0;
+-            pthread_mutex_lock(&g_smu);
++            os_unfair_lock_lock(&g_smu);
+             own_each_locked(^(uint64_t ser, id o, int ghost) {
+                 if (![o conformsToProtocol:@protocol(MTLTexture)]) return; id<MTLTexture> t = o; if (t.parentTexture) t = t.parentTexture;
+                 uint64_t k = (uint64_t)(uintptr_t)(__bridge void *)t; if (t.buffer || nvn_hm_get(&g_filled, &k)) return;
+                 n++; bytes += t.allocatedSize;
+                 if (opt_made) printf("  made by the frame: ser=%llu %lux%lux%lu format %lu levels %lu%s\n", (unsigned long long)ser, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.arrayLength, (unsigned long)t.pixelFormat, (unsigned long)t.mipmapLevelCount, ghost ? " (ghost)" : ""); });
+-            pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_unlock(&g_smu);
+             printf("render targets and images the frame made without captured content: %llu (%.1f MB)\n", (unsigned long long)n, bytes / 1048576.0);
+         }
+         if (1) {   // pool blocks after the frame against the live run's: written live but not here = the CPU wrote them while the frame ran (or a GPU write the replay missed)
+diff --git a/dm/gfx/tests/t_alias_takeover.m b/dm/gfx/tests/t_alias_takeover.m
+--- a/dm/gfx/tests/t_alias_takeover.m
++++ b/dm/gfx/tests/t_alias_takeover.m
+@@ -20,8 +20,8 @@ static tex_t tex(uint64_t serial, NVNformat format, int w) {
+     nvn_tex_layout(&t.d, &t.L);
+     return t;
+ }
+-static int shared(id<MTLTexture> t) { pthread_mutex_lock(&g_smu); int r = own_keeps_locked(t); pthread_mutex_unlock(&g_smu); return r; }
+-static int held(id o) { pthread_mutex_lock(&g_smu); int r = serial_table_holds((__bridge void *)o); pthread_mutex_unlock(&g_smu); return r; }
++static int shared(id<MTLTexture> t) { os_unfair_lock_lock(&g_smu); int r = own_keeps_locked(t); os_unfair_lock_unlock(&g_smu); return r; }
++static int held(id o) { os_unfair_lock_lock(&g_smu); int r = serial_table_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
+ static alias_key akey(const void *pool, int64_t off, NVNformat format, int w) { alias_key k; memset(&k, 0, sizeof k); k.pool = (uint64_t)(uintptr_t)pool; k.off = off; k.d = tex(0, format, w).d; return k; }
+ static int64_t ksize(const alias_key *k) { nvn_texlayout L; nvn_tex_layout(&k->d, &L); return (int64_t)L.size; }
+ static void idle_put(const alias_key *k, id o) { own_alias_put_locked(k, o, 0); }   // an entry no lookup found lately. Under g_smu
+@@ -42,7 +42,7 @@ int main(void) { @autoreleasepool {
+     mtl_tex_release(&a);
+     CHECK(!held(ta) && shared(ta), "the finalized object's texture is no longer held, and stays shared until its storage is taken");
+     for (int i = 0; i < 25; i++) next_submission();
+-    { alias_key kc = akey(NULL, 0, NVN_FORMAT_RG16F, 64); pthread_mutex_lock(&g_smu); uint32_t early = own_alias_take_over_locked(&kc); pthread_mutex_unlock(&g_smu);
++    { alias_key kc = akey(NULL, 0, NVN_FORMAT_RG16F, 64); os_unfair_lock_lock(&g_smu); uint32_t early = own_alias_take_over_locked(&kc); os_unfair_lock_unlock(&g_smu);
+       CHECK(early == 0 && shared(ta), "25 submissions in one frame still spare a recently used entry"); }
+     atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); next_submission();
+     id<MTLTexture> tc = tex_mtl(&c);
+@@ -63,20 +63,20 @@ int main(void) { @autoreleasepool {
+     {   // The cost: 1,000 held entries over the storage of a 1024 x 1024 texture, 20,000 serials in the table
+         enum { NS = 20000, NA = 1000 };
+         NSMutableArray *keep = [NSMutableArray array];
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         for (int i = 0; i < NA; i++) {
+             id e = [NSObject new]; [keep addObject:e];
+             alias_key k = akey(NULL, (int64_t)i * 4096, NVN_FORMAT_RGBA8, 32);
+             idle_put(&k, e);   // not looked up lately, so only the serial table keeps it
+         }
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+         for (int i = 0; i < NS; i++) tex_put((1ull << 62) + 100 + i, i < NA ? keep[i] : [NSObject new]);
+         tex_t big = tex(91010, NVN_FORMAT_RGBA8, 1024); alias_key nk; memset(&nk, 0, sizeof nk); nk.d = big.d;
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         uint32_t before = ast().n; uint64_t t0 = bp_now();
+         own_alias_take_over_locked(&nk);
+         double ms = (bp_now() - t0) / 1e6; uint32_t after = ast().n, nser = own_stats_locked().live;
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+         printf("a takeover past %d held entries with %u serials in the table: %.3f ms\n", NA, nser, ms);
+         CHECK(after == before, "held entries are kept");
+         CHECK(ms < 1, "the takeover asks each entry in one lookup (under 1 ms; walking the serial table for each took 4.3 ms on an M5 Max)");
+@@ -85,7 +85,7 @@ int main(void) { @autoreleasepool {
+     {   // The index: which entries a takeover meets
+         static pool_t pl, other; const void *P = &pl, *Q = &other;   // zeroed pools: only their addresses are used
+         NSMutableArray *keep = [NSMutableArray array]; id (^obj)(void) = ^{ id e = [NSObject new]; [keep addObject:e]; return e; };
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         uint32_t cells0 = ast().cells, n0 = ast().n;
+         alias_key big = akey(P, 0, NVN_FORMAT_RGBA8, 512); int64_t bs = ksize(&big), last = (bs - 1) >> ALIAS_CELL;
+         CHECK(last >= 4, "the large texture spans several cells");
+@@ -117,22 +117,22 @@ int main(void) { @autoreleasepool {
+             CHECK(cells >= 4 && has(&big3), "the entry looked up lately stays");
+             CHECK(ast().looks - l0 == 1u + (has(&after) && after.off < ksize(&big4)), "and is looked at once, though it lies in every cell of the new texture");
+         }
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+         mtl_alias_drop_pool(P);
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         CHECK(!has(&big3) && !has(&after) && has(&far), "a pool drop takes that pool's entries only");
+         CHECK(ast().cells == cells0 + (uint32_t)((ksize(&far) - 1) >> ALIAS_CELL) + 1, "and leaves none of its cells");
+         own_alias_del_locked(&far);
+         CHECK(ast().cells == cells0 && ast().n == n0, "a removal leaves the index as it was");
+         CHECK(!own_alias_del_locked(&far), "removing an entry that is not there does nothing");
+         CHECK(consistent(), "the index, the set and the last lookups agree with the table");
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+     }
+     {   // The cost: 100,000 entries in the table, one per cell of a pool, and a texture over 16 of them that were looked up lately (so they stay)
+         enum { NA = 100000 };
+         static pool_t pl; const void *P = &pl;
+         NSMutableArray *keep = [NSMutableArray arrayWithCapacity:NA];
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         for (int i = 0; i < NA; i++) { id e = [NSObject new]; [keep addObject:e]; alias_key k = akey(P, (int64_t)i << ALIAS_CELL, NVN_FORMAT_RGBA8, 32); seen_put(&k, e); }
+         alias_key nk = akey(P, 5000ll << ALIAS_CELL, NVN_FORMAT_R32F, 512);
+         uint32_t before = ast().n; uint64_t t0 = bp_now();
+@@ -141,9 +141,9 @@ int main(void) { @autoreleasepool {
+         printf("a takeover with %u entries in the table (capacity %u): %.4f ms\n", ast().n, ast().cap, ms);
+         CHECK(after == before, "entries looked up lately are kept");
+         CHECK(ms < 0.1, "the takeover reads only its own cells (under 0.1 ms; walking the table took 0.65 ms on an M6)");
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+         mtl_alias_drop_pool(P);
+-        pthread_mutex_lock(&g_smu); CHECK(ast().n == before - NA, "the pool's entries go with it"); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); CHECK(ast().n == before - NA, "the pool's entries go with it"); os_unfair_lock_unlock(&g_smu);
+     }
+     {   // Ghost index by object (g_ghost_names): takeover drops ghost serials naming evicted textures or views of them in O(1) lookups without walking g_ghost.cap
+         static pool_t pl; const void *G = &pl;
+@@ -156,9 +156,9 @@ int main(void) { @autoreleasepool {
+         if (gp && gv) {
+             alias_key kg = akey(G, 0, NVN_FORMAT_RGBA8, 16), knew = akey(G, 0, NVN_FORMAT_R32F, 16);
+             uint64_t sa = 92001, sb = 92002, sv = 92003, so = 92004;   // non-live serials → g_ghost
+-            pthread_mutex_lock(&g_smu); idle_put(&kg, gp); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); idle_put(&kg, gp); os_unfair_lock_unlock(&g_smu);
+             tex_put(sa, gp); tex_put(sb, gp); tex_put(sv, gv); tex_put(so, other);
+-            pthread_mutex_lock(&g_smu);
++            os_unfair_lock_lock(&g_smu);
+             CHECK(consistent(), "ghost index matches g_ghost after direct and view inserts");
+             uint32_t took = own_alias_take_over_locked(&knew);
+             CHECK(took == 1 && !has(&kg), "takeover evicts the idle shared texture");
+@@ -166,7 +166,7 @@ int main(void) { @autoreleasepool {
+             CHECK(own_ghost_ref_locked(so) == (__bridge const void *)other, "unrelated ghost serials stay");
+             CHECK(!entry_holds((__bridge const void *)gp) && !entry_holds((__bridge const void *)gv), "neither the evicted texture nor its view remains held");
+             CHECK(consistent(), "ghost index stays consistent after takeover");
+-            pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_unlock(&g_smu);
+         }
+         // Cost: 8,000 entries in g_ghost, 200 takeovers each evicting an idle shared texture named by a ghost serial
+         enum { NG = 8000, NT = 200 };
+@@ -175,7 +175,7 @@ int main(void) { @autoreleasepool {
+             id e = [NSObject new]; [keep addObject:e];
+             tex_put(930000 + (uint64_t)i, e);
+         }
+-        pthread_mutex_lock(&g_smu);
++        os_unfair_lock_lock(&g_smu);
+         for (int i = 0; i < NT; i++) {
+             alias_key k = akey(G, (int64_t)(i + 1) << ALIAS_CELL, NVN_FORMAT_RGBA8, 32);
+             idle_put(&k, keep[i]);
+@@ -194,7 +194,7 @@ int main(void) { @autoreleasepool {
+         CHECK(dropped_all && own_ghost_ref_locked(930000 + NT) != NULL, "only the evicted textures' ghost serials were dropped");
+         CHECK(ms < 0.2, "takeover finds evicted ghost serials through g_ghost_names (under 0.2 ms each; walking g_ghost.cap took milliseconds)");
+         CHECK(consistent(), "ghost index agrees with g_ghost after bulk takeovers");
+-        pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_unlock(&g_smu);
+     }
+     mtl_tex_release(&b); mtl_tex_release(&c);
+     next_submission(); defer_drain();
+diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
+--- a/dm/gfx/tests/t_cpu_tex.m
++++ b/dm/gfx/tests/t_cpu_tex.m
+@@ -18,16 +18,16 @@ void svc_thread_dump(void) {}
+ #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
+ 
+ static int cpu_pool_live_has(const tex_t *t) {
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     const cpu_pool *cp = cpu_pool_get(t->pool, 0);
+     int r = cp && nvn_hm_get(&cp->live, &t->serial) != NULL;
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     return r;
+ }
+ static int cpu_pool_present(const void *pool) {
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     int r = cpu_pool_get(pool, 0) != NULL;
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     return r;
+ }
+ static void retired_classification(void) {
+@@ -487,7 +487,7 @@ static void handover_holders(void) {
+     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // not resolved for that long: the entries that come past NGHOST evict it
+     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + i, [NSObject new]);
+     settle();
+-    pthread_mutex_lock(&g_smu); int left = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); int left = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     CHECK(!resident(ta) && !left, "hand-over: the last holder's release takes it out of the residency set");
+     h_nvnTextureFinalize(&c); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); settle();
+     CHECK(!resident(tc), "hand-over: the pool's own texture goes with the pool");
+@@ -502,15 +502,15 @@ static void retire_after_completion(void) {
+     id<MTLTexture> x = [g_dev newTextureWithDescriptor:[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO]];
+     res_add(x); res_commit();
+     uint64_t k = (1ull << 62) + 990001; tex_put(k, [x newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]);   // a serial's entry holds a view of it
+-    pthread_mutex_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); uint32_t w0 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     defer_obj_release(x);   // retired: behind the submission now in flight
+     defer_drain();
+     CHECK(resident(x), "retire: before its fence passes, a retired texture stays resident (the queue does not ask the owner yet)");
+     fence();
+-    pthread_mutex_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); uint32_t w1 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     CHECK(resident(x) && w1 == w0 + 1, "retire: its fence passed, an entry still holds it: it stays resident and waits in the owner");
+     serial_del(k);   // the last entry goes: handed back behind the submission in flight
+-    pthread_mutex_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); uint32_t w2 = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu);
+     defer_drain();
+     CHECK(resident(x) && w2 == w0, "retire: handed back, it stays resident until the submission in flight when its last entry went completes");
+     fence(); res_commit();
+@@ -547,7 +547,7 @@ static void retire_across_threads(void) {
+     atomic_fetch_add(&g_cur_frame, GHOST_IDLE);   // idle, the ghost entry goes as newer ones come
+     for (uint64_t i = 0; i < NGHOST; i++) tex_put((1ull << 61) + 1000 + i, [NSObject new]);
+     serial_del(hold); defer_drain(); fence(); fence(); res_commit();
+-    pthread_mutex_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); uint32_t waiting = own_stats_locked().retire_wait; char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+     CHECK(!resident(x) && !waiting, "across threads: its last entry gone, it is handed back and leaves the residency set");
+     if (!ok) fprintf(stderr, "owner: %s\n", why);
+     CHECK(ok, "across threads: the owner's counts and waiting objects agree with its tables");
+@@ -633,10 +633,10 @@ static void pool_index(void) {
+     mtl_tex_init(&live0); mtl_tex_cpu_written(&live0); cpu_unc_take(&live0);
+     for (int i = 0; i < M; i++) { tex_t a = {.serial=nvn_new_serial(), .pool=&pools[0], .mem=&mem[0]}; if (!i) first = a; mtl_tex_cpu_written(&a); }
+     tex_t b = {.serial=nvn_new_serial(), .pool=&pools[1], .mem=&mem[1]}; mtl_tex_cpu_written(&b);
+-    pthread_mutex_lock(&g_cpu_tex_mu);
++    os_unfair_lock_lock(&g_cpu_tex_mu);
+     cpu_pool *cp0 = cpu_pool_get(&pools[0], 0), *cp1 = cpu_pool_get(&pools[1], 0);
+     uint32_t ret0 = cp0 ? cp0->retired.n : 0, ret1 = cp1 ? cp1->retired.n : 0, unc0 = cp0 ? cp0->unc.n : 0;
+-    pthread_mutex_unlock(&g_cpu_tex_mu);
++    os_unfair_lock_unlock(&g_cpu_tex_mu);
+     CHECK(ret0 == M && ret1 == 1 && unc0 == 1 && mtl_cpu_tex_count() == 1 && tex_cpu_written(&first) && tex_cpu_written(&b), "one pool collects retired classifications beside live and unc entries");
+     tex_t dropped = {0};
+     uint64_t t0 = bp_now();
+diff --git a/dm/gfx/tests/t_dead_targets.m b/dm/gfx/tests/t_dead_targets.m
+--- a/dm/gfx/tests/t_dead_targets.m
++++ b/dm/gfx/tests/t_dead_targets.m
+@@ -16,7 +16,7 @@ static tex_t target(pool_t *pool, uint64_t serial, int64_t off, NVNformat format
+     t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = w, .height = w, .depth = 1, .levels = 1, .samples = 1};
+     nvn_tex_layout(&t.d, &t.L); mtl_tex_init(&t); return t;
+ }
+-static int shared(id o) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(o); pthread_mutex_unlock(&g_smu); return r; }
++static int shared(id o) { os_unfair_lock_lock(&g_smu); int r = own_shared_locked(o); os_unfair_lock_unlock(&g_smu); return r; }
+ static int covered(id o) { own_use u; return tu_use_of(o, &u); }
+ static void at(uint32_t now) { g_tu_now = now; }
+ static void submissions(void) { atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); }   // past ALIAS_IDLE frames: no lookup found them lately
+@@ -66,7 +66,7 @@ int main(void) { @autoreleasepool {
+     pass(175);
+     CHECK(!shared(tb) && shared(ta2), "b goes in turn: a2 drew over its bytes after its last use");
+     CHECK(!shared(tf) && shared(tg), "unpinned, the target drawn over goes");
+-    pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+     CHECK(ok, why);
+     {   // An overwrite within a resolution family reuses the same heap. An independent writer can still replace its backing.
+         const int64_t off = 5 << 20;
+diff --git a/dm/gfx/tests/t_memless.m b/dm/gfx/tests/t_memless.m
+--- a/dm/gfx/tests/t_memless.m
++++ b/dm/gfx/tests/t_memless.m
+@@ -89,7 +89,7 @@ static int colours(NSData *px) {   // distinct colours, up to 4
+ }
+ static int nontrivial(NSData *px) { return colours(px) >= 3; }   // the depth test decided something: three colours or more
+ static mlz_rec *rec_of(const tex_t *t, int kind) { int i = mlz_find(t, kind); return i >= 0 ? &g_mlz[i] : NULL; }
+-static int private_gone(const tex_t *t) { pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(t); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); return o == nil && !tex_get(t->serial); }
++static int private_gone(const tex_t *t) { os_unfair_lock_lock(&g_smu); alias_key k = tex_alias_key(t); id o = own_alias_get_locked(&k); os_unfair_lock_unlock(&g_smu); return o == nil && !tex_get(t->serial); }
+ // A scene: one pass (clear, depth-tested triangles) into c / d, frame by frame. kinds: 0 plain, 1 + a second pass that loads d, 2 stencil in one pass, 3 stencil across
+ // two passes, 4 depth-only clears (stencil never written), 5 copy d in the same submission at frame `at`, 6 copy d in a later submission at frame `at`
+ static NSData *g_out[NF], *g_cp[NF];
+@@ -333,7 +333,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+         { tex_t c = target(985308, NVN_FORMAT_RGBA8, 1), d = target(985309, NVN_FORMAT_DEPTH32F, 1); hud_scene(&c, &d); same(ref, g_out, 0, "5. without the camera");
+           mlz_rec *r = rec_of(&d, 0); CHECK(r && r->state == MLZ_MEMLESS && r->passes > 0 && g_mlz_lossy == lo0, "5. without the camera the window's depth is memoryless"); }
+     }
+-    {   pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu); CHECK(ok, why); }   // the sharing table's invariants after the releases
++    {   os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu); CHECK(ok, why); }   // the sharing table's invariants after the releases
+     // 0547: memless_passes split by plane. The depth and stencil planes of the cases above: D24S8 (case 3) puts both, a Depth32Float target only depth, and the fused 4x colour of case 4 is a memoryless pass of neither
+     CHECK(g_mlz_dp >= 1 && g_mlz_sp >= 1 && g_mlz_sp <= g_mlz_dp, "(0547) memoryless depth planes and stencil planes counted (a stencil plane is a pass of a D24S8 target: never more than the depth planes)");
+     CHECK(g_mlz_passes > g_mlz_dp, "(0547) the memoryless colour passes (case 4) are in memless_passes and in neither plane counter");
+diff --git a/dm/gfx/tests/t_memless_ab.m b/dm/gfx/tests/t_memless_ab.m
+--- a/dm/gfx/tests/t_memless_ab.m
++++ b/dm/gfx/tests/t_memless_ab.m
+@@ -108,11 +108,11 @@ int main(void) { @autoreleasepool {
+         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
+         CHECK(!mtl_last_commit_error(), "submission has no Metal error (commit feedback)");
+         if (f >= N + 1 && f <= N + 3) { mlz_rec *r = &g_mlz[mlz_find(&d, 0) >= 0 ? mlz_find(&d, 0) : 0]; twin_seen += r->state == MLZ_MEMLESS && r->twin && tex_get(d.serial) != nil; }
+-        if (f == N + 4) { pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); twin_gone = !o; }
++        if (f == N + 4) { os_unfair_lock_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); os_unfair_lock_unlock(&g_smu); twin_gone = !o; }
+         // residency of the twins (0547)
+         if (f == N - 1) {   // the frame before B: the memoryless twin is promoted since frame 3
+             mlz_rec *r = &g_mlz[mlz_find(&d, 0) >= 0 ? mlz_find(&d, 0) : 0]; mless = r->m;
+-            pthread_mutex_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); pthread_mutex_unlock(&g_smu); priv = o;
++            os_unfair_lock_lock(&g_smu); alias_key k = tex_alias_key(&d); id o = own_alias_get_locked(&k); os_unfair_lock_unlock(&g_smu); priv = o;
+             CHECK(r->state == MLZ_MEMLESS && mless != nil, "frame N-1: the depth target is memoryless");
+             CHECK(!!(r->hold && r->twin) == premake, "frame N-1: the held twin exists exactly when twins are made before B");
+             CHECK((priv != nil) == premake, "frame N-1: its private texture is in the sharing table exactly then");
+diff --git a/dm/gfx/tests/t_pkg_evict.m b/dm/gfx/tests/t_pkg_evict.m
+--- a/dm/gfx/tests/t_pkg_evict.m
++++ b/dm/gfx/tests/t_pkg_evict.m
+@@ -57,7 +57,7 @@ int main(void) { @autoreleasepool {
+     CHECK("the idle texture's serial no longer resolves to its copy", tex_get(t[0].serial) == nil);
+     CHECK("the used, GPU-written and pinned ones stay", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
+     CHECK("its texture ID is marked", g_treg[ID0].evicted && !g_treg[ID0].view && !pool_seen(ID0));
+-    mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait();
++    mtl_drain(); defer_drain_wait(); res_commit();
+     @autoreleasepool { id<MTLTexture> c = copy[0]; CHECK("the freed copy left the residency set", !c || !resident(c)); }
+     @autoreleasepool { id<MTLTexture> c = copy[1]; CHECK("the used one is still resident", c && resident(c)); }
+     // The walk leaves it the dummy (it would make a texture this small up front), the others keep theirs
+@@ -152,7 +152,7 @@ int main(void) { @autoreleasepool {
+     was_n = g_evict_n; mtl_sub_begin(); finish();
+     CHECK("sustained critical sweep evicts 10 s-idle texture using 5 s critical cutoff", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
+     mem_pressure_event(0);
+-    pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+     CHECK("resource owner invariants hold", ok);
+     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);
+     mtl_tex_unpin(t[3].serial);
+diff --git a/dm/gfx/tests/t_pkg_share.m b/dm/gfx/tests/t_pkg_share.m
+--- a/dm/gfx/tests/t_pkg_share.m
++++ b/dm/gfx/tests/t_pkg_share.m
+@@ -19,10 +19,10 @@ static tex_t at(int pool, int64_t off) {
+ }
+ static void pool_stats(int pool, uint32_t *n, uint32_t *cap) {
+     uint64_t k = (uint64_t)(uintptr_t)&pools[pool];
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     const nvn_hmap *pm = nvn_hm_get(&g_pkg_share, &k);
+     *n = pm ? pm->n : 0; *cap = pm ? pm->cap : 0;
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+ }
+ static void put_dead(int pool, int first, int count) {   // entries whose package is gone at once
+     for (int i = 0; i < count; i++) @autoreleasepool { tex_t t = at(pool, (int64_t)(first + i) * 64); NvPkg *p = [NvPkg new]; pkg_share_put(&t, p); }
+@@ -84,7 +84,7 @@ int main(void) { @autoreleasepool {
+ 
+     mtl_alias_drop_pool(&pools[1]);
+     mtl_alias_drop_pool(&pools[3]);
+-    pthread_mutex_lock(&g_smu); uint32_t leftover = g_pkg_share.n; pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); uint32_t leftover = g_pkg_share.n; os_unfair_lock_unlock(&g_smu);
+     CHECK(leftover == 0, "no pool map is left after finalizing every pool");
+     printf("t_pkg_share: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+diff --git a/dm/gfx/tests/t_pool_cow_residency.m b/dm/gfx/tests/t_pool_cow_residency.m
+--- a/dm/gfx/tests/t_pool_cow_residency.m
++++ b/dm/gfx/tests/t_pool_cow_residency.m
+@@ -159,7 +159,7 @@ int main(void) { @autoreleasepool {
+     mtl_sub_begin();
+     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "drain submission completed");
+     for (int i = 0; i < 1000 && atomic_load(&g_seg_inflight); i++) usleep(1000);
+-    defer_drain(); res_commit();
++    defer_drain_wait(); res_commit();
+     CHECK(!weak_rt20 || !in_res_objects(weak_rt20), "retired placed texture t20 has left residency");
+     (void)rt20_heap;
+ 
+@@ -173,7 +173,7 @@ int main(void) { @autoreleasepool {
+ 
+     // Same submission S2, now validated in S2: an unpatchable change + POOL_SUB_MS is allowed to stand for the remainder of S2
+     mtl_reg_tex(21, (const tex_t *)&t21, NULL);
+-    pthread_mutex_lock(&g_smu); own_epoch(); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); own_epoch(); os_unfair_lock_unlock(&g_smu);
+     g_walk_ms = POOL_SUB_MS;
+     os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &tmp); os_unfair_lock_unlock(&g_rmu);
+     CHECK(tmp == b_s2, "within the same validated submission, POOL_SUB_MS still lets the table stand");
+@@ -243,11 +243,11 @@ int main(void) { @autoreleasepool {
+     h_nvnTextureFinalize(&t31);
+     id<MTLTexture> mt31 = tex_mtl_(&snap31, NULL);
+     CHECK(mt31 != nil && [tex_get(s31) isKindOfClass:[NvPkg class]] && ((NvPkg *)tex_get(s31))->pool == &pd_pool, "finalized t31 materialized as NvPkg ghost recording pool D");
+-    { pthread_mutex_lock(&g_smu);
++    { os_unfair_lock_lock(&g_smu);
+       uint64_t pkey = (uint64_t)(uintptr_t)&pd_pool;
+       nvn_hmap *pm = nvn_hm_del(&g_pkg_share, &pkey);
+       if (pm) { for (uint32_t i = 0; i < pm->cap; i++) if (pm->vals[i]) CFRelease(pm->vals[i]); free(pm->keys); free(pm->vals); free(pm); }
+-      pthread_mutex_unlock(&g_smu); }
++      os_unfair_lock_unlock(&g_smu); }
+     CHECK(tex_get(s31) != nil, "t31 NvPkg ghost remains live after g_pkg_share drop");
+     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool D pre-finalize submission completed");
+     mt30 = nil; mt30b = nil; mt31 = nil;
+@@ -257,7 +257,7 @@ int main(void) { @autoreleasepool {
+     CHECK(g_treg[30].gone && !g_treg[30].view, "pool D finalize marks registered slot 30 gone and drops its view");
+     CHECK(!tex_get(s30), "pool D finalize evicts alias-evicted registered ghost s30");
+     CHECK(!tex_get(s31), "pool D finalize evicts standalone NvPkg ghost s31");
+-    { char why[256] = {0}; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++    { char why[256] = {0}; os_unfair_lock_lock(&g_smu); int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+       CHECK(ok, why[0] ? why : "own_check_locked holds after pool D finalize"); }
+ 
+     // 5. htab_gpu rejects g_treg[tid].gone even when g_treg[tid].view is non-NULL
+@@ -304,6 +304,60 @@ int main(void) { @autoreleasepool {
+     g_res_check_on = 0;
+     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool_snap_res_check submission completed");
+ 
++    // 7. Per-pool finalize indexes (g_treg_pool, g_vc_pool, g_image_desc_pool): finalizing one pool drops only that pool's entries, and reviving a gone descriptor with identical data re-links it for a later finalize
++    {
++        uint8_t *me = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (me == MAP_FAILED) abort();
++        pool_t pe = {0};
++        pool_builder_t pbe = {.mem = me, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pe, (const NVNmemoryPoolBuilder *)&pbe), "pool E initialized");
++        NVNtextureBuilder itb = rtb;
++        h_nvnTextureBuilderSetDepth(&itb, 1);
++        NVNtexture te = {0}, ta_img = {0};
++        h_nvnTextureBuilderSetStorage(&itb, (NVNmemoryPool *)&pe, 0);
++        CHECK(h_nvnTextureInitialize(&te, &itb), "compressible te initialized on pool E");
++        h_nvnTextureBuilderSetStorage(&itb, (NVNmemoryPool *)&pb, 524288);
++        CHECK(h_nvnTextureInitialize(&ta_img, &itb), "compressible ta_img initialized on pool B");
++        tex_t snap_te = *(const tex_t *)&te;
++        tex_t snap_tb = *(const tex_t *)&ta_img;
++        mtl_reg_tex(40, &snap_te, NULL);
++        mtl_reg_tex(41, &snap_tb, NULL);
++        mtl_sub_begin();
++        id<MTLTexture> mte = tex_mtl_(&snap_te, NULL);
++        id<MTLTexture> mtb = tex_mtl_(&snap_tb, NULL);
++        CHECK(mte != nil && mtb != nil, "pool E and pool B textures materialized");
++        vc_key vk = {.pf = (uint32_t)mte.pixelFormat, .nl = 1, .ns = 1, .tt = (uint8_t)MTLTextureType2D, .sw = {4, 5, 6, 7}};
++        os_unfair_lock_lock(&g_rmu);
++        vc_put(mte, &pe, &vk, mte);
++        vc_put(mtb, &pb, &vk, mtb);
++        os_unfair_lock_unlock(&g_rmu);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool E/B pre-finalize submission completed");
++        uint64_t ke = vc_addr(mte), kb = vc_addr(mtb);
++        mte = nil; mtb = nil;
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pe);
++        os_unfair_lock_lock(&g_rmu);
++        CHECK(g_treg[40].gone && !g_treg[40].in_pool, "pool E finalize marks slot 40 gone and unlinks it from g_treg_pool");
++        CHECK(!g_treg[41].gone && g_treg[41].in_pool, "pool E finalize leaves pool B slot 41 live and linked");
++        CHECK(!nvn_hm_get(&g_vc, &ke) && nvn_hm_get(&g_vc, &kb) != NULL, "vc_drop_pool drops pool E views without disturbing pool B views");
++        os_unfair_lock_unlock(&g_rmu);
++        os_unfair_lock_lock(&g_smu);
++        CHECK(!nvn_hm_get(&g_image_desc, &snap_te.serial) && nvn_hm_get(&g_image_desc, &snap_tb.serial) != NULL, "image_desc_drop_pool drops pool E descriptions without disturbing pool B");
++        char why[256] = {0};
++        CHECK(own_check_locked(why, sizeof why), why[0] ? why : "own_check_locked holds after pool E finalize");
++        os_unfair_lock_unlock(&g_smu);
++        // Revive slot 40 with identical descriptor (same && was_gone): must re-link into g_treg_pool so a subsequent finalize marks it gone again
++        mtl_reg_tex(40, &snap_te, NULL);
++        os_unfair_lock_lock(&g_rmu);
++        CHECK(!g_treg[40].gone && g_treg[40].in_pool, "identical re-registration after pool finalize revives and re-links slot 40");
++        os_unfair_lock_unlock(&g_rmu);
++        mtl_alias_drop_pool(&pe);
++        os_unfair_lock_lock(&g_rmu);
++        CHECK(g_treg[40].gone && !g_treg[40].in_pool, "second pool finalize reaches revived slot 40 via g_treg_pool");
++        os_unfair_lock_unlock(&g_rmu);
++        mtl_reg_tex(40, NULL, NULL); mtl_reg_tex(41, NULL, NULL);
++        h_nvnTextureFinalize(&te); h_nvnTextureFinalize(&ta_img);
++        munmap(me, LEN);
++    }
++
+     // Cleanup
+     mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL); mtl_reg_tex(30, NULL, NULL);
+     h_nvnTextureFinalize(&t10); h_nvnTextureFinalize(&t11); h_nvnTextureFinalize(&t21);
+diff --git a/dm/gfx/tests/t_pool_notes.m b/dm/gfx/tests/t_pool_notes.m
+--- a/dm/gfx/tests/t_pool_notes.m
++++ b/dm/gfx/tests/t_pool_notes.m
+@@ -20,7 +20,7 @@ void svc_thread_dump(void) {}
+ #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+ 
+ enum { LEN = 1 << 20, IDS = 10 };
+-static uint64_t alias_taken(void) { pthread_mutex_lock(&g_smu); uint64_t n = own_alias_stats_locked().taken; pthread_mutex_unlock(&g_smu); return n; }   // shared textures a takeover evicted, in total
++static uint64_t alias_taken(void) { os_unfair_lock_lock(&g_smu); uint64_t n = own_alias_stats_locked().taken; os_unfair_lock_unlock(&g_smu); return n; }   // shared textures a takeover evicted, in total
+ static uint8_t *pages(void) { uint8_t *m = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (m == MAP_FAILED) abort(); return m; }
+ // The 2D float texture table at base 0, as a draw that reads it would ask for it
+ static id<MTLBuffer> table_current(void) {
+@@ -121,9 +121,9 @@ int main(void) { @autoreleasepool {
+     // Run a replay between removal from the live serial table and retirement of the descriptor.
+     tex_t *ending = (tex_t *)&t3;
+     const uint64_t serial = ending->serial;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int was_live = own_tex_end_locked(ending);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     CHECK(was_live == 1, "the texture had a live owner before finalization");
+     serial_del(serial);
+     mtl_sub_begin();
+@@ -234,7 +234,7 @@ int main(void) { @autoreleasepool {
+     mtl_reg_tex(9, (const tex_t *)&t9, NULL);
+     builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
+     id<MTLBuffer> b16 = table();
+-    pthread_mutex_lock(&g_smu); id<MTLTexture> now8 = (__bridge id)own_live_ref_locked(s8); int base_shared = own_shared_locked(base8), base_held = serial_table_holds((__bridge void *)base8); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); id<MTLTexture> now8 = (__bridge id)own_live_ref_locked(s8); int base_shared = own_shared_locked(base8), base_held = serial_table_holds((__bridge void *)base8); os_unfair_lock_unlock(&g_smu);
+     CHECK(base_held && alias_taken() == taken && base_shared, "the twin's entry holds its view's parent, and texture 9 over the same storage leaves it shared");
+     CHECK(now8 == v8 && g_treg_ep == ep, "ID 8's serial keeps its view, and no ID went down the slow path");
+     CHECK(g_stat_pool_builds == builds && entry(b16, 8) == entry(b15, 8) && entry(b16, 9) != dummy_of(b16), "no table is built: the patch keeps ID 8's view and gives ID 9 its texture");
+@@ -252,7 +252,7 @@ int main(void) { @autoreleasepool {
+     mtl_reg_tex(7, (const tex_t *)&t10, NULL);
+     builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
+     id<MTLBuffer> b18 = table();
+-    pthread_mutex_lock(&g_smu); base_shared = own_shared_locked(base8); base_held = serial_table_holds((__bridge void *)base8); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); base_shared = own_shared_locked(base8); base_held = serial_table_holds((__bridge void *)base8); os_unfair_lock_unlock(&g_smu);
+     CHECK(!base_held && alias_taken() > taken && !base_shared, "with the twin finalized, texture 10 took the storage over and evicted the base");
+     CHECK(g_stat_pool_builds == builds && g_treg_ep == ep && entry(b18, 8) == dummy_of(b18) && entry(b18, 7) != dummy_of(b18) && entry(b18, 9) != dummy_of(b18),
+           "no table is built and no ID went down the slow path: the takeover's note names no ID");
+@@ -324,7 +324,7 @@ int main(void) { @autoreleasepool {
+         h_nvnTextureFinalize(&bt2);
+         builds = g_stat_pool_builds; patched = g_stat_pool_patched; taken = alias_taken(); ep = g_treg_ep;
+         id<MTLBuffer> tb2 = tbuf_table();
+-        pthread_mutex_lock(&g_smu); int bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int bm1_shared = own_shared_locked(bm1); os_unfair_lock_unlock(&g_smu);
+         CHECK(bm1_shared && alias_taken() == taken && g_treg_ep == ep, "overlapping buffer texture spares still-registered retired buffer texture");
+         CHECK(g_stat_pool_builds == builds && g_stat_pool_patched == patched + 1, "buffer pool table patches incrementally instead of rebuilding whole");
+         CHECK(entry(tb2, 8) == entry(tb0, 8) && entry(tb2, 9) != dummy_of(tb2) && tbuf_lead_of(tb2, 8) == 0 && tbuf_lead_of(tb2, 9) == 1,
+@@ -345,7 +345,7 @@ int main(void) { @autoreleasepool {
+         h_nvnTextureFinalize(&bt3);
+         builds = g_stat_pool_builds; taken = alias_taken(); ep = g_treg_ep;
+         id<MTLBuffer> tb3 = tbuf_table();
+-        pthread_mutex_lock(&g_smu); bm1_shared = own_shared_locked(bm1); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); bm1_shared = own_shared_locked(bm1); os_unfair_lock_unlock(&g_smu);
+         CHECK(!bm1_shared && alias_taken() > taken && g_treg_ep == ep && g_stat_pool_builds == builds,
+               "unregistered dead buffer texture is reclaimed by buffer takeover without an epoch reset or full rebuild");
+         CHECK(entry(tb3, 8) != dummy_of(tb3) && tbuf_lead_of(tb3, 8) == 2 && entry(tb3, 9) == entry(tb2, 9),
+@@ -360,7 +360,7 @@ int main(void) { @autoreleasepool {
+         mtl_reg_tex(7, (const tex_t *)&bt4, NULL);
+         ep = g_treg_ep;
+         table();   // materializes bt4 -> alias_take_over evicts bm2 and emits own_epoch()
+-        pthread_mutex_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); os_unfair_lock_unlock(&g_smu);
+         CHECK(!bm2_shared && g_treg_ep > ep, "non-buffer texture overlapping a registered retired buffer texture evicts it with own_epoch()");
+ 
+         // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost
+diff --git a/dm/gfx/tests/t_present_lifetime.m b/dm/gfx/tests/t_present_lifetime.m
+--- a/dm/gfx/tests/t_present_lifetime.m
++++ b/dm/gfx/tests/t_present_lifetime.m
+@@ -100,9 +100,9 @@ static void submit_and_drain(void) {
+ }
+ static int owner_clean(const char *where) {
+     char why[256] = "";
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int ok = own_check_locked(why, sizeof why);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     if (!ok) printf("own_check_locked (%s): %s\n", where, why);
+     return ok;
+ }
+@@ -115,9 +115,9 @@ static int is_resident(id<MTLTexture> t) {
+ }
+ static int is_pinned(id<MTLTexture> t) {
+     if (!t) return 0;
+-    pthread_mutex_lock(&g_smu);
++    os_unfair_lock_lock(&g_smu);
+     int pin = tex_object_pinned(t);
+-    pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_unlock(&g_smu);
+     return pin;
+ }
+ static int bad_bgra_pixels(id<MTLTexture> t, uint8_t r, uint8_t g, uint8_t b) {
+diff --git a/dm/gfx/tests/t_rt_recycle.m b/dm/gfx/tests/t_rt_recycle.m
+--- a/dm/gfx/tests/t_rt_recycle.m
++++ b/dm/gfx/tests/t_rt_recycle.m
+@@ -40,7 +40,7 @@ static int census_run(const char *why, unsigned long long *named, unsigned long
+     if (fclose(tmp)) n = -1;
+     return n;
+ }
+-static int is_ghost(uint64_t k) { __block int r = 0; pthread_mutex_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); pthread_mutex_unlock(&g_smu); return r; }
++static int is_ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
+ static int resident(id o) { pthread_mutex_lock(&g_res_mu); int r = [g_res_objects containsObject:o]; pthread_mutex_unlock(&g_res_mu); return r; }
+ static unsigned waiting(void) { os_unfair_lock_lock(&g_rh_lk); unsigned n = g_rh_n; os_unfair_lock_unlock(&g_rh_lk); return n; }
+ static void settle(void) {   // the released textures' fences pass and the deferred releases run (as in t_image_alias)
+@@ -299,7 +299,7 @@ int main(void) { @autoreleasepool {
+         mtl_sub_commit(); mtl_drain();
+         rh_test_set(1, 1, 512ull << 20, 0);   // iOS with 512 MiB available -> rh_cur_policy has cap_bytes == 0
+         atomic_fetch_add(&g_cur_frame, GHOST_IDLE + 1);   // age out any earlier ghost entries
+-        pthread_mutex_lock(&g_smu); own_ghost_limit_set_locked(0); own_ghost_enforce_locked(NULL); own_ghost_limit_set_locked(NGHOST); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); own_ghost_limit_set_locked(0); own_ghost_enforce_locked(NULL); own_ghost_limit_set_locked(NGHOST); os_unfair_lock_unlock(&g_smu);
+         for (unsigned i = 0; i < 60; i++) tex_put(960000 + i, [NSObject new]);
+         atomic_fetch_add(&g_cur_frame, GHOST_IDLE);       // make those 60 entries idle
+         for (unsigned i = 0; i < 80; i++) tex_put(960200 + i, [NSObject new]);   // 80 in-use entries in the current frame
+@@ -326,14 +326,14 @@ int main(void) { @autoreleasepool {
+         g_up_idle_slot[0].used_ns = 12345;
+         idle_blk = nil;
+ 
+-        pthread_mutex_lock(&g_smu); unsigned ghost_before = own_stats_locked().ghost; pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); unsigned ghost_before = own_stats_locked().ghost; os_unfair_lock_unlock(&g_smu);
+         CHECK(ghost_before == 140 && pkg->spare != nil && weak_spare != nil && vc_before >= 1 && g_up_slot_blk[0] != nil, "joint pressure trim preconditions populated (60 idle + 80 in-use ghost entries)");
+ 
+         atomic_store_explicit(&g_rh_pressure, 1, memory_order_release);
+         rh_test_set(1, 1, 512ull << 20, 1);
+         rh_mem_pressure_request(2);
+         mtl_sub_begin();
+-        pthread_mutex_lock(&g_smu); unsigned ghost_after = own_stats_locked().ghost; pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); unsigned ghost_after = own_stats_locked().ghost; os_unfair_lock_unlock(&g_smu);
+         os_unfair_lock_lock(&g_rmu); unsigned vc_after = g_vc.n; os_unfair_lock_unlock(&g_rmu);
+         int all_inuse_kept = 1, any_idle_kept = 0;
+         for (unsigned i = 0; i < 60; i++) if (is_ghost(960000 + i)) any_idle_kept = 1;
+@@ -354,7 +354,7 @@ int main(void) { @autoreleasepool {
+         CHECK(g_rh_tex_pressured == 0, "clearing g_rh_pressure restores normal ghost cap even when rh_cur_policy cap_bytes == 0");
+         atomic_fetch_add(&g_cur_frame, GHOST_IDLE);
+         for (unsigned i = 0; i < 60; i++) tex_put(960400 + i, [NSObject new]);
+-        pthread_mutex_lock(&g_smu); unsigned ghost_restored = own_stats_locked().ghost; pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); unsigned ghost_restored = own_stats_locked().ghost; os_unfair_lock_unlock(&g_smu);
+         CHECK(ghost_restored == 140, "ghost table retains >64 idle entries up to NGHOST once g_rh_pressure clears");
+         rh_test_set(0, 0, 0, 0);
+         mtl_tex_release(&dummy_pkg);
+diff --git a/dm/gfx/tests/t_serial_owner.m b/dm/gfx/tests/t_serial_owner.m
+--- a/dm/gfx/tests/t_serial_owner.m
++++ b/dm/gfx/tests/t_serial_owner.m
+@@ -35,24 +35,24 @@
+ void own_hook_parts(id o, void (^add)(id part)) { id p = g_parts ? [g_parts objectForKey:o] : nil; if (p) add(p); }
+ static int dropped(id o, int keep) { for (NSUInteger i = 0; i < g_dropped.count; i++) if (g_dropped[i] == o && g_dropped_keep[i].intValue == keep) return 1; return 0; }
+ static int ndropped(id o, int keep) { int n = 0; for (NSUInteger i = 0; i < g_dropped.count; i++) n += g_dropped[i] == o && g_dropped_keep[i].intValue == keep; return n; }
+-static int retire(id o) { pthread_mutex_lock(&g_smu); int r = own_retire_locked(o); pthread_mutex_unlock(&g_smu); return r; }   // the drain's question, once the fence has passed
+-static uint32_t waiting(void) { pthread_mutex_lock(&g_smu); uint32_t n = own_stats_locked().retire_wait; pthread_mutex_unlock(&g_smu); return n; }
++static int retire(id o) { os_unfair_lock_lock(&g_smu); int r = own_retire_locked(o); os_unfair_lock_unlock(&g_smu); return r; }   // the drain's question, once the fence has passed
++static uint32_t waiting(void) { os_unfair_lock_lock(&g_smu); uint32_t n = own_stats_locked().retire_wait; os_unfair_lock_unlock(&g_smu); return n; }
+ 
+ static int live(uint64_t k) { return serial_get(k) != nil; }
+-static int ghost(uint64_t k) { __block int r = 0; pthread_mutex_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); pthread_mutex_unlock(&g_smu); return r; }
+-static uint32_t ghost_n(void) { pthread_mutex_lock(&g_smu); uint32_t n = own_stats_locked().ghost; pthread_mutex_unlock(&g_smu); return n; }
+-static uint64_t ghost_puts(void) { pthread_mutex_lock(&g_smu); uint64_t n = own_stats_locked().ghost_puts; pthread_mutex_unlock(&g_smu); return n; }
++static int ghost(uint64_t k) { __block int r = 0; os_unfair_lock_lock(&g_smu); own_each_locked(^(uint64_t s, id o, int g) { (void)o; if (s == k && g) r = 1; }); os_unfair_lock_unlock(&g_smu); return r; }
++static uint32_t ghost_n(void) { os_unfair_lock_lock(&g_smu); uint32_t n = own_stats_locked().ghost; os_unfair_lock_unlock(&g_smu); return n; }
++static uint64_t ghost_puts(void) { os_unfair_lock_lock(&g_smu); uint64_t n = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu); return n; }
+ static void idle(void) { g_frame += GHOST_IDLE; }   // every ghost entry unused for GHOST_IDLE frames
+ static void trim_all(void) { for (int i = 0; i < 4096 && ghost_n() > NGHOST; i++) own_ghost_trim(); }   // commits until the idle entries past NGHOST have gone
+-static int holds(id o) { pthread_mutex_lock(&g_smu); int r = entry_holds((__bridge void *)o); pthread_mutex_unlock(&g_smu); return r; }
+-static int live_holds(id o) { pthread_mutex_lock(&g_smu); int r = serial_table_holds((__bridge void *)o); pthread_mutex_unlock(&g_smu); return r; }
++static int holds(id o) { os_unfair_lock_lock(&g_smu); int r = entry_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
++static int live_holds(id o) { os_unfair_lock_lock(&g_smu); int r = serial_table_holds((__bridge void *)o); os_unfair_lock_unlock(&g_smu); return r; }
+ static void step(const char *label) {
+-    char why[256] = ""; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++    char why[256] = ""; os_unfair_lock_lock(&g_smu); int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+     checks++; if (!ok) { failed++; fprintf(stderr, "FAIL: held counts against the tables after %s: %s\n", label, why); }
+ }
+ static tex_t texture(uint64_t serial) { return (tex_t){.magic = MAGIC('T','E','X',0), .serial = serial}; }
+-static void tex_live(tex_t *t) { pthread_mutex_lock(&g_smu); own_tex_live_put_locked(t); pthread_mutex_unlock(&g_smu); }   // mtl_tex_init's part
+-static int tex_end(tex_t *t) { pthread_mutex_lock(&g_smu); int r = own_tex_end_locked(t); pthread_mutex_unlock(&g_smu); if (r >= 0) serial_del(t->serial); return r; }   // mtl_tex_release's part
++static void tex_live(tex_t *t) { os_unfair_lock_lock(&g_smu); own_tex_live_put_locked(t); os_unfair_lock_unlock(&g_smu); }   // mtl_tex_init's part
++static int tex_end(tex_t *t) { os_unfair_lock_lock(&g_smu); int r = own_tex_end_locked(t); os_unfair_lock_unlock(&g_smu); if (r >= 0) serial_del(t->serial); return r; }   // mtl_tex_release's part
+ // Sharing-table keys: a 4x4 texture of a format at an offset of a (fake) pool, padding zeroed
+ static alias_key akey(uint64_t pool, int64_t off, NVNformat f) {
+     alias_key k; memset(&k, 0, sizeof k); k.pool = pool; k.off = off;
+@@ -63,10 +63,10 @@ static alias_key key_of(id o) {
+     NSNumber *n = [g_keys objectForKey:o]; if (!n) { n = @(g_keys.count); [g_keys setObject:n forKey:o]; }
+     return akey(0x5000, (int64_t)n.intValue << ALIAS_CELL, NVN_FORMAT_RGBA8);
+ }
+-static void share(id o, int on) { alias_key k = key_of(o); pthread_mutex_lock(&g_smu); if (on) own_alias_put_locked(&k, o, 0); else own_alias_del_locked(&k); pthread_mutex_unlock(&g_smu); }   // as a registration / a pool drop would
+-static int shared(id o) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(o); pthread_mutex_unlock(&g_smu); return r; }
+-static int has(const alias_key *k) { pthread_mutex_lock(&g_smu); int r = own_alias_get_locked(k) != nil; pthread_mutex_unlock(&g_smu); return r; }
+-static own_alias_stats ast(void) { pthread_mutex_lock(&g_smu); own_alias_stats s = own_alias_stats_locked(); pthread_mutex_unlock(&g_smu); return s; }
++static void share(id o, int on) { alias_key k = key_of(o); os_unfair_lock_lock(&g_smu); if (on) own_alias_put_locked(&k, o, 0); else own_alias_del_locked(&k); os_unfair_lock_unlock(&g_smu); }   // as a registration / a pool drop would
++static int shared(id o) { os_unfair_lock_lock(&g_smu); int r = own_shared_locked(o); os_unfair_lock_unlock(&g_smu); return r; }
++static int has(const alias_key *k) { os_unfair_lock_lock(&g_smu); int r = own_alias_get_locked(k) != nil; os_unfair_lock_unlock(&g_smu); return r; }
++static own_alias_stats ast(void) { os_unfair_lock_lock(&g_smu); own_alias_stats s = own_alias_stats_locked(); os_unfair_lock_unlock(&g_smu); return s; }
+ 
+ int main(void) { @autoreleasepool {
+     g_dropped = [NSMutableArray array]; g_dropped_keep = [NSMutableArray array];
+@@ -121,9 +121,9 @@ int main(void) { @autoreleasepool {
+         CHECK(!live(fk) && ghost(fk) && tex_get(fk) == f && !serial_get(fk), "a finalized serial goes to the ghost table: tex_get resolves it, serial_get (live only) does not");
+         CHECK(holds(f) && !live_holds(f), "a ghost entry holds its object, counted apart from the live table");
+         step("tex_put");
+-        pthread_mutex_lock(&g_smu); uint64_t puts = own_stats_locked().ghost_puts; pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); uint64_t puts = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+         id f2 = [NSObject new]; tex_put(fk, f2);
+-        pthread_mutex_lock(&g_smu); uint64_t puts2 = own_stats_locked().ghost_puts; pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); uint64_t puts2 = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
+         CHECK(tex_get(fk) == f2 && !holds(f) && dropped(f, 0) && puts2 == puts, "a ghost serial put again replaces its object in place, counted as no new put");
+         step("ghost replacement");
+         tex_t copy = lt;
+@@ -160,7 +160,7 @@ int main(void) { @autoreleasepool {
+         enum { BASE = 942000, LIM = 64 };
+         idle(); trim_all();
+         uint32_t baseline = ghost_n();   // clear any prior idle entries down to 0 first
+-        if (baseline) { pthread_mutex_lock(&g_smu); own_ghost_limit_set_locked(0); own_ghost_enforce_locked(NULL); own_ghost_limit_set_locked(NGHOST); pthread_mutex_unlock(&g_smu); }
++        if (baseline) { os_unfair_lock_lock(&g_smu); own_ghost_limit_set_locked(0); own_ghost_enforce_locked(NULL); own_ghost_limit_set_locked(NGHOST); os_unfair_lock_unlock(&g_smu); }
+         NSMutableArray *idle_objs = [NSMutableArray array];
+         for (int i = 0; i < 80; i++) { id o = [NSObject new]; [idle_objs addObject:o]; tex_put(BASE + (uint64_t)i, o); }
+         idle();   // those 80 entries are now idle
+@@ -168,18 +168,18 @@ int main(void) { @autoreleasepool {
+         for (int i = 0; i < 80; i++) tex_put(BASE + 200 + (uint64_t)i, [NSObject new]);   // 80 more in-use entries -> 81 in-use + 79 idle = 160 total
+         CHECK(ghost_n() == 160, "pressure case starts with 79 idle + 81 in-use entries");
+         __block unsigned seen = 0; unsigned n;
+-        pthread_mutex_lock(&g_smu); own_ghost_limit_set_locked(LIM);
+-        n = own_ghost_enforce_locked(^(id o) { (void)o; seen++; }); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); own_ghost_limit_set_locked(LIM);
++        n = own_ghost_enforce_locked(^(id o) { (void)o; seen++; }); os_unfair_lock_unlock(&g_smu);
+         CHECK(n == 79 && seen == 79 && ghost_n() == 81, "enforcing the lowered ghost cap drops all 79 idle entries and spares all 81 in-use entries past the cap");
+         CHECK(ghost(BASE) && ghost(BASE + 200) && !ghost(BASE + 1) && !holds(idle_objs[1]) && dropped(idle_objs[1], 0), "idle entries go while touched and current-frame entries stay");
+         step("ghost limit spares in-use");
+         for (int i = 0; i < 20; i++) tex_put(BASE + 500 + (uint64_t)i, [NSObject new]);
+         CHECK(ghost_n() == 101, "puts under pressure do not evict in-use entries past the lowered cap");
+         idle();
+-        pthread_mutex_lock(&g_smu); n = own_ghost_enforce_locked(NULL); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); n = own_ghost_enforce_locked(NULL); os_unfair_lock_unlock(&g_smu);
+         CHECK(ghost_n() == LIM && n == 101 - LIM, "once entries become idle under pressure they drain down to the lowered cap");
+         step("ghost limit drains idle");
+-        pthread_mutex_lock(&g_smu); own_ghost_limit_set_locked(NGHOST); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); own_ghost_limit_set_locked(NGHOST); os_unfair_lock_unlock(&g_smu);
+         for (int i = 0; i < 100; i++) tex_put(BASE + 600 + (uint64_t)i, [NSObject new]);
+         idle(); trim_all();
+         CHECK(ghost_n() == LIM + 100, "restoring NGHOST keeps idle entries below NGHOST instead of capping at 64");
+@@ -219,14 +219,14 @@ int main(void) { @autoreleasepool {
+         uint64_t k = (1ull << 62) + 93031; id o = [NSObject new], o2 = [NSObject new];
+         tex_put(k, o);
+         mtl_tex_pin(k); mtl_tex_pin(k);
+-        pthread_mutex_lock(&g_smu); int pinned = tex_object_pinned(o); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int pinned = tex_object_pinned(o); os_unfair_lock_unlock(&g_smu);
+         CHECK(pinned && live_holds(o), "a pinned object is held and marked pinned (no takeover or retirement drops it)");
+         step("pin");
+         serial_del(k);
+         CHECK(!live(k) && tex_get(k) == o && live_holds(o) && dropped(o, 1), "after its entry goes, the pinned serial still resolves to its object, which stays resident");
+         step("pinned serial_del");
+         tex_put(k, o2);
+-        pthread_mutex_lock(&g_smu); int moved = tex_object_pinned(o2) && !tex_object_pinned(o); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int moved = tex_object_pinned(o2) && !tex_object_pinned(o); os_unfair_lock_unlock(&g_smu);
+         CHECK(tex_get(k) == o2 && moved && !live_holds(o), "tex_put moves the pin to the new object");
+         step("pin follows tex_put");
+         mtl_tex_unpin(k);
+@@ -288,7 +288,7 @@ int main(void) { @autoreleasepool {
+             step("view removed");
+             uint64_t a = (1ull << 62) + 93052, b = 93053, c = (1ull << 62) + 93054;
+             tex_put(a, base); tex_put(b, base); mtl_tex_pin(c); tex_put(c, base); serial_del(c);   // a live name, a ghost name and a pin
+-            pthread_mutex_lock(&g_smu); int named = own_rename_locked(base, base2, b); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); int named = own_rename_locked(base, base2, b); os_unfair_lock_unlock(&g_smu);
+             CHECK(named && tex_get(a) == base2 && tex_get(b) == base2 && tex_get(c) == base2, "a rename moves the live name, the ghost name and the pin");
+             CHECK(!holds(base) && live_holds(base2) && holds(base2), "and the counts with them");
+             step("rename");
+@@ -364,7 +364,7 @@ int main(void) { @autoreleasepool {
+                 // parent replacement (an upgrade): every name of the parent moves to the upgraded texture, child views are rebuilt onto it, and replaced views go to deferred unref
+                 share(b, 1); tex_t u = texture(93066); tex_live(&u); id<MTLTexture> uv = view_of(b); uint64_t pn = (1ull << 62) + 93067;
+                 tex_put(pn, b); CHECK(own_view_put(u.serial, &kb, uv) == 1, "a view and its parent's own name");
+-                pthread_mutex_lock(&g_smu); own_rename_locked(b, b2, pn); id under = own_alias_get_locked(&kb); pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_lock(&g_smu); own_rename_locked(b, b2, pn); id under = own_alias_get_locked(&kb); os_unfair_lock_unlock(&g_smu);
+                 id<MTLTexture> uv2 = serial_get(u.serial);
+                 CHECK(tex_get(pn) == b2 && uv2 != uv && uv2.parentTexture == b2 && !holds(b) && live_holds(b2) && dropped(uv, 1),
+                       "after the upgrade the parent's name moves and child views rebuild onto the new texture while the old view is deferred");
+@@ -418,7 +418,7 @@ int main(void) { @autoreleasepool {
+         id g = [NSObject new]; tex_t s5 = texture(97006), f2 = texture(97012); tex_live(&s5);
+         CHECK(own_alias_take(f2.serial, &ka) == a && ghost(f2.serial), "a replayed record looks it up (a finalized serial: ghost table)");
+         g_sub += 30;   // a multi-submission frame (e.g. Ocarina of Time's ~25 submissions/frame) must still spare ka within ALIAS_IDLE frames
+-        pthread_mutex_lock(&g_smu); uint32_t took = own_alias_take_over_locked(&kg); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); uint32_t took = own_alias_take_over_locked(&kg); os_unfair_lock_unlock(&g_smu);
+         CHECK(took == 0 && has(&ka), "an entry no live serial holds is spared within ALIAS_IDLE frames even past 30 submissions in one frame");
+         g_frame += ALIAS_IDLE;
+         uint64_t taken = ast().taken; notes = g_changed_n; [g_dropped removeAllObjects]; [g_dropped_keep removeAllObjects];
+@@ -436,18 +436,18 @@ int main(void) { @autoreleasepool {
+         id a3 = [NSObject new]; tex_t s7 = texture(97008); tex_live(&s7);
+         CHECK(own_alias_publish(s7.serial, &ka, a3) == a3 && has(&kr), "the lookup's mark spares it from the next takeover");
+         g_sub += ALIAS_IDLE_SUBS - 1;
+-        pthread_mutex_lock(&g_smu); took = own_alias_take_over_locked(&ka); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ka); os_unfair_lock_unlock(&g_smu);
+         CHECK(took == 0 && has(&kr), "with the frame unchanged, one submission short of ALIAS_IDLE_SUBS still spares it");
+         g_sub++;
+-        pthread_mutex_lock(&g_smu); took = own_alias_take_over_locked(&ka); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); took = own_alias_take_over_locked(&ka); os_unfair_lock_unlock(&g_smu);
+         CHECK(took == 1 && !has(&kr) && !shared(r), "at ALIAS_IDLE_SUBS submissions with the frame unchanged, the takeover evicts it");
+         step("lookup marks");
+         {   // replacement under a key retires the old texture: replaced in the map alone, it stayed in the set of shared textures and was released at once
+             alias_key kx = akey(Q, 1 << 20, NVN_FORMAT_RGBA8); id x1 = [NSObject new], x2 = [NSObject new];
+-            pthread_mutex_lock(&g_smu); own_alias_put_locked(&kx, x1, g_sub); own_alias_put_locked(&kx, x2, g_sub); id now = own_alias_get_locked(&kx); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&kx, x1, g_sub); own_alias_put_locked(&kx, x2, g_sub); id now = own_alias_get_locked(&kx); os_unfair_lock_unlock(&g_smu);
+             CHECK(now == x2 && shared(x2) && !shared(x1) && dropped(x1, 0), "a texture put over a key's entry replaces it, and the old one is retired");
+             step("replacement");
+-            pthread_mutex_lock(&g_smu); int del = own_alias_del_locked(&kx), again = own_alias_del_locked(&kx); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); int del = own_alias_del_locked(&kx), again = own_alias_del_locked(&kx); os_unfair_lock_unlock(&g_smu);
+             CHECK(del && !again && !shared(x2), "removal: once");
+             step("removal");
+         }
+@@ -457,7 +457,7 @@ int main(void) { @autoreleasepool {
+         own_alias_publish(s8.serial, &kq, q);
+         own_alias_stats before = ast();
+         uint64_t g0 = atomic_load(&g_ser_gen), noted = 0;
+-        pthread_mutex_lock(&g_smu); uint32_t gone = own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); uint32_t gone = own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+         uint64_t g1 = atomic_load(&g_ser_gen); int s7_noted = 0;
+         for (uint64_t g = g0 + 1; g < g1; g++) if (own_note_at(g, &noted) && noted == s7.serial) s7_noted = 1;
+         CHECK(g1 > g0 + 1 && s7_noted && !own_note_at(g1, &noted), "a pool drop notes each serial whose entry went with a texture of the pool, then makes a new epoch");
+@@ -479,7 +479,7 @@ int main(void) { @autoreleasepool {
+             CHECK(live(l.serial) && live(o2.serial) && ghost(f.serial), "the pool's live object, another pool's, and a finalized one");
+             step("pool index");
+             own_alias_stats b0 = ast(); uint64_t g0 = atomic_load(&g_ser_gen);
+-            pthread_mutex_lock(&g_smu); uint32_t shared_gone = own_pool_finalize_locked((const void *)(uintptr_t)R, NULL); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); uint32_t shared_gone = own_pool_finalize_locked((const void *)(uintptr_t)R, NULL); os_unfair_lock_unlock(&g_smu);
+             int l_noted = 0, f_noted = 0; uint64_t sn = 0;
+             for (uint64_t g = g0 + 1; g <= atomic_load(&g_ser_gen); g++) if (own_note_at(g, &sn)) { l_noted |= sn == l.serial; f_noted |= sn == f.serial; }
+             CHECK(!shared_gone && !live(l.serial) && !ghost(f.serial) && !holds(pkg) && !holds(ptex) && dropped(pkg, 0) && dropped(ptex, 0) && l_noted && f_noted,
+@@ -487,7 +487,7 @@ int main(void) { @autoreleasepool {
+             CHECK(serial_get(o2.serial) == other && ast().pool_entries == b0.pool_entries + 2, "another pool's texture keeps its entry; the entries that went are counted");
+             step("pool finalize: its live objects");
+             CHECK(tex_end(&l) == 1 && !live(l.serial), "the object's own Finalize, later: it was live, and there is nothing left to end");
+-            pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)S, NULL); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)S, NULL); os_unfair_lock_unlock(&g_smu);
+             CHECK(!live(o2.serial) && tex_end(&o2) == 1, "the other pool's Finalize ends its texture's entry in turn");
+             step("pool finalize: the index emptied");
+             g_parts = nil;
+@@ -501,13 +501,13 @@ int main(void) { @autoreleasepool {
+             alias_key kt = akey(P, 1 << 20, NVN_FORMAT_RGBA8); tex_t base = texture(97010), twin = texture(97011); tex_live(&base); tex_live(&twin);
+             own_alias_publish(base.serial, &kt, pt);
+             id<MTLTexture> b = own_alias_peek(&kt), v = [b newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+-            pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+             CHECK(b == pt && own_view_put(twin.serial, &kt, v) == 0 && !tex_get(twin.serial), "a twin whose parent's pool went between its lookup and its publication is not published");
+             own_alias_publish(base.serial, &kt, pt);
+             v = [pt newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+-            pthread_mutex_lock(&g_smu); own_rename_locked(pt, up, base.serial); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_rename_locked(pt, up, base.serial); os_unfair_lock_unlock(&g_smu);
+             CHECK(own_view_put(twin.serial, &kt, v) == 0, "nor one whose parent was upgraded in between");
+-            pthread_mutex_lock(&g_smu); own_rename_locked(up, pt, base.serial); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_rename_locked(up, pt, base.serial); os_unfair_lock_unlock(&g_smu);
+             CHECK(own_view_put(twin.serial, &kt, v) == 1 && serial_get(twin.serial) == v && live_holds(pt), "a twin of the shared parent is published");
+             step("twin interleavings");
+             // own_upgrade: the rename and the twin's view made again, in one hold
+@@ -536,11 +536,11 @@ int main(void) { @autoreleasepool {
+                   "takeover drops a finalized twin view from g_ghost so its parent retires without waiting in g_retire_wait");
+             tex_end(&rep_s);
+             step("takeover drops finalized twin view");
+-            pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+         }
+-        pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)Q, NULL); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)Q, NULL); os_unfair_lock_unlock(&g_smu);
+         tex_end(&s5); tex_end(&s7); tex_end(&s8);
+-        pthread_mutex_lock(&g_smu); int keeps = own_keeps_locked(a3); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int keeps = own_keeps_locked(a3); os_unfair_lock_unlock(&g_smu);
+         CHECK(!keeps && !has(&kq) && !has(&kg), "the pools gone, nothing is shared");
+         step("sharing table torn down");
+     }
+@@ -596,7 +596,7 @@ int main(void) { @autoreleasepool {
+             trim_all();
+             share(p, 0);
+             for (int i = 0; i < NGHOST; i++) own_view_drop_stale(960000 + (uint64_t)i, views[i]);
+-            pthread_mutex_lock(&g_smu); own_stats st = own_stats_locked(); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_stats st = own_stats_locked(); os_unfair_lock_unlock(&g_smu);
+             own_alias_stats as = ast();
+             CHECK(st.ghost == 0 && st.live == 0 && !holds(p), "after teardown no serial resolves and nothing is held");
+             CHECK(as.n == 0 && as.cells == 0 && !shared(p) && st.retire_wait == 0, "and the sharing table, its index and the retired objects waiting are empty");
+@@ -615,22 +615,22 @@ int main(void) { @autoreleasepool {
+             alias_key k1 = akey(0x7000, 0, NVN_FORMAT_RGBA8), k2 = akey(0x7000, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8), k3 = akey(0x7000, 2ll << ALIAS_CELL, NVN_FORMAT_RGBA8),
+                       k4 = akey(0x7000, 3ll << ALIAS_CELL, NVN_FORMAT_RGBA8), k5 = akey(0x7000, 4ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
+             uint64_t t0 = g_sub;
+-            pthread_mutex_lock(&g_smu);
++            os_unfair_lock_lock(&g_smu);
+             own_alias_put_locked(&k1, rd, t0); own_alias_put_locked(&k2, rd, t0 + 50); own_alias_put_locked(&k3, rt, t0 + 70);
+             own_alias_put_locked(&k4, held, t0); own_alias_put_locked(&k5, parent, t0);
+-            pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_unlock(&g_smu);
+             serial_put(970001, held); serial_put(970002, view);
+             g_sub = t0 + 100;
+-            pthread_mutex_lock(&g_smu); own_alias_unheld u = own_alias_unheld_locked(); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_alias_unheld u = own_alias_unheld_locked(); os_unfair_lock_unlock(&g_smu);
+             CHECK(u.entries == 3, "the unheld count takes the sharing table's entries no serial, view or pin holds (two keys of one texture, a render target)");
+             CHECK(u.bytes == rd.allocatedSize + rt.allocatedSize, "their bytes count each texture once, leaving out the serial-held one and the parent of a held view");
+             CHECK(u.writable_bytes == rt.allocatedSize, "the part made to be drawn into is the render target's");
+             CHECK(u.oldest_idle == 100, "the oldest idle age is the longest since any unheld entry's last lookup");
+             serial_del(970001); serial_del(970002);
+-            pthread_mutex_lock(&g_smu); u = own_alias_unheld_locked(); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); u = own_alias_unheld_locked(); os_unfair_lock_unlock(&g_smu);
+             CHECK(u.entries == 5 && u.bytes == rd.allocatedSize + rt.allocatedSize + held.allocatedSize + parent.allocatedSize, "once their serials go, the held texture and the view's parent count too");
+-            pthread_mutex_lock(&g_smu); own_alias_del_locked(&k1); own_alias_del_locked(&k2); own_alias_del_locked(&k3); own_alias_del_locked(&k4); own_alias_del_locked(&k5); pthread_mutex_unlock(&g_smu);
+-            pthread_mutex_lock(&g_smu); u = own_alias_unheld_locked(); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_alias_del_locked(&k1); own_alias_del_locked(&k2); own_alias_del_locked(&k3); own_alias_del_locked(&k4); own_alias_del_locked(&k5); os_unfair_lock_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); u = own_alias_unheld_locked(); os_unfair_lock_unlock(&g_smu);
+             CHECK(u.entries == 0 && u.bytes == 0 && u.oldest_idle == 0, "an empty sharing table reports nothing unheld");
+             step("unheld report");
+         }
+@@ -648,14 +648,14 @@ int main(void) { @autoreleasepool {
+                 uint64_t t0 = starts[i], bytes = 0;
+                 id<MTLTexture> old = [dev newTextureWithDescriptor:d], recent = [dev newTextureWithDescriptor:d];
+                 alias_key ko = akey(0x7100, 0, NVN_FORMAT_RGBA8), kr = akey(0x7100, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
+-                pthread_mutex_lock(&g_smu); own_alias_put_locked(&ko, old, t0); own_alias_put_locked(&kr, recent, t0 + 30); pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_lock(&g_smu); own_alias_put_locked(&ko, old, t0); own_alias_put_locked(&kr, recent, t0 + 30); os_unfair_lock_unlock(&g_smu);
+                 g_sub = t0 + 31;
+-                pthread_mutex_lock(&g_smu); uint32_t n = own_alias_evict_idle_locked(64, &bytes); pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_lock(&g_smu); uint32_t n = own_alias_evict_idle_locked(64, &bytes); os_unfair_lock_unlock(&g_smu);
+                 CHECK(n == 0 && bytes == 0 && has(&ko) && has(&kr), "a memory warning keeps the textures looked up in the last 64 submissions");
+                 g_sub = t0 + 40;
+-                pthread_mutex_lock(&g_smu); n = own_alias_evict_idle_locked(16, &bytes); pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_lock(&g_smu); n = own_alias_evict_idle_locked(16, &bytes); os_unfair_lock_unlock(&g_smu);
+                 CHECK(n == 1 && bytes == old.allocatedSize && !has(&ko) && has(&kr), "a critical one retires the texture idle for 40 submissions and keeps the one looked up 10 ago");
+-                pthread_mutex_lock(&g_smu); own_alias_del_locked(&kr); pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_lock(&g_smu); own_alias_del_locked(&kr); os_unfair_lock_unlock(&g_smu);
+             }
+             g_sub = was;
+             step("idle eviction");
+@@ -730,7 +730,7 @@ int main(void) { @autoreleasepool {
+         CHECK(!own_alias_overlaps(&ka), "own_alias_overlaps ignores the key's own entry");
+         CHECK(own_alias_overlaps(&kother), "own_alias_overlaps detects another description overlapping the same byte range");
+         CHECK(!own_alias_overlaps(&kdisjoint) && !own_alias_overlaps(&kother_pool), "own_alias_overlaps ignores disjoint offsets and other pools");
+-        pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+         tex_end(&sa);
+         CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "pool finalize clears both presence and overlap");
+         step("own_alias_has_any and own_alias_overlaps");
+@@ -803,14 +803,14 @@ int main(void) { @autoreleasepool {
+             if (heap && ht1 && ht2 && bt) {
+                 alias_key k1 = akey(P, 0, NVN_FORMAT_RGBA8), k2 = akey(P, 0, NVN_FORMAT_R32F), kb = akey(P, 0x100000, NVN_FORMAT_RGBA8);
+                 kb.d.target = NVN_TEXTURE_TARGET_BUFFER; kb.d.width = 64; kb.d.height = 1;
+-                pthread_mutex_lock(&g_smu);
++                os_unfair_lock_lock(&g_smu);
+                 own_alias_put_locked(&k1, ht1, g_sub);
+                 own_alias_put_locked(&k2, ht2, g_sub);
+                 own_alias_put_locked(&kb, bt, g_sub);
+                 own_alias_unheld au = own_alias_unheld_locked();
+                 uint64_t hbytes = heap.allocatedSize ? heap.allocatedSize : heap.size;
+                 own_pool_finalize_locked((const void *)(uintptr_t)P, NULL);
+-                pthread_mutex_unlock(&g_smu);
++                os_unfair_lock_unlock(&g_smu);
+                 CHECK(au.heaps >= 1 && au.heap_entries >= 2 && au.buf_entries >= 1, "unheld accounting classifies heap siblings and buffer-backed textures");
+                 CHECK(au.heap_bytes == hbytes && au.bytes == au.heap_bytes + au.sparse_bytes + au.plain_bytes,
+                       "unheld accounting counts a shared MTLHeap once and excludes buffer-backed allocatedSize");
+@@ -820,7 +820,7 @@ int main(void) { @autoreleasepool {
+         enum { NOVER = 24 };
+         for (int i = 0; i < NOVER; i++) {
+             alias_key k = akey(P + 0x100, (int64_t)i * 64, NVN_FORMAT_RGBA8);
+-            pthread_mutex_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], g_sub); pthread_mutex_unlock(&g_smu);
++            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k, [NSObject new], g_sub); os_unfair_lock_unlock(&g_smu);
+         }
+         g_frame += ALIAS_IDLE;
+         alias_key big = akey(P + 0x100, 0, NVN_FORMAT_R32F); big.d.width = 64; big.d.height = 64;
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -398,7 +398,7 @@ int main(void) { @autoreleasepool {
+         mtl_sub_begin(); finish();
+         CHECK("idle sparse NvPkgs (full and sparse_view) are evicted on trim",
+               g_evict_n == ev0 + 2 && tex_get(txf->serial) == nil && tex_get(txv->serial) == nil && g_treg[510].evicted && g_treg[511].evicted);
+-        mtl_sub_begin(); finish(); mtl_drain();
++        mtl_drain(); defer_drain_wait(); res_commit();
+         @autoreleasepool {
+             id<MTLTexture> cf = texf_w, cv = texv_w;
+             pthread_mutex_lock(&g_res_mu);
+@@ -458,7 +458,7 @@ int main(void) { @autoreleasepool {
+         m0 = m1 = mo = nil;
+         // Unmap seg0: rt0 (finalized) and rt1 (live) must leave g_alias and residency, gws cleared, rt_other untouched
+         CHECK("unmap seg0", map_req1(&virt, NULL, 0, 0, SEG));
+-        mtl_sub_begin(); finish(); mtl_drain();
++        mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait(); res_commit();
+         CHECK("unmapping seg0 evicts finalized rt0 and live rt1 from g_alias and clears gws",
+               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 0, .d = t0->d}) == nil &&
+               own_alias_peek(&(alias_key){.pool = (uint64_t)(uintptr_t)&virt, .off = 2 * MB, .d = t1->d}) == nil &&
+@@ -495,7 +495,7 @@ int main(void) { @autoreleasepool {
+         CHECK("newly resident REACH_SPAN reclaims covered gmem_map-only seg1", i1_post >= 0 && !g_pools[i1_post].buf && !g_pools[i1_post].res);
+         pthread_mutex_unlock(&g_mu);
+         CHECK("gmem_map still covers seg1 through REACH_SPAN", in_table(va + SEG + 4096));
+-        pthread_mutex_lock(&g_smu); char why[256] = ""; int inv_ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); char why[256] = ""; int inv_ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+         CHECK("resource owner invariants hold after sparse eviction and virtual unmaps", inv_ok);
+         if (!inv_ok) fprintf(stderr, "own_check_locked: %s\n", why);
+         h_nvnBufferFinalize(&span_buf);
+diff --git a/dm/gfx/tests/t_srgb_alias.m b/dm/gfx/tests/t_srgb_alias.m
+--- a/dm/gfx/tests/t_srgb_alias.m
++++ b/dm/gfx/tests/t_srgb_alias.m
+@@ -52,15 +52,15 @@ int main(void) { @autoreleasepool {
+         CHECK(!tex_get(s2.serial), "finalized: its live entry goes");
+         id<MTLTexture> gv = tex_mtl(&s2);
+         CHECK(gv.parentTexture == p && tex_get(s2.serial) == gv && !serial_get(s2.serial), "resolved again after its finalize: a view of the shared texture, in the ghost ring");
+-        char why[256] = ""; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++        char why[256] = ""; os_unfair_lock_lock(&g_smu); int ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+         CHECK(ok, why);
+         alias_key ak = tex_alias_key(&l2);
+-        pthread_mutex_lock(&g_smu); int gone = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);   // as a pool's finalize evicts it
++        os_unfair_lock_lock(&g_smu); int gone = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);   // as a pool's finalize evicts it
+         CHECK(gone && tex_get(s2.serial) == gv, "the parent leaves the sharing table; the ghost entry still names the view");
+         id<MTLTexture> own = tex_mtl(&s2);
+-        pthread_mutex_lock(&g_smu); int held = entry_holds((__bridge void *)gv); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int held = entry_holds((__bridge void *)gv); os_unfair_lock_unlock(&g_smu);
+         CHECK(own && own != gv && !own.parentTexture && tex_get(s2.serial) == own && !held, "the next resolution drops the stale view and makes the texture's own, in its ghost entry");
+-        pthread_mutex_lock(&g_smu); ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); ok = own_check_locked(why, sizeof why); os_unfair_lock_unlock(&g_smu);
+         CHECK(ok, why);
+         mtl_tex_release(&l2);
+     }
+diff --git a/dm/gfx/tests/t_storage_pair.m b/dm/gfx/tests/t_storage_pair.m
+--- a/dm/gfx/tests/t_storage_pair.m
++++ b/dm/gfx/tests/t_storage_pair.m
+@@ -25,7 +25,7 @@ static void settle(void) {   // the released textures' fences pass and the defer
+     dispatch_sync(g_feedback_q, ^{}); defer_drain(); mtl_sub_begin();
+ }
+ static int waits(id<MTLHeap> h) { int w = 0; os_unfair_lock_lock(&g_rh_lk); for (unsigned i = 0; i < g_rh_n; i++) w |= (__bridge id)g_rh[i].heap == h; os_unfair_lock_unlock(&g_rh_lk); return w; }
+-static void drop_entry(const tex_t *t) { alias_key k = tex_alias_key(t); pthread_mutex_lock(&g_smu); own_alias_del_locked(&k); pthread_mutex_unlock(&g_smu); }
++static void drop_entry(const tex_t *t) { alias_key k = tex_alias_key(t); os_unfair_lock_lock(&g_smu); own_alias_del_locked(&k); os_unfair_lock_unlock(&g_smu); }
+ 
+ static id<MTLLibrary> g_lib;
+ static void classic(void (^f)(id<MTLCommandBuffer>)) {   // on the classic queue, after the submissions so far (their residency changes committed)
+diff --git a/dm/gfx/tests/t_upgrade_alias.m b/dm/gfx/tests/t_upgrade_alias.m
+--- a/dm/gfx/tests/t_upgrade_alias.m
++++ b/dm/gfx/tests/t_upgrade_alias.m
+@@ -109,18 +109,18 @@ int main(void) { @autoreleasepool {
+     CHECK(tex_mtl(&a) == old && tex_mtl(&b) == old && tex_mtl(&ghost) == old, "IMAGE usage does not split storage across existing descriptors");
+     // Exercise replacement at the hash table's growth threshold: reinserting while iterating would resize and reshuffle it.
+     uint64_t extra = 99400;
+-    pthread_mutex_lock(&g_smu); own_stats st = own_stats_locked(); pthread_mutex_unlock(&g_smu);
+-    while ((st.live + 1) * 4 <= st.live_cap * 3) { tex_put((1ull << 62) + extra, old); extra++; pthread_mutex_lock(&g_smu); st = own_stats_locked(); pthread_mutex_unlock(&g_smu); }   // live entries (external serials), counted as the owner counts them
++    os_unfair_lock_lock(&g_smu); own_stats st = own_stats_locked(); os_unfair_lock_unlock(&g_smu);
++    while ((st.live + 1) * 4 <= st.live_cap * 3) { tex_put((1ull << 62) + extra, old); extra++; os_unfair_lock_lock(&g_smu); st = own_stats_locked(); os_unfair_lock_unlock(&g_smu); }   // live entries (external serials), counted as the owner counts them
+     uint32_t capacity = st.live_cap, count = st.live;
+     id<MTLTexture> upgraded = tex_upgrade_pfv(&a, old, MTLPixelFormatR32Uint);
+     CHECK(upgraded && upgraded != old, "usage upgrade creates a replacement");
+-    pthread_mutex_lock(&g_smu); st = own_stats_locked(); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); st = own_stats_locked(); os_unfair_lock_unlock(&g_smu);
+     CHECK(st.live_cap == capacity && st.live == count, "replacement does not grow or reshape the serial table");
+     int all = 1; for (uint64_t serial = 99400; serial < extra; serial++) all &= tex_get((1ull << 62) + serial) == upgraded;
+     CHECK(all, "every shared serial at the growth threshold sees the replacement");
+     CHECK(tex_get(b.serial) == upgraded, "other live serial sees the replacement");
+     CHECK(tex_get(ghost.serial) == upgraded, "finalized serial sees the replacement");
+-    pthread_mutex_lock(&g_smu); int moved = !own_shared_locked(old) && own_shared_locked(upgraded); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); int moved = !own_shared_locked(old) && own_shared_locked(upgraded); os_unfair_lock_unlock(&g_smu);
+     CHECK(moved, "sharing membership follows the replacement");
+     uint32_t pixels[16]; for (int i = 0; i < 16; i++) pixels[i] = 0x44332211u;
+     id<MTLBuffer> src = [g_dev newBufferWithBytes:pixels length:sizeof pixels options:MTLResourceStorageModeShared]; res_add(src);
+@@ -243,7 +243,7 @@ int main(void) { @autoreleasepool {
+         tex_t rep = r1; rep.serial = 99813; rep.d.width = 8; rep.d.height = 8; nvn_tex_layout(&rep.d, &rep.L);
+         mtl_tex_init(&rep);
+         id<MTLTexture> rep_tex = tex_mtl(&rep);
+-        pthread_mutex_lock(&g_smu); int rep_ok = !own_shared_locked(r1_tex) && own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int rep_ok = !own_shared_locked(r1_tex) && own_shared_locked(rep_tex); os_unfair_lock_unlock(&g_smu);
+         CHECK(rep_tex != nil && rep_tex != r1_tex && rep_ok, "replacement texture takes over storage from the retired one");
+         os_unfair_lock_lock(&g_rmu);
+         uint64_t spent_before = g_walk_spent;
+@@ -254,7 +254,7 @@ int main(void) { @autoreleasepool {
+         CHECK(gpu != 0 && pe && pe[967] == dummy && g_walk_spent == spent_before, "pool_gpu leaves retired taken-over descriptor dummy without spending walk budget");
+         CHECK(tex_by_id(967) == nil && !g_treg[967].view && !tex_get(r2.serial), "tex_by_id on retired taken-over descriptor returns nil without allocating or ghosting");
+         os_unfair_lock_unlock(&g_rmu);
+-        pthread_mutex_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
++        os_unfair_lock_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); os_unfair_lock_unlock(&g_smu);
+         CHECK(still_rep, "retired descriptor lookup does not evict the live replacement from g_alias");
+ 
+         // If an exact-matching description later reclaims the storage in g_alias, the retired ID can resolve to it again (not permanently marked gone).
+diff --git a/dm/gfx/tests/t_vc_lifetime.m b/dm/gfx/tests/t_vc_lifetime.m
+--- a/dm/gfx/tests/t_vc_lifetime.m
++++ b/dm/gfx/tests/t_vc_lifetime.m
+@@ -24,7 +24,7 @@ void svc_thread_dump(void) {}
+     return v;
+ }
+ static int cached(id<MTLTexture> t) { uint64_t a = vc_addr(t); os_unfair_lock_lock(&g_rmu); int r = nvn_hm_get(&g_vc, &a) != NULL; os_unfair_lock_unlock(&g_rmu); return r; }
+-static int holds(id<MTLTexture> t) { pthread_mutex_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); pthread_mutex_unlock(&g_smu); return r; }
++static int holds(id<MTLTexture> t) { os_unfair_lock_lock(&g_smu); int r = own_holds_locked((__bridge const void *)t); os_unfair_lock_unlock(&g_smu); return r; }
+ 
+ int main(void) { @autoreleasepool {
+     mtl_init();
+@@ -59,7 +59,7 @@ int main(void) { @autoreleasepool {
+     CHECK(again == live && g_vc_new == made, "and the next submission reuses the cached view without making a new one");
+ 
+     // The sharing table lets the texture go (a takeover of its storage): the ghost table still holds it, so its views stay
+-    pthread_mutex_lock(&g_smu); int left = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); int left = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);
+     CHECK(left, "the texture leaves the sharing table");
+     id<MTLTexture> ghosted = read_id(1);
+     CHECK(holds(base) && cached(base) && ghosted == live && g_vc_new == made, "the ghost table alone holds it, and its view is still read");
+diff --git a/dm/gfx/tests/t_view_reuse.m b/dm/gfx/tests/t_view_reuse.m
+--- a/dm/gfx/tests/t_view_reuse.m
++++ b/dm/gfx/tests/t_view_reuse.m
+@@ -62,7 +62,7 @@ int main(void) { @autoreleasepool {
+     // and a texture over that storage then gets a texture and views of its own
+     uint64_t ba = vc_addr(base);
+     alias_key ak = tex_alias_key(&c);
+-    pthread_mutex_lock(&g_smu); int gone = own_alias_del_locked(&ak); pthread_mutex_unlock(&g_smu);
++    os_unfair_lock_lock(&g_smu); int gone = own_alias_del_locked(&ak); os_unfair_lock_unlock(&g_smu);
+     CHECK(gone, "the shared texture leaves the sharing table");
+     vc_commit();
+     os_unfair_lock_lock(&g_rmu); int kept = nvn_hm_get(&g_vc, &ba) != NULL; os_unfair_lock_unlock(&g_rmu);

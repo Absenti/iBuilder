@@ -1,0 +1,150 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative 94043e4b3: nvnSyncWait answers FAILED for a sync fenced in a command buffer not submitted yet, not ALREADY_SIGNALED, which let CryEngine write over the vertex and uniform buffers of the frame the GPU still ran (Kingdom Come: Deliverance, magenta or black pictures); a sync never fenced stays signalled (PRAGMATA).
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 2dc9376..8cf6905 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1519,6 +1519,10 @@ static NVNsyncWaitResult sync_expired(const sync_t *o, uint64_t timeout, uint64_
+ }
+ NVN(nvnSyncWait, NVNsyncWaitResult, const NVNsync *s, uint64_t timeout) {
+     const sync_t *o = (const sync_t *)s;
++    // Recorded into a command buffer with nvnCommandBufferFenceSync, but that command list has not been submitted to a queue yet: waiting cannot complete until the app submits it.
++    // Real NVN returns FAILED so callers either leave the guarded buffer in use (CryEngine CDeviceBufferManager / SBufferPool on Kingdom Come: Deliverance, main+0x1d30450) or flush the
++    // command buffer and retry (main+0x1d3b2ac). Returning ALREADY_SIGNALED here let the next frame overwrite dynamic vertex/index/uniform buffers while the previous frame still ran on the GPU
++    if (o->fenced == NVN_SYNC_RECORDED) return NVN_SYNC_WAIT_RESULT_FAILED;
+     // Never fenced since its Initialize: no GPU work stands behind it, so it is signalled. PRAGMATA initializes its two frame syncs again at a screen change (the Initial Settings
+     // menu's Next) and then waits 15 s on the one it has not fenced yet, aborting on TIMEOUT_EXPIRED or FAILED (main+0x4a8cf0) once two frames are in flight: a shipped path,
+     // so on the console that wait does not expire. Answered as a timeout (the host's rule from its first version, with no game behind it), the game aborted at once
+@@ -1953,9 +1957,11 @@ NVN(nvnCommandBufferSignalEvent, void, NVNcommandBuffer *c, const NVNevent *e, N
+     const ev_t *ev = (const ev_t *)e; volatile uint32_t *val = ev->val; uint32_t mm = m;
+     memcpy(p + 8, &val, 8); memcpy(p + 16, &mm, 4); memcpy(p + 20, &v, 4);
+ }
+-// A fence recorded in a command buffer: the replay fences the sync with the submission that reaches this point (OP_FENCE_SYNC). Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it
++// A fence recorded in a command buffer: mark the sync recorded (so SyncWait before submit returns FAILED rather than ALREADY_SIGNALED); submission replaces it with a logical receipt (OP_FENCE_SYNC)
++// Unreal Engine's NVN RHI fences its command buffers this way (Octopath Traveler 0); Pokémon Legends: Z-A fences once a frame this way and waits on it; CryEngine's SBufferPool polls it before submit
+ NVN(nvnCommandBufferFenceSync, void, NVNcommandBuffer *c, NVNsync *s, NVNsyncCondition cond, int flags) {
+     (void)cond; (void)flags;
++    nvn_sync_record((sync_t *)s);
+     uint8_t *p = cmd_alloc(CB(c), 16); put_hdr(p, OP_FENCE_SYNC, 16); memcpy(p + 8, &s, 8);
+ }
+ NVN(nvnCommandBufferResetCounter, void, NVNcommandBuffer *c, NVNcounterType t) {
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+index 09c3db6..37b99e4 100644
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -70,7 +70,7 @@ enum { PROG_DEPTH_UNSET, PROG_DEPTH_MINUS_W, PROG_DEPTH_ZERO };
+ typedef struct prog_t { uint32_t magic; uint8_t nstage, depth; NVNshaderData sd[6]; uint64_t serial; } prog_t;     FITS(prog_t, NVNprogram);   // serial: table key for the replay layer's resolved result
+ 
+ typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;   /* fenced 1: physical, 2: acquire, 3: owned logical receipt, 4: owned deferred acquire wait */ FITS(sync_t, NVNsync);
+-enum { NVN_SYNC_GL = 5 };   // the GL layer's shared-event serial
++enum { NVN_SYNC_GL = 5, NVN_SYNC_RECORDED = 6 };   // 5: GL shared-event serial; 6: CommandBufferFenceSync recorded, not yet submitted to a queue
+ typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);
+ typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int64_t off; } ev_t; FITS(ev_t, NVNevent);   // pool / off: EventGetMemoryPool / Offset
+ 
+diff --git a/dm/gfx/nvn/nvn_queue.h b/dm/gfx/nvn/nvn_queue.h
+index 7070535..f6c3e8d 100644
+--- a/dm/gfx/nvn/nvn_queue.h
++++ b/dm/gfx/nvn/nvn_queue.h
+@@ -17,6 +17,7 @@ void nvn_queue_wait_sync(queue_t *q, const sync_t *s);
+ void nvn_queue_finish(queue_t *q);
+ void nvn_queue_forget(queue_t *q);
+ void nvn_sync_release(sync_t *s);
++void nvn_sync_record(sync_t *s);
+ void nvn_sync_set_acq(sync_t *s, uint64_t handle);
+ void nvn_sync_set_acq_fence(sync_t *s, uint64_t fence);
+ uint64_t nvn_sync_ref_acq(const sync_t *s);
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+index cf0f7a0..8c59436 100644
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -138,13 +138,34 @@ static void nq_event_issued(volatile uint32_t *word,uint64_t fence,unsigned mode
+ enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
+ static nq_receipt *nq_new(void) { nq_receipt *r=calloc(1,sizeof *r); if(!r) die("queue receipt allocation failed"); r->refs=1; return r; }
+ static void nq_put(nq_receipt *r) { if(r && !--r->refs) free(r); }
++static void nq_drop_sync_state(unsigned fenced, uint64_t fence) {
++    if (fenced == 3) nq_put((nq_receipt *)(uintptr_t)fence);
++    else if (fenced == 4) { uint64_t nx, tk = nvn_acq_unref_take_ticket(fence, &nx); if (tk) nq_put((nq_receipt *)(uintptr_t)tk); if (nx) nq_put((nq_receipt *)(uintptr_t)nx); }
++}
+ static void nq_release_sync_locked(sync_t *s) {
+-    if (s->fenced == 3) nq_put((nq_receipt *)(uintptr_t)s->fence);
+-    else if (s->fenced == 4) { uint64_t nx, tk = nvn_acq_unref_take_ticket(s->fence, &nx); if (tk) nq_put((nq_receipt *)(uintptr_t)tk); if (nx) nq_put((nq_receipt *)(uintptr_t)nx); }
++    unsigned old_fenced = s->fenced; uint64_t old_fence = s->fence;
+     s->fenced = 0; s->fence = 0;
++    nq_drop_sync_state(old_fenced, old_fence);
++}
++static void nq_set_sync(sync_t *s,nq_receipt *r) {
++    unsigned old_fenced = s->fenced; uint64_t old_fence = s->fence;
++    r->refs++;
++    s->fence = (uintptr_t)r;
++    atomic_thread_fence(memory_order_release);
++    s->fenced = 3;
++    nq_drop_sync_state(old_fenced, old_fence);
+ }
+-static void nq_set_sync(sync_t *s,nq_receipt *r) { nq_release_sync_locked(s); r->refs++; s->fence=(uintptr_t)r; s->fenced=3; }
+ void nvn_sync_release(sync_t *s) { pthread_mutex_lock(&nq_mu); nq_release_sync_locked(s); pthread_mutex_unlock(&nq_mu); }
++void nvn_sync_record(sync_t *s) {
++    pthread_mutex_lock(&nq_mu);
++    unsigned old_fenced = s->fenced; uint64_t old_fence = s->fence;
++    s->magic = MAGIC('S', 'Y', 'N', 'C');
++    s->fenced = NVN_SYNC_RECORDED;
++    atomic_thread_fence(memory_order_release);
++    s->fence = 0;
++    nq_drop_sync_state(old_fenced, old_fence);
++    pthread_mutex_unlock(&nq_mu);
++}
+ void nvn_sync_set_acq(sync_t *s, uint64_t handle) { pthread_mutex_lock(&nq_mu); nq_release_sync_locked(s); s->fence = handle; s->fenced = 4; pthread_mutex_unlock(&nq_mu); }
+ void nvn_sync_set_acq_fence(sync_t *s, uint64_t fence) { pthread_mutex_lock(&nq_mu); nq_release_sync_locked(s); s->fence = fence; s->fenced = 2; pthread_mutex_unlock(&nq_mu); }
+ uint64_t nvn_sync_ref_acq(const sync_t *s) {
+@@ -163,7 +184,7 @@ static void nq_publish(nq_receipt *r,uint64_t fence) { r->fence=fence; r->publis
+ static int nq_predicate(uint32_t current,unsigned mode,uint32_t target) { return mode==0 ? current==target : (uint32_t)(current-target)<0x80000000u; }
+ static int nq_sync_encoded(const sync_t *s,uint64_t *fence) {
+     if(s->fenced==3) { nq_receipt *r=(nq_receipt *)(uintptr_t)s->fence; if(!r->published) return 0; *fence=r->fence; return 1; }
+-    if(!s->fenced) return 0; *fence=s->fence; return 1;
++    if(!s->fenced || s->fenced==NVN_SYNC_RECORDED) return 0; *fence=s->fence; return 1;
+ }
+ static int nvn_sync_gpu_point(const sync_t *s, uint64_t *serial, int *from_nvn) {
+     if (!s) return 0;
+@@ -210,6 +231,7 @@ static void nq_event_publish(volatile uint32_t *word,unsigned mode,uint32_t valu
+ void nvn_event_publish(volatile uint32_t *word,unsigned mode,uint32_t value) { nq_event_publish(word,mode,value,0); }
+ void nvn_event_publish_gpu(volatile uint32_t *word,unsigned mode,uint32_t value,uint64_t fence) { nq_event_publish(word,mode,value,fence); }
+ static void nq_snapshot_sync(nq_node *n,const sync_t *s) {
++    if(s->fenced==NVN_SYNC_RECORDED) { n->wait_kind=0; n->wait_fence=0; n->wait_present=0; return; }
+     n->wait_kind=s->fenced; n->wait_fence=s->fence; n->wait_present=0;
+     if(s->fenced==3) { n->wait_fence=0; n->receipt=(nq_receipt *)(uintptr_t)s->fence; n->receipt->refs++; }
+     else if(s->fenced==4) {
+diff --git a/dm/gfx/tests/t_nvn.c b/dm/gfx/tests/t_nvn.c
+index b4b12e5..0eba289 100644
+--- a/dm/gfx/tests/t_nvn.c
++++ b/dm/gfx/tests/t_nvn.c
+@@ -1620,6 +1620,32 @@ int main(void) {
+     EXPECT("wait on a sync never fenced since Initialize = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));   // the console's driver initializes it signalled (docs/reference/nvn-objects.md)
+     P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+     EXPECT("wait after fence = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));
++    {   // 6a. CommandBufferFenceSync before submit: SyncWait returns FAILED (3) until the command list is submitted (CryEngine SBufferPool on Kingdom Come: Deliverance, #4278)
++        NVNsync scb; P(nvnSyncInitialize)(&scb, &dev);
++        EXPECT("never-fenced sync stays ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&scb, UINT64_MAX));
++        P(nvnCommandBufferBeginRecording)(&cb);
++        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
++        NVNcommandHandle hcb = P(nvnCommandBufferEndRecording)(&cb);
++        EXPECT("CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
++        EXPECT("SyncWait(0) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0));
++        EXPECT("SyncWait(0xffffffff) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
++        EXPECT("SyncWait(UINT64_MAX) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, UINT64_MAX));
++        P(nvnQueueWaitSync)(&q, &scb);   // waiting on an unsubmitted recorded sync must not stall the queue
++        P(nvnQueueSubmitCommands)(&q, 1, &hcb);
++        EXPECT("submit replaces NVN_SYNC_RECORDED with logical receipt (3)", 3, ((sync_t *)&scb)->fenced);
++        NVNsyncWaitResult r_sub = P(nvnSyncWait)(&scb, 5000000000ull);
++        EXPECT("SyncWait after submit succeeds (0 or 1)", 1, r_sub == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_sub == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
++        // Re-recording directly over a fenced==3 sync releases its prior receipt and returns FAILED until submitted again
++        P(nvnCommandBufferBeginRecording)(&cb);
++        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
++        NVNcommandHandle hcb2 = P(nvnCommandBufferEndRecording)(&cb);
++        EXPECT("re-recorded CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
++        EXPECT("re-recorded SyncWait before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
++        P(nvnQueueSubmitCommands)(&q, 1, &hcb2); P(nvnQueueFinish)(&q);
++        NVNsyncWaitResult r_sub2 = P(nvnSyncWait)(&scb, 0);
++        EXPECT("re-recorded SyncWait after submit+finish = ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, r_sub2);
++        P(nvnSyncFinalize)(&scb);
++    }
+     NVNtexture sc[2]; NVNtextureBuilder tb; P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
+     P(nvnTextureBuilderSetWidth)(&tb, 1280); P(nvnTextureBuilderSetHeight)(&tb, 720); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
+     P(nvnTextureBuilderSetStorage)(&tb, &pool, 0); P(nvnTextureInitialize)(&sc[0], &tb); P(nvnTextureInitialize)(&sc[1], &tb);

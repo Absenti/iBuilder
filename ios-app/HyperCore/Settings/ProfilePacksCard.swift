@@ -203,14 +203,8 @@ enum ProfilePacks {
         return d
     }
 
-    private static func call(_ f: (UnsafeMutablePointer<CChar>, Int32) -> Int32) -> (rc: Int32, text: String) {
-        var buf = [CChar](repeating: 0, count: 256 * 1024)
-        let rc = f(&buf, Int32(buf.count))
-        return (rc, String(cString: buf))
-    }
-
     static func installed() -> [InstalledPack] {
-        let r = Engine.documents.path.withCString { d in call { ibuilder_profiles_installed(d, $0, $1) } }
+        let r = Engine.documents.path.withCString { d in CoreTextLogic.read { ibuilder_profiles_installed(d, $0, $1) } }
         guard r.rc >= 0, let data = r.text.data(using: .utf8) else { return [] }
         return (try? decoder().decode(Registry.self, from: data))?.packs ?? []
     }
@@ -252,8 +246,12 @@ enum ProfilePacks {
         case .unreadable:
             return PackAssessment(name: name, source: nil, outcome: .refused(String(localized: "Le fichier n'a pas pu être lu.")))
         }
+        if (try? FileHandle(forReadingFrom: local).read(upToCount: 8)) == Data("IBRDRS01".utf8) {   // « Lecteurs de formats » has a button of the same name
+            try? FileManager.default.removeItem(at: local)
+            return PackAssessment(name: name, source: nil, outcome: .refused(String(localized: "C'est un pack de lecteurs de formats : importe-le dans « Lecteurs de formats », sur cette page.")))
+        }
         let r = await Task.detached { () -> (Int32, String) in
-            let r = (trusted ?? "").withCString { t in docs.withCString { d in local.path.withCString { p in call { ibuilder_profiles_assess(d, t, p, $0, $1) } } } }
+            let r = (trusted ?? "").withCString { t in docs.withCString { d in local.path.withCString { p in CoreTextLogic.read { ibuilder_profiles_assess(d, t, p, $0, $1) } } } }
             return (r.rc, r.text)
         }.value
         switch r.0 {
@@ -279,7 +277,8 @@ enum ProfilePacks {
         let trusted = TrustedPublishers.rawJSON
         let docs = Engine.documents.path
         let r = await Task.detached { () -> (Int32, String) in
-            let r = (trusted ?? "").withCString { t in docs.withCString { d in local.path.withCString { p in call { ibuilder_profiles_install(d, t, p, $0, $1) } } } }
+            // made once, so room at once: it answers 0, not the length of the record
+            let r = (trusted ?? "").withCString { t in docs.withCString { d in local.path.withCString { p in CoreTextLogic.read(first: 4 << 20, again: false) { ibuilder_profiles_install(d, t, p, $0, $1) } } } }
             return (r.rc, r.text)
         }.value
         try? FileManager.default.removeItem(at: local)
@@ -375,10 +374,10 @@ struct PackSheet: View {
         .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(Color.white.opacity(0.04)))
     }
+}
 
-    private func box<C: View>(@ViewBuilder _ content: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 6) { content() }
-            .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
-    }
+@MainActor func box<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+    VStack(alignment: .leading, spacing: 6) { content() }
+        .padding(12).frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
 }

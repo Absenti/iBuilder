@@ -194,3 +194,103 @@ fn sparse_storage_helpers_plain_static_but_inline_in_a_mesh_stage() {
     ));
     assert_eq!(steps::sparse_storage_inline(&plain, "ps"), plain);
 }
+
+#[test]
+fn discard_unify_wraps_discard_before_loop_with_convergent_op_in_simd_all() {
+    let hw_src = concat!(
+        "#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n",
+        "template<typename T>\ninline T spvQuadBroadcast(T value, uint lane)\n{\n    return quad_broadcast(value, lane);\n}\n\n",
+        "struct main0_out\n{\n    float4 m_69 [[color(0)]];\n};\n\n",
+        "fragment main0_out main0(float4 gl_FragCoord [[position]], device const uint* counts [[buffer(0)]], device const float* data [[buffer(1)]])\n{\n",
+        "    main0_out out = {};\n",
+        "    uint idx = uint(gl_FragCoord.x) + uint(gl_FragCoord.y) * 16u;\n",
+        "    uint _193 = counts[idx];\n",
+        "    bool _199 = _193 != 0u;\n",
+        "    if (!_199)\n    {\n        discard_fragment();\n    }\n",
+        "    if (!_199)\n    {\n        out.m_69.x = 0.0;\n        return out;\n    }\n",
+        "    bool _278 = gl_FragCoord.y < 15.0;\n",
+        "    if (!_278)\n    {\n        discard_fragment();\n    }\n",
+        "    if (!_278)\n    {\n        out.m_69.x = 0.0;\n        return out;\n    }\n",
+        "    float acc = 0.0;\n",
+        "    if (_193 > 0u)\n    {\n        uint i = 0u;\n        do\n        {\n            acc += data[i & 255u];\n            i++;\n        } while (!(i >= _193));\n    }\n",
+        "    float q = spvQuadBroadcast(acc, 3u);\n",
+        "    out.m_69 = float4(acc + q, 0.0, 0.0, 1.0);\n",
+        "    return out;\n}\n",
+    );
+    let (guarded, _) = blend::blend_zero(hw_src).unwrap();
+    let (cleaned, k1) = blend::discard_outputs(&guarded);
+    assert_eq!(k1, 2);
+    let (out, k2) = blend::discard_unify(&cleaned);
+    assert_eq!(k2, 2);
+    assert_eq!(blend::discard_late(&out).1, 0);
+    untouched(&out);
+    assert_eq!(out.matches("discard_fragment();").count(), 1);
+    assert_eq!(out.matches("if (!simd_all(dm_disc))").count(), 1);
+    assert_eq!(out.matches("if (!dm_disc)").count(), 1);
+    assert!(
+        out.find("dm_disc |= (!_278);").unwrap() < out.find("if (!simd_all(dm_disc))").unwrap()
+    );
+    assert!(out.find("if (!simd_all(dm_disc))").unwrap() < out.find("if (_193 > 0u)").unwrap());
+    assert!(out.find("spvQuadBroadcast(acc, 3u)").unwrap() < out.find("if (!dm_disc)").unwrap());
+    assert!(
+        out.find("dm_blend0(out, dm_blend);").unwrap() < out.find("discard_fragment();").unwrap()
+    );
+
+    // Bare void shader without trailing return
+    let bare_void = concat!(
+        "#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n",
+        "fragment void main0(float4 gl_FragCoord [[position]], device const uint* counts [[buffer(0)]], texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]])\n{\n",
+        "    uint cnt = counts[uint(gl_FragCoord.x) & 15u];\n",
+        "    bool _10 = cnt == 0u;\n",
+        "    if (_10)\n    {\n        discard_fragment();\n    }\n",
+        "    float acc = 0.0;\n",
+        "    if (cnt > 0u)\n    {\n        uint i = 0u;\n        do\n        {\n            acc += t0.sample(s0, gl_FragCoord.xy * 0.01).x;\n            i++;\n        } while (!(i >= cnt));\n    }\n",
+        "}\n",
+    );
+    let (out_bv, k_bv) = blend::discard_unify(bare_void);
+    assert_eq!(k_bv, 1);
+    assert_eq!(out_bv.matches("discard_fragment();").count(), 1);
+    assert!(
+        out_bv.contains("        return;\n    }\n    }\n    discard_fragment();\n    return;\n")
+    );
+}
+
+#[test]
+fn discard_late_defers_post_discard_outputs_and_respects_stores() {
+    let leaf = concat!(
+        "#include <metal_stdlib>\n#include <simd/simd.h>\n\nusing namespace metal;\n\n",
+        "struct main0_out\n{\n    float4 m_75 [[color(0)]];\n    float4 m_77 [[color(1)]];\n};\n\n",
+        "struct main0_in\n{\n    float4 m_62 [[user(locn0)]];\n};\n\n",
+        "fragment main0_out main0(main0_in in [[stage_in]], texture2d<float> t0 [[texture(0)]], sampler s0 [[sampler(0)]])\n{\n",
+        "    main0_out out = {};\n",
+        "    float4 _130 = t0.sample(s0, in.m_62.xy * 0.0625);\n",
+        "    bool _154 = in.m_62.z > _130.x;\n",
+        "    if (_154)\n    {\n        discard_fragment();\n    }\n",
+        "    bool _212 = in.m_62.w > 0.0;\n",
+        "    if (!_212)\n    {\n        float4 _224 = t0.sample(s0, in.m_62.xy);\n        bool _236 = _224.w >= 0.1;\n        if (!_236)\n        {\n            discard_fragment();\n        }\n    }\n",
+        "    float4 _288 = t0.sample(s0, in.m_62.yx);\n",
+        "    out.m_75.x = _288.x;\n",
+        "    out.m_77 = _288;\n",
+        "    return out;\n}\n",
+    );
+    let (out, n) = blend::discard_late(leaf);
+    assert_eq!(n, 2);
+    assert_eq!(out.matches("dm_late = true;").count(), 2);
+    assert_eq!(out.matches("discard_fragment();").count(), 1);
+    assert!(out.contains("    main0_out out = {};\n    bool dm_late = false;\n"));
+    assert!(out.ends_with("    out.m_77 = _288;\n    if (dm_late)\n    {\n        discard_fragment();\n        return out;\n    }\n    return out;\n}\n"));
+    // Idempotent
+    assert_eq!(blend::discard_late(&out).1, 0);
+    // Writable device buffer leaves it untouched
+    let with_store = leaf.replace(
+        "sampler s0 [[sampler(0)]])",
+        "sampler s0 [[sampler(0)]], device uint* b0 [[buffer(1)]])",
+    );
+    assert_eq!(blend::discard_late(&with_store).1, 0);
+    // const device is allowed
+    let with_ro = leaf.replace(
+        "sampler s0 [[sampler(0)]])",
+        "sampler s0 [[sampler(0)]], const device uint* b0 [[buffer(1)]])",
+    );
+    assert_eq!(blend::discard_late(&with_ro).1, 2);
+}

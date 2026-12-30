@@ -31,6 +31,13 @@ enum HostLifecycleCall: Equatable {
 /// Left out, with the reason: the quit prompt's close (`quit_close`, the engine's own launcher UI, not in this host) and
 /// `dm_prewarm_upload_schedule` (front_ios's own scheduling, not exported by the shipped host).
 enum GameLifecycleLogic {
+    /// Bounded wait (ms) for probing iCloud save conflicts right after a background flush, in case the app is swiped away without Quit.
+    static let backgroundConflictWaitMs: Int32 = 800
+
+    static func shouldRecordConflictAfterBackgroundFlush(tornDown: Bool, hasTitleToProbe: Bool) -> Bool {
+        !tornDown && hasTitleToProbe
+    }
+
     static func calls(for event: GameSceneEvent) -> [HostLifecycleCall] {
         switch event {
         case .resignActive:
@@ -94,6 +101,8 @@ enum GameQuitLogic {
     /// Past it the app closes itself. Room for the host's saves to go out (5 s), the iCloud comparison (3 s), the save some games write only when they are asked to leave
     /// (`dm_oe_request_exit`, 15 s in sys/boot.rs), the host's saves again (5 s), then the engine's teardown (a few seconds: the GPU drained, the game's threads ended).
     static let inAppLimit = 45
+    /// What one wait of `asked` seconds adds to the time the app really ran: a wait that came back much later is iOS having suspended the app meanwhile, and nothing in it ran.
+    static func ranSeconds(asked: Double, elapsed: Double) -> Double { elapsed > asked + 9 ? asked : max(asked, elapsed) }
     /// Seconds after which the curtain says that the game is saving.
     static let savingNotice = 2
 }

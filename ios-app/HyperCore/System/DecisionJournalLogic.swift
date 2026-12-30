@@ -1,7 +1,7 @@
 import Foundation
 
-/// « Pourquoi ? »: the decisions journal the core keeps (`Documents/gameapp.decisions.tsv`, its `.1`: `hc_core::decisions`), read back and said in
-/// plain words.  Pure (no FFI, no UI): the logic tests compile this file alone.
+/// « Pourquoi ? »: the decisions journal the core keeps (`Documents/gameapp.decisions.tsv`, its `.1`: `hc_core::decisions`; `RunJournal` adds the
+/// `exit` lines), read back and said in plain words.  Pure (no FFI, no UI): in the logic tests.
 ///
 /// A line is `<unix> TAB <kind> TAB key=value …`.  The words below only restate what a line says; a kind or a value this code does not know is
 /// shown as it is, never guessed.
@@ -78,32 +78,28 @@ enum DecisionJournalLogic {
             default:
                 return (String(localized: "Choix du moteur"), raw(e))
             }
-        case "launch":
-            let what: String
-            switch v("kind") {
-            case "Nothing": what = String(localized: "Rien n'a été lancé automatiquement.")
-            case "Run": what = String(localized: "Une demande en attente a été lancée une fois.")
-            case "ContinueBuild": what = String(localized: "La construction a repris là où elle s'était arrêtée.")
-            case "BootOnly": what = String(localized: "Le jeu déjà construit a été démarré.")
-            default: what = raw(e)
-            }
-            let why = v("interrupted") == "yes" ? " " + String(localized: "La partie précédente avait été interrompue : rien ne repart tout seul, pour éviter une boucle.") : ""
-            return (String(localized: "Lancement"), what + why)
         case "exit":
-            let what: String
-            switch v("run") {
-            case "DesignedEnd": what = String(localized: "Fin prévue (limite de temps), sortie propre.")
-            case "PlayerEnd": what = String(localized: "Tu as quitté le jeu ; la sortie s'est terminée proprement.")
-            case "GuestExit": what = String(localized: "Le jeu s'est arrêté de lui-même (svcExitProcess), ce n'est pas un plantage de l'app.")
-            case "DesignedEndWithoutCleanExit": what = String(localized: "Arrêt demandé, mais la sortie du jeu ne s'est pas terminée.")
-            case "FaultInGuest": what = String(localized: "Le jeu a planté (un signal dans le jeu lui-même).")
-            case "KilledOrUnknown": what = String(localized: "Arrêt sans trace : iOS a probablement fermé l'app (mémoire, chaleur) ou elle a été tuée.")
-            default: what = raw(e)
-            }
-            let stage = v("stage")
-            return (String(localized: "Fin de la partie précédente"), stage.isEmpty || stage == "(none)" ? what : what + "\n" + String(localized: "Dernière étape : \(stage)"))
+            let last = v("stage")
+            // a game's last stage is always its start: only a build's says something
+            let stage = last.contains("booting the guest") ? "" : last.split(separator: ":", maxSplits: 1).last?.trimmingCharacters(in: .whitespaces) ?? ""
+            return (String(localized: "Fin du run précédent"),
+                    runEnd(v("run")) + (stage.isEmpty ? "" : "\n" + String(localized: "Dernière étape : \(StageTextLogic.shown(stage))")))
         default:
             return (e.kind, raw(e))
+        }
+    }
+
+    /// How a run that left its marker ended (`RunJournal.Verdict.kind`, the `run=` of an `exit` line), in a sentence.
+    static func runEnd(_ kind: String) -> String {
+        switch kind {
+        case "fin conçue": String(localized: "Le run précédent s'est arrêté comme prévu (arrêt demandé).")
+        case "fin joueur": String(localized: "Le run précédent s'est terminé par une sortie de jeu.")
+        case "fin sans sortie propre": String(localized: "Le run précédent s'est arrêté sans sortie propre : il a probablement été tué pendant l'arrêt.")
+        case "faute dans l'invité": String(localized: "Le run précédent a planté dans le code du jeu (voir le log invité).")
+        case "sortie du jeu": String(localized: "Le jeu a terminé de lui-même (svcExitProcess).")
+        case "plus de place": String(localized: "Le moteur a arrêté le jeu : il n'y avait plus assez de place sur l'appareil. Libère de l'espace, puis relance le jeu.")
+        case "tué ou inconnu": String(localized: "Le run précédent a été tué par le système ou s'est arrêté sans rien écrire : mémoire (Jetsam), suspension, ou chien de garde iOS.")
+        default: kind
         }
     }
 

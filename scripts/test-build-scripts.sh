@@ -3,7 +3,8 @@
 #   * the shader bridge's stamp (scripts/lib-bridge-stamp.sh): same sources, same stamp, whatever folder the checkout is in; another source, another stamp;
 #   * scripts/make-engine-inputs.sh -> scripts/fetch-engine-inputs.sh in another checkout: the host manifest and the stamp arrive, and an archive without them, or of other sources, is refused and
 #     installs nothing;
-#   * the pins of scripts/build-app.sh: a difference is a warning, on GitHub too, and fatal only with PIN_STRICT=1.
+#   * the pins of scripts/build-app.sh: a difference is a warning, on GitHub too, and fatal only with PIN_STRICT=1;
+#   * the engine patches numbered 1000 and up: applied after the 0..., asked for a row in PORTING.tsv, and missed in a host that was built without them.
 #   exit 0 every case behaves; 1 a case failed
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -98,5 +99,31 @@ for e in LOCAL=1 CI=true; do
   if pins "$e" && grep -q WARNING "$W/log" && grep -qx reached "$W/log"; then ok "$e: a pin that differs is a warning, the build goes on"; else bad "$e: a pin that differs stops the build:"; cat "$W/log"; fi
 done
 pins PIN_STRICT=1 && bad "PIN_STRICT=1 did not stop the build" || { grep -q 'die: PIN_STRICT=1' "$W/log" && ok "PIN_STRICT=1 stops it" || { bad "PIN_STRICT=1: stopped for another reason:"; cat "$W/log"; }; }
+
+# 4. the engine patches after 0999: a number no script reads is a patch that is not in the app, and nobody is told
+C="$W/series"; N="$C/engine-patches-next"
+mkdir -p "$C/scripts" "$C/engine-patches" "$N"
+cp "$HERE/check-next-series.sh" "$C/scripts/"
+echo a > "$C/engine-patches/0401-a.patch"
+for p in 0401-a 0997-b 1000-c 1041-d; do echo "$p" > "$N/$p.patch"; done
+row() { printf '%s\t%s\tNEW\tx\n' "$1.patch" "$2" >> "$N/PORTING.tsv"; }
+row 0401-a engine-patches; row 0997-b "engine-patches-next only"; row 1041-d "engine-patches-next only"
+bash "$C/scripts/check-next-series.sh" --record > /dev/null
+if bash "$C/scripts/check-next-series.sh" > "$W/log" 2>&1; then bad "check-next-series.sh accepts 1000-c.patch, which has no row in PORTING.tsv"
+elif ! grep -q 'engine-patches-next/1000-c.patch has no row' "$W/log"; then bad "check-next-series.sh refused for another reason:"; cat "$W/log"
+else ok "check-next-series.sh refuses a patch 1000 without a row in PORTING.tsv"; fi
+row 1000-c "engine-patches-next only"
+bash "$C/scripts/check-next-series.sh" > "$W/log" 2>&1 && ok "and accepts it with its row" || { bad "check-next-series.sh refuses a patch 1000 with its row:"; cat "$W/log"; }
+
+# the loop of build-host.sh and the check of package-ipa.sh, taken from the scripts: neither can be run here
+loop="$(grep '^for p in "\$PATCH_DIR"/' "$HERE/build-host.sh")"
+got="$(PATCH_DIR="$N" bash -c "$loop"' [ ! -f "$p" ] || basename "$p" .patch; done' | tr '\n' ' ')"
+[ "$got" = "0401-a 0997-b 1000-c 1041-d " ] && ok "build-host.sh applies them after the 0..." || bad "build-host.sh applies '$got'"
+awk '/^  STALE=""$/ { on = 1 } on { print } on && /^  done$/ { exit }' "$HERE/package-ipa.sh" > "$W/stale.sh"
+stale() { ROOT="$C" NEXT_MANIFEST="$W/hm" bash -c '. "$1"; echo "$STALE"' _ "$W/stale.sh"; }
+for p in 0401-a 0997-b 1041-d; do echo "  engine-patches/$p.patch  $(shasum -a 256 "$N/$p.patch" | cut -d' ' -f1)  1 files"; done > "$W/hm"
+[ "$(stale)" = " 1000-c.patch" ] && ok "package-ipa.sh sees a host built without a patch 1000" || bad "package-ipa.sh misses in the host: '$(stale)'"
+echo "  engine-patches/1000-c.patch  $(shasum -a 256 "$N/1000-c.patch" | cut -d' ' -f1)  1 files" >> "$W/hm"
+[ -z "$(stale)" ] && ok "and takes the one built with it" || bad "package-ipa.sh misses in a whole host: '$(stale)'"
 
 [ "$BAD" -eq 0 ] && echo "test-build-scripts: ALL OK" || { echo "test-build-scripts: $BAD failed"; exit 1; }

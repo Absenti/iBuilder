@@ -187,7 +187,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let f = std::fs::File::open(&expect)?;
     // SAFETY: a read-only map of a finished library image; nothing writes to it meanwhile
     let map = unsafe { memmap2::Mmap::map(&f)? };
-    let img = Image::open(&map[..])?;
+    // compared with the files a compressed library holds, not with their records
+    let plain = ibuilder_libpack::plain_image(&f)?;
+    let img = Image::open(plain.as_deref().unwrap_or(&map[..]))?;
     let chain = Path::new(&expect)
         .file_name()
         .and_then(|n| n.to_str())

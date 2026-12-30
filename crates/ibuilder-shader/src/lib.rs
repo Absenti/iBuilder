@@ -44,68 +44,11 @@ pub mod zsnap;
 
 pub use post::{Job, PostOut, Stage, post_rewrites};
 
-/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative 9f59267e, whose Python finisher, rewrites, library ABI
+/// The shader chain this stage 3 implements: `dmsh_chain.version()` of nxnative 9f59267e with engine-patches-next, whose Python finisher, rewrites, library ABI
 /// (`finish::abi`) and split these crates port. A library is stamped with it (its name `b-<chain>.img` and every json's `chain`), and a build asked for another chain (the host's,
 /// `shader_chain` from the host dylib) is refused by name: a library of these contents stamped with another chain's id would be accepted by that host and read wrong.
 /// `scripts/rust-shader-chain.txt` says the same (package-ipa.sh pairs a host with this stage only when they agree; `tests/chain_id.rs` checks the two).
-pub const CHAIN: &str = "bfe61e92d46e";
-
-/// Descriptor of a supported upstream shader ABI chain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ChainSpec {
-    pub id: &'static str,
-    pub upstream: &'static str,
-    pub active: bool,
-}
-
-/// Known upstream shader chains (`bfe61e92d46e` is active; `6c53446391cc` is legacy pre-pin).
-pub const KNOWN_CHAINS: &[ChainSpec] = &[
-    ChainSpec {
-        id: "bfe61e92d46e",
-        upstream: "nxnative 9f59267e",
-        active: true,
-    },
-    ChainSpec {
-        id: "52ce8b6964cb",
-        upstream: "nxnative 4a226034 (NX2Apple v1.5.5 c2a619b3)",
-        active: false,
-    },
-    ChainSpec {
-        id: "802d58183c87",
-        upstream: "nxnative c0c465fa (NX2Apple main 65e00769)",
-        active: false,
-    },
-    ChainSpec {
-        id: "297be8ad2fb8",
-        upstream: "nxnative fdbc3d0d (NX2Apple main ee669d76)",
-        active: false,
-    },
-    ChainSpec {
-        id: "1c374d88f11f",
-        upstream: "nxnative 12809b7d (NX2Apple main 3eaf86bc)",
-        active: false,
-    },
-    ChainSpec {
-        id: "e35f77e5041d",
-        upstream: "nxnative 100a5f2 (NX2Apple v1.5.4)",
-        active: false,
-    },
-    ChainSpec {
-        id: "da51882ee408",
-        upstream: "nxnative 2b67b381 (NX2Apple v1.5.3)",
-        active: false,
-    },
-    ChainSpec {
-        id: "ce42b3f44d72",
-        upstream: "nxnative 34a7b06 (NX2Apple v1.5.2)",
-        active: false,
-    },
-    ChainSpec {
-        id: "6c53446391cc",
-        upstream: "nxnative 033793f0 (legacy)",
-        active: false,
-    },
-];
+pub const CHAIN: &str = "e2490ba328fe";
 
 /// The refusal of a build for another chain than [`CHAIN`], by name
 pub fn chain_mismatch(asked: &str) -> Option<String> {

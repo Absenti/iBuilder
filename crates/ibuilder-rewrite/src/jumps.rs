@@ -60,9 +60,25 @@ fn tail_call_padded(insl: &[Ins], j: usize) -> bool {
         return false;
     }
     for p in &insl[..j] {
+        // moves of stack arguments may be a byte or a halfword, scaled or not (Dungeons 4)
         if !matches!(
             p.mn(),
-            "mov" | "ldr" | "ldrh" | "ldp" | "add" | "str" | "stp"
+            "mov"
+                | "ldr"
+                | "ldrb"
+                | "ldrh"
+                | "ldur"
+                | "ldurb"
+                | "ldurh"
+                | "ldp"
+                | "add"
+                | "str"
+                | "strb"
+                | "strh"
+                | "stur"
+                | "sturb"
+                | "sturh"
+                | "stp"
         ) {
             return false;
         }
@@ -369,5 +385,49 @@ pub fn jump_bytes_far(
             base,
             half(base)?.filter(|&x| x != 0).unwrap_or(65536),
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LDR_X18: u32 = 0xF940_0C12; // ldr x18, [x0, #0x18]
+    const BR_X18: u32 = 0xD61F_0240;
+    const NOP: u32 = 0xD503_201F;
+
+    fn padded(before: &[u32], after: &[u32]) -> bool {
+        let words: Vec<u32> = before
+            .iter()
+            .chain(&[BR_X18])
+            .chain(after)
+            .copied()
+            .collect();
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let insl = cs::disasm(&bytes, 0);
+        assert_eq!(insl.len(), words.len());
+        tail_call(&insl, before.len())
+    }
+
+    /// The cases of `test_padded_tail_allows_narrow_and_unscaled_stack_moves` (dm/tools/tests/test_tail_call.py)
+    #[test]
+    fn padded_tail_moves_narrow_and_unscaled_stack_arguments() {
+        for (load, store) in [
+            (0x3940_a3ec, 0x3900_a3ec), // ldrb w12, [sp, #0x28]; strb
+            (0x7940_53ec, 0x7900_53ec), // ldrh; strh
+            (0xf841_03ec, 0xf801_03ec), // ldur x12, [sp, #0x10]; stur
+            (0x3841_03ec, 0x3801_03ec), // ldurb; sturb
+            (0x7841_03ec, 0x7801_03ec), // ldurh; sturh
+        ] {
+            assert!(
+                padded(&[LDR_X18, load, store], &[NOP, NOP]),
+                "{load:#x} {store:#x}"
+            );
+        }
+        // a narrow or unscaled load into x18 is still no pointer load
+        assert!(!padded(&[0x3940_a3f2], &[NOP])); // ldrb w18, [sp, #0x28]
+        assert!(!padded(&[0xf841_03f2], &[NOP])); // ldur x18, [sp, #0x10]
+        // an instruction outside the list still refuses the thunk
+        assert!(!padded(&[LDR_X18, 0xd100_0400], &[NOP])); // sub x0, x0, #1
     }
 }

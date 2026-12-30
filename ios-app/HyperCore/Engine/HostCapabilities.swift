@@ -104,12 +104,6 @@ enum HostCapabilities {
         return setting == .pictureFit ? .liveByApp : .notExported
     }
 
-    /// The app does the fill itself when the engine lacks the fit / fill entry point.
-    static func appDoesPictureFill(exported: Set<String>?) -> Bool {
-        guard let exported else { return false }
-        return !exported.contains("dm_front_set_picture_fit")
-    }
-
     /// The « Labo » report: plain text, one line per symbol, to copy into a bug report.  `engine` names the engine examined (« intégré » or a short sha).
     static func reportText(_ rows: [SurfaceRow], engine: String, appVersion: String, device: String) -> String {
         let n = rows.filter(\.exported).count
@@ -139,6 +133,7 @@ enum HostCapabilities {
         case "dm_amiibo_remove": return String(localized: "retire un amiibo")
         case "dm_amiibo_scan": return String(localized: "lit un amiibo (appel ponctuel)")
         case "dm_as_holes_version": return String(localized: "laisse au système les adresses que le jeu n'utilise pas, au démarrage")
+        case "dm_audio_muted": return String(localized: "dit si le son du jeu est coupé")
         case "dm_audio_reset": return String(localized: "refait les sorties audio quand iOS relance son service audio")
         case "dm_audio_route_changed": return String(localized: "prévient le moteur d'une nouvelle sortie audio")
         case "dm_audio_suspend": return String(localized: "suspend ou reprend l'audio en arrière-plan")
@@ -173,6 +168,7 @@ enum HostCapabilities {
         case "dm_host_teardown_for_shell": return String(localized: "arrête le moteur dans l'app quand le joueur quitte (sinon l'app se ferme)")
         case "dm_lan_apply_saved_peers", "dm_lan_discovery_start": return String(localized: "multijoueur local, au démarrage")
         case "dm_lan_discovery_stop": return String(localized: "multijoueur local : arrête la découverte quand le joueur quitte")
+        case "dm_lib_pack_version": return String(localized: "lit une bibliothèque de shaders dont les textes sont compressés")
         case "dm_movie_active": return String(localized: "signale l'état actif au décodeur vidéo iOS")
         case "dm_nvn_frame_count": return String(localized: "compteur d'images du HUD")
         case "dm_oe_request_exit": return String(localized: "demande au jeu d'enregistrer avant de le quitter")
@@ -185,15 +181,21 @@ enum HostCapabilities {
         case "dm_set_opmode": return String(localized: "mode docké/portable, appliqué en jeu")
         case "front_capture_stop", "front_capture_stop_closing", "front_capture_writing": return String(localized: "arrête l'enregistrement d'écran quand on quitte le jeu")
         case "front_web_close": return String(localized: "ferme la page web du jeu quand on le quitte")
+        case "dm_wide_aspect_set": return String(localized: "« Format large » : la forme de l'écran qui montre le jeu, en jeu")
+        case "dm_wide_frame_set": return String(localized: "« Format large » : place l'image à côté de l'encoche, les touches avec elle")
         case "guest_clock_freeze_for": return String(localized: "gèle l'horloge du jeu en arrière-plan")
         case "mtl_gpu_ms": return String(localized: "mesure GPU du HUD")
         case "mtl_link_mode_set": return String(localized: "mode de liaison de l'écran, une fois")
         case "mtl_low_latency_on": return String(localized: "lit l'état de la faible latence")
         case "mtl_low_latency_set": return String(localized: "active ou désactive la faible latence en jeu")
+        case "mtl_prepare_skip": return String(localized: "passe la préparation des pipelines avant la première image")
         case "mtl_present_count": return String(localized: "compte les images affichées (temps de jeu)")
         case "mtl_present_sharp_milli_get": return String(localized: "lit la netteté courante")
         case "mtl_present_sharp_milli_set": return String(localized: "netteté (RCAS) en jeu, en millièmes")
-        case "mtl_warm_pause": return String(localized: "met en pause ou reprend le préchauffage des pipelines")
+        case "mtl_pso_prebuild_progress": return String(localized: "lit l'avancement de la préparation des pipelines en fin de build")
+        case "mtl_pso_prebuild_tool": return String(localized: "prépare les pipelines connus à la fin du build")
+        case "mtl_warm_pause", "mtl_warm_thermal_pause": return String(localized: "met en pause ou reprend le préchauffage des pipelines")
+        case "mtl_warm_stop": return String(localized: "arrête la préparation des pipelines en sauvegardant ce qui est fait")
         case "nvn_live_ready", "nvn_live_set": return String(localized: "couche NVN live, une fois")
         case "save_sync_flush": return String(localized: "écrit la sauvegarde avant la suspension")
         case "save_sync_report_user": return String(localized: "compare la sauvegarde locale et iCloud (DMSYNC1)")

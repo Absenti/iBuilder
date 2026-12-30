@@ -1,0 +1,408 @@
+# 1045-nvn-invalidate-sparse-standins-on-remap-and-writes
+#
+# Ours. The Witcher 3: Wild Hunt - Remastered (Switch 2, 040012F028BC2000) shows vivid #FF00FF magenta textures (candles, balcony door, Geralt's shirt/skin) on first launches while new areas and
+# pipelines load, clearing 1-3 s later once shaders mark the IDs read and pool_seen_scan replaces the stand-ins with full textures.
+#
+# Defect. When GPU memory is past pool_budget() (g_walk_over == 1, always true in The Witcher 3 at 3.1-3.9 GB), pool_entry leaves unread textures to stand-ins (pool_stand -> stand_make_). Streamed
+# textures (ASTC 6x6 LDR 0x7d, plus BC1/BC3/BC7) live in sparse virtual pools (flags 0x221) whose physical pages are filled asynchronously via nvnMemoryPoolMapVirtual, CPU writes, and GPU
+# CopyBufferToBuffer. Three gaps left stale, pre-copy zero or recycled bytes inside r->stand:
+#   1. stand_make_ read guest storage on the CPU (stand_fill) without checking whether a GPU write into those backing pages was still pending in the open command buffer or in flight on the GPU,
+#      snapshotting pre-copy zero or recycled bytes.
+#   2. stand_make_ never called nvn_sparse_protect on the stand-in's mapped mip-tail pages and recorded no (stamp, vgen, span), so later CPU writes and nvn_dirty_gpu_written left WATCH_SPARSE unset
+#      and were never reported to treg_sparse_notes.
+#   3. treg_sparse_notes only checked write_hit when rp->view != NULL (ignoring entries holding rp->stand) and on sparse remap (hit) only cleared STAND_WAIT, never dropping an existing rp->stand.
+# For ASTC 6x6 textures, all-zero or old-format bytes in the stale stand-in decode on Apple Silicon hardware to the Khronos ASTC error colour (#FF00FF magenta), held on screen across cold-start PSO
+# stalls and pool_mark_off() skip windows until pool_seen_scan promotes the ID to its full texture.
+#
+# Change.
+#   - treg_t: track the stand-in's sparse dirty state (stand_stamp, stand_vgen, stand_s0, stand_l0, stand_ns, stand_untracked) and deferred GPU write fence (stand_fence); clear them in treg_drop_stand.
+#   - stand_make_: before allocating/reading the stand-in, check stand_gpu_fence (cb_write_pending and gw_live over the stand-in's backing pages, or tex_gpu_write_fence for non-sparse); if a GPU write
+#     is pending or in flight, defer without stalling (stand_no = 0, stand_fence = wait_f, stand_todo_add) so pool_stand_scan builds it once that fence completes. Before stand_fill, snapshot
+#     (nvn_dirty_now, nvn_sparse_gen) and call nvn_sparse_protect on each layer's stand-in span so subsequent CPU writes and GPU copies are tracked.
+#   - pool_stand / pool_stand_scan / pool_seen_scan: skip deferred entries while stand_fence > g_done (keeping them in g_stand_todo), and allow pool_stand_scan to drain g_stand_todo even before
+#     g_seen_buf is allocated.
+#   - treg_sparse_notes: check shadow notes and nvn_sparse_since over the stand-in's span when rp->stand != NULL; on sparse remap (hit) or write (write_hit), drop the stale rp->stand via
+#     treg_drop_stand (and reset stand_fence on remap) before own_note(rp->t.serial), so the next pool table patch replaces the stale entry.
+# No new environment variable, no new export, no cosmetic workaround.
+#
+# Not covered. Non-sparse packaged textures whose backing memory is overwritten by the CPU after stand_make_ without a GPU copy are not watched by treg_sparse_notes (not observed in The Witcher 3,
+# where 100% of stale stand-ins came from sparse virtual pools; in-flight GPU writes at stand_make_ time are deferred for both sparse and non-sparse textures).
+#
+# Applies cleanly on top of 1042 + 1044; the host series (0007..0017) applies cleanly on top.
+#
+# Tests: t_pool_standin_stale (new, MTL_DEBUG_LAYER=1): 28 checks, 0 failed (5 failed before 1045); 11 neighbor tests (t_pool_standin, t_pool_standin_sparse, t_pool_seen_replace, t_pool_notes,
+# t_pool_cow_residency, t_pool_retire, t_sparse_tiles, t_sparse_shadow, t_sparse_copy, t_pull_ask, t_session_reset): 5,252 checks, 0 failed.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 8eae82b..e55750f 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -17210,7 +17210,8 @@ void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
+                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
+                  int prev, next, pool_prev, pool_next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient, in_pool;   // prev / next: descriptor index + 1, by texture serial; pool_prev / pool_next: descriptor index + 1, by memory pool (g_treg_pool); gone: its memory pool was finalized (treg_finalize_pool); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient; in_pool: linked in g_treg_pool
+                  void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
+-                 uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi; uint64_t used_sub; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration; used_sub: g_sub_serial of last direct non-walk bind (for retired ghost LRU refresh)
++                 uint32_t sampled_pkg_pos, sampled_pkg_aux_pos; uintptr_t sampled_pkg_lo, sampled_pkg_hi; uint64_t used_sub;
++                 uint64_t stand_stamp, stand_vgen, stand_fence; uint16_t stand_s0; uint8_t stand_l0, stand_ns, stand_untracked; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT), stand_stamp/stand_vgen/stand_s0/stand_l0/stand_ns/stand_untracked: dirty tracking for the stand-in's sparse backing pages, stand_fence: GPU write fence waited for before making the stand-in; reg_frame: the frame of the registration; used_sub: g_sub_serial of last direct non-walk bind (for retired ghost LRU refresh)
+ _Static_assert(offsetof(treg_t, view_nl) + sizeof(((treg_t *)0)->view_nl) <= 128, "treg_t hot lookup fields fit within one 128-byte cache line");
+ enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
+ static treg_t *g_treg; static int g_ntreg;
+@@ -17485,6 +17486,8 @@ static void treg_sampled_pkg_notes(int force_full) {
+ static uint64_t g_sp_notes_sw, g_sp_notes_over;   // nvn_dirty_sparse_writes() covered by treg_sparse_notes, and overflow epoch bumped on any truncated/overflowed note log
+ static uint64_t g_stat_ipool_spkg_sel_skip, g_stat_ipool_spkg_fallback, g_stat_sparse_clean_reuse;
+ static void tb2_gone_drop_bufs(const void *const *bufs, int nb);
++static void treg_drop_stand(treg_t *r);
++static int stand_span(const tex_t *t, unsigned y, unsigned l0, uint64_t *lo, uint64_t *hi);
+ static uint64_t (*g_sp_notes_r)[2], (*g_sp_notes_pr)[2], (*g_sp_notes_shr)[2], *g_sp_notes_ser;
+ static size_t g_sp_notes_ser_cap;
+ static void treg_sparse_notes(void) {
+@@ -17579,9 +17582,21 @@ static void treg_sparse_notes(void) {
+                     }
+                 }
+             }
++        } else if (!hit && rp->stand) {
++            if (shn < 0) write_hit = 1;
++            else if (shm) { int a = 0, b = shm; while (a < b) { int c = (a + b) / 2; if (g_sp_notes_shr[c][1] <= lo) a = c + 1; else b = c; } write_hit = a < shm && g_sp_notes_shr[a][0] < hi; }
++            if (!write_hit && phys_chg) {
++                if (rp->stand_untracked) write_hit = 1;
++                else for (unsigned y = 0; y < rp->stand_ns; y++) {
++                    uint64_t slo, shi;
++                    if (!stand_span(&rp->t, rp->stand_s0 + y, rp->stand_l0, &slo, &shi) || nvn_sparse_since(rp->t.pool, lo + slo, shi - slo, rp->stand_vgen, rp->stand_stamp)) { write_hit = 1; break; }
++                }
++            }
+         }
+         if (!hit && !write_hit) continue;
+         if (hit && rp->stand_no == STAND_WAIT) rp->stand_no = 0;   // a stand-in refused for an unmapped page: looked at again (stand_make_)
++        if (hit && rp->stand_fence) rp->stand_fence = 0;   // a mapping replaced the pages behind a deferred stand-in: check it again
++        if ((hit || write_hit) && rp->stand) treg_drop_stand(rp);   // a stand-in whose backing pages were remapped or written since stand_make_ must be rebuilt before the pool table serves it
+         if (!rp->t.serial) continue;
+         if (ns == g_sp_notes_ser_cap) { g_sp_notes_ser_cap = g_sp_notes_ser_cap ? g_sp_notes_ser_cap * 2 : 64; g_sp_notes_ser = realloc_or_die(g_sp_notes_ser, g_sp_notes_ser_cap * sizeof *g_sp_notes_ser, "the sparse mapping notes"); }
+         g_sp_notes_ser[ns++] = rp->t.serial;
+@@ -17630,6 +17645,10 @@ static void treg_drop_views(treg_t *r) {
+ static void treg_drop_stand(treg_t *r) {
+     if (r->stand) { defer_obj_unref((__bridge id)r->stand); CFRelease(r->stand); r->stand = NULL; r->stand_rid = 0; g_stand_live--; }
+     r->stand_no = 0;
++    r->stand_fence = 0;
++    r->stand_stamp = 0;
++    r->stand_vgen = 0;
++    r->stand_untracked = 0;
+ }
+ static void treg_unlink(int id_) {
+     treg_t *r = &g_treg[id_];
+@@ -28904,9 +28923,32 @@ static int stand_make(int id_) {   // Caller holds g_rmu
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); int made = stand_make_(id_); g_stand_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0;
+     return made;
+ }
++static void stand_todo_add(int id_) {
++    if (id_ >= 0 && id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) {
++        g_stand_todo[id_ >> 5] |= 1u << (id_ & 31);
++        g_stand_todo_n++;
++    }
++}
++// Pending or in-flight GPU write fence covering the stand-in's backing bytes (0: none, UINT64_MAX: open command buffer).
++static uint64_t stand_gpu_fence(const tex_t *t, int sp, unsigned s0, unsigned ns, unsigned l0) {
++    if (!t || !t->mem || !t->L.size) return 0;
++    if (sp) {
++        uint64_t wf = 0;
++        for (unsigned y = 0; y < ns; y++) {
++            uint64_t lo, hi;
++            if (!stand_span(t, s0 + y, l0, &lo, &hi)) return 0;
++            uint64_t va = (uint64_t)(uintptr_t)t->mem + lo, len = hi - lo;
++            if (nvn_sparse_backing_hits(t->pool, va, len, gpu_write_range_cb_live)) return UINT64_MAX;
++            if (!wf && nvn_sparse_backing_hits(t->pool, va, len, gpu_write_range_gw_live)) wf = atomic_load_explicit(&g_fence, memory_order_relaxed);
++        }
++        return wf;
++    }
++    return tex_gpu_write_fence(t);
++}
+ static int stand_make_(int id_) {
+     treg_t *r = &g_treg[id_]; const tex_t *t = &r->t;
+     r->stand_no = STAND_NO;   // looked at: not again while this registration stands
++    r->stand_fence = 0;
+     if (!t->mem || t->d.samples > 1 || t->d.width > 16384 || t->d.height > 16384 || fmt_depth(t->d.format) || rb_packed_shift(t->d.format) || rgb3_comp_bytes(t->d.format)
+         || (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return 0;
+     if (no_bc() && nvn_fmt_bc(t->d.format)) return 0;   // iPhones without hardware BC (A14-A16): stand-ins use the raw NVN format without CPU/ASTC unpack; Metal rejects BC descriptors
+@@ -28921,6 +28963,15 @@ static int stand_make_(int id_) {
+     if (sp) for (unsigned y = 0; y < ns; y++) { uint64_t lo, hi;
+         if (!stand_span(t, s0 + y, sh.l0, &lo, &hi)) return 0;
+         if (!nvn_sparse_mapped(t->pool, (uint64_t)(uintptr_t)t->mem + lo, hi - lo)) { g_stand_sparse_unmapped++; r->stand_no = STAND_WAIT; return 0; } }
++    // A GPU copy into the stand-in's backing storage may still be encoded or in flight: defer the CPU snapshot until that fence completes rather than latching pre-copy zero/recycled bytes.
++    uint64_t wf = stand_gpu_fence(t, sp, s0, ns, sh.l0);
++    if (wf) {
++        uint64_t wait_f = wf == UINT64_MAX ? (atomic_load_explicit(&g_fence, memory_order_relaxed) + 1) : wf;
++        if (wait_f > atomic_load_explicit(&g_done, memory_order_acquire)) {
++            r->stand_no = 0; r->stand_fence = wait_f; stand_todo_add(id_);
++            return 0;
++        }
++    }
+     uint32_t pf = 0, view_pf = 0; uint8_t sw[4];
+     if (!nvn_fmt_to_mtl(t->d.format, &pf, NULL) || !pf) return 0;
+     int need_sw = treg_swizzle(r, (MTLPixelFormat)pf, 0, sw, &view_pf);
+@@ -28930,12 +28981,21 @@ static int stand_make_(int id_) {
+     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
+     if (need_sw) d.swizzle = MTLTextureSwizzleChannelsMake(sw[0], sw[1], sw[2], sw[3]);
+     id<MTLTexture> mt = stand_alloc(d);
++    uint64_t st_stamp = nvn_dirty_now(), st_vgen = sp ? nvn_sparse_gen() : 0;
++    int st_tracked = 1;
++    if (mt && sp) for (unsigned y = 0; y < ns; y++) {
++        uint64_t lo, hi;
++        if (!stand_span(t, s0 + y, sh.l0, &lo, &hi)) return 0;
++        if (!nvn_sparse_protect(t->pool, (uint64_t)(uintptr_t)t->mem + lo, hi - lo)) st_tracked = 0;
++    }
+     uint64_t um0 = g_stand_sparse_unmapped;
+     if (!mt || !stand_fill(t, &sh, s0, ns, mt, pool_first_log() ? &r->stand_sum : NULL)) {   // the texture cut from the heap goes with mt
+         if (g_stand_sparse_unmapped != um0) r->stand_no = STAND_WAIT;   // a page unmapped since the check above: that unmapping is a mapping note, and so is the one that maps it again
+         return 0;
+     }
+     r->stand = (void *)CFBridgingRetain(mt); r->stand_rid = mt.gpuResourceID._impl; r->stand_tt1 = (uint8_t)tt + 1;
++    r->stand_stamp = st_stamp; r->stand_vgen = st_vgen; r->stand_fence = 0;
++    r->stand_s0 = (uint16_t)s0; r->stand_l0 = (uint8_t)sh.l0; r->stand_ns = (uint8_t)ns; r->stand_untracked = (uint8_t)!st_tracked;
+     g_stand_made++; g_stand_live++; g_stand_picked += sh.step != 0; g_stand_sparse += sp;
+     return 1;
+ }
+@@ -28943,9 +29003,10 @@ static int stand_make_(int id_) {
+ static uint64_t pool_stand(int id_, int dtt) {
+     treg_t *r = &g_treg[id_];
+     if (!r->stand && !r->stand_no && g_walk_over && stand_on()) {
++        if (r->stand_fence && r->stand_fence > atomic_load_explicit(&g_done, memory_order_acquire)) return 0;
+         uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
+         if (g_stand_frame_n < STAND_FRAME) g_stand_frame_n += (unsigned)stand_make(id_);
+-        else if (id_ < (int)(POOL_SEEN_WORDS * 32) && !(g_stand_todo[id_ >> 5] >> (id_ & 31) & 1)) { g_stand_todo[id_ >> 5] |= 1u << (id_ & 31); g_stand_todo_n++; }
++        else stand_todo_add(id_);
+     }
+     return r->stand && r->stand_tt1 - 1 == dtt ? r->stand_rid : 0;
+ }
+@@ -28972,10 +29033,15 @@ static void pool_snap_set(pool_snap *q, uint32_t at, uint64_t val, uint32_t *for
+ // The stand-ins that waited (pool_stand), into the tables via copy-on-write where the entry is still the dummy. Once a submission; caller holds g_rmu
+ static void pool_stand_scan(uint32_t *forked) {
+     uint64_t f = atomic_load(&g_cur_frame); if (f != g_stand_frame) { g_stand_frame = f; g_stand_frame_n = 0; }
++    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+     unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
+     for (unsigned i = 0; i < words && g_stand_todo_n && g_stand_frame_n < STAND_FRAME; i++)
+         for (uint32_t bits = g_stand_todo[i]; bits && g_stand_frame_n < STAND_FRAME; bits &= bits - 1) {
+             int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
++            if (id_ >= 0 && id_ < g_ntreg) {
++                treg_t *r0 = &g_treg[id_];
++                if (r0->ok && !r0->gone && !r0->view && !r0->stand && !r0->stand_no && r0->stand_fence && r0->stand_fence > done) continue;
++            }
+             g_stand_todo[i] &= ~(1u << b); g_stand_todo_n--;   // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
+             if (id_ < 0 || id_ >= g_ntreg) continue;
+             treg_t *r = &g_treg[id_];
+@@ -29004,11 +29070,12 @@ static void pool_first_read(int id_, uint64_t f) {
+              (unsigned long long)(pool_tex_size(t) >> 10), (unsigned long long)(f - r->reg_frame), r->has_v, r->v.set_format, r->v.format, r->v.set_levels, r->v.base_level, r->v.nlevels, r->v.set_layers, r->v.min_layer, r->v.nlayers, r->v.set_target, r->v.target, r->v.set_swizzle);
+ }
+ static void pool_seen_scan(void) {
+-    if (!g_seen_buf || g_seen_sub == g_sub_serial) return;
++    if ((!g_seen_buf && !g_stand_todo_n) || g_seen_sub == g_sub_serial) return;
+     g_seen_sub = g_sub_serial;
+     uint32_t forked = 0;
+     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
+     if (g_stand_todo_n) pool_stand_scan(&forked);
++    if (!g_seen_buf) return;
+     { static uint64_t at, was; uint64_t now = g_stand_made + g_first_stand + g_first_dummy;   // the totals, every 300 frames in which they changed
+       if (f >= at + 300 && now != was) { at = f; was = now;
+           MLOG("pool stand-ins up to frame %llu: %llu made in %.1f ms (%llu of them a level cut down, %llu in a sparse pool; %llu of a sparse pool not made: a page unmapped), %llu gave way to their texture, %llu held now in %d heaps of %u MB (%llu not made: the heaps were full), %u waiting; first reads of a texture not made found a stand-in %llu times%s and the dummy %llu times (%llu of them textures of 256 KB or more)",
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 16ef94e..ee7f155 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -584,6 +584,9 @@ check_t_htab_update: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_pool_standin_sparse: $(OBJ_DIR)/t/t_pool_standin_sparse.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_pool_standin_sparse: RUN_ENV = MTL_DEBUG_LAYER=1
++t_pool_standin_stale: $(OBJ_DIR)/t/t_pool_standin_stale.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++check_t_pool_standin_stale: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_sparse_tiles: $(OBJ_DIR)/t/t_sparse_tiles.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ t_readback: $(OBJ_DIR)/t/t_readback.m.o $(MTL_T_NOHLE_OBJ)
+diff --git a/dm/gfx/tests/t_pool_standin_stale.m b/dm/gfx/tests/t_pool_standin_stale.m
+new file mode 100644
+index 0000000..73b6812
+--- /dev/null
++++ b/dm/gfx/tests/t_pool_standin_stale.m
+@@ -0,0 +1,184 @@
++// Stand-ins (pool_stand, stand_make_) for textures in a sparse virtual pool must never keep stale bytes across sparse remaps, CPU writes, or GPU buffer copies:
++// - remapping a virtual range to new physical pages drops the old stand-in so the pool table rebuilds it from the new pages;
++// - CPU writes to the physical backing pages (tracked via nvn_sparse_protect / WATCH_SPARSE) drop and rebuild the stand-in;
++// - GPU CopyBufferToBuffer writes to the physical backing pages drop and rebuild an existing stand-in;
++// - a pending/in-flight GPU CopyBufferToBuffer over the stand-in's pages defers stand_make_ via stand_fence until that fence completes, rather than snapshotting pre-copy zeros (which for ASTC 6x6 decode as vivid magenta).
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++uint64_t g_t0_ns;
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++void crash_install(void);
++
++static int checks, failed;
++#define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++
++static pool_t g_phys, g_src, g_sparse;
++static NVNtexture g_tx[6];
++
++static void fill_blocks(uint8_t *dst, size_t len, const uint8_t blk[16]) {
++    for (size_t off = 0; off + 16 <= len; off += 16) memcpy(dst + off, blk, 16);
++}
++
++static int stand_matches_block(id<MTLTexture> st, const uint8_t want[16]) {
++    if (!st) return 0;
++    size_t bx = ((size_t)st.width + 5) / 6, by = ((size_t)st.height + 5) / 6;
++    size_t pitch = bx * 16, total = pitch * by;
++    uint8_t *got = malloc(total);
++    if (!got) abort();
++    [st getBytes:got bytesPerRow:pitch fromRegion:MTLRegionMake2D(0, 0, st.width, st.height) mipmapLevel:0];
++    int ok = 1;
++    for (size_t off = 0; off < total; off += 16) if (memcmp(got + off, want, 16) != 0) { ok = 0; break; }
++    free(got);
++    return ok;
++}
++
++static const tex_t *astc_tex(int k, uint64_t voff, uint64_t poff) {
++    NVNtextureBuilder tb;
++    h_nvnTextureBuilderSetDefaults(&tb);
++    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
++    h_nvnTextureBuilderSetWidth(&tb, 256);
++    h_nvnTextureBuilderSetHeight(&tb, 256);
++    h_nvnTextureBuilderSetLevels(&tb, 6);
++    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA_ASTC_6x6);
++    h_nvnTextureBuilderSetFlags(&tb, 0);
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&g_sparse, (int64_t)voff);
++    CHECK("ASTC 6x6 texture", h_nvnTextureInitialize(&g_tx[k], &tb));
++    const tex_t *T = (const tex_t *)&g_tx[k];
++    map_req r = {.phys = (NVNmemoryPool *)&g_phys, .poff = (int64_t)poff, .voff = (int64_t)voff, .size = (T->L.size + 0xFFFF) & ~0xFFFFull};
++    CHECK("initial sparse mapping", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&r));
++    return T;
++}
++
++static uint64_t entry(int id_, uint64_t *dummy) {
++    mtl_sub_begin();
++    os_unfair_lock_lock(&g_rmu);
++    __unsafe_unretained id<MTLBuffer> b = nil;
++    pool_gpu(0, (int)MTLTextureType2D, NVN_DPF_FLOAT, 0, &b);
++    const uint8_t *c = b.contents;
++    uint32_t n = *(const uint32_t *)c;
++    const uint64_t *e = (const uint64_t *)(c + DMSH_POOL_HEAD);
++    uint64_t r = (uint32_t)id_ < n ? e[id_] : 0;
++    *dummy = e[n];
++    os_unfair_lock_unlock(&g_rmu);
++    CHECK("submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
++    return r;
++}
++
++int main(void) { @autoreleasepool {
++    crash_install();
++    mtl_init();
++    nvn_dirty_own_thread();
++
++    static const uint8_t BLK_ZERO[16]  = {0};   // ASTC error block (decodes as #FF00FF magenta on Apple Silicon)
++    static const uint8_t BLK_WHITE[16] = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
++    static const uint8_t BLK_GREEN[16] = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF, 0x00, 0x00, 0xFF, 0xFF};
++    static const uint8_t BLK_BLUE[16]  = {0xFC, 0xFD, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF};
++
++    const size_t slot = 1u << 20;   // 1 MB per backing slot (64 KB aligned)
++    const size_t plen = 6 * slot;
++    uint8_t *phys = mmap(NULL, plen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    uint8_t *src  = mmap(NULL, 2 * slot, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (phys == MAP_FAILED || src == MAP_FAILED) abort();
++
++    // Physical pool slots: 0=zero, 1=white, 2=zero (for GPU copy after stand-in), 3=zero (for in-flight GPU copy deferral)
++    fill_blocks(phys + 0 * slot, slot, BLK_ZERO);
++    fill_blocks(phys + 1 * slot, slot, BLK_WHITE);
++    fill_blocks(phys + 2 * slot, slot, BLK_ZERO);
++    fill_blocks(phys + 3 * slot, slot, BLK_ZERO);
++    // Staging source pool for GPU CopyBufferToBuffer: 0=blue, 1=white
++    fill_blocks(src + 0 * slot, slot, BLK_BLUE);
++    fill_blocks(src + 1 * slot, slot, BLK_WHITE);
++
++    pool_builder_t pb = {.mem = phys, .size = plen, .flags = NVN_MEMORY_POOL_FLAGS_PHYSICAL | NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK("physical pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_phys, (const NVNmemoryPoolBuilder *)&pb));
++    pb = (pool_builder_t){.mem = src, .size = 2 * slot, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK("staging source pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_src, (const NVNmemoryPoolBuilder *)&pb));
++    pb = (pool_builder_t){.size = DM_GAME_APP_POOL + (1ull << 32), .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK("sparse virtual pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_sparse, (const NVNmemoryPoolBuilder *)&pb));
++
++    // Exceed pool_budget() so pool_walk leaves unread textures to stand-ins, as in The Witcher 3.
++    id<MTLBuffer> hog = [g_dev newBufferWithLength:pool_budget() + (1u << 20) options:MTLResourceStorageModePrivate];
++    CHECK("over walk budget", hog && pool_budget_full());
++
++    // 1. Sparse remap invalidates an existing stand-in (all-zero ASTC pages remapped to valid white ASTC pages)
++    const tex_t *T1 = astc_tex(0, 1 * slot, 0 * slot);
++    uint64_t map_sz = (T1->L.size + 0xFFFF) & ~0xFFFFull;
++    mtl_reg_tex(6, T1, NULL);
++    atomic_store(&g_cur_frame, 100);
++    uint64_t dummy = 0, e = entry(6, &dummy);
++    atomic_store(&g_cur_frame, 101);
++    e = entry(6, &dummy);
++    id<MTLTexture> st0 = (__bridge id<MTLTexture>)g_treg[6].stand;
++    uint64_t rid0 = g_treg[6].stand_rid;
++    CHECK("initial stand-in created from zero backing", st0 && e == rid0 && e != dummy && stand_matches_block(st0, BLK_ZERO));
++
++    map_req remap = {.phys = (NVNmemoryPool *)&g_phys, .poff = (int64_t)(1 * slot), .voff = (int64_t)(1 * slot), .size = map_sz};
++    CHECK("remap to white backing", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&g_sparse, 1, (const NVNmappingRequest *)&remap));
++    e = entry(6, &dummy);
++    id<MTLTexture> st1 = (__bridge id<MTLTexture>)g_treg[6].stand;
++    CHECK("sparse remap drops stale zero stand-in and rebuilds with white ASTC blocks", st1 && g_treg[6].stand_rid != rid0 && e == g_treg[6].stand_rid && e != dummy && stand_matches_block(st1, BLK_WHITE));
++
++    // 2. CPU write to the physical backing pages invalidates the stand-in via WATCH_SPARSE
++    uint64_t rid1 = g_treg[6].stand_rid;
++    fill_blocks(phys + 1 * slot, map_sz, BLK_GREEN);
++    e = entry(6, &dummy);
++    id<MTLTexture> st2 = (__bridge id<MTLTexture>)g_treg[6].stand;
++    CHECK("CPU write to sparse backing drops stale white stand-in and rebuilds with green ASTC blocks", st2 && g_treg[6].stand_rid != rid1 && e == g_treg[6].stand_rid && e != dummy && stand_matches_block(st2, BLK_GREEN));
++
++    // 3. GPU CopyBufferToBuffer into physical backing pages invalidates an existing stand-in
++    const tex_t *T2 = astc_tex(1, 2 * slot, 2 * slot);
++    mtl_reg_tex(7, T2, NULL);
++    atomic_store(&g_cur_frame, 102);
++    e = entry(7, &dummy);
++    id<MTLTexture> st3 = (__bridge id<MTLTexture>)g_treg[7].stand;
++    uint64_t rid3 = g_treg[7].stand_rid;
++    CHECK("T2 initial stand-in created from zero backing", st3 && e == rid3 && e != dummy && stand_matches_block(st3, BLK_ZERO));
++
++    mtl_sub_begin();
++    mtl_sub_copy((uint64_t)(uintptr_t)(src + 0 * slot), (uint64_t)(uintptr_t)(phys + 2 * slot), map_sz);
++    CHECK("GPU CopyBufferToBuffer completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
++    e = entry(7, &dummy);
++    id<MTLTexture> st4 = (__bridge id<MTLTexture>)g_treg[7].stand;
++    CHECK("GPU CopyBufferToBuffer to sparse backing drops stale zero stand-in and rebuilds with blue ASTC blocks", st4 && g_treg[7].stand_rid != rid3 && e == g_treg[7].stand_rid && e != dummy && stand_matches_block(st4, BLK_BLUE));
++
++    // 4. Pending GPU CopyBufferToBuffer in the open submission defers stand_make_ until the copy fence completes
++    const tex_t *T3 = astc_tex(2, 3 * slot, 3 * slot);
++    mtl_reg_tex(8, T3, NULL);
++    atomic_store(&g_cur_frame, 103);
++    mtl_sub_begin();
++    mtl_sub_copy((uint64_t)(uintptr_t)(src + 1 * slot), (uint64_t)(uintptr_t)(phys + 3 * slot), map_sz);
++    os_unfair_lock_lock(&g_rmu);
++    __unsafe_unretained id<MTLBuffer> b = nil;
++    pool_gpu(0, (int)MTLTextureType2D, NVN_DPF_FLOAT, 0, &b);
++    const uint8_t *c = b.contents;
++    uint32_t n = *(const uint32_t *)c;
++    const uint64_t *tab = (const uint64_t *)(c + DMSH_POOL_HEAD);
++    uint64_t e_during = (uint32_t)8 < n ? tab[8] : 0;
++    uint64_t dummy_during = tab[n];
++    os_unfair_lock_unlock(&g_rmu);
++    CHECK("pending GPU copy defers stand-in instead of latching pre-copy zeros", !g_treg[8].stand && e_during == dummy_during && g_treg[8].stand_no == 0);
++    CHECK("deferred GPU copy submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
++
++    // Next submission's pool_stand_scan builds the stand-in from the post-copy white bytes and patches the table
++    e = entry(8, &dummy);
++    id<MTLTexture> st5 = (__bridge id<MTLTexture>)g_treg[8].stand;
++    CHECK("once GPU copy completes, stand-in is built with post-copy white ASTC blocks", st5 && e == g_treg[8].stand_rid && e != dummy && stand_matches_block(st5, BLK_WHITE));
++
++    mtl_reg_tex(6, NULL, NULL);
++    mtl_reg_tex(7, NULL, NULL);
++    mtl_reg_tex(8, NULL, NULL);
++    CHECK("no stand-in left after clearing IDs", !g_stand_live);
++
++    hog = nil;
++    printf("t_pool_standin_stale: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++}}

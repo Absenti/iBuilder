@@ -1,0 +1,110 @@
+OK
+{"info":{"entry":"dm_pvm","entry_z":null,"locs":[10,12],"prims":32,"pull":false,"slot":12},"why":null}
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+struct spvDescriptorSetBuffer0
+{
+    constant _16* vp_c4 [[id(0)]];
+};
+
+struct main0_out
+{
+    float4 gl_Position;
+    float gl_PointSize;
+    float4 m_30;
+};
+struct dm_pv_vout
+{
+    float4 gl_Position [[position, invariant]];
+    float4 m_30 [[user(locn1)]];
+};
+struct dm_pv_prim
+{
+    bool dm_culled [[primitive_culled]];
+    float4 dm_pv10_0 [[user(locn94)]];
+    float4 dm_pv10_1 [[user(locn95)]];
+    float4 dm_pv10_2 [[user(locn96)]];
+    float4 dm_pv12_0 [[user(locn100)]];
+    float4 dm_pv12_1 [[user(locn101)]];
+    float4 dm_pv12_2 [[user(locn102)]];
+};
+struct dm_pv_draw
+{
+    device const uchar* ib;
+    device const uint* ind;
+    uint itype;
+    uint prim;
+    uint first;
+    uint count;
+    int base_vertex;
+    uint base_instance;
+    uint restart;
+    uint ri;
+};
+
+static inline main0_out dm_vs_main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0)
+{
+    main0_out out = {};
+    out.gl_Position.x = 0.0;
+    return out;
+}
+
+
+[[mesh]] void dm_pvm(metal::mesh<dm_pv_vout, dm_pv_prim, 96, 32, metal::topology::triangle> dm_m, constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]],
+    constant dm_pv_draw& dm_d [[buffer(12)]],
+    uint dm_t [[thread_index_in_threadgroup]], uint3 dm_tg [[threadgroup_position_in_grid]])
+{
+    threadgroup uint4 dm_s10[96];
+    threadgroup uint4 dm_s12[96];
+    threadgroup uchar dm_cut[96];
+    uint dm_cnt = dm_d.ind ? dm_d.ind[0] : dm_d.count;
+    uint dm_first = dm_d.ind ? dm_d.ind[2] : dm_d.first;
+    int dm_bv_i = dm_d.ind ? (dm_d.itype != 0u ? int(dm_d.ind[3]) : 0) : dm_d.base_vertex;
+    uint dm_bi = dm_d.ind ? (dm_d.itype != 0u ? dm_d.ind[4] : dm_d.ind[3]) : dm_d.base_instance;
+    uint dm_nprims = dm_d.prim == 4u ? dm_cnt / 3u
+                   : (dm_d.prim == 5u || dm_d.prim == 6u) ? (dm_cnt >= 2u ? dm_cnt - 2u : 0u)
+                   : (dm_cnt / 4u) * 2u;
+    uint dm_p0 = dm_tg.x * 32u;
+    uint dm_np = dm_p0 < dm_nprims ? min(32u, dm_nprims - dm_p0) : 0u;
+    if (dm_t < dm_np * 3u)
+    {
+        uint dm_tri = dm_p0 + dm_t / 3u;
+        uint dm_c = dm_t - (dm_t / 3u) * 3u;
+        uint dm_pos = dm_d.prim == 4u ? (dm_tri * 3u + dm_c)
+                    : dm_d.prim == 5u ? ((dm_tri & 1u) != 0u ? (dm_tri + (dm_c == 0u ? 0u : 3u - dm_c)) : (dm_tri + dm_c))
+                    : dm_d.prim == 6u ? (dm_c == 0u ? 0u : dm_tri + dm_c)
+                    : ((dm_tri >> 1u) * 4u + (dm_c == 0u ? 0u : (dm_tri & 1u) + dm_c));
+        uint dm_i = dm_first + dm_pos;
+        uint dm_raw = dm_d.itype == 0u ? dm_i
+                    : dm_d.itype == 1u ? uint(dm_d.ib[dm_i])
+                    : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i])
+                    : ((device const uint*)dm_d.ib)[dm_i];
+        bool dm_r = dm_d.itype != 0u && dm_d.restart != 0u && dm_raw == dm_d.ri;
+        dm_cut[dm_t] = uchar(dm_r);
+        uint dm_vid = dm_r ? 0u : (dm_raw + uint(dm_bv_i));
+        uint dm_bv = dm_d.itype != 0u ? uint(dm_bv_i) : dm_first;
+        uint dm_iid = dm_bi + dm_tg.y;
+        (void)dm_vid; (void)dm_bv; (void)dm_iid;
+        main0_out dm_o = dm_r ? main0_out{} : dm_vs_main0(spvDescriptorSet0);
+        dm_pv_vout dm_vo{};
+        dm_vo.gl_Position = dm_o.gl_Position;
+        dm_vo.m_30 = dm_o.m_30;
+        dm_m.set_vertex(dm_t, dm_vo);
+        dm_s10[dm_t] = uint4(0u, 0u, 0u, 0x3f800000u);
+        dm_s12[dm_t] = uint4(0u, 0u, 0u, 0x3f800000u);
+    }
+    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (dm_t < dm_np)
+    {
+        uint dm_b = dm_t * 3u;
+        bool dm_c0 = (dm_cut[dm_b] | dm_cut[dm_b + 1u] | dm_cut[dm_b + 2u]) != 0u;
+        dm_m.set_index(dm_b, dm_b);
+        dm_m.set_index(dm_b + 1u, dm_b + 1u);
+        dm_m.set_index(dm_b + 2u, dm_b + 2u);
+        dm_m.set_primitive(dm_t, dm_pv_prim{dm_c0, as_type<float4>(dm_s10[dm_b]), as_type<float4>(dm_s10[dm_b + 1u]), as_type<float4>(dm_s10[dm_b + 2u]), as_type<float4>(dm_s12[dm_b]), as_type<float4>(dm_s12[dm_b + 1u]), as_type<float4>(dm_s12[dm_b + 2u])});
+    }
+}

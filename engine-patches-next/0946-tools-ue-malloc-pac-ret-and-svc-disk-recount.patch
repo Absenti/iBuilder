@@ -1,0 +1,421 @@
+# 0946-tools-ue-malloc-pac-ret-and-svc-disk-recount
+#
+# Port upstream commits 386e3e315 and 60b79da0e (seedds/nxnative, MIT):
+#
+# 1. 386e3e315 (tools/ue_malloc: recognize retab/retaa in FMallocBinned3):
+#    - Replace RET (0xD65F03C0) with RETS = (0xD65F03C0, 0xD65F0BFF, 0xD65F0FFF)
+#      across all 5 function-boundary checks in dm/tools/ue_malloc.py.
+#    - Port test_publication_before_retab and
+#      test_retab_marks_function_boundary_for_vtable_store in test_ue_malloc.py.
+#    - Paired with depot-D commit f913a2e7 (0946-ibuilder-rewrite-ue-malloc-pac-ret).
+#
+# 2. 60b79da0e (host/mem: recount stale disk counts before stopping guest-file runs):
+#    - Track dirty_at, imp_at, and imp_avail in guest_file_thread (dm/host/hle_svc.c),
+#      lower cached purgeable capacity by subsequent f_bavail drop (guest_file_free_now),
+#      and recount stale dirty pages and/or purgeable space before exiting 87.
+#    - Preserves iBuilderNX 0560 (skip multi-GB mincore when avail >= min_free + span,
+#      plus immediate catch-up when avail drops below that threshold), 0660
+#      (dm_session_events_end_crash_exit(87)), and hle_svc_teardown.inc (bg_sleep(1),
+#      with pthread_cleanup_push(free, vec) so pthread_exit in tests leaks nothing).
+#    - Port watcher_disk (7 scenarios) to dm/host/tests/t_svc_memory.c, intercepting
+#      pthread_cond_timedwait for bg_sleep(1) cleanly.
+#
+# Tests BEFORE -> AFTER:
+# - test_ue_malloc.py: BEFORE 2/18 FAILED (retab publication + boundary) -> AFTER 18/18 OK
+# - t_svc_memory watcher_disk: BEFORE FAILED (dirty pages written out: stopped in second 3, rc=134)
+#   -> AFTER ALL variants PASS (memory, memory-dirty, memory-file, memory-tsan, ASan/UBSan 16k)
+# - iOS arm64 -fsyntax-only dm/host/hle_svc.c: OK
+
+diff --git a/dm/host/hle_svc.c b/dm/host/hle_svc.c
+--- a/dm/host/hle_svc.c
++++ b/dm/host/hle_svc.c
+@@ -223,6 +223,19 @@ static double guest_file_dirty(char *vec, size_t pg) {
+     pthread_mutex_unlock(&g_gf_bss_mu);
+     return (double)all * pg;
+ }
++static double guest_file_dirty_timed(char *vec, size_t pg, double *ms) {
++    struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);
++    double dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
++    clock_gettime(CLOCK_MONOTONIC, &t1); *ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++    return dirty;
++}
++static double guest_file_span(void) {
++    double span = (double)g_reserve;
++    pthread_mutex_lock(&g_gf_bss_mu);
++    for (int b = 0, nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed); b < nb; b++) span += (double)g_gf_bss[b].size;
++    pthread_mutex_unlock(&g_gf_bss_mu);
++    return span;
++}
+ static void guest_file_sweep(void);
+ // The free space on the files' disk with what the system can purge on demand (caches, offloadable data): NSURLVolumeAvailableCapacityForImportantUsageKey, through CFURL, the figure an app is
+ // meant to check before writing what the user asked for, and close to what Settings shows as available; f_bavail leaves that space out (on the iPad that stopped at 5.0 GB f_bavail).
+@@ -244,14 +257,19 @@ static double guest_file_free_important(void) {
+ // (mincore), so the kernel can never drop them again (on the iPad, memory taken from everything else until something is killed), and every other write to the disk fails with ENOSPC
+ // (saves, Metal's shader cache, the system's own files). The room counts f_bavail first; only when that is short does it ask for the free space with what the system can purge
+ // (guest_file_free_important, at most every 10 s), and goes on on that while f_bavail's own room stays above half the minimum, since the system purges only as the disk fills.
++// The free space is this second's, the dirty bytes up to 9 s old: what the kernel wrote out in between is gone from the free space and still in the count, so it is taken off twice.
++// Before the game is stopped any older dirty-page or purgeable-space count is read again, and it is stopped only when they still say so. The purgeable space, up to 10 s old too, is
++// less what the free space has lost since (guest_file_free_now), so that a disk that is filling stops the game in the second it falls short.
+ // Every 10th second one line, [RED] with under a gigabyte to the minimum: what the disk cost so far and the footprint's parts
++static double guest_file_free_now(double imp, double avail_then, double avail) { return avail < avail_then ? imp - (avail_then - avail) : imp; }
+ static void *guest_file_thread(void *arg) {
+     (void)arg; const double G = 1073741824.0; size_t pg = (size_t)getpagesize(); char *vec = g_gf_n ? malloc(g_reserve / pg + 1) : NULL;
++    pthread_cleanup_push(free, vec);
+     int purge_told = 0;
+-    double imp = -1, dirty = -1, count_ms = 0; unsigned imp_at = 0;
++    double imp = -1, imp_avail = 0, dirty = -1, count_ms = 0; unsigned imp_at = 0, dirty_at = 0;   // imp_at, dirty_at: the second each was read in; imp_avail: f_bavail in that second
+     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+     for (unsigned sec = 1; !bg_sleep(1); sec++) {
+-        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st; struct timespec t0, t1;
++        struct statfs fs; struct rusage_info_v4 ru; task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT; struct stat st;
+         if (g_gf_n && sec % 10 == 0) guest_file_sweep();
+         int fs_ok = 0;
+         if (g_gf_n) fs_ok = !fstatfs(g_gf_tab[0], &fs);
+@@ -262,34 +280,41 @@ static void *guest_file_thread(void *arg) {
+             pthread_mutex_unlock(&g_gf_bss_mu);
+         }
+         double avail = fs_ok ? (double)fs.f_bavail * fs.f_bsize : -1;
+-        if (sec % 10 == 1) {   // every 10 s, from the first second; skip the multi-GB mincore() scan when free disk exceeds min_free + all the files could dirty (the reserve and the .bss spans; engine-patches/0560)
+-            double span = (double)g_reserve;
+-            pthread_mutex_lock(&g_gf_bss_mu);
+-            for (int b = 0, nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed); b < nb; b++) span += (double)g_gf_bss[b].size;
+-            pthread_mutex_unlock(&g_gf_bss_mu);
++        if (sec % 10 == 1 || (dirty < -1.5 && fs_ok && g_gf_min_free)) {   // every 10 s, from the first second; skip the multi-GB mincore() scan when free disk exceeds min_free + all the files could dirty (the reserve and the .bss spans; engine-patches/0560), and catch up immediately if disk drops into that window
++            double span = guest_file_span();
+             if (!fs_ok || (g_gf_min_free && avail < (double)g_gf_min_free + span)) {
+-                clock_gettime(CLOCK_MONOTONIC, &t0);
+-                dirty = (!g_gf_n || vec) ? guest_file_dirty(vec, pg) : -1;
+-                clock_gettime(CLOCK_MONOTONIC, &t1); count_ms = (t1.tv_sec - t0.tv_sec) * 1e3 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+-            } else {
+-                dirty = -2; count_ms = 0;   // not counted: the disk holds them all (-1: the count failed)
++                dirty = guest_file_dirty_timed(vec, pg, &count_ms); dirty_at = sec;
++            } else if (sec % 10 == 1) {
++                dirty = -2; count_ms = 0; dirty_at = 0;   // not counted: the disk holds them all (-1: the count failed)
+             }
+         }
+         double need = dirty > 0 ? dirty : 0, held = 0;
+         double room = avail - need;
+         if (fs_ok && g_gf_min_free && room < (double)g_gf_min_free) {
+-            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
+-            if (room < g_gf_min_free / 2.0 || imp - need < (double)g_gf_min_free) {
++            if (imp < 0 || sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
++            int stop = room < g_gf_min_free / 2.0 || guest_file_free_now(imp, imp_avail, avail) - need < (double)g_gf_min_free;
++            if (stop && (dirty_at != sec || imp_at != sec)) {   // re-read any older count before stopping
++                if (dirty_at != sec) {
++                    dirty = guest_file_dirty_timed(vec, pg, &count_ms); dirty_at = sec;
++                    need = dirty > 0 ? dirty : 0;
++                    room = avail - need;
++                }
++                if (room < (double)g_gf_min_free && imp_at != sec) {
++                    imp = guest_file_free_important(); imp_at = sec; imp_avail = avail;
++                }
++                stop = room < g_gf_min_free / 2.0 || (room < (double)g_gf_min_free && imp - need < (double)g_gf_min_free);
++            }
++            if (stop) {
+                 LOG("[RED] [mem] guest file: %.1f GB free on its disk (%.1f with what the system can purge), %.1f GB of it still to be taken by dirty pages: under %.1f GB left, stopping the game",
+                     avail / G, imp / G, need / G, g_gf_min_free / G);
+                 dm_session_events_end_crash_exit(87);
+                 _exit(87);
+             }
+-            if (!purge_told) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
++            if (!purge_told && room < (double)g_gf_min_free) { purge_told = 1; LOG("[mem] guest file: %.1f GB free on its disk, less %.1f GB for dirty pages, is under %.1f GB, but %.1f GB with what the system can purge: going on (stopping under %.1f GB of f_bavail)",
+                                                     avail / G, need / G, g_gf_min_free / G, imp / G, g_gf_min_free / 2.0 / G); }
+         }
+         if (sec % 10) continue;
+-        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; }
++        if (sec - imp_at >= 10) { imp = guest_file_free_important(); imp_at = sec; imp_avail = avail; }
+         for (int i = 0; i < g_gf_n; i++) if (!fstat(g_gf_tab[i], &st)) held += st.st_blocks * 512.0;
+         pthread_mutex_lock(&g_gf_bss_mu);
+         int nb = atomic_load_explicit(&g_gf_nbss, memory_order_relaxed);
+@@ -305,7 +330,7 @@ static void *guest_file_thread(void *arg) {
+             ru_ok ? ru.ri_diskio_bytesread / G : -1, ru_ok ? (unsigned long long)ru.ri_pageins : 0ull,
+             ru_ok ? ru.ri_logical_writes / G : -1, vi.phys_footprint / G, vi.internal / G, vi.compressed / G, ru_ok ? ru.ri_lifetime_max_phys_footprint / G : -1, vi.external / G, avail / G, imp / G);
+     }
+-    free(vec);
++    pthread_cleanup_pop(1);
+     return NULL;
+ }
+ // The host's own memory to come, which the room at start (os_proc_available_memory, read before the game runs) has to hold beside the guest's pages: mostly graphics memory, Metal's
+diff --git a/dm/host/tests/t_svc_memory.c b/dm/host/tests/t_svc_memory.c
+--- a/dm/host/tests/t_svc_memory.c
++++ b/dm/host/tests/t_svc_memory.c
+@@ -21,12 +21,31 @@ static int memory_getpagesize(void) {
+     return getpagesize();
+ #endif
+ }
++// The guest-file watcher against a scripted disk (watcher_disk): what it asks the system once a second. Every other thread gets the real calls
++#include <sys/param.h>
++#include <sys/mount.h>
++static int memory_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts);
++static int memory_fstatfs(int fd, struct statfs *fs);
++static int memory_mincore(const void *addr, size_t len, char *vec);
++static _Noreturn void memory_exit(int code);
++#include <CoreFoundation/CoreFoundation.h>
++static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error);
+ #define getpagesize memory_getpagesize
+ #define mprotect memory_mprotect
+ #define mmap memory_mmap
+ #define pthread_create memory_pthread_create
+ #define abort memory_abort
++#define pthread_cond_timedwait memory_cond_timedwait
++#define fstatfs memory_fstatfs
++#define mincore memory_mincore
++#define _exit memory_exit
++#define CFURLCopyResourcePropertyForKey memory_url_property
+ #include "../hle_svc.c"
++#undef CFURLCopyResourcePropertyForKey
++#undef _exit
++#undef mincore
++#undef fstatfs
++#undef pthread_cond_timedwait
+ #undef abort
+ #undef pthread_create
+ #undef mprotect
+@@ -45,6 +64,42 @@ static int memory_pthread_create(pthread_t *thread, const pthread_attr_t *attr,
+     return pthread_create(thread, attr, entry, arg);
+ }
+ 
++// The disk of watcher_disk, in bytes, second by second (index 0 is the first second): free space, dirty bytes of the guest files still in memory, and what the system could purge
++typedef struct { const char *name; int seconds; double avail[12], dirty[12], purgeable[12]; } disk_script;
++static _Thread_local const disk_script *t_disk; static _Thread_local int t_disk_sec; static _Thread_local size_t t_disk_seen; static _Thread_local unsigned *t_disk_imp_calls;
++static int memory_cond_timedwait(pthread_cond_t *cv, pthread_mutex_t *mu, const struct timespec *ts) {
++    if (!t_disk) return pthread_cond_timedwait(cv, mu, ts);
++    if (++t_disk_sec >= t_disk->seconds) {
++        pthread_mutex_unlock(mu);
++        pthread_exit((void *)(intptr_t)0);   // the script is over and the game still runs
++    }
++    return ETIMEDOUT;
++}
++static int memory_fstatfs(int fd, struct statfs *fs) {
++    if (!t_disk) return fstatfs(fd, fs);
++    memset(fs, 0, sizeof *fs); fs->f_bsize = 4096; fs->f_bavail = (uint64_t)(t_disk->avail[t_disk_sec] / 4096);
++    return 0;
++}
++static int memory_mincore(const void *addr, size_t len, char *vec) {   // the first pages of the guest's memory are the dirty ones
++    if (!t_disk) return mincore(addr, len, vec);
++    if (addr == (const void *)g_as) t_disk_seen = 0;
++    size_t pg = (size_t)memory_getpagesize(), pages = (len + pg - 1) / pg;
++    memset(vec, 0, pages);   // one answer for every page, a last part of one too, as mincore gives
++    for (size_t i = 0; i < pages; i++, t_disk_seen += pg) if (t_disk_seen < (size_t)t_disk->dirty[t_disk_sec]) vec[i] = MINCORE_INCORE | MINCORE_MODIFIED;
++    return 0;
++}
++static Boolean memory_url_property(CFURLRef url, CFStringRef key, void *value, CFErrorRef *error) {
++    if (!t_disk) return CFURLCopyResourcePropertyForKey(url, key, value, error);
++    if (t_disk_imp_calls) (*t_disk_imp_calls)++;
++    int64_t v = (int64_t)(t_disk->avail[t_disk_sec] + t_disk->purgeable[t_disk_sec]);
++    *(CFNumberRef *)value = CFNumberCreate(NULL, kCFNumberSInt64Type, &v);
++    return true;
++}
++static _Noreturn void memory_exit(int code) {
++    if (t_disk) pthread_exit((void *)(intptr_t)((t_disk_sec + 1) * 1000 + code));   // the watcher stopped the game
++    _exit(code);
++}
++
+ static module_t test_modules[2];
+ module_t *g_mod = test_modules;
+ int g_nmod;
+@@ -785,6 +840,63 @@ static void file_bss(void) {
+     assert(atomic_load(&g_gf_nbss) == 0);
+     assert(!munmap(img, total));
+ }
++// The watcher itself (guest_file_thread), a second at a time: the second it stops the game in (exit code 87), 0 when the game still runs at the script's end
++typedef struct { const disk_script *disk; unsigned imp_calls; } watcher_disk_ctx;
++static void *watcher_disk_thread(void *arg) {
++    watcher_disk_ctx *ctx = arg;
++    t_disk = ctx->disk; t_disk_sec = -1; t_disk_imp_calls = &ctx->imp_calls;
++    return guest_file_thread(NULL);   // leaves through memory_cond_timedwait or memory_exit (pthread_exit)
++}
++static int watcher_disk_run(const disk_script *d, unsigned *imp_calls_out) {
++    watcher_disk_ctx ctx = {d, 0};
++    pthread_t th; void *code = NULL;
++    assert(!(pthread_create)(&th, NULL, watcher_disk_thread, &ctx) && !pthread_join(th, &code));
++    int second = (int)(intptr_t)code / 1000, exit_code = (int)(intptr_t)code % 1000;
++    assert(exit_code == (second ? 87 : 0));
++    if (imp_calls_out) *imp_calls_out = ctx.imp_calls;
++    if (second) printf("watcher: %s: stopped in second %d\n", d->name, second); else printf("watcher: %s: went on\n", d->name);
++    return second;
++}
++static void watcher_disk(void) {
++    if (g_gf_n) return;   // the guest-file runs have the real watcher at work on the same state
++    const double M = 1 << 20;
++    char tmpl[] = "/tmp/t_svc_watcher.XXXXXX"; int fd = mkstemp(tmpl);
++    assert(fd >= 0 && !unlink(tmpl));
++    uint64_t min0 = g_gf_min_free; int tab0 = g_gf_tab[0];
++    char dir0[sizeof g_gf_dir]; memcpy(dir0, g_gf_dir, sizeof dir0); snprintf(g_gf_dir, sizeof g_gf_dir, "/tmp");   // where the purgeable space is asked for
++    g_gf_tab[0] = fd; g_gf_n = 1; g_gf_min_free = (uint64_t)(100 * M);
++    assert((size_t)(g_heap - g_as) + g_heap_seen + g_stack_cap >= (size_t)(12 * M));   // room for the script's dirty pages
++    // 12 MB dirty, and the kernel writes them out from the third second on: the free space falls by what the dirty pages no longer need. The room left is 105 MB throughout, over the 100
++    unsigned imp_calls = 0;
++    disk_script flushed = {"dirty pages written out", 9, {117*M, 117*M, 109*M, 105*M, 105*M, 105*M, 105*M, 105*M, 105*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {0}};
++    assert(watcher_disk_run(&flushed, &imp_calls) == 0 && imp_calls == 1);
++    // The same with something else filling the disk: the room falls under the minimum in the fifth second, and the game is stopped then
++    disk_script full = {"the disk fills up", 9, {117*M, 117*M, 109*M, 101*M, 95*M, 90*M, 85*M, 80*M, 75*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {0}};
++    assert(watcher_disk_run(&full, NULL) == 5);
++    // Short of f_bavail, with enough the system can purge: the game goes on, and stops once f_bavail's own room is under half the minimum
++    disk_script purge = {"the system can purge", 9, {117*M, 117*M, 90*M, 80*M, 80*M, 80*M, 80*M, 80*M, 80*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M}};
++    assert(watcher_disk_run(&purge, NULL) == 0);
++    disk_script half = {"under half the minimum", 9, {117*M, 117*M, 90*M, 49*M, 49*M, 49*M, 49*M, 49*M, 49*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M, 500*M}};
++    assert(watcher_disk_run(&half, NULL) == 4);
++    // The purgeable space, 40 MB, is asked for in the third second; the free space goes on falling. In the sixth the two together are 95 MB, under the minimum: the figure of the
++    // third second (130 MB) must not carry the game on to the next time it is asked for
++    disk_script spent = {"the purgeable space is not enough", 9, {117*M, 117*M, 90*M, 70*M, 62*M, 55*M, 54*M, 53*M, 52*M}, {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0}, {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M}};
++    assert(watcher_disk_run(&spent, NULL) == 6);
++    // In second 11 dirty pages are freshly counted (sec % 10 == 1) while purgeable space is still from second 3 (imp_at != sec): when f_bavail falls because purgeable caches grew
++    // (real important capacity 55 + 60 = 115 MB >= 100 MB), the watcher must re-read purgeable space before stopping rather than exiting on the lowered second-3 figure (95 MB)
++    disk_script purge_grew = {"purgeable space grew by second 11", 12,
++        {117*M, 117*M, 90*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 55*M, 55*M},
++        {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0, 0, 0, 0},
++        {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 60*M, 60*M}};
++    assert(watcher_disk_run(&purge_grew, &imp_calls) == 0 && imp_calls == 2);
++    // Same second-11 drop with purgeable space still 40 MB (real important capacity 55 + 40 = 95 MB < 100 MB): re-reads and stops in second 11
++    disk_script purge_short11 = {"purgeable space short in second 11", 12,
++        {117*M, 117*M, 90*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 85*M, 55*M, 55*M},
++        {12*M, 12*M, 4*M, 0, 0, 0, 0, 0, 0, 0, 0, 0},
++        {40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M, 40*M}};
++    assert(watcher_disk_run(&purge_short11, NULL) == 11);
++    g_gf_n = 0; g_gf_tab[0] = tab0; g_gf_min_free = min0; memcpy(g_gf_dir, dir0, sizeof dir0); close(fd);
++}
+ static void heap_regrow(void) {
+     assert(!resize(4 * 1024 * 1024));
+     memset((void *)(heap + 3 * 1024 * 1024), 0x5a, P);
+@@ -1351,6 +1463,7 @@ int main(int argc, char **argv) {
+ #endif
+     }
+ #endif
++    watcher_disk();
+     layout_order(); readonly_shared_memory(); transfer_memory_setup();
+     lazy_commit(); alias_lifecycle(); device_shared_refused(); ownership(); stack_pages_released(); module_sources(); module_back_patch(); process_memory_walk(); failures(); release_fallback(); file_rule(); file_sweep(); file_bss(); heap_regrow(); stack_placement(); concurrency(); fragmented_queries();
+     guest_helper();
+diff --git a/dm/tools/tests/test_ue_malloc.py b/dm/tools/tests/test_ue_malloc.py
+--- a/dm/tools/tests/test_ue_malloc.py
++++ b/dm/tools/tests/test_ue_malloc.py
+@@ -138,6 +138,26 @@ class FindTest(unittest.TestCase):
+         put(img, CTOR + 32, ADDI(8, 8, (allocator & 0xfff) + 8))
+         self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3])
+ 
++    def test_publication_before_retab(self):   # BRIGANDINE ABYSS (UE 5.5 / 5.6, pointer authentication): the constructor ends with retab, not ret
++        img = image(slot=26, relocated=True)
++        allocator, pointer, got = END + 0x20, END + 0x28, 0xa800
++        rela_size = struct.unpack_from('<Q', img, 0xb818)[0]
++        struct.pack_into('<QQq', img, 0x9000 + rela_size, got, 1027, pointer)
++        struct.pack_into('<Q', img, 0xb818, rela_size + 24)
++        put(img, CTOR + 12, MOVX(19, 0), ADRP(8, CTOR + 16, allocator), ADRP(9, CTOR + 20, got),
++            STRX(19, 8, (allocator & 0xfff) // 8), ADRP(8, CTOR + 28, allocator), ADDI(8, 8, allocator & 0xfff),
++            LDRX(9, 9, (got & 0xfff) // 8), STRX(8, 9), 0xd65f0fff)
++        self.assertEqual(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3], (allocator, got))
++
++    def test_retab_marks_function_boundary_for_vtable_store(self):
++        # A vtable store in an uncalled function past a retab boundary must fail closed rather than attach to the preceding function
++        img = image(slot=26, relocated=True)
++        put(img, CTOR + 12, 0xd65f0fff)
++        put(img, CTOR + 0x40, *store_vt(CTOR + 0x40))
++        call, _, _, why = find(img)
++        self.assertIsNone(call)
++        self.assertTrue(why.startswith('[RED] ') and 'no function start' in why, why)
++
+     def test_devirtualized_tls_callbacks_are_detected(self):
+         img = image(slot=26, relocated=True)
+         obj, got_tls = 0xb100, 0xb200
+diff --git a/dm/tools/ue_malloc.py b/dm/tools/ue_malloc.py
+--- a/dm/tools/ue_malloc.py
++++ b/dm/tools/ue_malloc.py
+@@ -25,6 +25,7 @@ ALLOC_SLOTS = {17: (3, 5), 19: (3, 7), 22: (6, 10), 23: (3, 7), 26: (6, 10)}   #
+ TLS_SET_ALLOC = '_ZN2nn2os32SetMemoryAllocatorForThreadLocalEPFPvmmEPFvS1_mE'
+ TYPE_NAME = b'14FMallocBinned3\0'
+ RET, NOP = 0xD65F03C0, 0xD503201F
++RETS = (RET, 0xD65F0BFF, 0xD65F0FFF)   # ret, retaa, retab (pointer authentication)
+ 
+ def relocated(img):
+     """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
+@@ -41,7 +42,7 @@ def is_adrp(w, rd=None): return (w & 0x9F000000) == 0x90000000 and (rd is None o
+ def publication(word, ctor, text_end, data_off, data_end, rel):
+     """Match the constructor's final stores: global = this; **got_slot = &global."""
+     from loader_census import addimm, adrp, ldr64
+-    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) == RET), None)
++    end = next((p for p in range(ctor, min(text_end, ctor + 0x1000), 4) if word(p) in RETS), None)
+     if end is None: return None
+     # The object is copied from x0 to a callee-saved register in the prologue.
+     saved = {w & 31 for p in range(ctor, min(end, ctor + 64), 4) if (w := word(p)) & 0xffffffe0 == 0xaa0003e0 and 19 <= w & 31 <= 28}
+@@ -151,7 +152,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
+                 if _plt_symbol(img, text_end, dst) == TLS_SET_ALLOC and 0 in post and 1 in post:
+                     cbs = (post[0], post[1])
+                 break
+-            if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000: break
++            if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000: break
+             _track_addr(w, p, post)
+         if cbs is None: continue
+         for cb, vslot in ((cbs[0], malloc_slot), (cbs[1], free_slot)):
+@@ -165,7 +166,7 @@ def tls_virtual_calls(img, text_end, calls, slot):
+                     if 0 <= dst < text_end and not (cb <= dst < cb + 0x80) and st.get(0) == obj:
+                         out.append((p, vslot))
+                     break
+-                if w == RET or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
++                if w in RETS or (w & 0xFFFFFC1F) == 0xD61F0000 or w == 0: break
+                 _track_addr(w, p, st)
+     return tuple(out)
+ 
+@@ -239,10 +240,10 @@ def find(img, text_end, ro_off, data_off, data_end=None):
+         for q in range(a + 4, min(text_end, a + 128), 4):
+             wq = word(q)
+             if (wq & 0xFFFFFC1F) == 0xF9000000 | d: stored = True; break   # str xD, [xM]
+-            if wq in (RET, 0xD65F0BFF, 0xD65F0FFF): break
++            if wq in RETS: break
+         if not stored: continue
+         start = max((t for t in list(bl) + list(b) + list(dtors) if t <= a), default=None)
+-        if start is None or any(word(q) == RET for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
++        if start is None or any(word(q) in RETS for q in range(start, a, 4)): return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: no function start for its store at {a:#x}'
+         if start not in dtors: ctors.add(start)
+     if len(ctors) != 1: return None, None, None, None, f'[RED] FMallocBinned3 vtable at {vt:#x}: {len(ctors)} constructors (' + ', '.join(f'{x:#x}' for x in sorted(ctors)) + ')'
+     c = ctors.pop()
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -298,6 +298,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - the game calls `exit(1)` in `nninitStartup` (Octopath Traveler 0: `main+0x12e74`); `nn::diag::Abort` from `main+0x352fbec` (Unreal's fatal error) after the first commit, `AllocateMemoryPages(0, 2 MB)` while the RHI starts (`main+0x353ff8c`, result 0xe03) (Pikmin 4); a crash in `NumberLineAllocator::Compaction` at boot (DRAGON QUEST XI S, region option 4224). → [Unreal's engine address region and its options](../reference/memory.md#unreals-engine-address-region-and-its-options)
+ - a null read in the out-of-memory report at `main+0x1005824` when the engine region is smaller than the allocator's pools (Octopath Traveler 0). On Unreal Engine 4.24, the rewrite said `the name getter is slot 17, a slot layout the host does not know`, and the game crashed in the allocator's out-of-memory path with the iPhone-sized address space (DRAGON BALL Z: KAKAROT). A build with RTTI printed `no offset to top and RTTI words of 0 before it` and crashed in the same address layout (CAPTAIN TSUBASA 2: WORLD FIGHTERS). → [Unreal's FMallocBinned3 replaced by the host allocator](../reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator)
+ - Unreal Engine 5.7.3 crashes at `main+0x14b8d8` shortly after `nnMain`, after the host allocator is installed. The same null read occurs with the 4.375 GiB and 64 GiB alias regions. → [Unreal's allocator constructor publishes its object](../reference/memory.md#unreals-allocator-constructor-publishes-its-object)
++- a null read (`CRASH sig=11 addr=0`) in Unreal's allocation path right after the add-ons mount, before the first frame (`main+0x148f30`, reading the base allocator from its global), although the log says `Unreal's allocator (FMallocBinned3 at …) runs on a host malloc zone` and the rewrite log names the constructor without `publishes the allocator`. → [An allocator constructor that returns with `retab`](../reference/memory.md#an-allocator-constructor-that-returns-with-retab)
+ - `CRASH sig=11 addr=0` during `sdk: DT_INIT` right after `nninitStartup` replaces `FMallocBinned3` with the host malloc zone (`main+0x92214`, called from `main+0x8fbd8` with `x20` holding the static `FMallocBinned3` object whose vtable is already `g_vtable+0x10`). → [Devirtualized FMallocBinned3 thread-local allocator callbacks](../reference/memory.md#devirtualized-fmallocbinned3-thread-local-allocator-callbacks)
+ - an Unreal game keeps running but stops making progress. In SHIN MEGAMI TENSEI V: Vengeance the first landed hit of a battle never returns to the menu: animations and audio continue, no thread is blocked, and there is no `[RED]` line. → [A read of a just-freed block on the host allocator](../reference/memory.md#a-read-of-a-just-freed-block-on-the-host-allocator)
+ - Wwise crashes in `AK::MemoryMgr::Init` while reallocating or freeing a block, after Unreal switches to the host heap. Whether a boot crashes depends on where the heap puts the block, and the fault address can be a null read or garbage. → [Wwise loses the span header in a virtual block from Unreal's heap](../reference/memory.md#wwise-loses-the-span-header-in-a-virtual-block-from-unreals-heap)
+@@ -347,6 +348,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - on iOS under a tight per-app memory limit (an unentitled 8 GB iPhone with `room to the memory limit 3.24 GB`, or a 4 GB iPad with `2.74 GB`), a game whose static heap lives in a front-patch (`FAR`, `patch_off < 0`) module's giant `.bss` triggers `DM_GUEST_FILE` (`[mem] guest memory: ... in files` over its 1 GB `g_as`), yet its headroom drops by >2 GB within seconds (`compressed` > 1.4 GB) while Metal's residency set is ~80 MB, ending in a silent jetsam kill with no crash line. → [Giant module `.bss` stayed anonymous when guest files were active](../reference/memory.md#giant-module-bss-stayed-anonymous-when-guest-files-were-active)
+ - a game whose `main` has gigabytes of `.bss` starts with all of it charged to `phys_footprint`, touched or not, and its first frame comes seconds late. → [The Frostbite search read a giant module's whole `.bss`](../reference/memory.md#the-frostbite-search-read-a-giant-modules-whole-bss)
+ - with the guest in files on an iPad, `[RED] [mem] guest file: 5.0 GB free on its disk, under 5.0: stopping the game` after a few minutes of play. The files held 6.6 GB on disk (`allocated on disk` in the `[mem] guest file` line) while the heap was 6.2 GB and the alias region had 2.5 GB mapped, though mapped up to +3.8 GB. The disk's free space went from 12.0 to 5.0 GB, almost all of it the files. → [Guest files keep the blocks of memory the game gave back](../reference/memory.md#guest-files-keep-the-blocks-of-memory-the-game-gave-back)
++- with the guest's memory in files and the disk near the minimum, `[RED] [mem] guest file: … stopping the game` and exit code 87, although the free space less the dirty pages is over `DM_GUEST_FILE_MIN_FREE`. → [The guest-file watcher stopped a game that had disk space left](../reference/memory.md#the-guest-file-watcher-stopped-a-game-that-had-disk-space-left)
+ - a startup sweep can read a null alias bitmap in `guest_file_sweep`. The watcher's earlier dirty-page scan can also read the guest memory layout before initialization finishes. → [The guest-file watcher could start before guest memory was ready](../reference/memory.md#the-guest-file-watcher-could-start-before-guest-memory-was-ready)
+ - with the guest's memory in files, the game stops presenting for good while sound plays on: a black screen, or the last picture held. A `DM_CTL` `dump` shows the encode thread in the kernel under `res_commit ← gmem_map` (`iokit_user_client_trap` or `IOGPUResourceGroupUpdateResources`), the main fence completed, and at times guest threads at the same guest instruction, loads and stores, dump after dump. On the M1 iPad, Ocarina of Time froze at the title movie (frame 1614) in one run and walking in Link's house (frame ~4755) in another, with 7.6 GB of headroom and 1.6 GB resident: not memory pressure. The app cannot be started again until the device restarts. → [The residency commit froze over the guest's files](../reference/memory.md#the-residency-commit-froze-over-the-guests-files)
+ - on an 8 GB iPhone 17 running Ocarina of Time, hundreds of megabytes of shader-code pools stay resident and wired in the raw pool table, starving the guest's file-backed pages: 14–17 fps in Kokiri Forest, 117 ms average frames with 27 ms of GPU, and 6,000–15,600 page-ins every 10 s. Conversely, excluding unified `SHADER_CODE | COMPRESSIBLE` pools (`0xe2`) drops raw `gmem_map` writes to buffers sub-allocated via `nvnMemoryPoolGetBufferAddress`: in Persona 3 Reload, UE 4.27's GPUScene upload compute shader (`b9363f8b98d7e3ca`) dropped every write to `PrimitiveSceneData`, leaving all static-mesh environment geometry invisible in Iwatodai Station. → [Shader-code pools wired by the raw pool table](../reference/memory.md#shader-code-pools-wired-by-the-raw-pool-table)
+diff --git a/docs/reference/memory.md b/docs/reference/memory.md
+--- a/docs/reference/memory.md
++++ b/docs/reference/memory.md
+@@ -477,6 +477,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Fix:** `ue_malloc.py` matches the two stores at the end of the constructor and resolves the second destination through its relocation. The rewriter replays both stores after the observation gate installs the host vtable. Constructors without the matched sequence retain their existing rewrite.
+ - **Found on:** [Bluey's Happy Snaps](../../dm/games/01005970258FE000/README.md) 1.0.6. The stores are at `main+0xaa704` and `main+0xaa714`.
+ 
++### An allocator constructor that returns with `retab`
++
++- **Symptom:** a null read (`CRASH sig=11 addr=0`) in Unreal's allocation path right after the add-ons mount, before the first frame (`main+0x148f30`, reading the base allocator from its global), although the log says `Unreal's allocator (FMallocBinned3 at …) runs on a host malloc zone` and the rewrite log names the constructor without `publishes the allocator`.
++- **Cause:** the publication matcher above looks for the constructor's end at its first `ret`. A main built with pointer authentication returns with `retab`, so the scan found no end and matched no stores; the global stayed null once the constructor call was cut.
++- **Fix:** `ue_malloc.py` takes `ret`, `retaa` and `retab` as function-end returns (in `publication`, `tls_virtual_calls`, and the vtable-store boundary checks).
++- **Check:** `test_ue_malloc.py` matches the publication before a `retab` and fails closed on an uncalled vtable store past a `retab`. Without the fix those tests fail.
++- **Found on:** BRIGANDINE ABYSS (`040010002804A000`, 1.0.2, Unreal Engine 5.5, getter slot 26): the constructor `main+0xaaae0`, called at `main+0x134b0`, stores the object at `main+0xab020` into `main+0x6f898f8` and returns with `retab` at `main+0xab054`.
++
+ ### Devirtualized FMallocBinned3 thread-local allocator callbacks
+ 
+ - **Symptom:** `CRASH sig=11 addr=0` during `sdk: DT_INIT` right after `nninitStartup` replaces `FMallocBinned3` with the host malloc zone (`main+0x92214`, called from `main+0x8fbd8` with `x20` holding the static `FMallocBinned3` object whose vtable is already `g_vtable+0x10`).
+@@ -877,6 +885,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
+ - **Open, a GPU hang reported elsewhere:** S2Arm, another project running Switch games on Apple hardware, saw Metal report `kIOGPUCommandBufferCallbackErrorHang` in 6 of 6 runs of Ocarina of Time on an M1 Pro (16 GB, macOS 27.0.1) when it punched its guest files during play, either each unmapped range in one call or 16 KB at a time from a background thread ([S2Arm #258](https://github.com/jhaizhou-ops/S2Arm/issues/258), [#305](https://github.com/jhaizhou-ops/S2Arm/pull/305)). The punching thread sat in `fcntl(F_PUNCHHOLE)` while Metal's submission thread waited in `IOGPUCommandQueueSubmitCommandBuffers`, and a 1-s pause after each large unmap made it go away; it now never punches. Not reproduced here (M4 Pro, 48 GB, macOS 27.2, Ocarina of Time idle on the Kokiri Forest deck save, 8 minutes a run). A probe wrote, fsynced and punched 16 MB of alias-region pages the game had not mapped, in the files it uses, every cycle: 36.5 GB in 2.39 million 16 KB punches in one run and 49 GB in 140,000 whole-run punches in another, with no command buffer error. Four runs with the sweep itself had none either, though the game gave memory back only while loading. Under the map lock the probe's 16 KB punches took up to 784 ms a cycle and whole runs up to 53 ms; the sweep punches runs (16–80 ms a sweep, once 162 ms for one 0.7 MB punch). Frames over 1 s came with and without punching. What may differ: the machine and the OS, and that S2Arm's hanging versions punched ranges the moment they were unmapped, where the sweep punches only pages given back a whole interval earlier (the heap's are punched at once). Not run on an iPad or an M1-class Mac; `DM_GUEST_FILE_PUNCH=0` turns punching off.
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on an iPad Pro (M5, iOS 27, 12.5 GB of guest files). The stop rule and the sweep have not run on an iPad yet. The GPU hang above was reported by S2Arm.
+ 
++### The guest-file watcher stopped a game that had disk space left
++
++- **Symptom:** with the guest's memory in files and the disk near the minimum, `[RED] [mem] guest file: … stopping the game` and exit code 87, although the free space less the dirty pages is over `DM_GUEST_FILE_MIN_FREE`.
++- **Cause:** `guest_file_thread` reads the free space every second but counts the dirty pages every 10 s. What the kernel writes out in between has left the free space and is still in the count, so it was taken off twice: up to 9 s of writing, and an iPad wrote 4 GB in 10 s (the entry above). On a 420 MB APFS image, 160 MB of dirty file pages: free 418.3 MB before and 258.3 MB after they were written out, so the room is 258.3 MB both times, but 98.3 MB with the older count.
++- **Fix:** general (`hle_svc.c`): before the game is stopped, any older dirty-page or purgeable-space count is read again, and it is stopped only when they still say so. The purgeable space, up to 10 s old as well, is taken less what the free space has lost since, so a disk that really fills stops the game in the second it falls short, while a fresh purgeable-space query runs before stopping if the lowered cached figure would otherwise exit on a fresh dirty-page count. The extra count runs only when the older one would have stopped the game.
++- **Check:** `t_svc_memory` (`watcher_disk`) runs the watcher itself against a scripted disk, a second at a time: pages written out (stopped before the fix, goes on after it), a disk that fills up, purgeable space that is enough, that is not, that no longer counts under half the minimum, and a second-11 fresh dirty count paired with stale purgeable space (both when purgeable caches grew enough to keep running and when they remained short). The watcher was also run unscripted on such an APFS image with a minimum of 150 MB: before the fix it stopped with 258 MB really left, after it only once another program had filled the disk (the image reports no purgeable space, so that part is covered by the script alone). Not run on an iPad.
++- **Found on:** reading the code.
++
+ ### The guest-file watcher could start before guest memory was ready
+ 
+ - **Symptom:** a startup sweep can read a null alias bitmap in `guest_file_sweep`. The watcher's earlier dirty-page scan can also read the guest memory layout before initialization finishes.

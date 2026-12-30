@@ -1,0 +1,36 @@
+# iBuilderNX (Claude) 2026-12-30: nvn_mtl.m (the copy, after host/0017): the libraries compiled from Metal source, for engine-patches-next/1055. A thread with the frame's deadline has no QoS class: the
+# compile it waits for without a bound was asked for at default QoS, after every library the prefetch loads at user-initiated QoS, and the dispatch_sync that waits lent it nothing. It is asked for at
+# user-interactive QoS; while that thread waits, the prefetch of a submission's programs begins no library, as mtl_prog_prefetch's does not. The wait bounded by the frame's budget is as before.
+# Tests: t_pic_wait (1055) in a tree with this series: 2 more checks.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index b3e1dd5..a67ac54 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -16616,13 +16616,13 @@ static int lib_copy_mode(void) {
+         id<MTLLibrary> have = g_src_libs[digest]; NSError *bad = g_src_bad[digest]; dispatch_queue_t busy = g_src_busy[digest];
+         if (have || bad) { pthread_mutex_unlock(&g_src_lib_mu); if (budget) nw_spend_ns(bp_now() - t0); if (!have && err) *err = bad; return have; }
+         if (!busy) {   // its compile starts: at this thread's QoS, or user-initiated for the submit thread's draws (a draw is missing meanwhile)
+-            qos_class_t q = budget ? QOS_CLASS_USER_INITIATED : qos_class_self(); if (q == QOS_CLASS_UNSPECIFIED) q = QOS_CLASS_DEFAULT;
++            qos_class_t q = budget ? QOS_CLASS_USER_INITIATED : qos_class_self(); if (q == QOS_CLASS_UNSPECIFIED) q = QOS_CLASS_USER_INTERACTIVE;   // host/0018: a thread with the frame's deadline has no class (1055), and the picture waits for it
+             busy = dispatch_queue_create("dm.nvn.msl-src", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, q, 0)); g_src_busy[digest] = busy;
+             // not bg_async: a compile always runs and publishes (threads may wait for it); the teardown waits for it in bg_group
+             dispatch_group_async(bg_group(), busy, ^{ @autoreleasepool { src_compile(path, src, digest, NULL); } });
+         }
+-        if (!budget) {   // waits until it is there, lending the compile this thread's QoS (dispatch_sync on its queue: the compile is its only block)
+-            pthread_mutex_unlock(&g_src_lib_mu); dispatch_sync(busy, ^{}); pthread_mutex_lock(&g_src_lib_mu);
++        if (!budget) {   // waits until it is there, lending the compile this thread's QoS (dispatch_sync on its queue: the compile is its only block). host/0018: a thread with no class has none to lend
++            pthread_mutex_unlock(&g_src_lib_mu); int w = pic_wait_begin(); dispatch_sync(busy, ^{}); pic_wait_end(w); pthread_mutex_lock(&g_src_lib_mu);
+             continue;
+         }
+         uint64_t now = bp_now();   // the submit thread's draw: waits within what is left of the frame's budget
+@@ -33597,8 +33597,9 @@ static void shader_prefetch_rest(void) {
+         // prefetch's at program creation do (warm_claim takes them at the next submission), and a draw that comes first asks for its own within the frame's budget
+         for (NSUInteger i = 0; i < n; i++) { NSString *pc = keys[i], *ck = ckeys[i]; int st = stages[i].intValue, zero = depths[i].intValue; if (!progpf_first(ck)) continue;
+             bg_async(pp_lib_queue(), ^{ @autoreleasepool {
++                ahead_wait();   // host/0018
+                 NvShader *sh = shader_load_z(pc, st, 0, zero, gen);
+-                if (sh && hy && sh->stage == 0 && sh->has_pull && !sh->layer_out) pull_load(sh);
++                if (sh && hy && sh->stage == 0 && sh->has_pull && !sh->layer_out) { ahead_wait(); pull_load(sh); }
+                 if (!sh) return;
+                 WarmItem *item = [WarmItem new]; item->kind = 0; item->record = 1; item->key = ck; item->shader = sh; warm_enqueue(item);
+             } }); }

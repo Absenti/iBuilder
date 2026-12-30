@@ -7,9 +7,9 @@ use crate::matching::{Function, Image, MatchError};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::{GamePort, word_hex};
 use ibuilder_a64::asm::{self, b};
-use ibuilder_a64::bits::rd32;
+use ibuilder_a64::bits::{branch_target, rd32, sx};
 use ibuilder_a64::cs;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 pub static PORT: GamePort = GamePort {
     profile: "0400486024DEC000",
@@ -255,27 +255,6 @@ fn render_scale(ctx: &mut StubCtx) -> Res<()> {
 
 const S0_REGS: &[&str] = &["s0", "d0", "q0", "v0", "b0", "h0"];
 
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn relative(w: u32) -> Option<(u32, i64)> {
-    if w & 0x7c00_0000 == 0x1400_0000 {
-        return Some((0x03ff_ffff, signed((w & 0x03ff_ffff) as i64, 26) * 4));
-    }
-    if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
-        return Some((0x00ff_ffe0, signed(((w >> 5) & 0x7ffff) as i64, 19) * 4));
-    }
-    if w & 0x7e00_0000 == 0x3600_0000 {
-        return Some((0x0007_ffe0, signed(((w >> 5) & 0x3fff) as i64, 14) * 4));
-    }
-    None
-}
-
 fn find_word(img: &[u8], te: i64, word: u32) -> Vec<i64> {
     let lim = (te.min(img.len() as i64) / 4 * 4).max(0) as usize;
     let mut out = Vec::new();
@@ -287,15 +266,6 @@ fn find_word(img: &[u8], te: i64, word: u32) -> Vec<i64> {
         i += 4;
     }
     out
-}
-
-fn enclosing_fn(starts: &[i64], functions: &HashMap<i64, i64>, addr: i64) -> Option<i64> {
-    let idx = starts.partition_point(|&s| s <= addr);
-    if idx == 0 {
-        return None;
-    }
-    let s = starts[idx - 1];
-    (addr < functions[&s]).then_some(s)
 }
 
 fn reg_dead_after(
@@ -333,8 +303,8 @@ fn reg_dead_after(
         if matches!(mn, "br" | "blr") {
             return Ok(false);
         }
-        if let Some((_, disp)) = relative(fn_.words[i as usize]) {
-            let tgt = (op.address + disp - fn_.start) / 4;
+        if let Some(to) = branch_target(fn_.words[i as usize], op.address) {
+            let tgt = (to - fn_.start) / 4;
             if mn == "b" {
                 if !(0 <= tgt && tgt < n) {
                     return Ok(false);
@@ -370,7 +340,7 @@ fn callers_of(module: &Image, target: i64) -> BTreeMap<i64, Vec<i64>> {
             if w & 0xfc00_0000 != 0x9400_0000 {
                 continue;
             }
-            if 4 * i + signed((w & 0x03ff_ffff) as i64, 26) * 4 == target {
+            if 4 * i + sx(w & 0x03ff_ffff, 26) * 4 == target {
                 out.entry(start).or_default().push(4 * i - start);
             }
         }
@@ -378,11 +348,11 @@ fn callers_of(module: &Image, target: i64) -> BTreeMap<i64, Vec<i64>> {
     out
 }
 
-fn locate_frame_ratio(module: &Image, starts: &[i64]) -> Result<(i64, i64), MatchError> {
+fn locate_frame_ratio(module: &Image) -> Result<(i64, i64), MatchError> {
     let mut hits = Vec::new();
     for addr in find_word(module.image, module.text_end, 0x1e20_1828) {
         // fdiv s8, s1, s0
-        let Some(start) = enclosing_fn(starts, &module.functions, addr) else {
+        let Some((start, _)) = module.fn_of(addr) else {
             continue;
         };
         let fn_ = module.function(start, Vec::new());
@@ -581,13 +551,13 @@ fn locate_render_scale(module: &Image, du_start: i64) -> Result<(i64, [i64; 4]),
         if status_idx <= i && i < store_idx {
             continue;
         }
-        if let Some((_, disp)) = relative(w) {
-            let tgt = (i as i64) * 4 + disp;
-            if status_off < tgt && tgt <= store_off {
-                return Err(MatchError(format!(
-                    "render-scale function {rs_start:#x} enters status..store window at +{tgt:#x}"
-                )));
-            }
+        if let Some(tgt) = branch_target(w, (i as i64) * 4)
+            && status_off < tgt
+            && tgt <= store_off
+        {
+            return Err(MatchError(format!(
+                "render-scale function {rs_start:#x} enters status..store window at +{tgt:#x}"
+            )));
         }
     }
     let xreg = format!("x{reg}");
@@ -619,9 +589,7 @@ fn locate_render_scale(module: &Image, du_start: i64) -> Result<(i64, [i64; 4]),
 }
 
 fn locate_ocarina(module: &mut Image) -> Result<(i64, Found), MatchError> {
-    let mut starts: Vec<i64> = module.function_list.iter().map(|&(s, _)| s).collect();
-    starts.sort_unstable();
-    let (fr_start, fr_off) = locate_frame_ratio(module, &starts)?;
+    let (fr_start, fr_off) = locate_frame_ratio(module)?;
     let (dl_start, du_start) = locate_drs(module)?;
     let (rs_start, rs_info) = locate_render_scale(module, du_start)?;
     let found = Found {

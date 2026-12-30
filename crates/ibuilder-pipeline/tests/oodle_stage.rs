@@ -46,6 +46,8 @@ impl Signer for ExportOnlySigner {
 
 struct OodleTestBackend {
     need_oodle: bool,
+    /// the blocks that need it are all in DLC shader archives
+    dlc_only: bool,
     inner: Arc<dyn ShaderBackend>,
 }
 
@@ -57,7 +59,13 @@ impl ShaderBackend for OodleTestBackend {
         self.inner.shader_chain()
     }
     fn split(&self, req: &SplitRequest<'_>, log: &dyn Log) -> Result<SplitResult> {
-        if self.need_oodle && req.oodle.is_none() {
+        if self.need_oodle && req.oodle.is_none() && self.dlc_only {
+            if !req.dlc_shaders_optional {
+                return Err(PipelineError::failed(format!(
+                    "built-in Oodle decoder could not read 1 block(s) {DLC_MISSES_ONLY}"
+                )));
+            }
+        } else if self.need_oodle && req.oodle.is_none() {
             return Err(PipelineError::failed(
                 "unsupported container: Unreal Engine shader code archive with Oodle-compressed shaders",
             ));
@@ -144,6 +152,7 @@ fn setup_ctx(
     }
     adapters.shaders = Some(Arc::new(OodleTestBackend {
         need_oodle,
+        dlc_only: tag.starts_with("dlc-"),
         inner: adapters.shaders.unwrap(),
     }));
     let opened = Arc::new(AtomicUsize::new(0));
@@ -168,7 +177,6 @@ fn setup_ctx(
     cfg.set("modules", "main sdk");
     cfg.set("shader_chain", "da51882ee408");
     cfg.set("keep_exefs", "1");
-    cfg.set("boot_after_build", "0");
 
     let mut ctx = Ctx::builder(&dir).adapters(adapters).build();
     ctx.cfg = cfg;
@@ -210,5 +218,26 @@ fn export_only_oodle_game_refuses_cleanly() {
         "{:?}",
         rep.status
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Blocks only a DLC's shader archives hold: the game's decoder is still tried; without a certificate the game is built without those shaders.
+#[test]
+fn oodle_blocks_of_a_dlc_alone_do_not_fail_a_build_that_cannot_open_the_games_decoder() {
+    let (dir, mut ctx, _, opened, _) = setup_ctx("dlc-export-only", true, true);
+    let rep = run_chain(&mut ctx);
+    assert_eq!(rep.rc, 0, "{:?}", rep.status);
+    assert_eq!(opened.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let (dir, mut ctx, _, opened, closed) = setup_ctx("dlc-with-oodle", true, false);
+    let rep = run_chain(&mut ctx);
+    assert_eq!(rep.rc, 0, "{:?}", rep.status);
+    assert_eq!(
+        opened.load(Ordering::SeqCst),
+        1,
+        "the decoder recovers them"
+    );
+    assert!(closed.load(Ordering::SeqCst));
     let _ = std::fs::remove_dir_all(&dir);
 }

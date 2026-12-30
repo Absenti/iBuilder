@@ -1,0 +1,175 @@
+# iBuilderNX (Gemini) 2026-12-26: upstream seedds/nxnative 674f126a4 (rebased onto pinned hle_hid.c): follow controller applet single mode / off-rails selection in handheld mode (51 Worldwide Games).
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 7423f8e..c144051 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -321,7 +321,10 @@ static void ctl_start(void) {
+     pthread_t th; if (!pthread_create(&th, NULL, ctl_main, strdup(e))) { pthread_detach(th); LOG("DM_CTL: reading key presses and screenshot requests from %s", e); }
+ }
+ 
+-static uint32_t connected_id(void) { return dm_opmode() == 0 ? NPAD_HANDHELD : NPAD_NO1; }
++// Handheld mode with player 1's controller off the console (rails_want_off): on No1, as in console mode, while the console mode, the screen and touch stay handheld
++static _Atomic uint32_t g_rails_off;
++static int on_rails(void) { return dm_opmode() == 0 && !atomic_load(&g_rails_off); }
++static uint32_t connected_id(void) { return on_rails() ? NPAD_HANDHELD : NPAD_NO1; }
+ uint32_t hle_hid_connected_npad(void) { return connected_id(); }   // nfp's NFC device sits on player 1's controller (hle_sdk16.c)
+ // Player n is on No n in handheld mode too, where No1 stays empty: games take Handheld and No1 both for player 1, so a second controller on No1 would act as player 1 again
+ uint32_t dm_player_npad(int p) { return p <= 0 ? connected_id() : (uint32_t)p; }
+@@ -366,7 +369,7 @@ static _Atomic uint32_t g_single_keep[DM_PLAYERS];   // 1: the left Joy-Con stay
+ static _Atomic uint32_t g_styles_supported = 0xffffffffu;   // SetSupportedNpadStyleSet; read by the input threads too (npad_resolve, pad_style)
+ // The styles the game supports for pad p's Joy-Cons: a Joy-Con 2 style counts as its plain one
+ static uint32_t joy_supported(int p) { uint32_t s = atomic_load(&g_styles_supported); if (p >= 0 && p < DM_PLAYERS && atomic_load(&g_joy_two[p])) s |= (s >> 10 & (STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT)); return s; }
+-static int joy_active(int p) { return p >= 0 && p < DM_PLAYERS && atomic_load(&g_joy_sides[p]) && !(p == 0 && dm_opmode() == 0); }
++static int joy_active(int p) { return p >= 0 && p < DM_PLAYERS && atomic_load(&g_joy_sides[p]) && !(p == 0 && on_rails()); }
+ static int joy_split(int p) { return atomic_load(&g_joy_sides[p]) == 3 && (atomic_load(&g_single_mask) >> p & 1) && (joy_supported(p) & (STYLE_JOYLEFT | STYLE_JOYRIGHT)) == (STYLE_JOYLEFT | STYLE_JOYRIGHT); }
+ // The npad the other Joy-Con of pad p takes when the pair is split: the lowest supported npad No2..No8 that has no player of its own and is not another split's; -1 for none
+ static int split_target(int p) {
+@@ -459,7 +462,22 @@ static void styles_sync(void) {
+ // The console mode changed (dm_set_opmode): player 1 moves between Handheld and No1 (connected_id), as taking the Joy-Cons off the console's rails or putting them back does,
+ // and Joy-Cons held as devices stop or start being npads of their own (joy_active). Hades II, sent to Handheld by the controller applet in handheld mode, kept reading that
+ // npad, empty once docked, and took no input again (GitHub issue #2143)
+-void dm_hid_opmode_changed(void) { styles_sync(); }
++void dm_hid_opmode_changed(void) { atomic_store(&g_rails_off, 0); styles_sync(); }
++static void rails_set(int off) {
++    if (off && dm_opmode() != 0) return;   // only handheld mode has rails
++    if ((int)atomic_exchange(&g_rails_off, (uint32_t)off) == off) return;
++    LOG("hid: player 1's controller %s", off ? "off the console: on No1" : "back on the console: on Handheld");
++    styles_sync();
++}
++// The styles a controller on No1 can take, and whether the game takes one there
++#define STYLES_OFF_RAILS (STYLE_FULLKEY | STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT | STYLE_JOYDUAL2 | STYLE_JOYLEFT2 | STYLE_JOYRIGHT2)
++static int no1_supported(void) { return (atomic_load(&g_styles_supported) & STYLES_OFF_RAILS) && (atomic_load(&g_ids_supported) & id_bit(NPAD_NO1)); }
++// The controller applet in handheld mode: Handheld is a choice only in single mode (ControllerSupportArg's enableSingleMode, byte 5) and when the game supports that style.
++// For any other request the applet has the player take the Joy-Cons off the console, so player 1 plays on No1 in a style the game supports. Answering Handheld all the same made
++// Clubhouse Games 51's Mosaic Mode, which wants a single Joy-Con per console, open the applet again every 3 seconds. The next request that takes Handheld puts them back
++static int rails_want_off(const int8_t *arg) {
++    return arg && dm_opmode() == 0 && !(arg[5] && (atomic_load(&g_styles_supported) & STYLE_HANDHELD)) && no1_supported();
++}
+ static int joy_assign(uint32_t id, int single, int keep);
+ // A pair the game split (single assignment) joins back when L on its left Joy-Con and R on its right one are held together (without rail buttons): immediately while the game
+ // has L/R assignment mode on (StartLrAssignmentMode, when the game supports JoyDual), or after JOY_REJOIN_NS otherwise — the gesture that pairs two single Joy-Cons
+@@ -839,12 +857,14 @@ HLE_FORCE("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", "supported controller ids;
+     atomic_store(&g_benched, 0);   // the game names its npads anew: whoever the controller applet left out counts again
+     for (int p = 0; p < DM_PLAYERS; p++) dm_haptics_clear(p);
+     LOG("hid supported controller ids %#x (bit n: No n+1, bit 8 Handheld, bit 9 Other)", m);
++    if (!no1_supported()) rails_set(0);
+     styles_sync();
+     note_merged();
+ }
+ HLE_FORCE("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", "supported controller styles; the host records them and picks the reported style from them", void, h_hid_SetStyles, uint32_t styles) {
+     if (styles == atomic_load(&g_styles_supported)) return;
+     LOG("hid supported controller styles %#x", styles); atomic_store(&g_styles_supported, styles);
++    if (!no1_supported()) rails_set(0);   // nothing off the console plays this game any more
+     styles_sync();   // Joy-Cons show as the styles the game supports (npad_resolve), a controller in another style (pad_style) as the hid service reports it
+ }
+ HLE_FORCE("_ZN2nn3hid15GetNpadStyleSetERKj", "controller style query; follows DM_OPMODE", uint32_t, h_hid_GetStyle, const uint32_t *id) { return style_of(*id); }
+@@ -917,15 +937,24 @@ int dm_players_reported(void) {   // a pair of Joy-Cons split into two npads is
+ }
+ static Result ctrl_support(int32_t *info, const int8_t *arg) {
+     int count = dm_players_reported(), canceled = 0;
++    int rails_was = (int)atomic_load(&g_rails_off), rails_split = 0;
++    int rails_want = arg && dm_opmode() == 0 ? rails_want_off(arg) : rails_was;
+     uint32_t bench_was = atomic_load(&g_benched);
+     // The game takes more players than it sees: those left out before count again, the lowest first
+     for (int p = 1; arg && p < DM_PLAYERS && (arg[1] <= 0 || count < arg[1]); p++)
+         if (atomic_load(&g_benched) >> p & 1) { atomic_fetch_and(&g_benched, ~(1u << p)); count = dm_players_reported(); }
+-    // Too few players, but a pair of Joy-Cons is two when each is held sideways (single assignment): the applet splits the pair, as the player does on a Switch, to reach the minimum
++    // Too few players, but a pair of Joy-Cons is two when each is held sideways (single assignment): the applet splits the pair, as the player does on a Switch, to reach the minimum.
++    // In handheld mode, a request that takes player 1 off the rails frees player 1's Joy-Con pair to split too.
++    if (arg && count < arg[0] && rails_want && !rails_was && dm_opmode() == 0 && atomic_load(&g_joy_sides[0]) == 3) {
++        rails_set(1);
++        rails_split = 1;
++        count = dm_players_reported();
++    }
++    uint32_t split_by_applet = 0;
+     for (int p = 0; arg && count < arg[0] && p < DM_PLAYERS; p++)
+         if (reported(p) && joy_active(p) && atomic_load(&g_joy_sides[p]) == 3 && !(atomic_load(&g_single_mask) >> p & 1)) {
+             joy_assign((uint32_t)p, 1, 0);
+-            if (joy_split(p) && split_target(p) >= 0) count++; else joy_assign((uint32_t)p, 0, 0);
++            if (joy_split(p) && split_target(p) >= 0) { split_by_applet |= 1u << p; count++; } else joy_assign((uint32_t)p, 0, 0);
+         }
+     if (arg && arg[0] > count) {
+         const char *keys = getenv("DM_KEYS"), *ctl = getenv("DM_CTL");
+@@ -936,7 +965,16 @@ static Result ctrl_support(int32_t *info, const int8_t *arg) {
+             LOG("hid controller applet: %d to %d players wanted, %d connected: the prompt waited, %d now (%s)", arg[0], arg[1], was, count, r && arg[0] <= count ? "OK" : "canceled");
+         }
+         canceled = r <= 0 || arg[0] > count;
++        if (canceled) {
++            for (int p = 0; p < DM_PLAYERS; p++) if (split_by_applet >> p & 1) joy_assign((uint32_t)p, 0, 0);
++            if (rails_split && dm_opmode() == 0) rails_set(rails_was);
++            count = dm_players_reported();
++        }
+     } else if (arg) LOG("hid controller applet: %d to %d players wanted, %d connected", arg[0], arg[1], count);
++    if (!canceled && arg && dm_opmode() == 0) {
++        rails_set(rails_want_off(arg));
++        count = dm_players_reported();
++    }
+     for (int p = DM_PLAYERS - 1; arg && arg[1] > 0 && p > 0 && count > arg[1]; p--)
+         if (reported(p)) { atomic_fetch_or(&g_benched, 1u << p); count = dm_players_reported(); }
+     // The lowest players stay: one left out before takes the place of a higher player that connected since
+@@ -2106,6 +2144,7 @@ static uint32_t vib_valid(uint32_t h, int *motor) {
+     if (!vib_handle_channel(h, motor)) return 0;
+     unsigned type = h & 0xff, id = h >> 8 & 0xff, dev = (unsigned)*motor;
+     npad_ref r = npad_resolve(id);
++    if (r.pad < 0) return 0;   // KIND_NONE: no controller on this npad; from here r.pad is a player, 0 to DM_PLAYERS - 1
+     if (r.kind == KIND_PAD) {
+         uint32_t st = pad_style(id);
+         // A cached full-key handle still reaches a pair's motors or the exposed side of a single Joy-Con,
+diff --git a/dm/host/tests/t_hid.c b/dm/host/tests/t_hid.c
+index 72be6d2..254527c 100644
+--- a/dm/host/tests/t_hid.c
++++ b/dm/host/tests/t_hid.c
+@@ -2368,6 +2368,45 @@ static void t_cheats_keys(void) {
+     CHECK(dm_cheats_keys() == 0, "cheats_keys: clearing all sources returns 0");
+ }
+ 
++// Handheld mode: a controller applet request outside single mode, or for styles without Handheld, takes player 1 off the console and onto No1; one that takes Handheld puts it back
++static void t_off_rails(void) {
++    static uint8_t e0[0x40], eh[0x40]; int32_t info[2]; int8_t arg[8] = {1, 1, 0, 1}; const uint32_t no1 = 0, hh = NPAD_HANDHELD;
++    g_mode = 0; ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); dm_pad_players(1); h_hid_SetStyles(0x1a); dm_hid_opmode_changed();
++    h_hid_BindStyleEv(&no1, e0, 0); h_hid_BindStyleEv(&hh, eh, 0);
++    arg[5] = 1; g_signals = 0;
++    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 1 && info[1] == NPAD_HANDHELD && g_signals == 0, "single mode takes Handheld: nothing moves");
++    arg[5] = 0;
++    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 1 && info[1] == 0, "outside single mode: player 1 is selected on No1");
++    CHECK(g_signals == 2 && h_hid_GetStyle(&hh) == 0 && h_hid_GetStyle(&no1) == STYLE_JOYRIGHT, "Handheld is empty and No1 holds a single Joy-Con, both signalled");
++    CHECK(dm_player_npad(0) == 0, "player 1's npad is No1");
++    dm_pad_set_player(0, DM_BTN_A, 0, 0, 0, 0);
++    CHECK(npad_of(0, STYLE_JOYRIGHT).attributes && buttons_of(0, STYLE_JOYRIGHT), "its buttons are read there");
++    dm_pad_set_player(0, 0, 0, 0, 0, 0); buttons_of(0, STYLE_JOYRIGHT);
++    CHECK(!six_connected(0x4 | NPAD_HANDHELD << 8) && six_connected(0x10007), "six-axis follows player 1 to No1; disconnected Handheld sensor is not connected");
++    g_signals = 0; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == 0 && g_signals == 0, "asked again: the same answer, nothing changes");
++    h_hid_SetStyles(0x1f); CHECK(h_hid_GetStyle(&no1) == STYLE_FULLKEY && h_hid_GetStyle(&hh) == 0, "wider styles: still off the console, a whole controller");
++    arg[5] = 1; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == NPAD_HANDHELD && h_hid_GetStyle(&no1) == 0, "single mode again: back on Handheld");
++    h_hid_SetStyles(0x18); CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == 0, "styles without Handheld: No1, in single mode too");
++    h_hid_SetStyles(STYLE_HANDHELD); CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD, "a game that takes only Handheld: back on the console");
++    arg[5] = 0; CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[1] == NPAD_HANDHELD, "and it stays there whatever the applet asks");
++    h_hid_SetStyles(0x1f); arg[0] = arg[1] = 2; g_signals = 0;
++    CHECK(h_hid_ShowCtrl(info, arg) == RES_CTRL_CANCELED && info[1] == NPAD_HANDHELD && g_signals == 0, "too few players, canceled: player 1 keeps its npad without spurious signals");
++    // Tabletop 2P with a physical Joy-Con pair: moves off rails and splits; canceled 3P request restores Handheld and rejoins
++    dm_joy_attach(0, 3);
++    arg[0] = arg[1] = 3;
++    CHECK(h_hid_ShowCtrl(info, arg) == RES_CTRL_CANCELED && info[1] == NPAD_HANDHELD && h_hid_GetStyle(&hh) == STYLE_HANDHELD && !atomic_load(&g_single_mask),
++          "too few players even after pair split, canceled: back on Handheld and pair rejoined");
++    arg[0] = arg[1] = 2;
++    CHECK(h_hid_ShowCtrl(info, arg) == RES_OK && info[0] == 2 && info[1] == 0 && h_hid_GetStyle(&no1) == STYLE_JOYLEFT && h_hid_GetStyle(&(uint32_t){1}) == STYLE_JOYRIGHT,
++          "tabletop 2P with a Joy-Con pair: off rails and split across No1 and No2");
++    joy_assign(0, 0, 0);
++    dm_joy_attach(0, 0);
++    arg[0] = arg[1] = 1; h_hid_ShowCtrl(info, arg); g_mode = 1; dm_hid_opmode_changed(); g_mode = 0; dm_hid_opmode_changed();
++    CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD && h_hid_GetStyle(&no1) == 0, "docked and back: on Handheld again");
++    h_hid_ShowCtrl(info, arg); ids((uint32_t[]){NPAD_HANDHELD}, 1); CHECK(h_hid_GetStyle(&hh) == STYLE_HANDHELD, "No1 no longer supported: back on Handheld");
++    g_mode = 1; dm_hid_opmode_changed(); ids((uint32_t[]){0, 1, NPAD_HANDHELD}, 3); h_hid_SetStyles(0xffffffffu);
++}
++
+ int main(void) {
+     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
+     setenv("DM_IMU_DELAY", "0", 1);   // the tests of the live history read it at the present; t_live_delay checks the playout delay
+@@ -2382,6 +2421,7 @@ int main(void) {
+     t_six_handles();
+     t_vibration();
+     t_opmode();
++    t_off_rails();
+     t_joycons();
+     t_joycon_vibration_lifetime();
+     t_unsupported_style();

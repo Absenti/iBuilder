@@ -263,6 +263,7 @@ fn zero_rewrite_threads_are_refused_as_paches_0301_does() {
         arm32: false,
         exefs_orig: None,
         cheat_dir: None,
+        title_id: None,
     };
     let err = ibuilder_cli::adapters::RustRewriter
         .rewrite(&req, &v)

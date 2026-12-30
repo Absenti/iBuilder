@@ -38,7 +38,7 @@ pub struct Ctx {
     pub mods_seen: Option<Option<String>>,
     /// `SHADER_PACKS`: `Documents/shaders`, or the bundle's own folder for an exported game
     pub shader_packs: PathBuf,
-    /// the run's own cancel token (`ibuilder_cancel(handle)`); the process-wide request (`stop`) is read beside it
+    /// the run's own cancel token; the process-wide request (`stop`) is read beside it
     pub cancel: Arc<AtomicBool>,
     pub adapters: Adapters,
     pub live: Arc<LiveQueue>,
@@ -102,12 +102,12 @@ impl Ctx {
         profile_title_id(Path::new(p))
     }
 
-    /// A stop is asked of this run: its own token (`ibuilder_cancel`) or the process-wide pause / cancel request (`stop`). `stop_kind` says which.
+    /// A stop is asked of this run: its own token (`cancel`) or the process-wide pause / cancel request (`stop`). `stop_kind` says which.
     pub fn cancelled(&self) -> bool {
         self.stop_kind() != crate::stop::NONE
     }
 
-    /// The stop asked of this run: `stop::CANCEL` when the run's own token is set (`ibuilder_cancel`), else the process-wide request (`stop::NONE`, `PAUSE` or `CANCEL`).
+    /// The stop asked of this run: `stop::CANCEL` when the run's own token is set, else the process-wide request (`stop::NONE`, `PAUSE` or `CANCEL`).
     pub fn stop_kind(&self) -> u8 {
         if self.cancel.load(Ordering::Relaxed) {
             crate::stop::CANCEL
@@ -134,7 +134,6 @@ pub struct CtxBuilder {
     log: Option<Arc<dyn Log>>,
     chain_log: Option<Arc<dyn Log>>,
     mem: Option<Arc<dyn MemSource>>,
-    clock: Option<Arc<dyn Clock>>,
     adapters: Option<Adapters>,
     boot_enabled: bool,
     gpu_without_bc: bool,
@@ -150,7 +149,6 @@ impl CtxBuilder {
             log: None,
             chain_log: None,
             mem: None,
-            clock: None,
             adapters: None,
             boot_enabled: false,
             gpu_without_bc: false,
@@ -180,10 +178,6 @@ impl CtxBuilder {
         self.mem = Some(m);
         self
     }
-    pub fn clock(mut self, c: Arc<dyn Clock>) -> Self {
-        self.clock = Some(c);
-        self
-    }
     pub fn adapters(mut self, a: Adapters) -> Self {
         self.adapters = Some(a);
         self
@@ -205,7 +199,7 @@ impl CtxBuilder {
         let log: Arc<dyn Log> = self.log.unwrap_or_else(|| MemLog::new());
         let chain_log: Arc<dyn Log> = self.chain_log.unwrap_or_else(|| MemLog::new());
         let mem: Arc<dyn MemSource> = self.mem.unwrap_or_else(|| Arc::new(FakeMem::new(0)));
-        let clock: Arc<dyn Clock> = self.clock.unwrap_or_else(|| RealClock::new());
+        let clock: Arc<dyn Clock> = RealClock::new();
         let thermal = Arc::new(ThermalGate::new(
             &docs.thermal(),
             log.clone(),

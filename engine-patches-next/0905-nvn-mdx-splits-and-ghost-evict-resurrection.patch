@@ -1,0 +1,340 @@
+# 0905-nvn-mdx-splits-and-ghost-evict-resurrection
+#
+# Port upstream seedds/nxnative (MIT):
+# - 89395cc30 (gfx/nvn: fix mdx pass splits, ghost-evict resurrection, and edge-page reuploads) [points 1-2 only; point 3 already in 0867]
+# - 7c2e00bca (gfx/nvn: keep live g_alias retired buffer textures out of eviction on epoch resets)
+#
+# Summary:
+# - Keep ghost-evicted retired non-buffer descriptors deferred in pool_entry()
+#   and img_pool_elem() even when their backing remains alive in g_pkg_share or
+#   g_alias, and clear stale r->evicted upon resolution, breaking the pipelined
+#   g_ghost eviction/resurrection loop.
+# - Share treg_retired_owned() across tex_by_id_ref() and
+#   treg_drop_transient_all(), guard OWN_NOTE_GHOST_EVICT in ser_sync() for live
+#   g_alias retired NVN_TEXTURE_TARGET_BUFFER textures, and allow alias_shared to
+#   resolve evicted retired buffer textures in pool_entry() and img_pool_elem()
+#   (clearing r->evicted in img_pool_elem()).
+# - Point 1 of 89395cc30 (not breaking mdx lookahead on OP_REPORT_COUNTER /
+#   OP_REPORT_VALUE / OP_BARRIER) was already satisfied by our mdx_run(); ported
+#   its t_mdx_prescan.m counter/value report regression case to preserve the
+#   invariant. Point 3 (sub-page gw_live_exact / ubwp_mask64 in pkg_edges_clean)
+#   was already present from 0867.
+#
+# iBuilderNX adaptations:
+# - Adapted 7c2e00bca's pool_entry() condition to our PE_SHARED() macro (upstream
+#   had refactored to pool_entry_probe in a separate later commit).
+#
+# Tests (MTL_DEBUG_LAYER=1 DM_RES_CHECK=1):
+# - BEFORE 89395cc30 pt 2: t_pool_notes 175 checks, 2 failed (resurrection of
+#   retired g_pkg_share and g_alias descriptors).
+# - AFTER 89395cc30 pt 2, BEFORE 7c2e00bca: t_pool_notes 201 checks, 5 failed
+#   (retired buffer texture evicted on unrelated own_epoch() / OWN_NOTE_GHOST_EVICT
+#   and stuck on dummy after reclaim).
+# - AFTER both:
+#   - t_pool_notes: 201/201
+#   - t_img_pool: 109/109
+#   - t_upgrade_alias: 46/46
+#   - t_pool_typebridge: 75/75
+#   - t_mdx_prescan: 11/11 (including new counter/value report case)
+#   - t_pkg_edges_oom: 54/54
+#   - t_mtl_teardown: passed
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15767,6 +15767,11 @@ void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
+ static void treg_drop_views(treg_t *r);
+ static void treg_drop_transient_all(int force);
+ static void pool_seen_clear(int id_);
++static int alias_shared(const tex_t *t);
++// A retired descriptor is owner-held while its serial lives in g_by_serial/g_ghost/g_tex_pins, or (for buffer textures, which stay in g_alias without g_ghost) while g_alias still holds its view.
++static int treg_retired_owned(const tex_t *t) {
++    return (t->serial && own_peek_ref(t->serial) != NULL) || (t->d.target == NVN_TEXTURE_TARGET_BUFFER && alias_shared(t));
++}
+ static void ser_sync(void) {
+     uint64_t sg = atomic_load(&g_ser_gen);
+     int ok = sg - g_ser_synced <= SER_LOG;
+@@ -15782,7 +15787,7 @@ static void ser_sync(void) {
+                 if (evicted < 0) evicted = own_peek_ref(serial) == NULL;
+                 if (evicted) {
+                     if (r->view) { treg_drop_views(r); r->transient_sub = 0; }
+-                    if (flags & OWN_NOTE_GHOST_EVICT) { r->evicted = 1; pool_seen_clear(k - 1); }
++                    if ((flags & OWN_NOTE_GHOST_EVICT) && !(r->t.d.target == NVN_TEXTURE_TARGET_BUFFER && alias_shared(&r->t))) { r->evicted = 1; pool_seen_clear(k - 1); }
+                 }
+             }
+         }
+@@ -16175,7 +16180,7 @@ static void treg_drop_transient_all(int force) {   // caller holds g_rmu
+         if (force || (r->transient_sub && r->transient_sub == g_sub_serial)) {
+             if (!r->transient_sub) {
+                 dropped_owned = 1;
+-                if (r->t.serial && own_peek_ref(r->t.serial) == NULL) { r->evicted = 1; pool_seen_clear(tid); }
++                if (r->t.serial && !treg_retired_owned(&r->t)) { r->evicted = 1; pool_seen_clear(tid); }
+             }
+             treg_drop_views(r); r->transient_sub = 0; r->in_transient = 0;
+             continue;
+@@ -17049,7 +17054,6 @@ static int treg_swizzle(const treg_t *r, MTLPixelFormat base_pf, int in_place, u
+     }
+     return need_sw;
+ }
+-static int alias_shared(const tex_t *t);
+ // Latch rp->view_rgen safely after treg_pkg_stamp: if the span matches sp0 (captured before the lookup), rg0 is already pre-check;
+ // if view_span was newly populated (first resolution or changed pool), capture a fresh generation and verify the texture is still clean before latching.
+ static void treg_pkg_rgen_latch(treg_t *rp, const void *sp0, uint64_t rg0) {
+@@ -17177,7 +17181,7 @@ static inline __attribute__((always_inline)) int treg_view_fresh(const treg_t *r
+             }
+             g_treg_transient[g_ntreg_transient++] = tid; rp->in_transient = 1;
+         }
+-        if (!own_peek_ref(rp->t.serial) && !(rp->t.d.target == NVN_TEXTURE_TARGET_BUFFER && alias_shared(&rp->t))) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
++        if (!treg_retired_owned(&rp->t)) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
+         else rp->transient_sub = 0;
+     }
+     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_nl = (uint8_t)v.mipmapLevelCount; rp->view_pf = (uint32_t)v.pixelFormat;
+@@ -27060,7 +27064,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit,
+             tex_t pair;
+             if (!bcp_find(&r->t, &pair)) return 0;   // retired descriptor over storage taken by another description: dummy, without spending walk budget
+         }
+-        if (r->evicted && !pool_seen(id_) && !own_peek_ref(r->t.serial) && !PE_SHARED()) return pool_stand(id_, dtt);   // freed idle or at memory pressure: made again when a shader reads it, not up front
++        if (r->evicted && !pool_seen(id_) && !own_peek_ref(r->t.serial) && ((r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) || !PE_SHARED())) return pool_stand(id_, dtt);   // freed idle or at memory pressure: made again when a shader reads it, not up front; non-buffer retired IDs stay deferred even while their backing still lives in g_pkg_share (in-flight deferred release or another view) or g_alias, otherwise pool_walk immediately resurrects ghost-trimmed serials into g_ghost (retired buffer textures stay in g_alias without g_ghost)
+         if (r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) {
+             if (pool_tex_size(&r->t) > limit && !own_peek_ref(r->t.serial) && !PE_SHARED()) {
+                 int eager = pool_seen(id_) || pool_single_level_eager(r, dtt);
+@@ -27074,6 +27078,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit,
+     }
+     void *tv = NULL; uint8_t vtt = 0; uint64_t tr = tex_fast_rid_meta(id_, &tv, &vtt, NULL);
+     if (!tv) return 0;
++    if (g_treg[id_].evicted) g_treg[id_].evicted = 0;
+     if (!treg_fam_pool_ok(id_, (__bridge id<MTLTexture>)tv, r->t.serial)) return 0;
+     MTLTextureType got = (MTLTextureType)vtt; g_treg[id_].tt1 = vtt + 1;
+     id<MTLTexture> chk = (__bridge id<MTLTexture>)tv;
+@@ -27764,12 +27769,13 @@ static int img_pool_elem(int tid, const nvn_rbind *b, uint64_t *rid, uint32_t *l
+     if (!r->ok || r->gone || !img_pool_target_ok(r, b->dtt)) return 0;
+     if (!r->view && !tex_storage_live(&r->t)) { if (dead) *dead = 1; return 0; }
+     if (!img_pool_matches(r, b)) return 0;
+-    if (!r->view && r->evicted && !own_peek_ref(r->t.serial) && !alias_shared(&r->t)) return 0;
++    if (!r->view && r->evicted && !own_peek_ref(r->t.serial) && ((r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) || !alias_shared(&r->t))) return 0;
+     uint8_t type = 0;
+     uint32_t format = 0;
+     void *tv = NULL; uint64_t tr = tex_fast_rid_meta(tid, &tv, &type, &format);
+     id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+     if (!t || !tr) { if (!r->view) *flags |= IMG_POOL_PKG; return 0; }
++    if (r->evicted) r->evicted = 0;
+     if (!treg_fam_pool_ok(tid, t, r->t.serial)) return 0;
+     const MTLTextureType have = (MTLTextureType)type, want = (MTLTextureType)b->dtt;
+     const MTLPixelFormat source = (MTLPixelFormat)format;
+diff --git a/dm/gfx/tests/t_mdx_prescan.m b/dm/gfx/tests/t_mdx_prescan.m
+--- a/dm/gfx/tests/t_mdx_prescan.m
++++ b/dm/gfx/tests/t_mdx_prescan.m
+@@ -38,7 +38,11 @@ static int run(const char *name, uint8_t *pool, prog_t *green, prog_t *red, int
+     h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
+     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
+     h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
+-    if (barrier) h_nvnCommandBufferBarrier(&cb, NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
++    if (barrier == 1) h_nvnCommandBufferBarrier(&cb, NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
++    else if (barrier == 2) {
++        h_nvnCommandBufferReportCounter(&cb, NVN_COUNTER_TYPE_TIMESTAMP, base + 512);
++        h_nvnCommandBufferReportValue(&cb, 42u, base + 528);
++    }
+     h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
+     h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 256, base, MAXD, STRIDE);
+     uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
+@@ -175,6 +179,7 @@ int main(void) {
+         failures += !run("indirect barrier, no shader write: no split", pool, &pg[0], &pg[1], 1, 0, 1, 1, 0, 1);
+         failures += !run("indirect barrier after a shader write: copy", pool, &pg[0], &pg[1], 1, 1, 1, 2, 0, 1);
+         failures += !run("shader write, no barrier: no split", pool, &pg[0], &pg[1], 0, 1, 1, 1, 0, 1);
++        failures += !run("counter/value report between draws: no split", pool, &pg[0], &pg[1], 2, 0, 1, 1, 0, 1);
+         failures += !run_fragment_writer("fragment count + indirect barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_INDIRECT_DATA_BIT);
+         failures += !run_fragment_writer("fragment count + primitive barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+         failures += !run_fragment_writer("fragment count + game barrier 0x21", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
+diff --git a/dm/gfx/tests/t_pool_notes.m b/dm/gfx/tests/t_pool_notes.m
+--- a/dm/gfx/tests/t_pool_notes.m
++++ b/dm/gfx/tests/t_pool_notes.m
+@@ -362,8 +362,13 @@ int main(void) { @autoreleasepool {
+         table();   // materializes bt4 -> alias_take_over evicts bm2 and emits own_epoch()
+         os_unfair_lock_lock(&g_smu); int bm2_shared = own_shared_locked(bm2); os_unfair_lock_unlock(&g_smu);
+         CHECK(!bm2_shared && g_treg_ep > ep, "non-buffer texture overlapping a registered retired buffer texture evicts it with own_epoch()");
++        CHECK(g_treg[9].evicted && !g_treg[9].view, "storage takeover marks taken-over retired buffer texture evicted");
++        id<MTLBuffer> tb_ev = tbuf_table();
++        CHECK(entry(tb_ev, 9) == dummy_of(tb_ev) && !g_treg[9].view && g_treg[9].evicted,
++              "TextureBuffer pool table keeps taken-over retired buffer texture dummy without recreating it");
+ 
+-        // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost
++        // image_prepare_one on a registered retired buffer image does not insert its serial into g_ghost,
++        // and unrelated own_epoch() / OWN_NOTE_GHOST_EVICT must not mark a live-alias retired buffer descriptor evicted (#4093).
+         h_nvnTextureBuilderSetStorage(&bb, (NVNmemoryPool *)&epool, 0x30000);
+         NVNtexture bt5 = {0};
+         CHECK(h_nvnTextureInitialize(&bt5, &bb), "retired buffer image initialized");
+@@ -375,6 +380,56 @@ int main(void) { @autoreleasepool {
+         image_prepare_one(8, &rb_img, 0);
+         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "image_prepare_one submission completed");
+         CHECK(own_peek_ref(sb5) == NULL, "image_prepare_one honors retired buffer texture without inserting into g_ghost");
++        id<MTLBuffer> tb5 = tbuf_table();
++        CHECK(entry(tb5, 8) != dummy_of(tb5) && g_treg[8].view && !g_treg[8].transient_sub && own_peek_ref(sb5) == NULL,
++              "retired buffer image resolves in TextureBuffer pool as owner-held without g_ghost");
++        // Unrelated own_epoch() drops cached retired views via treg_drop_transient_all(1) but must keep live-alias buffer descriptors non-evicted.
++        own_epoch();
++        mtl_sub_begin();
++        os_unfair_lock_lock(&g_rmu);
++        (void)treg_ep();
++        int keep_after_epoch = !g_treg[8].view && !g_treg[8].evicted;
++        uint64_t irid5 = 0; uint32_t ilead5 = ~0u; int iflags5 = 0, idead5 = 0;
++        int igot5 = img_pool_elem(8, &rb_img, &irid5, &ilead5, &iflags5, &idead5);
++        os_unfair_lock_unlock(&g_rmu);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "post-epoch img_pool_elem submission completed");
++        CHECK(keep_after_epoch, "unrelated own_epoch() drops retired buffer view without marking live g_alias descriptor evicted");
++        CHECK(igot5 && irid5 && ilead5 == 0 && g_treg[8].view && own_peek_ref(sb5) == NULL,
++              "img_pool_elem resolves retired buffer image again after unrelated own_epoch() without g_ghost");
++        own_epoch();
++        id<MTLBuffer> tb5_ep = tbuf_table();
++        CHECK(entry(tb5_ep, 8) != dummy_of(tb5_ep) && tbuf_lead_of(tb5_ep, 8) == 0 && !g_treg[8].evicted && own_peek_ref(sb5) == NULL,
++              "TextureBuffer pool table resolves retired buffer descriptor again after unrelated own_epoch()");
++        // Storage takeover on 0x30000 removes bt5's alias and DOES evict it from img_pool_elem, while a later matching buffer re-enables it.
++        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "idle commit before bt5 takeover");
++        NVNtexture bt5_2d = {0}, bt5_new = {0};
++        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&epool, 0x30000);
++        CHECK(h_nvnTextureInitialize(&bt5_2d, &tb), "overlapping 2D texture for bt5 takeover initialized");
++        mtl_reg_tex(7, (const tex_t *)&bt5_2d, NULL);
++        table();
++        mtl_sub_begin();
++        os_unfair_lock_lock(&g_rmu);
++        irid5 = 0; iflags5 = 0; idead5 = 0;
++        igot5 = img_pool_elem(8, &rb_img, &irid5, NULL, &iflags5, &idead5);
++        os_unfair_lock_unlock(&g_rmu);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "post-takeover img_pool_elem submission completed");
++        CHECK(g_treg[8].evicted && !igot5 && !g_treg[8].view,
++              "img_pool_elem keeps retired buffer image evicted (dummy) after storage takeover removes its g_alias entry");
++        mtl_reg_tex(7, NULL, NULL);
++        h_nvnTextureFinalize(&bt5_2d);
++        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "idle commit before buffer reclaim");
++        CHECK(h_nvnTextureInitialize(&bt5_new, &bb), "replacement matching buffer texture initialized");
++        CHECK(tex_mtl_((const tex_t *)&bt5_new, NULL) != nil, "replacement matching buffer texture published in g_alias");
++        mtl_sub_begin();
++        os_unfair_lock_lock(&g_rmu);
++        irid5 = 0; iflags5 = 0; idead5 = 0;
++        igot5 = img_pool_elem(8, &rb_img, &irid5, NULL, &iflags5, &idead5);
++        os_unfair_lock_unlock(&g_rmu);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "post-reclaim img_pool_elem submission completed");
++        CHECK(igot5 && irid5 && !g_treg[8].evicted && own_peek_ref(sb5) == NULL,
++              "img_pool_elem resolves evicted retired buffer image once a matching buffer reclaims g_alias, clearing evicted without g_ghost");
++        h_nvnTextureFinalize(&bt5_new);
+ 
+         mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(8, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
+         h_nvnTextureFinalize(&bt4);
+@@ -523,6 +578,117 @@ int main(void) { @autoreleasepool {
+         table();
+         CHECK(g_pkg_uploads == ups0 + 1 && own_peek_ref(gsers[evicted_idle]) != NULL && !g_treg[eid].evicted,
+               "a real shader read re-uploads the ghost-evicted retired texture once and clears evicted");
++
++        // Pipelined / shared-backing regression: a ghost-trimmed retired texture whose NvPkg is still alive in g_pkg_share
++        // (e.g. held in g_deferred while the previous submission is in flight, or shared with another view) or whose GPU texture
++        // lives in g_alias must NOT be resurrected back into g_ghost by subsequent pool_walks.
++        NVNtexture shared_live = {0};
++        h_nvnTextureBuilderSetStorage(&gtb, (NVNmemoryPool *)&gpool, (ptrdiff_t)evicted_idle * 4096);
++        CHECK(h_nvnTextureInitialize(&shared_live, &gtb), "live texture sharing retired slot storage initialized");
++        h_nvnTextureWriteTexels(&shared_live, NULL, &r4, px);
++        // Materialize shared_live so g_pkg_share holds its NvPkg alive across ghost eviction of eid
++        CHECK(tex_mtl_((const tex_t *)&shared_live, NULL) != nil, "shared live texture materialized into g_pkg_share");
++        os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
++        // Touch all currently-present retired serials and re-materialize one previously-evicted sibling while all entries are fresh
++        // so g_ghost.n exceeds NGHOST before advancing the frame clock.
++        uint64_t *others = calloc(N, sizeof *others);
++        size_t nothers = 0;
++        for (int i = 0; i < N; i++) others[nothers++] = gsers[i];
++        own_ghost_touch_batch(others, nothers);
++        for (int i = 1; i < N; i++) {
++            if (i != evicted_idle && own_peek_ref(gsers[i]) == NULL) {
++                CHECK(tex_mtl_(&g_treg[ID_BASE + i].t, NULL) != nil, "re-materialized sibling to push g_ghost past NGHOST");
++                if (own_ghost_over_cap()) break;
++            }
++        }
++        CHECK(own_ghost_over_cap(), "g_ghost exceeds NGHOST before pipelined eviction check");
++        atomic_fetch_add(&g_cur_frame, GHOST_IDLE);
++        // Touch every retired serial except evicted_idle so gsers[evicted_idle] is the sole idle LRU entry when own_ghost_trim runs
++        nothers = 0;
++        for (int i = 0; i < N; i++) if (i != evicted_idle) others[nothers++] = gsers[i];
++        own_ghost_touch_batch(others, nothers);
++        free(others);
++        // Re-evict eid via own_ghost_trim while g_pkg_share still holds its NvPkg
++        mtl_sub_begin();
++        (void)table_current();
++        uint64_t f_ev = mtl_sub_commit();
++        CHECK(own_peek_ref(gsers[evicted_idle]) == NULL, "own_ghost_trim evicted the idle shared-backing retired serial");
++        // Do NOT wait for f_ev before the next submission's pool_walk (pipelined submissions)
++        uint64_t gputs_before = 0;
++        os_unfair_lock_lock(&g_smu); gputs_before = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        mtl_sub_begin();
++        (void)table_current();
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pipelined post-eviction submission completed");
++        CHECK(mtl_wait(f_ev, 5000000000ull), "prior eviction submission completed");
++        uint64_t gputs_after = 0;
++        os_unfair_lock_lock(&g_smu); gputs_after = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        CHECK(gputs_after == gputs_before && own_peek_ref(gsers[evicted_idle]) == NULL && g_treg[eid].evicted,
++              "pool_walk does not resurrect ghost-evicted retired texture even while g_pkg_share still holds its NvPkg");
++        // Same for a retired GPU texture backed by g_alias (non-packaged)
++        NVNtexture alias_ret = {0};
++        NVNtextureBuilder atb = {0}; h_nvnTextureBuilderSetDefaults(&atb);
++        h_nvnTextureBuilderSetFormat(&atb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetWidth(&atb, 8); h_nvnTextureBuilderSetHeight(&atb, 8);
++        h_nvnTextureBuilderSetFlags(&atb, NVN_TEXTURE_FLAGS_IMAGE);
++        h_nvnTextureBuilderSetStorage(&atb, (NVNmemoryPool *)&gpool, 0);
++        CHECK(h_nvnTextureInitialize(&alias_ret, &atb), "alias-backed retired texture initialized");
++        uint64_t aser = ((const tex_t *)&alias_ret)->serial;
++        int aid = ID_BASE + N;
++        mtl_reg_tex(aid, (const tex_t *)&alias_ret, NULL);
++        CHECK(tex_mtl_((const tex_t *)&alias_ret, NULL) != nil, "alias-backed texture materialized in g_alias");
++        h_nvnTextureFinalize(&alias_ret);
++        os_unfair_lock_lock(&g_rmu);
++        g_treg[aid].evicted = 1;
++        treg_drop_views(&g_treg[aid]);
++        pool_seen_clear(aid);
++        os_unfair_lock_unlock(&g_rmu);
++        os_unfair_lock_lock(&g_smu); gputs_before = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        table();
++        nvn_rbind img_b = {.dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .rw = 1};
++        uint64_t irid = 0; int iflags = 0, idead = 0;
++        os_unfair_lock_lock(&g_rmu);
++        int igot = img_pool_elem(aid, &img_b, &irid, NULL, &iflags, &idead);
++        os_unfair_lock_unlock(&g_rmu);
++        os_unfair_lock_lock(&g_smu); gputs_after = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        CHECK(igot == 0 && gputs_after == gputs_before && own_peek_ref(aser) == NULL && g_treg[aid].evicted,
++              "pool_walk and img_pool_elem do not resurrect ghost-evicted retired g_alias texture");
++        mtl_reg_tex(aid, NULL, NULL);
++        // Contrast: if a retired buffer texture ever entered g_ghost and is trimmed with OWN_NOTE_GHOST_EVICT while its g_alias backing is live,
++        // ser_sync must NOT mark it evicted and img_pool_elem must keep resolving it without re-entering g_ghost.
++        NVNtexture gbuf = {0};
++        NVNtextureBuilder gbtb = {0}; h_nvnTextureBuilderSetDefaults(&gbtb);
++        h_nvnTextureBuilderSetTarget(&gbtb, NVN_TEXTURE_TARGET_BUFFER);
++        h_nvnTextureBuilderSetFormat(&gbtb, NVN_FORMAT_R32F);
++        h_nvnTextureBuilderSetWidth(&gbtb, 64); h_nvnTextureBuilderSetHeight(&gbtb, 1);
++        h_nvnTextureBuilderSetStorage(&gbtb, (NVNmemoryPool *)&gpool, 4096);
++        CHECK(h_nvnTextureInitialize(&gbuf, &gbtb), "ghost-evict buffer texture initialized");
++        uint64_t gbuf_ser = ((const tex_t *)&gbuf)->serial;
++        mtl_reg_image(aid, (const tex_t *)&gbuf, NULL);
++        h_nvnTextureFinalize(&gbuf);
++        (void)tbuf_table();
++        id<MTLTexture> gbuf_mtl = (__bridge id<MTLTexture>)g_treg[aid].view;
++        CHECK(gbuf_mtl != nil && own_peek_ref(gbuf_ser) == NULL, "retired buffer texture materialized in g_alias without g_ghost");
++        tex_put(gbuf_ser, gbuf_mtl);
++        CHECK(own_peek_ref(gbuf_ser) != NULL && own_ghost_over_cap(), "retired buffer serial placed in g_ghost over cap");
++        atomic_fetch_add(&g_cur_frame, GHOST_IDLE);
++        own_ghost_touch_batch(gsers, N);
++        own_ghost_trim();
++        os_unfair_lock_lock(&g_smu); gputs_before = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        nvn_rbind gbuf_img_b = {.dtt = MTLTextureTypeTextureBuffer, .dpf = NVN_DPF_FLOAT, .rw = 1};
++        mtl_sub_begin();
++        os_unfair_lock_lock(&g_rmu);
++        (void)treg_ep();
++        int gbuf_keep = own_peek_ref(gbuf_ser) == NULL && !g_treg[aid].evicted;
++        irid = 0; iflags = 0; idead = 0;
++        igot = img_pool_elem(aid, &gbuf_img_b, &irid, NULL, &iflags, &idead);
++        os_unfair_lock_unlock(&g_rmu);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "post-ghost-evict img_pool_elem submission completed");
++        os_unfair_lock_lock(&g_smu); gputs_after = own_stats_locked().ghost_puts; os_unfair_lock_unlock(&g_smu);
++        CHECK(gbuf_keep && igot && irid && gputs_after == gputs_before,
++              "OWN_NOTE_GHOST_EVICT does not evict a retired buffer texture with live g_alias backing");
++        mtl_reg_tex(aid, NULL, NULL);
++        h_nvnTextureFinalize(&shared_live);
++
+         for (int i = 0; i < N; i++) mtl_reg_tex(ID_BASE + i, NULL, NULL);
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gpool);
+         free(gts); free(gsers); munmap(gm, glen);

@@ -92,13 +92,13 @@ enum MemoryFitLogic {
         case "files":
             return String(localized: "Le jeu peut utiliser \(gb(f.pool)) et le moteur environ \(gb(f.margin)) de plus, pour \(gb(f.ceiling)) donnés à l'app : sa mémoire passera dans des fichiers sur le stockage (plus lent, jusqu'à \(gb(f.pool)) d'espace).")
         case "files_forced":
-            return String(localized: "DM_GUEST_FILE=1 (env.txt) : la mémoire du jeu est dans des fichiers sur le stockage.")
+            return String(localized: "« Mémoire du jeu sur le stockage » est sur « Activé » : la mémoire du jeu est dans des fichiers.")
         case "host_over":
             return String(localized: "Ce jeu demande \(gb(f.pool)), cet \(device) en donne \(gb(f.ceiling)) à l'app : même avec sa mémoire en fichiers, le moteur seul (environ \(a)) dépasse la place libre. Il risque d'être fermé par iOS.")
         case "over":
             return String(localized: "Ce jeu demande \(gb(f.pool)) (\(a) avec le moteur), cet \(device) en donne \(gb(f.ceiling)) à l'app : il risque d'être fermé par iOS.")
         case "files_off":
-            return String(localized: "DM_GUEST_FILE=0 (env.txt) garde la mémoire du jeu en RAM : \(a) avec le moteur pour \(b) libres, il risque d'être fermé par iOS.")
+            return String(localized: "« Mémoire du jeu sur le stockage » est sur « Non » : \(a) en RAM avec le moteur pour \(b) libres, le jeu risque d'être fermé par iOS.")
         case "disk_refused":
             return String(localized: "Pas assez d'espace libre pour mettre la mémoire du jeu en fichiers (il faut 2 Go) : \(a) avec le moteur pour \(b) libres, il risque d'être fermé par iOS. Libère de l'espace.")
         case "disk_low":

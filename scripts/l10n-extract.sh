@@ -6,17 +6,14 @@
 #                                      or the one scripts/package-ipa.sh simulator left in build/DerivedData-simulator)
 #
 # Writes
-#   ios-app/HyperCore/Localization/keys.tsv                       the key list: table, key, French source, specifiers, kind, where used
+#   ios-app/HyperCore/Localization/keys.tsv                       the key list (its columns: the top of scripts/l10n.py)
 #   ios-app/HyperCore/Localization/fr.lproj/{Localizable,AppShortcuts,InfoPlist}.strings   every key maps to itself (generated, never edited)
-# The columns of keys.tsv are described at the top of scripts/l10n.py.  Phase 3 (the translators) fills en / es / zh-Hans from it;
-# scripts/check-l10n.sh compares their files with it.
+# scripts/check-l10n.sh compares the other languages' files with it.
 #
-# Why not `xcodebuild -exportLocalizations`: it builds the project for the device SDK and links it, and the Rust core, the C shim and the
-# OpenSSL framework are built per SDK by scripts/package-ipa.sh (simulator or device): with the simulator ones in build/ the link fails.
-# The compiler writes one .stringsdata per Swift file BEFORE the link (SWIFT_EMIT_LOC_STRINGS=YES, the same data the export reads), so this
-# script compiles only, tolerates a failing link, and stops on any Swift compile error.
-# It needs the generated project: scripts/package-ipa.sh simulator (once) leaves the symlinks the project refers to; this script sets
-# them itself when they are absent.
+# Not `xcodebuild -exportLocalizations`: it links for the device SDK, and the Rust core and frameworks are built per SDK by package-ipa.sh.
+# The compiler writes one .stringsdata per Swift file BEFORE the link, so this script compiles only, tolerates a failing link, and stops on
+# any Swift compile error.
+# It needs the generated project and its symlinks, which it sets itself when they are absent.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

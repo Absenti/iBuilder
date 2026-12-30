@@ -1,14 +1,12 @@
-//! The game framework images this process has `dlopen`'d, shared by the two places that load one: stage 5's boot (`boot::DlopenBoot`) and stage 3's in-process Oodle decoder
-//! (`oodle::InProcessOodleProvider`).
+//! The game framework images this process has `dlopen`'d, shared by the two places that load one: stage 5's boot (`boot::DlopenBoot`) and stage 3's in-process
+//! Oodle decoder (`oodle::InProcessOodleProvider`).
 //!
-//! iOS dyld never unloads a framework, and a second `dlopen` of the same path returns the image already loaded, whatever the file holds now. Both loaders use
-//! `Documents/DmGameProbe.framework/DmGameProbe`, which every build rewrites: after the Oodle decoder of game B was loaded, booting game C built since would have run B's image (and the
-//! decoder of a second Oodle game, the first one's). Each loader asks [`check`] before its `dlopen` and calls [`record`] after it: a path already loaded from another file is refused,
-//! with the way out (close the app and open it again). The Oodle decoder then loads a copy of the framework from a path of its own instead (`oodle::load_copy`): only the boot
-//! needs the new process.
+//! iOS dyld never unloads a framework, and a second `dlopen` of the same path returns the image already loaded, whatever the file holds now; both loaders use a
+//! path that every build rewrites. Each loader asks [`check`] before its `dlopen` and calls [`record`] after it: a path already loaded from another file is
+//! refused (close the app and open it again). The Oodle decoder then loads a copy of the framework from a path of its own instead (`oodle::load_copy`).
 //!
-//! A file is known by cheap facts (length, inode, modification time), plus its SHA-256 when the loader computed it (the Oodle decoder does): a slot's clone of the same binary has
-//! another inode, and is still accepted when both sides have the same digest.
+//! A file is known by its length, inode and modification time, plus its SHA-256 when the loader computed it: a slot's clone of the same binary has another
+//! inode, and is still accepted when both sides have the same digest.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -116,15 +114,53 @@ pub fn is_loaded_under(dir: &Path) -> bool {
         .any(|l| l.path.starts_with(&canon) || l.path.starts_with(dir))
 }
 
-/// Classify a raw `dlerror()` message from `dlopen` of `DmGameProbe.framework` into a short,
-/// actionable reason (the raw `dlerror()` is logged once separately under `dlopen detail:`).
-pub fn dlopen_failure_reason(msg: &str) -> String {
-    dlopen_failure_reason_with_cert(msg, None)
+/// Whether the dyld of iOS 26 can load the framework at `path`. Before it maps the segments it reads the first `__objc_imageinfo` of a segment named `__DATA*`
+/// at the section's vm address in the file as it lies (`ibuilder_macho::assemble::IMAGE_INFO_SEGMENT` has the whole story): `false` when that address is past
+/// the end of the file. `None`: the file cannot be read, or has no such section.
+pub fn loads_on_ios_26(path: &Path) -> Option<bool> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut head = [0u8; 32];
+    f.read_exact(&mut head).ok()?;
+    let u32_at = |b: &[u8], at: usize| {
+        b.get(at..at + 4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+    };
+    if u32_at(&head, 0)? != 0xfeed_facf {
+        return None;
+    }
+    let (ncmds, size) = (u32_at(&head, 16)?, u32_at(&head, 20)? as usize);
+    if size > 1 << 20 {
+        return None;
+    }
+    let mut cmds = vec![0u8; size];
+    f.read_exact(&mut cmds).ok()?;
+    let mut at = 0usize;
+    for _ in 0..ncmds {
+        let (cmd, n) = (u32_at(&cmds, at)?, u32_at(&cmds, at + 4)? as usize);
+        if n < 8 {
+            return None;
+        }
+        // LC_SEGMENT_64: name at 8, section count at 64, 80 bytes a section from 72 (its name first, its address at 32)
+        if cmd == 0x19 && cmds.get(at + 8..at + 24)?.starts_with(b"__DATA") {
+            for i in 0..u32_at(&cmds, at + 64)? as usize {
+                let s = cmds.get(at + 72 + 80 * i..at + 152 + 80 * i)?;
+                if &s[..16] == b"__objc_imageinfo" {
+                    let addr = u64::from(u32_at(s, 32)?) | u64::from(u32_at(s, 36)?) << 32;
+                    return Some(addr.checked_add(8).is_some_and(|end| end <= len));
+                }
+            }
+        }
+        at += n;
+    }
+    None
 }
 
-/// Same as [`dlopen_failure_reason`], with optional knowledge of whether a signing certificate
-/// (`.p12`) was imported (`Some(true)`), absent (`Some(false)`), or unknown (`None`), so the
-/// message distinguishes "no certificate" from "wrong certificate".
+/// Classify a raw `dlerror()` message from `dlopen` of `DmGameProbe.framework` into a short,
+/// actionable reason (the raw `dlerror()` is logged once separately under `dlopen detail:`).
+/// `has_cert`: a signing certificate (`.p12`) was imported (`Some(true)`), absent (`Some(false)`),
+/// or unknown (`None`), so the message distinguishes "no certificate" from "wrong certificate".
 pub fn dlopen_failure_reason_with_cert(msg: &str, has_cert: Option<bool>) -> String {
     let lower = msg.to_ascii_lowercase();
     if lower.contains("different team ids") || lower.contains("team id") {
@@ -207,6 +243,53 @@ pub(crate) fn test_guard() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
+    /// A Mach-O of `len` bytes with one segment `seg` that holds one section `sec` at `addr`.
+    fn macho(seg: &str, sec: &str, addr: u64, len: usize) -> Vec<u8> {
+        let mut b = vec![0u8; len];
+        let put =
+            |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut b, 0, 0xfeed_facf);
+        put(&mut b, 16, 2);
+        put(&mut b, 20, 8 + 152);
+        put(&mut b, 32, 0x2a); // another command first
+        put(&mut b, 36, 8);
+        put(&mut b, 40, 0x19);
+        put(&mut b, 44, 152);
+        b[48..48 + seg.len()].copy_from_slice(seg.as_bytes());
+        put(&mut b, 104, 1);
+        b[112..112 + sec.len()].copy_from_slice(sec.as_bytes());
+        b[144..152].copy_from_slice(&addr.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn ios_26_loads_a_framework_whose_image_info_is_in_the_file() {
+        let d = ibuilder_testkit::temp_dir().join(format!("ibnx-ios26-{}", std::process::id()));
+        let check = |b: &[u8]| {
+            std::fs::write(&d, b).unwrap();
+            loads_on_ios_26(&d)
+        };
+        const I: &str = "__objc_imageinfo";
+        assert_eq!(check(&macho("__DATA_OBJCINFO", I, 248, 256)), Some(true));
+        assert_eq!(check(&macho("__DATA_CONST", I, 249, 256)), Some(false));
+        assert_eq!(
+            check(&macho("__DATA_CONST", I, 0x2ff8_c000, 256)),
+            Some(false),
+            "every framework of 0.2.7 and before"
+        );
+        assert_eq!(check(&macho("__DATA_CONST", I, u64::MAX, 256)), Some(false));
+        assert_eq!(
+            check(&macho("__TEXT", I, 8, 256)),
+            None,
+            "dyld does not look there"
+        );
+        assert_eq!(check(&macho("__DATA", "__objc_const", 8, 256)), None);
+        assert_eq!(check(&macho("__DATA", I, 8, 256)[..100]), None, "cut");
+        assert_eq!(check(b"not a framework"), None);
+        assert_eq!(loads_on_ios_26(Path::new("/nonexistent")), None);
+        let _ = std::fs::remove_file(&d);
+    }
+
     fn id(path: &str, len: u64, ino: u64, mtime_ns: i128, sha: Option<u8>) -> FwId {
         FwId {
             path: PathBuf::from(path),
@@ -271,6 +354,7 @@ mod tests {
 
     #[test]
     fn dlopen_failure_reason_classifies_real_log_and_cases() {
+        let dlopen_failure_reason = |msg: &str| dlopen_failure_reason_with_cert(msg, None);
         // Exact dlerror text from user log S7cX8KWf.txt (line 1, after "Oodle: dlopen(...) failed: ")
         let real_log = "dlopen(<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe, 0x0006): tried: '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (code signature invalid in <68B0E3CE-DC65-3477-B4F4-D463B652325E> '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (errno=1) sliceOffset=0x00000000, codeBlobOffset=0x068116E0, codeBlobSize=0x0015B000), '/private/preboot/Cryptexes/OS<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (no such file), '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (code signature invalid in <68B0E3CE-DC65-3477-B4F4-D463B652325E> '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (errno=1) sliceOffset=0x00000000, codeBlobOffset=0x068116E0, codeBlobSize=0x0015B000), '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (code signature invalid in <68B0E3CE-DC65-3477-B4F4-D463B652325E> '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (errno=1) sliceOffset=0x00000000, codeBlobOffset=0x068116E0, codeBlobSize=0x0015B000), '/private/preboot/Cryptexes/OS<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (no such file), '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (code signature invalid in <68B0E3CE-DC65-3477-B4F4-D463B652325E> '<container>/Documents/Data/Application/DC4C448F-23C7-4C24-B5C1-4CFC4AAD8E10/Documents/DmGameProbe.framework/DmGameProbe' (errno=1) sliceOffset=0x00000000, codeBlobOffset=0x068116E0, codeBlobSize=0x0015B000)";
         let expected_unknown = "iOS refused the signature of the game's framework: either no signing certificate (.p12) is imported in this app (or this build was made with JIT and launched without JIT), or the imported .p12 does not match the one this app was installed with -- relaunch with JIT enabled, or import the right .p12 (Settings > Certificate (.p12), SideStore or LiveContainer 1 tap), reopen the app and re-sign or build again";

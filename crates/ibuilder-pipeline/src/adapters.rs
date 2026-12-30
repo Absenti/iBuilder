@@ -1,8 +1,6 @@
-//! The seams where the stage workers plug in. Each trait is one thing the Python chain called out to (`patch_nso.py` through
-//! `pyrewrite_driver.run_once`, `assemble.py`, `_dmgameapp.sign`, `shader_device.py`, `profile_derive.py`, `pack_nup.py`,
-//! `settings.py`, `_dmgameapp.boot`). The other crates (`ibuilder-rewrite`, `ibuilder-macho`, `ibuilder-sign`, `ibuilder-shader`,
-//! `ibuilder-profile`, `ibuilder-pack`) are wired in by `ibuilder-cli`'s adapters (and, for the app, by the FFI crate); this crate
-//! depends on none of them, so it builds and tests alone. `Unwired` adapters fail with a message that names the missing crate.
+//! The seams where the stage workers plug in: each trait is one thing the Python chain called out to. `ibuilder-cli`'s adapters
+//! wire the stage crates in (the FFI crate for the app); this crate depends on none of them, so it builds and tests alone.
+//! `Unwired` adapters fail with a message that names the missing crate.
 
 use crate::config::Config;
 use crate::ctx::View;
@@ -21,11 +19,9 @@ pub trait NupReader: Send + Sync {
     fn extract_nup(&self, v: &View<'_>) -> Result<String>;
 }
 
-/// `extract_nsp`: the game's own container -- a `.nsp` (PFS0 of NCAs) or a `.xci` (a HEAD header and a root HFS0) -- into the same layout a `.nup` read leaves
-/// (`extract/ExeFS`, `extract/RomFS.img`, `control.nacp`, `icon.jpg`). The adapter reads `v.cfg`'s `nsp` (the file, whatever its extension: the container is detected, not
-/// taken from the name) and `keys` (a `prod.keys`), `v.docs` for the fallback extraction folder, and logs through `v.log`. Returns the title id as 16 upper-case hex digits.
-///
-/// This is the seam `hc-vfs` plugs into (its `extract::extract_to`), so this crate keeps depending on no stage crate and `hc-vfs` depends on none of the pipeline.
+/// The game's own container (a `.nsp` or a `.xci`, detected from its content) into the same layout a `.nup` read leaves (`extract/ExeFS`, `extract/RomFS.img`,
+/// `control.nacp`, `icon.jpg`): the seam `hc-vfs` plugs into. The adapter reads `v.cfg`'s `nsp` and `keys` (a `prod.keys`), and `v.docs` for the fallback
+/// extraction folder. Returns the title id as 16 upper-case hex digits.
 pub trait NspReader: Send + Sync {
     fn extract_nsp(&self, v: &View<'_>) -> Result<String>;
 }
@@ -65,6 +61,8 @@ pub struct RewriteRequest<'a> {
     pub exefs_orig: Option<&'a Path>,
     /// Optional directory holding Atmosphère cheat files (`<build_id_16>.txt`) to bake into `main` as trampolines.
     pub cheat_dir: Option<&'a Path>,
+    /// The title whose rules and tables apply, for another program of a collection; `None`: the config's profile.
+    pub title_id: Option<&'a str>,
 }
 
 pub trait Rewriter: Send + Sync {
@@ -314,6 +312,14 @@ pub trait OodleProvider: Send + Sync {
     ) -> Result<Box<dyn OodleSession>>;
 }
 
+/// The format readers installed over the air (docs/OTA-READERS.md) a run may use: `Documents`, where their signed packs are, and the publishers the player trusts (config `format_readers`: full
+/// fingerprints). The backend checks every pack again, at every use.
+#[derive(Clone, Copy, Debug)]
+pub struct FormatReaders<'a> {
+    pub docs: &'a Path,
+    pub trusted: &'a str,
+}
+
 pub struct SplitRequest<'a> {
     pub romfs: &'a Path,
     pub main_nso: &'a Path,
@@ -333,13 +339,22 @@ pub struct SplitRequest<'a> {
     pub gate: &'a Arc<ShaderMemoryGate>,
     /// optional Oodle / LZ5 decoder callback when the game's containers use Oodle
     pub oodle: Option<OodleDecodeFn>,
+    /// without `oodle`: blocks that only DLC shader archives hold and the built-in decoder cannot read leave those shaders out instead of failing with
+    /// [`DLC_MISSES_ONLY`] (the game's decoder was tried, or cannot be had). A collection's other programs that only that decoder reads are then left out too
+    pub dlc_shaders_optional: bool,
     /// optional runtime GLSLC capture directory (`DM_GLSLC_CAPTURE` / `<game_dir>/glslc_capture`)
     pub glslc_capture: Option<&'a Path>,
     /// optional `glslc_play.json` list of runtime-captured GLSLC outputs
     pub glslc_play: Option<&'a Path>,
     /// the files no reader opens are searched byte by byte whatever the game's format (`shaderpack::shader_carve_wanted`, recorded in `pack.txt` from the same value)
     pub carve: bool,
+    /// None: no format reader but the app's own
+    pub format_readers: Option<FormatReaders<'a>>,
 }
+
+/// In a split's error: every block the built-in Oodle decoder could not read is in a DLC's shader archives, so the game can be built without them
+/// ([`SplitRequest::dlc_shaders_optional`]).
+pub const DLC_MISSES_ONLY: &str = "(all in DLC shader archives)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SplitResult {
@@ -364,6 +379,8 @@ pub struct BuildRequest<'a> {
     pub tools: &'a ShaderTools,
     /// emit AIR (`.metallib`, `.metal` fallback) rather than `.metal` only: stage 3's `shaderpack::air_emit_wanted`, which pack.txt records as its `air_emit` row
     pub air_emit: bool,
+    /// the shaders whose converted library Metal refused on this device (`shaders::air_refused`): kept as `.metal`
+    pub air_refused: &'a std::collections::BTreeSet<String>,
 }
 
 pub struct LiveEntry {
@@ -384,6 +401,9 @@ pub struct LiveRequest<'a> {
     /// emit AIR as the library this translation joins was built (its pack.txt `air_emit` row, `shaders::pack_air_emit`), whatever the settings say by now:
     /// the translation-cache key includes it, so a live translation made otherwise would neither match the pack nor share its cache entries
     pub air_emit: bool,
+    /// None: shaders the library lacks. Some, with the folder of the learned shaders: shaders the game has as converted libraries that Metal refused, whose Metal text is asked for
+    /// (`LiveResult::files` then holds `.metal` files only, and `air_emit` says nothing)
+    pub refused: Option<&'a Path>,
 }
 
 #[derive(Default)]
@@ -418,20 +438,38 @@ pub trait ShaderBackend: Send + Sync {
     ) -> Option<String> {
         None
     }
+    /// What the format readers installed over the air say of a library whose split is current for the app's own readers: `Stale` (why, after « was ... »), `Kept` with the `split-ota` row that
+    /// replaces its own (they recognise none of its files: not looked at again), or None. `had`, `unknown`: the `ota` and `unknown` rows of its record.
+    fn format_readers_verdict(
+        &self,
+        _readers: &FormatReaders<'_>,
+        _had: &str,
+        _unknown: Option<&str>,
+        _romfs: &Path,
+        _dlc: &[PathBuf],
+    ) -> Option<crate::shaders::SplitVerdict> {
+        None
+    }
+    /// The files of a game no reader recognises, one line a kind: what a missing format reader would be written from. For the log of a game without shaders.
+    fn unknown_containers(&self, _romfs: &Path, _dlc: &[PathBuf]) -> Vec<String> {
+        Vec::new()
+    }
     /// Fingerprint of the on-device AIR compiler (`ibuilder_air::COMPILER_FP`), when present.
     fn air_compiler_fp(&self) -> Option<String> {
         None
     }
-    /// Makes the game's RomFS (`romfs`, the config's `romfs`) readable by this backend's readers before stage 3 reads it: a DirectArchive image
-    /// (`DMROMFS2`, its data in the game's container) gets its sidecar opened with the run's keys and registered, so the split, the probe and the
-    /// GL / Vulkan layer read the game's bytes and never the image's hole. `Ok(Some(line))`: done now, `line` for the log; `Ok(None)`: nothing to do;
-    /// `Err`: the image cannot be read (its sidecar missing or refused), by name. Default: nothing to do.
+    /// Makes the game's RomFS readable by this backend's readers before stage 3: a DirectArchive image (`DMROMFS2`, its data in the game's container)
+    /// gets its sidecar opened with the run's keys and registered, so nobody reads the image's hole. `Ok(Some(line))`: done now, `line` for the log;
+    /// `Ok(None)`: nothing to do; `Err`: the image cannot be read, by name.
     fn prepare_romfs(&self, _romfs: &Path, _v: &View<'_>) -> Result<Option<String>> {
         Ok(None)
     }
     fn split(&self, req: &SplitRequest<'_>, log: &dyn Log) -> Result<SplitResult>;
     /// Translate and write the library image; returns its path (`b-<chain>.img`).
     fn build(&self, req: &BuildRequest<'_>, progress: &mut dyn FnMut(&str)) -> Result<PathBuf>;
+    /// A finished build leaves its single-file cache whole when the cache is not kept, since stage 3 removes it right after; called when it stays on the drive after all
+    /// (a pause or a failure after the translation, another paused build): it is cut back to its limit.
+    fn compact_left_cache(&self, _cas: &Path, _chain: &str) {}
     /// Shaders the running game lacks, translated while it plays (paches/0008).
     fn live_translate(&self, req: &LiveRequest<'_>, log: &dyn Log) -> Result<LiveResult>;
     /// The engine's `finish()` rewrite sequence (`tools/shader_post.py`) over a captured manifest; returns its rc.
@@ -594,7 +632,6 @@ pub trait LauncherBase: Send + Sync {
         main_dir: &Path,
         control: &Path,
         gfxapi: &str,
-        derived_root: Option<&Path>,
     ) -> Result<serde_json::Value>;
 }
 

@@ -28,7 +28,12 @@ pub fn package_entry(
     ctl: &[u8],
     code: &[u8],
 ) -> Result<LiveEntry, String> {
-    if ctl.len() < 0x80 || code.len() < 0x10 {
+    let min_ctl = if nvn2_ctl(ctl) {
+        crate::ctl::NVN2_KEY_CTL
+    } else {
+        0x80
+    };
+    if ctl.len() < min_ctl || code.len() < 0x10 {
         return Err(format!(
             "control section of {} bytes, code area of {}",
             ctl.len(),
@@ -157,6 +162,45 @@ mod tests {
         let ckey = skey(&rules, &cctl, &ccode).unwrap();
         let e = package_entry(&rules, &ckey, &cctl, &ccode).unwrap();
         assert_eq!((e.stage, e.facts), (St::Cs, Some(([32, 1, 1], 32))));
+    }
+
+    #[test]
+    fn nvn2_live_accepts_72_byte_control_section() {
+        let rules = KeyRules::default();
+        let mk_nvn2 = |sph_type: u32| {
+            let mut ctl = vec![0u8; crate::ctl::NVN2_KEY_CTL];
+            ctl[..4].copy_from_slice(&CTL_MAGIC);
+            ctl[4..8].copy_from_slice(&0xc9u32.to_le_bytes());
+            ctl[0x38..0x3c].copy_from_slice(&0x80u32.to_le_bytes());
+            ctl[0x40..0x44].copy_from_slice(&0x80u32.to_le_bytes());
+            ctl[0x44..0x48].copy_from_slice(&0x80u32.to_le_bytes());
+            let mut code = vec![0u8; 0x80];
+            code[..4].copy_from_slice(&((sph_type << 10) | 1).to_le_bytes());
+            (ctl, code)
+        };
+        let (vctl, vcode) = mk_nvn2(1);
+        let vkey = skey(&rules, &vctl, &vcode).unwrap();
+        let ve = package_entry(&rules, &vkey, &vctl, &vcode).unwrap();
+        assert_eq!((ve.stage, ve.facts), (St::Vs, None));
+        assert_eq!(ve.record, record(&vkey, &vctl, &vcode).unwrap());
+
+        let (pctl, pcode) = mk_nvn2(5);
+        let pkey = skey(&rules, &pctl, &pcode).unwrap();
+        let pe = package_entry(&rules, &pkey, &pctl, &pcode).unwrap();
+        assert_eq!((pe.stage, pe.facts), (St::Ps, None));
+
+        // 71-byte NVN2 control section is still refused.
+        assert_eq!(
+            package_entry(&rules, &vkey, &vctl[..0x47], &vcode).unwrap_err(),
+            "control section of 71 bytes, code area of 128"
+        );
+        // 72-byte non-NVN2 control section is still refused (< 0x80).
+        let mut nvn1 = vctl.clone();
+        nvn1[4] = 0;
+        assert_eq!(
+            package_entry(&rules, &vkey, &nvn1, &vcode).unwrap_err(),
+            "control section of 72 bytes, code area of 128"
+        );
     }
 
     #[test]

@@ -1,0 +1,148 @@
+# 1026-save-sync-keep-ask-for-non-selected-users
+#
+# Point: C2-05-1 (engine half). Local fix for iBuilderNX (no upstream commit).
+#
+# When DM_SAVE_SYNC_CHOICE is set (ask, cloud:<hash>, local:<hash>, local:none), mount_once_user cleared any choice other than
+# CH_OFFLINE to CH_NONE for accounts other than the preselected one (!allow_choice). That silently switched those accounts to
+# Auto mode, where the newer file overwrites the other without asking.
+#
+# Fix: for !allow_choice, keep CH_OFFLINE and CH_NONE as they are, and turn any other choice (ask, cloud:<hash>, local:<hash>,
+# local:none) into CH_ASK with chosen cleared so a choice made for the preselected account never applies to another account and
+# neither save is overwritten unasked. save_sync_report_user(int) keeps its signature unchanged.
+#
+# Tests BEFORE -> AFTER: t_save_sync (section 23b added) 370 checks, 3 failed -> 370 checks, 0 failed.
+
+diff --git a/dm/host/save_sync.c b/dm/host/save_sync.c
+index 5b1942d..b1b91d5 100644
+--- a/dm/host/save_sync.c
++++ b/dm/host/save_sync.c
+@@ -1348,7 +1348,8 @@ static int mount_once_user(const char *save, const char *title, int user, int al
+     clean_backup_staging(save);
+     if (!cloud_file_user(title, user, cloud, sizeof cloud)) { keep_start_copy_n(save, nfolders, NULL); return 0; }
+     choice_kind choice = read_choice(chosen);
+-    if (!allow_choice && choice != CH_OFFLINE) { choice = CH_NONE; chosen[0] = 0; }
++    // Keep CH_ASK for non-selected accounts when the front end asks: a choice made for the picked account must never apply here, nor fall back to Auto
++    if (!allow_choice && choice != CH_OFFLINE && choice != CH_NONE) { choice = CH_ASK; chosen[0] = 0; }
+     if (choice == CH_OFFLINE) {
+         SLOG("the player chose to play with this device's save without the cloud's; it is not sent until it has been compared with the cloud's");
+         keep_start_copy_n(save, nfolders, NULL);
+diff --git a/dm/host/tests/t_save_sync.c b/dm/host/tests/t_save_sync.c
+index 5b909b2..d86e936 100644
+--- a/dm/host/tests/t_save_sync.c
++++ b/dm/host/tests/t_save_sync.c
+@@ -1673,6 +1673,115 @@ int main(int argc, char **argv) {
+         }
+         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
+     }
++    printf("(23b) C2-05-1: non-preselected user keeps CH_ASK instead of falling back to Auto\n");
++    {
++        char r23[1200], A23[1200], B23[1200], B23_u2[1200], c23[1200], cf23[1400], fB[1400], rep23[1024] = "", ch[64];
++        const uint64_t uid2[2] = {DM_UID0 + 1, DM_UID1};
++        snprintf(r23, sizeof r23, "%s/c2051", root);
++        snprintf(A23, sizeof A23, "%s/A/save", r23); snprintf(B23, sizeof B23, "%s/B/save", r23);
++        snprintf(B23_u2, sizeof B23_u2, "%s_user2", B23);
++        snprintf(c23, sizeof c23, "%s/cloud", r23);
++        snprintf(cf23, sizeof cf23, "%s/%s/save_user2.dmsync", c23, id);
++        snprintf(fB, sizeof fB, "%s/slot.txt", B23_u2);
++        mkd(A23); mkd(B23); mkd(c23);
++        setenv("DM_SAVE", A23, 1); CHECK(dm_account_create_user(1) == 0, "c2051: register user 2 on A");
++        setenv("DM_SAVE", B23, 1); CHECK(dm_account_create_user(1) == 0, "c2051: register user 2 on B");
++        unsetenv("DM_SAVE");
++        // Seed both devices at v1 on user 2, then diverge: A uploads a2 (older), B saves b2 (newer) offline
++        int st = 0; pid_t p;
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", A23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "2", 1); unsetenv("DM_SAVE_SYNC_CHOICE");
++            if (h_fs_MountSave("u2", uid2) != RES_OK || stage_ver("u2:/slot.txt", "v1") || h_fs_Commit("u2") != RES_OK || save_sync_flush(10000) != 1) _exit(1);
++            _exit(0);
++        }
++        waitpid(p, &st, 0);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "c2051: A uploads v1");
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", B23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "2", 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
++            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
++            _exit(0);
++        }
++        waitpid(p, &st, 0);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(fB, "v1"), "c2051: B pulls v1");
++        // A saves a2 (older timestamp) and uploads
++        snprintf(q, sizeof q, "%s_user2/slot.txt", A23);
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", A23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "2", 1); unsetenv("DM_SAVE_SYNC_CHOICE");
++            if (h_fs_MountSave("u2", uid2) != RES_OK || stage_ver("u2:/slot.txt", "a2") || h_fs_Commit("u2") != RES_OK || save_sync_flush(10000) != 1) _exit(1);
++            _exit(0);
++        }
++        waitpid(p, &st, 0);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "c2051: A uploads a2");
++        // Ensure B's b2 is strictly newer than a2 so Auto mode would overwrite a2
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", B23, 1); unsetenv("DM_SAVE_SYNC"); setenv("DM_USER", "2", 1);
++            if (h_fs_MountSave("u2", uid2) != RES_OK || stage_ver("u2:/slot.txt", "b2") || h_fs_Commit("u2") != RES_OK) _exit(1);
++            _exit(0);
++        }
++        waitpid(p, &st, 0);
++        set_mtime(fB, time(NULL) + 120);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(fB, "b2"), "c2051: B saves newer b2 offline");
++        CHECK(!launcher_report(B23_u2, c23, 1, 2000, rep23, sizeof rep23) && strstr(rep23, "conflict=1"), "c2051: report sees conflict on user 2");
++        // Launch B with preselected DM_USER=1 (so user 2 has allow_choice=0) and ask / local:<hash> / cloud:<hash>
++        const char *modes[3];
++        modes[0] = "ask";
++        snprintf(ch, sizeof ch, "%s", choice_of("local", cf23)); modes[1] = ch;
++        static char ch_c[64]; snprintf(ch_c, sizeof ch_c, "%s", choice_of("cloud", cf23)); modes[2] = ch_c;
++        for (int mi = 0; mi < 3; mi++) {
++            fflush(stdout); fflush(stderr);
++            p = fork();
++            if (!p) {
++                setenv("DM_SAVE", B23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "1", 1); setenv("DM_SAVE_SYNC_CHOICE", modes[mi], 1);
++                if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
++                _exit(save_sync_flush(10000) == 1 ? 0 : NOT_SENT);
++            }
++            waitpid(p, &st, 0);
++            int rc23 = WIFEXITED(st) ? WEXITSTATUS(st) : 99;
++            CHECK(rc23 == NOT_SENT && same(fB, "b2") && cloud_has(cf23, r23, "slot.txt", "a2"),
++                  "c2051: user 2 (!allow_choice) with '%s' keeps both sides untouched (rc=%d)", modes[mi], rc23);
++        }
++        // Only cloud changed with ask on !allow_choice still pulls cleanly
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", B23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "1", 1); unsetenv("DM_SAVE_SYNC_CHOICE");
++            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
++            _exit(save_sync_flush(10000) == 1 ? 0 : NOT_SENT);
++        }
++        waitpid(p, &st, 0);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && cloud_has(cf23, r23, "slot.txt", "b2"), "c2051: unset choice (Auto) still sends newer b2");
++        backup_of(B23_u2, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/slot.txt", back);
++        CHECK(*back && same(q, "a2"), "c2051: Auto backed up replaced cloud save a2");
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", A23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "1", 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
++            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
++            _exit(0);
++        }
++        waitpid(p, &st, 0);
++        snprintf(q, sizeof q, "%s_user2/slot.txt", A23);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(q, "b2"), "c2051: only-cloud-changed on !allow_choice with ask still pulls cleanly");
++        // offline stays offline on !allow_choice
++        fflush(stdout); fflush(stderr);
++        p = fork();
++        if (!p) {
++            setenv("DM_SAVE", B23, 1); setenv("DM_SAVE_SYNC", c23, 1); setenv("DM_USER", "1", 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
++            if (h_fs_MountSave("u2", uid2) != RES_OK || stage_ver("u2:/slot.txt", "b3") || h_fs_Commit("u2") != RES_OK) _exit(1);
++            _exit(save_sync_flush(10000) == 1 ? 0 : NOT_SENT);
++        }
++        waitpid(p, &st, 0);
++        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == NOT_SENT && cloud_has(cf23, r23, "slot.txt", "b2"), "c2051: offline on !allow_choice sends nothing");
++        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
++    }
+     printf("(24) a save the game erased\n");
+     {   char H[1200], G[1200], cloud9[1200], cf9[1400], ln9[2048], sf[1300], sync[256];
+         snprintf(H, sizeof H, "%s/iphone9/save", root); snprintf(G, sizeof G, "%s/mac10/save", root);

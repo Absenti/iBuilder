@@ -4189,10 +4189,7 @@ fn locate_unreal_movie_end_marker(module: &mut Image) -> Result<(i64, Found), Ma
             let (mut vt_src, mut vt_60, mut x0_src) = (None, None, None);
             for j in (k.saturating_sub(11)..k).rev() {
                 let wj = fws[j];
-                if is_pc_relative(wj)
-                    || matches!(wj & 0xffff_fc1f, 0xd63f_0000 | 0xd61f_0000)
-                    || is_ret_word(wj)
-                {
+                if is_branch_or_ret(wj) {
                     break;
                 }
                 if (wj & 0xffc0_03e0) == 0x9100_03e0 && matches!(wj & 31, 1..=4) {
@@ -4809,6 +4806,7 @@ mod tests {
                 others: Vec::new(),
             }),
             scratch,
+            fps_mode: 0,
             suffix: "",
             stat: "stub",
         };
@@ -5141,6 +5139,62 @@ mod tests {
             assert_eq!(vm.pending.len(), 6);
             assert!(vm.executed.is_empty());
         }
+    }
+
+    /// The arguments of the decoder's call are looked for past an `adrp`, as `_relative` of the engine's tools does: only a branch ends the straight line
+    #[test]
+    fn locate_unreal_movie_end_marker_walks_across_adrp() {
+        let mut ws = vec![0xd503_201fu32; 41];
+        ws[0] = 0x9000_0015; // adrp x21, the page of the shared interval
+        ws[2..12].copy_from_slice(&[
+            0xf940_0288, // ldr x8, [x20]
+            0x9100_23e1, // add x1, sp, #8
+            0x9100_43e2, // add x2, sp, #0x10: the timestamp
+            0x9000_0016, // adrp x22
+            0x9100_33e3, // add x3, sp, #0xc: the flags
+            0x9100_13e4, // add x4, sp, #4: what remains
+            0xf940_3108, // ldr x8, [x8, #0x60]
+            0xaa14_03e0, // mov x0, x20
+            0xd63f_0100, // blr x8
+            0x3500_03a0, // cbnz w0, the end
+        ]);
+        ws[12..23].copy_from_slice(&[
+            0xf940_1269, // ldr x9, [x19, #0x20]: the video decoder
+            0xeb14_013f, // cmp x9, x20
+            0x5400_0060, // b.eq the video timing
+            0xf940_0bea, // ldr x10, [sp, #0x10]
+            0x1400_0008, // b the queue
+            0x3940_4269, // ldrb w9, [x19, #0x10]: the site
+            0xf940_0beb, // ldr x11, [sp, #0x10]
+            0xf940_22ac, // ldr x12, [x21, #0x40]
+            0xcb0c_016d, // sub x13, x11, x12
+            0xf900_22ab, // str x11, [x21, #0x40]
+            0xaa0b_03ea, // mov x10, x11
+        ]);
+        ws[24..32].copy_from_slice(&[
+            0x5280_0009, // mov w9, #0
+            0xd503_3bbf, // dmb ish
+            0xb940_0fee, // ldr w14, [sp, #0xc]
+            0x7100_11df, // cmp w14, #4
+            0xd503_201f,
+            0xb940_07ef, // ldr w15, [sp, #4]
+            0x7100_01ff, // cmp w15, #0
+            0x54ff_fc6c, // b.gt the call's arguments
+        ]);
+        ws[40] = 0xd65f_03c0;
+        let locate = |ws: &[u32]| {
+            let mut img = vec![0u8; 0x1000];
+            for (i, w) in ws.iter().enumerate() {
+                put32(&mut img, 0x100 + 4 * i, *w);
+            }
+            img[0x800..0x811].copy_from_slice(b"_ZN5movie7Decoder");
+            let end = 0x100 + 4 * ws.len() as i64;
+            let mut module = Image::from_functions(&img, 0x400, vec![(0x100, end)]);
+            locate_unreal_movie_end_marker(&mut module).map(|(at, _)| at)
+        };
+        assert_eq!(locate(&ws).ok(), Some(0x100));
+        ws[5] = 0xb400_0048; // cbz x8: a branch ends the walk
+        assert!(locate(&ws).is_err());
     }
 
     #[test]

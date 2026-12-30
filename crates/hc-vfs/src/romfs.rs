@@ -1,10 +1,9 @@
 //! RomFS: the game's asset tree, and the hash layer that hides it.
 //!
-//! **No magic at the image start** — the header is a table of offsets, so a reader that looks for
-//! `IVFC` or `-rom` at offset 0 of the section finds nothing and wrongly concludes the decryption
-//! failed.  The `IVFC` lives one layer up: the NCA fs-header's RomFS superblock (fs-header + 0x8,
-//! 0x138 bytes) is a *HierarchicalIntegrity* header whose levels give the logical offset of the
-//! image inside the section:
+//! **No magic at the image start**: the header is a table of offsets. The `IVFC` lives one layer
+//! up: the NCA fs-header's RomFS superblock (fs-header + 0x8, 0x138 bytes) is a
+//! *HierarchicalIntegrity* header whose levels give the logical offset of the image inside the
+//! section:
 //!
 //! ```text
 //! superblock 0x00 "IVFC"        0x14 max-layers (informational: 7 on real NCAs)
@@ -14,10 +13,8 @@
 //! ```
 //!
 //! Only six level headers fit, so the table is walked until it stops being monotonic; the **last
-//! level is the data level**, and its `logical offset` is where the RomFS image starts (0x14000 on
-//! the measured MK8D and Grizzy control NCAs — five 16 KiB hash blocks before it).
-//!
-//! The image itself (measured, 0x50-byte header):
+//! level is the data level**, and its `logical offset` is where the RomFS image starts. The image
+//! itself (0x50-byte header):
 //!
 //! ```text
 //! 0x00 u64 header length (0x50)   0x18 u64 dir-meta offset   0x38 u64 file-meta offset
@@ -26,12 +23,10 @@
 //! ```
 //!
 //! `DirMeta` (0x18 + name, offsets relative to the **dir-meta table**): `parent, sibling, child,
-//! file, hash`, `u32 name_len`, name padded to 4.  `FileMeta` (0x20 + name, offsets relative to the
-//! **file-meta table**): `parent, sibling, u64 offset (from data_offset), u64 size, u32 hash`,
-//! `u32 name_len`.  The two bases differ — using the dir-meta base for file entries silently reads
-//! directory records as files.  On the measured control NCAs the metadata tables sit *after* the
-//! file data (data at image+0x200, tables at image+0x15e4c0), which is why a reader must trust
-//! `data_offset` rather than assume an ordering.
+//! file, hash`, `u32 name_len`, name padded to 4. `FileMeta` (0x20 + name, offsets relative to the
+//! **file-meta table**): `parent, sibling, u64 offset (from data_offset), u64 size, u32 hash`, `u32
+//! name_len`. The metadata tables may sit *after* the file data: a reader must trust `data_offset`
+//! rather than assume an ordering.
 
 #![deny(unsafe_code)]
 
@@ -180,12 +175,12 @@ pub struct IvfcReport {
     pub master_ok: bool,
 }
 
+/// `read(offset, buf)` fills `buf` with decrypted **section** bytes at `offset` (hash layers
+/// included), or returns an error message.
+pub type IvfcRead<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>;
+
 /// Recomputes the IVFC hash chain of one RomFS section and compares every table with the one above
 /// it, ending on the master hash the FS header stores.
-///
-/// `read(offset, buf)` fills `buf` with `offset`-relative **section** bytes (hash layers included);
-/// the caller decides how to decrypt them.  Layout, measured on the Jack Move base/update NCAs and
-/// the MK8D control NCAs:
 ///
 /// ```text
 /// level i  : logical_offset (its hash table), block_size (chunks of level i+1 it hashes)
@@ -194,9 +189,6 @@ pub struct IvfcReport {
 /// master   = SHA-256 over level 0's table zero-padded to its block, vs the superblock's master
 /// ```
 ///
-/// IVFC verification reader callback returning a read error message on failure.
-pub type IvfcRead<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>;
-
 /// A partial final block is zero-padded to the block size, as the format does.  A mismatch is
 /// returned with the level, block and both digests — never a silent pass.
 pub fn verify_ivfc(ivfc: &Ivfc, read: IvfcRead<'_>) -> Result<IvfcReport, String> {
@@ -616,47 +608,6 @@ impl Walker<'_> {
     }
 }
 
-/// An `.nro` binary (`NRO0` magic at offset `0x10`) discovered in a RomFS tree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NroCandidate {
-    pub path: String,
-    pub offset: u64,
-    pub size: u64,
-    pub sha256: [u8; 32],
-}
-
-/// Scans `entries` for valid `NRO0` modules, computing each candidate's SHA-256 digest.
-pub fn scan_nro_entries<F>(entries: &[Entry], mut read: F) -> Vec<NroCandidate>
-where
-    F: FnMut(u64, &mut [u8]) -> Result<(), String>,
-{
-    let mut out = Vec::new();
-    for e in entries {
-        if e.size < 0x80 || !e.path.to_ascii_lowercase().ends_with(".nro") {
-            continue;
-        }
-        let mut head = [0u8; 0x20];
-        if read(e.offset, &mut head).is_err() || &head[0x10..0x14] != b"NRO0" {
-            continue;
-        }
-        if e.size > 64 << 20 {
-            continue;
-        }
-        let mut data = vec![0u8; e.size as usize];
-        if read(e.offset, &mut data).is_err() {
-            continue;
-        }
-        let digest: [u8; 32] = Sha256::digest(&data).into();
-        out.push(NroCandidate {
-            path: e.path.clone(),
-            offset: e.offset,
-            size: e.size,
-            sha256: digest,
-        });
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -936,38 +887,5 @@ mod tests {
         let err = verify_ivfc(&ivfc, &mut read).unwrap_err();
         assert!(err.contains("niveau 2 bloc 0"), "{err}");
         assert!(err.contains("sha256"), "{err}");
-    }
-
-    #[test]
-    fn scans_nro_candidates_and_skips_non_nro() {
-        let mut nro = vec![0u8; 0x100];
-        nro[0x10..0x14].copy_from_slice(b"NRO0");
-        let other = vec![0x11u8; 0x100];
-        let mut blob = nro.clone();
-        blob.extend_from_slice(&other);
-        let entries = vec![
-            Entry {
-                path: "/plugins/mod.nro".into(),
-                offset: 0,
-                size: nro.len() as u64,
-            },
-            Entry {
-                path: "/plugins/fake.nro".into(),
-                offset: nro.len() as u64,
-                size: other.len() as u64,
-            },
-            Entry {
-                path: "/data.bin".into(),
-                offset: 0,
-                size: nro.len() as u64,
-            },
-        ];
-        let found = scan_nro_entries(&entries, |off, buf| {
-            let at = off as usize;
-            buf.copy_from_slice(&blob[at..at + buf.len()]);
-            Ok(())
-        });
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].path, "/plugins/mod.nro");
     }
 }

@@ -1,0 +1,397 @@
+# 1007-nvn-vk-finite-present-wait-silent-link
+#
+# Upstream: seedds/nxnative 218c33e02 (PR #4579, gfx/present: let finite acquire waits notice a silent display link), MIT: its code and tests.
+#
+# A game that waits for its window's next texture with a timeout (nvnSyncWait on a deferred acquire, vkAcquireNextImageKHR) never got it while the display link was silent: only the wait without
+# a timeout went to present_wait_timeout, which drops the frame after 100 ms (STALL_NS) and starts the rescue after 500. The finite wait polled the texture until its own time ran out, and
+# the link's wait before it used that time up. Now:
+# - nvn_queue_present_wait_timeout hands a frame without a snapshot copy to mtl_present_wait_timeout, with the time that is left;
+# - present_wait_timeout drops a frame that has stood for 100 ms on a silent link even when each wait is shorter than that, and still returns on time while a present is on the GPU;
+# - mtl_link_silent: the short acquire waits of acq_pace_do and vk_pace_wait then follow the host's clock and leave the time to the wait above.
+# Waits without a timeout, polls, and every wait while the link calls back are as before.
+#
+# Local differences: nvn_queue.inc keeps the check that parks a thread at the teardown (dm_teardown_is_parking), after the wait instead of in its loop; the declaration in hle_vk.m and one hunk
+# of t_link_ticks are placed by hand. Not taken: the documentation.
+#
+# Tests BEFORE -> AFTER: t_link_ticks 8 of 178 checks fail -> 0; t_vk_swapchain_life 1 of 640 fails (with the test's hook alone) -> 0. t_vk_cmds: 111 checks, 0 failed, before and after.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3123,9 +3123,9 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
+             // present queue until a drain (docs/reference/frame-rate.md, "A callback the system moved was taken for a silent link at 120 fps"). Never less than two 60 Hz periods
+             uint64_t lt = period > 1000000000ull / 60 ? 2 * period : 2 * (1000000000ull / 60);
+             if (!link_ready(o)) *waited = 1;
+-            if (timeout_ns < lt) {
++            if (timeout_ns < lt && (!mtl_link_silent() || link_ready(o))) {
+                 if (!link_wait(o, timeout_ns)) return 0;
+-            } else if (!link_wait(o, lt)) {
++            } else if (timeout_ns < lt || !link_wait(o, lt)) {
+                 follow = 0;
+                 uint64_t n2 = now_ns();
+                 if (at > n2) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -46908,16 +46908,20 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
+             uint64_t pel = pnow >= pfrom ? pnow - pfrom : 0, rem = pel >= pns ? 0 : pns - pel;
+             if (rem < wait_ns) wait_ns = rem;
+         }
+-        if (!g_stall_t0 && left < wait_ns) {   // caller's deadline is shorter than the stall threshold: wait without triggering a stall drop
+-            struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+-            pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
+-            continue;
++        if (!g_stall_t0 && left < wait_ns) {   // caller's deadline is shorter than the stall threshold: wait without triggering a stall drop, unless the frame has stood here that long, over several such waits
++            double t_in = g_pq[(tk - 1) % PQ].t_in;
++            if (t_in > 0 && CACurrentMediaTime() - t_in >= STALL_NS / 1e9) wait_ns = 0;
++            else {
++                struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
++                pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
++                continue;
++            }
+         }
+         struct timespec ts = link_deadline(wait_ns);
+         // Already determined to be in a stall (when the display link comes back the callback first clears g_stall_t0, then records the display-link tick time): no longer wait 100 ms in vain every frame, drop directly, and the game proceeds by its own display-link wait timeout (about two ticks)
+         if (!g_stall_t0 && wait_ns && (pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) != ETIMEDOUT || g_pq_done >= tk)) continue;
+         uint64_t now = now_ns(), last = __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED);
+-        if (dl != UINT64_MAX && now >= dl) { pthread_mutex_unlock(&g_pq_mu); return 0; }
++        if (dl != UINT64_MAX) left = now >= dl ? 0 : dl - now;   // at 0 a silent link's frame is still dropped; if it is not dropped below, return 0 at once
+         if (g_pq_read >= tk) continue;
+         // A covered window's link is silent until link_sync lets it go (front_window_covered): no stall of an active app, no probation fail, no rescue
+         int active = link_watchdog_active(); uint64_t since = dm_focus_in_since();
+@@ -46925,15 +46929,16 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
+         uint64_t pelapsed = now >= pfrom ? now - pfrom : 0;
+         int probe_failed = active && g_link_probe_at && pelapsed >= pns;
+         if (!probe_failed && (now < last || now - last < STALL_NS)) {
++            if (!left) { pthread_mutex_unlock(&g_pq_mu); return 0; }
+             uint64_t w = wait_ns ? wait_ns : STALL_NS;
+-            if (dl != UINT64_MAX && dl - now < w) w = dl - now;
++            if (left < w) w = left;
+             struct timespec rel = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)};
+             pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
+             continue;
+         }   // The display link is still running, it is just not this one's turn yet: keep waiting (bounded, no busy spinning)
+         if (dl != UINT64_MAX && g_pq_inflight) {   // wait for an active present to finish before dropping later tickets, honoring caller deadline
+-            uint64_t w = dl - now;
+-            struct timespec rel = {(time_t)(w / 1000000000ull), (long)(w % 1000000000ull)};
++            if (!left) { pthread_mutex_unlock(&g_pq_mu); return 0; }
++            struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+             pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel);
+             continue;
+         }
+@@ -46983,6 +46988,7 @@ void mtl_vbuf_stats(uint64_t *resolve, uint64_t *reuse, uint64_t *set, uint64_t
+ int mtl_has_window(void) { return front_metal_layer() != NULL; }
+ int mtl_link_active(void) { return link_on(); }
+ int mtl_link_stalled(void) { return __atomic_load_n(&g_stall_t0, __ATOMIC_RELAXED) != 0; }   // the display link has gone silent and mtl_present_wait drops frames (see STALL_NS) until it calls back
++int mtl_link_silent(void) { uint64_t last = __atomic_load_n(&g_link_tick_ns, __ATOMIC_RELAXED), now = now_ns(); return last && now >= last && now - last >= STALL_NS; }   // no callback for STALL_NS: short finite pacing waits fall back to the host clock so they can reach present_wait_timeout
+ void mtl_link_pause(int on) { CAMetalDisplayLink *l = g_link; if (l) l.paused = on != 0; }   // For testing (DM_TEST_BG): imitates the system stopping the display-link callback in the background
+ int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
+     if (!mtl_link_active()) return 0;
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -366,6 +366,7 @@ void mtl_frame_pacing_times(uint64_t n, uint64_t since, double *a, double *b);
+ int mtl_link_tick(uint64_t n, double *target, double *lead_ms, int *ticks, double *gap_ms);   // the display-link tick that took the n-th present (0 = none: no display link, or not taken yet)
+ int mtl_present_queue_ms(uint64_t n, double *ms);   // from the n-th present's commit to its command buffer's GPU start (0 = not known yet)
+ int mtl_link_stalled(void);   // the display link is silent (background, occluded window, a stall) and queued frames are dropped instead of shown
++int mtl_link_silent(void);    // no display-link callback for STALL_NS: short finite pacing waits fall back to the host clock instead of blocking before present_wait_timeout
+ int mtl_snap_on(void); uint64_t mtl_snap_acquire_wait(void); int mtl_snap_acquire_wait_timeout(uint64_t timeout_ns, uint64_t *waited_ns); int mtl_snap_acquire_ready(void); int mtl_present_screen_ready(void);   // present snapshots (DM_PRESENT_SNAP): on, acquire's wait for ring capacity (returns ns spent pacing / 0 on timeout), and non-blocking readiness checks
+    // Actual presentation time (seconds) of the n-th present (counted from 1); 0 = not ready, −1 = dropped
+ // Texture release (at Finalize)
+diff --git a/dm/gfx/nvn/nvn_queue.inc b/dm/gfx/nvn/nvn_queue.inc
+--- a/dm/gfx/nvn/nvn_queue.inc
++++ b/dm/gfx/nvn/nvn_queue.inc
+@@ -945,6 +945,12 @@ int nvn_queue_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns) {
+     }
+     uint64_t physical=r->present, copy=r->copy; pthread_mutex_unlock(&nq_mu);
+     if(!physical && !copy) return 1;
++    // Without a snapshot copy the display link has to take the frame: the bounded form of nvn_queue_present_wait's wait, which drops the frame when the link has gone silent (nvn_mtl.m STALL_NS)
++    if(!copy) {
++        uint64_t el=now_ns()-start; int ok=mtl_present_wait_timeout(physical,el>=timeout_ns?0:timeout_ns-el);
++        if(dm_teardown_is_parking()) dm_teardown_check_current_thread();
++        return ok;
++    }
+     for(;;) {
+         if(atomic_load(&nq_stop) || dm_teardown_is_parking()) {
+             dm_teardown_check_current_thread();
+diff --git a/dm/gfx/tests/t_link_ticks.m b/dm/gfx/tests/t_link_ticks.m
+--- a/dm/gfx/tests/t_link_ticks.m
++++ b/dm/gfx/tests/t_link_ticks.m
+@@ -2,6 +2,8 @@
+ // ticks per vsync, so present_interval display at DM_PRESENT_HZ=120 needs the first to reach one frame per tick. The real acquire also covers fractional rates and the game/step
+ // pacing branches. A controlled clock and timed wait deliver one tick per wake: a sleeping ticker can miss the acquire's real deadline on a busy CI runner
+ #import <Foundation/Foundation.h>
++#import <QuartzCore/QuartzCore.h>
++#include <mach/mach_time.h>
+ #include <pthread.h>
+ #include <time.h>
+ #include <errno.h>
+@@ -11,6 +13,7 @@
+ static unsigned test_waits, test_spurious;
+ static int test_silent;
+ static uint64_t test_tick_delay;   // a callback the system moved: its tick comes this long after the wait began (0: 2 ms, as the others)
++static uint64_t test_back;         // a silent link resumes calling back at this time (0: it stays silent)
+ static uint64_t test_refresh;      // the screen's refresh period: ticks come on its multiples (0: 2 ms after the wait began, as above)
+ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
+     (void)clock;
+@@ -18,17 +21,29 @@ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
+     return 0;
+ }
+ static int test_pthread_cond_timedwait(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
++static int test_cond_timedwait_relative(pthread_cond_t *, pthread_mutex_t *, const struct timespec *);
++static double test_media_time(void) { return test_now / 1e9; }
+ #define clock_gettime test_clock_gettime
++#define CACurrentMediaTime test_media_time
+ #define pthread_cond_timedwait test_pthread_cond_timedwait
++#define pthread_cond_timedwait_relative_np test_cond_timedwait_relative
+ #define nvn_game_fps nvn_game_fps_mtl_default
+ #include "../nvn/nvn_mtl.m"
+ #undef nvn_game_fps
++#undef pthread_cond_timedwait_relative_np
+ #undef pthread_cond_timedwait
++#undef CACurrentMediaTime
+ #undef clock_gettime
++static uint64_t test_mach_time(void) { return 0; }
++static kern_return_t test_mach_wait_until(uint64_t);
++#define mach_absolute_time test_mach_time   // sleep_until_ns
++#define mach_wait_until test_mach_wait_until
+ #define g_ft g_ft_hle
+ // The profile's fps_max, 120 here (hle_profile.c reads it; the compiled game's is most often 60)
+ __attribute__((constructor)) static void test_fps_max_120(void) { setenv("DM_PROF_FPS_MAX", "120", 1); }
+ #include "../nvn/hle_nvn.c"
++#undef mach_wait_until
++#undef mach_absolute_time
+ static void test_fps_max(int v) { ((struct dm_profile *)dm_profile())->fps_max = v; }
+ #undef g_ft
+ int test_screen_hz, test_capable_hz, test_low_power;   // t_link_ticks_screen.c: the screen's current / native rate (0 = not known) and Low Power Mode
+@@ -40,14 +55,41 @@ void svc_thread_dump(void) {}
+ uint64_t now_ns(void) { return test_now; }
+ static int checks, failed;
+ #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
++@interface LinkUpdate : NSObject
++@property CFTimeInterval targetTimestamp, targetPresentationTimestamp;
++@end
++@implementation LinkUpdate
++@end
++// While the link is silent a wait runs to its end, or to the link's late callback (test_back), which is the production one (and resumes at 60 Hz once it fires). Returns whether that came
++static int silent_until(uint64_t end, pthread_mutex_t *held) {
++    if (!test_back || test_back > end) { if (end > test_now) test_now = end; return 0; }
++    if (test_back > test_now) test_now = test_back;
++    test_back += 16666667ull;
++    if (held) pthread_mutex_unlock(held);
++    LinkUpdate *u = [LinkUpdate new]; u.targetTimestamp = u.targetPresentationTimestamp = test_media_time() + 1. / 60;
++    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_link needsUpdate:(id)u];
++    if (held) pthread_mutex_lock(held);
++    return 1;
++}
++static int test_cond_timedwait_relative(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *left) {
++    if (cond != &g_pq_cv || mutex != &g_pq_mu) { fprintf(stderr, "unexpected relative wait\n"); abort(); }
++    return silent_until(test_now + (uint64_t)left->tv_sec * 1000000000ull + (uint64_t)left->tv_nsec, mutex) ? 0 : ETIMEDOUT;
++}
++static kern_return_t test_mach_wait_until(uint64_t ticks) {
++    mach_timebase_info_data_t tb; mach_timebase_info(&tb);
++    silent_until(test_now + (ticks + 1) * tb.numer / tb.denom, NULL);   // past the time asked for by up to a tick of the clock, as a real sleep is
++    return KERN_SUCCESS;
++}
+ // Only the OS wait is replaced: the production wait loop, timeout calculation,
+ // tick history and acquire conversion all run. No other thread advances time.
+ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *deadline) {
+-    if (cond != &g_link_cv || mutex != &g_link_mu) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
++    int present = test_silent && cond == &g_pq_cv && mutex == &g_pq_mu;   // a wait for a frame in the present queue
++    if (!present && (cond != &g_link_cv || mutex != &g_link_mu)) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
+     test_waits++;
+     if (test_spurious) { test_spurious--; return 0; }
+     uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_refresh ? test_refresh - test_now % test_refresh : test_tick_delay ? test_tick_delay : 2000000ull;
+-    if (test_silent || test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
++    if (test_silent) return silent_until(end, mutex) ? 0 : ETIMEDOUT;
++    if (test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
+     test_now += delay; g_link_tick_n++;
+     return 0;
+ }
+@@ -135,6 +177,70 @@ static void deferred_acquire_sync(void) {
+     CHECK(h_nvnSyncWait(&s, 0) == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED && g_link_tick_n == t0 && test_waits == w0, "SyncWait after WindowFinalize is signaled with zero waits");
+     h_nvnSyncFinalize(&s);
+ }
++// The display link goes silent (a covered window, a screen asleep) with the frames of both of the window's images still in the present queue, and the game waits for its next image
++// with nvnSyncWait. The infinite wait gives the link STALL_NS and then drops the frame, so the game goes on; a finite one has to do the same within its own time. The real acquire,
++// SyncWait, present queue and link callback run on the test's clock; the frames have no picture, and the link calls back only at test_back
++static win_t silent_win;
++static uint64_t silent_receipt(uint64_t ticket) {
++    pthread_mutex_lock(&nq_mu); nq_receipt *r = nq_new(); r->published = 1; r->present = ticket; pthread_mutex_unlock(&nq_mu);
++    return (uintptr_t)r;
++}
++static void silent_link(double back_ms, double ticked_ms, double queued_ms, int interval) {   // the link last ticked, and the frames were queued, that long ago; it calls back after back_ms (0: never)
++    NVNwindowBuilder wb = {0}; NVNtexture *tex[2] = {NULL, NULL};
++    h_nvnWindowBuilderSetDefaults(&wb); h_nvnWindowBuilderSetTextures(&wb, 2, tex);
++    h_nvnWindowBuilderSetPresentInterval(&wb, interval);
++    h_nvnWindowFinalize((NVNwindow *)&silent_win); h_nvnWindowInitialize((NVNwindow *)&silent_win, &wb);
++    test_back = back_ms > 0 ? test_now + (uint64_t)(back_ms * 1e6) : 0;
++    g_link_tick_ns = test_now - (uint64_t)(ticked_ms * 1e6); g_link_started_tick = g_link_tick_n; g_link_owns_layer = 1; g_link_dropped = 0; g_stall_t0 = 0; g_rescue_mode = 0;
++    g_pq_in = g_pq_read = g_pq_done = 10; g_pq_inflight = 0;
++    for (int i = 0; i < 2; i++) { g_pq[g_pq_in++ % PQ] = (pq_item){.period = interval / 60., .t_in = test_media_time() - queued_ms / 1e3}; silent_win.ticket[i] = silent_receipt(g_pq_in); }
++}
++// The game's next image, asked for with waits of `each` ns until one succeeds: the time that took in ms, or -1 when 6 s of them did not get it. *over: how far the longest one went past `each`
++static double silent_image(uint64_t each, uint64_t *over) {
++    NVNsync s; int idx; h_nvnSyncInitialize(&s, NULL);
++    h_nvnWindowAcquireTexture((NVNwindow *)&silent_win, &s, &idx);
++    uint64_t start = test_now; NVNsyncWaitResult r;
++    do {
++        uint64_t t = test_now; r = h_nvnSyncWait(&s, each); t = test_now - t;
++        if (t > each && t - each > *over) *over = t - each;
++    } while (r == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED && test_now - start < 6000000000ull);
++    h_nvnSyncFinalize(&s);
++    return r == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED || r == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED ? (test_now - start) / 1e6 : -1;
++}
++static void silent_sync_wait(void) {
++    static const struct { const char *name; uint64_t each; int interval; } waits[] = {
++        {"one infinite wait", UINT64_MAX, 1}, {"5 s waits", 5000000000ull, 1}, {"1 s waits", 1000000000ull, 1},
++        {"100 ms waits", 100000000ull, 1}, {"40 ms waits", 40000000ull, 1}, {"16 ms waits", 16000000ull, 1}, {"40 ms (30 fps)", 40000000ull, 2},
++    };
++    const int n = sizeof waits / sizeof waits[0];
++    uint64_t over = 0;
++    g_link_mode = 1; nvn_present_config(60, 0); test_silent = 1;
++    printf("the display link goes silent: ms until the game has its next image (-1: not within 6 s)\n");
++    for (int i = 0; i < n; i++) {
++        silent_link(0, 0, 0, waits[i].interval); double silent = silent_image(waits[i].each, &over);
++        CHECK(silent < 0 || (g_link_dropped == 1 && g_pq_in - g_pq_read == 1 && nvn_present_history_get(&g_present_history, 11) == -1), "a silent link: only the frame of the image that is waited for is dropped");
++        CHECK(silent >= 100 && silent <= 200, "a silent link: the game has its next image within 200 ms, however long its waits are");
++        silent_link(95, 0, 1000, waits[i].interval); double late = silent_image(waits[i].each, &over);   // frames that have stood for long do not make a late link a silent one
++        double want_late = 95 + (waits[i].interval - 1) * (16666667. / 1e6);
++        CHECK(fabs(late - want_late) < 0.01 && !g_link_dropped && !g_stall_t0, "a link that is only late: the game has its image at the callback, and nothing is dropped");
++        silent_link(95, 1000, 0, waits[i].interval); double back = silent_image(waits[i].each, &over);   // nor does a long time without frames: a new one gets its STALL_NS
++        CHECK(back == 95 && !g_link_dropped && !g_stall_t0, "a link that takes a new frame late: the game has its image at the callback, and nothing is dropped");
++        printf("  %-18s silent for good: %6.1f   95 ms late: %5.1f   95 ms late with the first frame in 1 s: %5.1f\n", waits[i].name, silent, late, back);
++    }
++    CHECK(over <= 1000, "no wait takes longer than the game asked for");
++    // The game goes on with waits of 1 s: after 500 ms of silence the present thread takes over from the link, as it does for a game that waits without a timeout
++    silent_link(0, 0, 0, 1); silent_image(1000000000ull, &over); test_now = g_link_tick_ns + LINK_RESCUE_NS;
++    CHECK(silent_image(1000000000ull, &over) >= 0 && g_rescue_mode, "a silent link: finite waits start the rescue too");
++    // A poll only looks, and a wait still ends on time while a frame is on its way through the GPU
++    silent_link(0, 0, 0, 1); NVNsync s; int idx; h_nvnSyncInitialize(&s, NULL);
++    h_nvnWindowAcquireTexture((NVNwindow *)&silent_win, &s, &idx);
++    g_pq_done = 9; g_pq_inflight = 1; uint64_t start = test_now;
++    CHECK(h_nvnSyncWait(&s, 0) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED && test_now == start, "a silent link: a poll takes no time");
++    CHECK(h_nvnSyncWait(&s, 250000000ull) == NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED && test_now - start >= 250000000ull && test_now - start <= 250001000ull && !g_link_dropped,
++          "a silent link: with the frame before still on the GPU, a wait ends on time and drops nothing");
++    h_nvnSyncFinalize(&s); h_nvnWindowFinalize((NVNwindow *)&silent_win);
++    test_silent = 0; g_link_owns_layer = 0; g_link_dropped = 0; g_stall_t0 = 0; g_rescue_mode = 0; g_pq_in = g_pq_read = g_pq_done = 0; g_pq_inflight = 0;
++}
+ // The frame step with present snapshots judges a frame by when the screen showed it, 8 presents later. Those times go by Metal's present number, which counts on when the game
+ // makes its window again, while the window's own count starts over. The real acquire, present and frame step run here against a 60 Hz screen: only the refreshes and the times
+ // the drawables were shown are the test's. A present of image -1 records the frame without giving the GPU a picture
+@@ -468,6 +574,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     }
+     acquire_lateness();
+     deferred_acquire_sync();
++    silent_sync_wait();
+     pid_t pid; int st = 1; extern char **environ;   // the snapshot and hold-off cases in processes of their own (mtl_snap_on and fstep_hold are decided once)
+     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "snap", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the snapshot cases pass");
+     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "hold-off", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the hold-off at 120 fps cases pass");
+diff --git a/dm/gfx/tests/t_vk_swapchain_life.m b/dm/gfx/tests/t_vk_swapchain_life.m
+--- a/dm/gfx/tests/t_vk_swapchain_life.m
++++ b/dm/gfx/tests/t_vk_swapchain_life.m
+@@ -46,7 +46,7 @@ static void one_cycle(__weak id<MTLTexture> *weak) {
+ 
+ // Controllable virtual clock, sleep, display-link and ticket hooks for deterministic ownership/timeout tests
+ static uint64_t g_fake_now, g_fake_done_tk, g_fake_ready_at, g_fake_sleep_total, g_fake_wait_last_tmo;
+-static int g_fake_sleep_calls, g_fake_wait_calls, g_fake_link_on, g_fake_link_succeed;
++static int g_fake_sleep_calls, g_fake_wait_calls, g_fake_link_on, g_fake_link_silent, g_fake_link_succeed;
+ static uint64_t fake_now(void) { return g_fake_now; }
+ static void fake_sleep(uint64_t ns) { g_fake_sleep_calls++; g_fake_sleep_total += ns; g_fake_now += ns; }
+ static int fake_ready(uint64_t tk) { return !tk || tk <= g_fake_done_tk || (g_fake_ready_at && g_fake_now >= g_fake_ready_at); }
+@@ -62,6 +62,7 @@ static int fake_wait(uint64_t tk, uint64_t timeout_ns) {
+     return 0;
+ }
+ static int fake_link_active(void) { return g_fake_link_on; }
++static int fake_link_silent(void) { return g_fake_link_silent; }
+ static int fake_link_wait(int vsyncs, uint64_t timeout_ns) {
+     (void)vsyncs;
+     g_fake_now += timeout_ns;
+@@ -70,14 +71,14 @@ static int fake_link_wait(int vsyncs, uint64_t timeout_ns) {
+ static void hooks_install(void) {
+     g_fake_now = 1000000000ull; g_fake_done_tk = 0; g_fake_ready_at = 0;
+     g_fake_sleep_total = 0; g_fake_wait_last_tmo = 0; g_fake_sleep_calls = 0; g_fake_wait_calls = 0;
+-    g_fake_link_on = 0; g_fake_link_succeed = 0; g_next_acq = 0;
++    g_fake_link_on = 0; g_fake_link_silent = 0; g_fake_link_succeed = 0; g_next_acq = 0;
+     g_vk_now_ns = fake_now; g_vk_sleep_ns = fake_sleep; g_vk_ticket_ready = fake_ready; g_vk_ticket_wait = fake_wait;
+-    g_vk_link_active = fake_link_active; g_vk_link_wait_tick = fake_link_wait;
++    g_vk_link_active = fake_link_active; g_vk_link_silent = fake_link_silent; g_vk_link_wait_tick = fake_link_wait;
+ }
+ static void hooks_restore(void) {
+     g_next_acq = 0;
+     g_vk_now_ns = vk_now_default; g_vk_sleep_ns = vk_sleep_default; g_vk_ticket_ready = vk_ticket_ready_default;
+-    g_vk_ticket_wait = vk_ticket_wait_default; g_vk_link_active = mtl_link_active; g_vk_link_wait_tick = mtl_link_wait_tick;
++    g_vk_ticket_wait = vk_ticket_wait_default; g_vk_link_active = mtl_link_active; g_vk_link_silent = mtl_link_silent; g_vk_link_wait_tick = mtl_link_wait_tick;
+ }
+ 
+ typedef struct { VkSwapchainKHR sc; uint32_t idx; } delayed_present_arg;
+@@ -150,13 +151,19 @@ static void test_ownership_and_timeouts(void) {
+               "pacing-bounded timeout consumed exactly one budget and left fence/index untouched");
+         CHECK(g_next_acq == t0 + 16000000ull, "timed-out acquire did not advance g_next_acq");
+ 
+-        // 5. Display-link timeout at finite deadline does NOT fall through to nanosleep
+-        g_fake_link_on = 1; g_fake_link_succeed = 0; g_fake_sleep_calls = 0;
++        // 5. Display-link timeout at finite deadline does NOT fall through to nanosleep while link is alive,
++        //    but a link already silent for STALL_NS falls through to ticket wait so short finite acquires can recover
++        g_fake_link_on = 1; g_fake_link_silent = 0; g_fake_link_succeed = 0; g_fake_sleep_calls = 0; g_fake_wait_calls = 0;
+         t0 = g_fake_now;
+         CHECK(h_vkAcquireNextImageKHR(&g_device, sc, 4000000ull, NULL, f, &sentinel) == VK_TIMEOUT, "display-link finite timeout returns VK_TIMEOUT");
+-        CHECK(g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0 && sentinel == 0xdeadbeefu && atomic_load(&f->val) == FENCE_NONE,
++        CHECK(g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0 && g_fake_wait_calls == 0 && sentinel == 0xdeadbeefu && atomic_load(&f->val) == FENCE_NONE,
+               "display-link timeout did not fall through to nanosleep");
+-        g_fake_link_on = 0;
++        g_fake_link_silent = 1; g_next_acq = g_fake_now; g_fake_wait_calls = 0; g_fake_wait_last_tmo = 0;
++        t0 = g_fake_now;
++        CHECK(h_vkAcquireNextImageKHR(&g_device, sc, 4000000ull, NULL, f, &sentinel) == VK_TIMEOUT, "silent display link reaches ticket wait on short finite timeout");
++        CHECK(g_fake_wait_calls == 1 && g_fake_wait_last_tmo == 4000000ull && g_fake_now - t0 == 4000000ull && g_fake_sleep_calls == 0,
++              "silent display link passed full 4 ms budget to ticket wait without extra sleep");
++        g_fake_link_on = 0; g_fake_link_silent = 0;
+ 
+         // 6. Single monotonic deadline shared across pacing (3 ms) + pending ticket wait (remaining 7 ms -> expires at 10 ms total)
+         t0 = g_fake_now;
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -39,7 +39,7 @@
+ #include "hle_vk_teardown_decl.inc"
+ 
+ int mtl_fps_target(void);   // nvn_mtl.m: 60, or 30 when the frame rate is halved
+-int mtl_link_active(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, and the wait for its ticks
++int mtl_link_active(void); int mtl_link_silent(void); int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns);   // nvn_mtl.m: whether the display link presents, whether it has been silent for STALL_NS, and the wait for its ticks
+ void dm_vi_layer_crop(int c[4]);   // hle_vi.c: x, y, w, h the game last cropped its layer to (all 0 = none)
+ 
+ #define VLOG(...) LOG("[vk] " __VA_ARGS__)
+@@ -4408,6 +4408,7 @@ static void wait_done(uint64_t v) {
+ static int (*g_vk_ticket_wait)(uint64_t tk, uint64_t timeout_ns) = vk_ticket_wait_default;
+ static void (*g_vk_sleep_ns)(uint64_t ns) = vk_sleep_default;
+ static int (*g_vk_link_active)(void) = mtl_link_active;
++static int (*g_vk_link_silent)(void) = mtl_link_silent;
+ static int (*g_vk_link_wait_tick)(int vsyncs, uint64_t timeout_ns) = mtl_link_wait_tick;
+ 
+ static uint64_t vk_rem_ns(uint64_t dl) {
+@@ -4450,17 +4451,16 @@ static int vk_try_claim(VkSwapchainKHR sc, uint32_t idx, uint64_t expected_tk) {
+ static int vk_pace_wait(uint64_t dl, uint64_t *next_acq_out) {
+     uint64_t period = 1000000000ull / (uint64_t)mtl_fps_target();
+     if (g_vk_link_active()) {
+-        uint64_t cap = 2 * period;
+-        if (dl != UINT64_MAX) {
+-            uint64_t rem = vk_rem_ns(dl);
+-            if (!rem) return 0;
++        uint64_t cap = 2 * period, rem = vk_rem_ns(dl);
++        if (dl != UINT64_MAX && !rem) return 0;
++        if (!(rem < cap && g_vk_link_silent())) {
+             if (rem < cap) cap = rem;
++            if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
++                *next_acq_out = g_vk_now_ns() + period;
++                return 1;
++            }
++            if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
+         }
+-        if (g_vk_link_wait_tick((int)(60 / mtl_fps_target()), cap)) {
+-            *next_acq_out = g_vk_now_ns() + period;
+-            return 1;
+-        }
+-        if (dl != UINT64_MAX && g_vk_now_ns() >= dl) return 0;   // caller deadline expired: do not fall through to nanosleep
+     }
+     uint64_t now = g_vk_now_ns();
+     if (g_next_acq > now) {

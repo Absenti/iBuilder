@@ -1,23 +1,21 @@
-//! DirectArchive for `.nsp` / `.xci`: seam 1 of `contracts/hyper_abi.h` (`hyper_fs_ops_t`), bound.
+//! DirectArchive for `.nsp` / `.xci`: seam 1 of `contracts/hyper_abi.h` (`hyper_fs_ops_t`), bound
+//! over `ibuilder_nup::romfs_nca::Mount` (which decodes through `hc_vfs::direct`).
 //!
 //! The patched host (`engine-patches/0550-romfs-source-nca.patch`) mounts a DMROMFS2 image whose
-//! sidecar is `DMSRC002` by calling `romfs_open(NULL, "<image>.src", &size)` on the table the app
-//! registered with `dm_romfs_set_fs_ops`, then serves every guest read of that image with
-//! `romfs_read_safe_bounce(handle, image offset, guest buffer, len)`.  This module implements the
-//! table over `ibuilder_nup::romfs_nca::Mount` (which decodes through `hc_vfs::direct`):
+//! sidecar is `DMSRC002` by calling `romfs_open(NULL, "<image>.src", &size)`, then serves every
+//! guest read of it with `romfs_read_safe_bounce(handle, image offset, guest buffer, len)`.
 //!
-//! * the keys are the app's `prod.keys`, loaded once with `ibuilder_direct_set_keys`; they stay
-//!   in this process's Rust heap, are never logged, never written to a sidecar, never handed to the
-//!   engine;
+//! * the keys (`ibuilder_direct_set_keys`) stay in this process's Rust heap: never logged, never
+//!   written to a sidecar, never handed to the engine;
 //! * a guest buffer is never given to a system call: every read is decoded into a 64 KiB bounce
-//!   buffer owned by the reading thread and copied to the guest with one `memcpy` per chunk (the
-//!   host has already made the destination writable, `dm_guest_write_prepare`; a page the graphics
-//!   layer protects again meanwhile faults into the host's write tracker, which claims it);
-//! * a failure is a negative `HYPER_E_*` code, with its reason on stderr (the chain log on the
-//!   device) under `[DirectArchive]`; nothing panics across the boundary.
+//!   buffer of the reading thread, then copied (a page the graphics layer protects again meanwhile
+//!   faults into the host's write tracker, which claims it);
+//! * a failure is a negative `HYPER_E_*` code, with its reason on stderr under `[DirectArchive]`;
+//!   nothing panics across the boundary.
 use crate::{E_BAD_ARG, E_IO, E_PANIC, fill, guard, set_error};
 use hc_keys::Keys;
 use ibuilder_nup::romfs_nca::{self, DescriptorOptions, Mount};
+use ibuilder_nup::romfs_nup::{self, NupFiles};
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
@@ -55,10 +53,20 @@ static OPS: HyperFsOps = HyperFsOps {
     romfs_close: Some(romfs_close),
 };
 
+/// What a handle reads: the RomFS of an NCA (its cache at most that many blocks), or the files of a `.nup` that stores some compressed
 #[derive(Clone)]
-struct MountEntry {
-    mount: Arc<Mount>,
-    max_cache_blocks: usize,
+enum MountEntry {
+    Nca(Arc<Mount>, usize),
+    Nup(Arc<NupFiles>),
+}
+
+impl MountEntry {
+    fn read_image_at(&self, off: u64, buf: &mut [u8]) -> ibuilder_nup::Result<usize> {
+        match self {
+            MountEntry::Nca(m, _) => m.read_image_at(off, buf),
+            MountEntry::Nup(m) => m.read_image_at(off, buf),
+        }
+    }
 }
 
 static KEYS: Mutex<Option<Arc<Keys>>> = Mutex::new(None);
@@ -78,13 +86,13 @@ pub(crate) fn keys() -> Option<Arc<Keys>> {
     KEYS.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-fn mount(handle: c_int) -> Option<(Arc<Mount>, usize)> {
+fn mount(handle: c_int) -> Option<MountEntry> {
     let k = usize::try_from(handle).ok()?.checked_sub(1)?;
     MOUNTS
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .get(k)
-        .and_then(|s| s.as_ref().map(|e| (e.mount.clone(), e.max_cache_blocks)))
+        .and_then(Clone::clone)
 }
 
 /// # Safety
@@ -112,12 +120,6 @@ unsafe extern "C" fn romfs_open(
             say("romfs_open: NULL path");
             return HYPER_E_BAD_ARG;
         };
-        let Some(keys) = keys() else {
-            say(&format!(
-                "romfs_open {path}: no prod.keys loaded (ibuilder_direct_set_keys): an NCA RomFS cannot be read"
-            ));
-            return HYPER_E_UNSUPPORTED;
-        };
         let root = match ibuilder_nup::romfs_src::documents_root() {
             Ok(r) => r,
             Err(e) => {
@@ -129,6 +131,32 @@ unsafe extern "C" fn romfs_open(
             PathBuf::from(&path)
         } else {
             root.join(&path)
+        };
+        if romfs_nup::is_sidecar(&sidecar) {
+            // a .nup: no key, and no title in its description
+            return match NupFiles::open(&root, &sidecar) {
+                Ok(m) => {
+                    let end = m.image_end();
+                    say(&format!(
+                        "mounted {} ({} files of {}, some of them compressed)",
+                        sidecar.display(),
+                        m.files(),
+                        m.container().display()
+                    ));
+                    // SAFETY: writable or NULL by the seam's contract.
+                    unsafe { keep(MountEntry::Nup(Arc::new(m)), end, out_size) }
+                }
+                Err(e) => {
+                    say(&format!("romfs_open: {e}"));
+                    HYPER_E_IO
+                }
+            };
+        }
+        let Some(keys) = keys() else {
+            say(&format!(
+                "romfs_open {path}: no prod.keys loaded (ibuilder_direct_set_keys): an NCA RomFS cannot be read"
+            ));
+            return HYPER_E_UNSUPPORTED;
         };
         // an add-on content (DLC) is small and mounted several times (the game asks its cache size, mounts it, unmounts it): two decoding threads, a small cache
         let cfg = match romfs_nca::read_sidecar(&sidecar) {
@@ -163,31 +191,43 @@ unsafe extern "C" fn romfs_open(
             m.romfs().identity(),
             m.romfs().workers()
         ));
-        let mut mounts = MOUNTS.lock().unwrap_or_else(|p| p.into_inner());
-        let entry = MountEntry {
-            mount: Arc::new(m),
-            max_cache_blocks,
-        };
-        let slot = match mounts.iter().position(Option::is_none) {
-            Some(k) => {
-                mounts[k] = Some(entry);
-                k
-            }
-            None => {
-                mounts.push(Some(entry));
-                mounts.len() - 1
-            }
-        };
-        if !out_size.is_null() {
-            // SAFETY: writable by the seam's contract.
-            unsafe { *out_size = end };
+        // SAFETY: writable or NULL by the seam's contract.
+        unsafe {
+            keep(
+                MountEntry::Nca(Arc::new(m), max_cache_blocks),
+                end,
+                out_size,
+            )
         }
-        (slot + 1) as c_int
     })
 }
 
+/// Files `entry` among the open mounts: its handle, and `end` in `*out_size`.
+///
+/// # Safety
+/// `out_size` is NULL or writable.
+unsafe fn keep(entry: MountEntry, end: u64, out_size: *mut u64) -> c_int {
+    let mut mounts = MOUNTS.lock().unwrap_or_else(|p| p.into_inner());
+    let slot = match mounts.iter().position(Option::is_none) {
+        Some(k) => {
+            mounts[k] = Some(entry);
+            k
+        }
+        None => {
+            mounts.push(Some(entry));
+            mounts.len() - 1
+        }
+    };
+    if !out_size.is_null() {
+        // SAFETY: the contract above.
+        unsafe { *out_size = end };
+    }
+    (slot + 1) as c_int
+}
+
 /// `hyper_fs_ops_t.romfs_read_safe_bounce`: `len` bytes at image offset `offset` into `guest_buf`.
-/// Returns the bytes copied (fewer only at the end of the mapped image), or a negative `HYPER_E_*`.
+/// Returns the bytes copied, or a negative `HYPER_E_*`. Fewer only at the end of the mapped image or, in a `.nup` read in place, at the end of the file
+/// `offset` is in: nothing there belongs to no file, so the caller asks for the next one by its own offset.
 unsafe extern "C" fn romfs_read_safe_bounce(
     handle: c_int,
     offset: u64,
@@ -198,17 +238,19 @@ unsafe extern "C" fn romfs_read_safe_bounce(
         if guest_buf.is_null() && len > 0 {
             return HYPER_E_BAD_ARG as isize;
         }
-        let Some((m, max_cache_blocks)) = mount(handle) else {
+        let Some(m) = mount(handle) else {
             return HYPER_E_BAD_ARG as isize;
         };
         static READ_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if (READ_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFF) == 0 {
+        if let MountEntry::Nca(m, max_cache_blocks) = &m
+            && (READ_TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0xFF) == 0
+        {
             let avail = ibuilder_pipeline::sys::mem::available_bytes();
             if avail > 0 {
                 let romfs = m.romfs();
                 let cap =
                     hc_vfs::direct::adaptive_cache_blocks(avail, romfs.block_bytes() as usize)
-                        .min(max_cache_blocks);
+                        .min(*max_cache_blocks);
                 romfs.set_cache_cap(cap);
             }
         }
@@ -230,10 +272,9 @@ unsafe extern "C" fn romfs_read_safe_bounce(
                 };
                 // SAFETY: `guest_buf` is valid for `len` bytes (the seam's contract) and `got <= n`
                 // bytes land at `done..done + got`; the source is this thread's own buffer.
-                // Guest memory stays a raw pointer (never a `&mut [u8]`), and no lock of the mount is
-                // held here (`mount` released MOUNTS, `read_image_at` returned): the copy may fault on a
-                // page the graphics layer protected again, the host's handler unprotects it and the
-                // store runs again, while other reads go on (contracts/tests/t_direct_wp.c).
+                // Guest memory stays a raw pointer and no lock of the mount is held here: the copy may
+                // fault on a page the graphics layer protected again, and the store runs again
+                // (contracts/tests/t_direct_wp.c).
                 unsafe {
                     std::ptr::copy_nonoverlapping(
                         bounce.as_ptr(),
@@ -316,12 +357,8 @@ unsafe extern "C" fn romfs_close(handle: c_int) {
     })
 }
 
-/// `ibuilder_dlc_inspect(container, buf, cap)`: the add-on contents (DLC) a `.nsp` / `.xci` / `.nsz` holds, for the game sheet's « DLC » list (a file is checked against the game
-/// it is attached to before the build, by the title ids below).  One line per add-on content, `title_id TAB application TAB version TAB romfs_bytes TAB status LF`: the
-/// 16-hex DLC title id, the 16-hex application it belongs to (its meta's), `1.0.0` or `-`, the RomFS length in bytes (0 when unreadable), and `ok` or the reason (no ticket, a key
-/// the file lacks...). Headers, metas and the first block of each RomFS are read, never the data. The usual buf/cap protocol: the length the whole text needs (0 and an empty `buf`:
-/// no add-on content; more than cap-1: cut), `IBUILDER_E_BAD_ARG` (NULL), `IBUILDER_E_IO` (no keys loaded, an unreadable or unknown container: `buf` and `ibuilder_last_error()` get
-/// the reason).
+/// The add-on contents (DLC) a `.nsp` / `.xci` / `.nsz` holds (contract: `ibuilder.h`): `title_id TAB application TAB version TAB romfs_bytes TAB status LF`
+/// each. Headers, metas and the first block of each RomFS are read, never the data.
 ///
 /// # Safety
 /// `container` NUL-terminated or NULL; `buf` NULL or valid for `cap` bytes.
@@ -403,14 +440,41 @@ pub fn content_meta_lines(metas: &[hc_vfs::extract::ContentMeta]) -> String {
     out
 }
 
-/// `ibuilder_content_meta(container, buf, cap)`: what a `.nsp` / `.xci` / `.nsz` / `.xcz` says it is, from its content metas (CNMT), for the library's import list when the file name
-/// carries no title id.  One line per meta, `title_id TAB kind TAB version TAB application TAB source LF`: the meta's own 16-hex title id, `application` / `patch` / `addon` (or the
-/// type byte, `0x83`...), the raw version (decimal u32: an update's release is `version >> 16`), the 16-hex application it belongs to, and `meta` (the extended header named it) or
-/// `convention` (the title id's numbering).  A container of several applications (a collection's SuperNSP) lists first the application stage 1 builds when no `nsp_title` is
-/// given (`hc_vfs::extract::default_application_id`), so the app's first application meta (`PackageMetaLogic.primary`) is the game the build gives; the other lines keep
-/// the container's order.  The container's header, its NCA headers and each meta NCA's small section are read, never a programme or a RomFS; a meta NCA that
-/// cannot be decrypted with the keys loaded is left out (0 and an empty `buf`: no meta could be read).  The usual buf/cap protocol: the length the whole text needs,
-/// `IBUILDER_E_BAD_ARG` (NULL), `IBUILDER_E_IO` (no keys loaded with `ibuilder_direct_set_keys`, an unreadable or unknown container: `buf` and `ibuilder_last_error()` get the reason).
+/// The bytes of the NCAs of a `.nsp` / `.xci` / `.nsz` / `.xcz`, decompressed; `*solid_bytes`: those of its solid `.ncz` entries, which a build cannot read in place
+/// (contract: `ibuilder.h`).
+///
+/// # Safety
+/// `container` NUL-terminated or NULL; `solid_bytes` NULL or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_nca_bytes(
+    container: *const c_char,
+    solid_bytes: *mut i64,
+) -> i64 {
+    guard(E_PANIC as i64, || {
+        // SAFETY: the contract above.
+        let Some(c) = (unsafe { text(container) }) else {
+            set_error("ibuilder_nca_bytes: NULL container");
+            return E_BAD_ARG as i64;
+        };
+        match hc_vfs::extract::nca_bytes(Path::new(&c)) {
+            Ok((all, solid)) => {
+                if !solid_bytes.is_null() {
+                    // SAFETY: writable by contract.
+                    unsafe { *solid_bytes = solid.min(i64::MAX as u64) as i64 };
+                }
+                all.min(i64::MAX as u64) as i64
+            }
+            Err(e) => {
+                set_error(format!("ibuilder_nca_bytes: {c}: {e}"));
+                E_IO as i64
+            }
+        }
+    })
+}
+
+/// What a `.nsp` / `.xci` / `.nsz` / `.xcz` says it is, from its content metas (contract: `ibuilder.h`): `title_id TAB kind TAB version TAB application TAB
+/// source LF` each. A container of several applications lists first the one stage 1 builds when no `nsp_title` is given
+/// (`hc_vfs::extract::default_application_id`), so the app's first application meta (`PackageMetaLogic.primary`) is the game the build gives.
 ///
 /// # Safety
 /// `container` NUL-terminated or NULL; `buf` NULL or valid for `cap` bytes.
@@ -479,61 +543,18 @@ pub fn clear_mounts() -> usize {
 pub extern "C" fn ibuilder_direct_trim_cache(target_blocks: c_int) -> u64 {
     guard(0, || {
         let keep = target_blocks.max(0) as usize;
-        let mounts: Vec<Arc<Mount>> = MOUNTS
+        let mounts: Vec<MountEntry> = MOUNTS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .flatten()
-            .map(|e| e.mount.clone())
+            .cloned()
             .collect();
-        mounts.iter().map(|m| m.romfs().trim_cache(keep)).sum()
-    })
-}
-
-/// Aggregates DirectArchive read/hit/miss/readahead counters across all active mounts.
-/// Returns `HYPER_OK` on success.
-///
-/// # Safety
-/// Any non-NULL output pointer must be writable for one `uint64_t`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_direct_stats(
-    out_reads: *mut u64,
-    out_hits: *mut u64,
-    out_misses: *mut u64,
-    out_readahead: *mut u64,
-) -> c_int {
-    guard(HYPER_E_PANIC, || {
-        let mounts: Vec<Arc<Mount>> = MOUNTS
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter()
-            .flatten()
-            .map(|e| e.mount.clone())
-            .collect();
-        let (mut reads, mut hits, mut misses, mut readahead) = (0u64, 0u64, 0u64, 0u64);
-        for m in &mounts {
-            let s = m.romfs().stats();
-            reads += s.reads;
-            hits += s.hits;
-            misses += s.misses;
-            readahead += s.readahead_blocks;
-        }
-        // SAFETY: writable by contract when non-NULL.
-        unsafe {
-            if !out_reads.is_null() {
-                *out_reads = reads;
-            }
-            if !out_hits.is_null() {
-                *out_hits = hits;
-            }
-            if !out_misses.is_null() {
-                *out_misses = misses;
-            }
-            if !out_readahead.is_null() {
-                *out_readahead = readahead;
-            }
-        }
-        HYPER_OK
+        let trim = |m: &MountEntry| match m {
+            MountEntry::Nca(m, _) => m.romfs().trim_cache(keep),
+            MountEntry::Nup(m) => m.trim(keep),
+        };
+        mounts.iter().map(trim).sum()
     })
 }
 
@@ -567,11 +588,8 @@ pub unsafe extern "C" fn ibuilder_direct_set_keys(path: *const c_char) -> c_int 
     })
 }
 
-/// `ibuilder_direct_write(container, update_container, image, buf, cap)`: writes the DMROMFS2 image
-/// and its DMSRC002 sidecar for `container` (merged with `update_container` when not NULL — the
-/// same path for a SuperXCI).  Paths are absolute inside, or relative to, the Documents root.
-/// 0 ok (`buf` gets the report line), `IBUILDER_E_BAD_ARG`, `IBUILDER_E_IO` (`buf` and
-/// `ibuilder_last_error()` get the reason: no keys, a solid `.ncz`, a container outside Documents...).
+/// Writes the DMROMFS2 image and its DMSRC002 sidecar for `container` (merged with `update_container`
+/// when not NULL; the same path for a SuperXCI). Contract: `ibuilder.h`.
 ///
 /// # Safety
 /// Strings NUL-terminated or NULL where allowed; `buf` NULL or valid for `cap` bytes.

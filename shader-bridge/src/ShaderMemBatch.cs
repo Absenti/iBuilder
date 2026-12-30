@@ -145,19 +145,17 @@ public static unsafe class ShaderMemBatch
                     var ctx = Context(acc);
                     bool geometry = job["geometry_topology"] != null;
                     ShaderProgram p = ctx.Translate(geometry);
-                    Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
-                    if (acc.ImageQueryGuessed && (imageTypes = acc.ImageTypesOf(p)).Count == 0) imageTypes = null;
-                    if ((textureTypes = acc.TextureTypesOf(p)).Count == 0) textureTypes = null;
-                    if (imageTypes != null || textureTypes != null)
+                    acc.ResolveQueries(p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots);
+                    if (imageTypes != null || textureTypes != null || metaQuerySlots != null)
                     {
-                        acc = new SwshXlate.Accessor(code, job, imageTypes, textureTypes);
+                        acc = new SwshXlate.Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                         ctx = Context(acc);
                         p = ctx.Translate(geometry);
                     }
                     if (SwshXlate.UsesFloat64(p.BinaryCode))
                     {
                         job["softfloat64"] = true;
-                        acc = new SwshXlate.Accessor(code, job, imageTypes, textureTypes);
+                        acc = new SwshXlate.Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
                         ctx = Context(acc);
                         p = ctx.Translate(geometry);
                         acc.Notes.Add("FP64 lowered to FP32 (DoubleToFloat)");
@@ -166,7 +164,7 @@ public static unsafe class ShaderMemBatch
                     if (geometry)
                     {
                         // A fresh context: translation mutates the decoded program.
-                        var reader = Translator.CreateContext(0, new SwshXlate.Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
+                        var reader = Translator.CreateContext(0, new SwshXlate.Accessor(code, job, imageTypes, textureTypes, metaQuerySlots), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
                         readerSpv = reader.GenerateVertexPassthroughForCompute().BinaryCode;
                     }
                     byte[] spv = VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes);

@@ -1,0 +1,432 @@
+# iBuilderNX (Claude) 2026-12-25: a save the player erased inside the game no longer comes back from iCloud at the next start, and the copy in iCloud is kept, not removed.
+diff --git a/dm/host/save_sync.c b/dm/host/save_sync.c
+index c6a02f4..7d3dec8 100644
+--- a/dm/host/save_sync.c
++++ b/dm/host/save_sync.c
+@@ -426,6 +426,10 @@ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_
+         return ask ? SS_ASK : SS_PUSH;
+     }
+     if (!strcmp(local, remote)) return SS_KEEP;                 // already the same
++    if (!*local && *base && !strcmp(remote, base)) {            // erased here since the last sync, the cloud's unchanged: not a new device, so the cloud's is not
++        *both = 1;                                              // brought back over the player's deletion, and it is not removed either
++        return ask ? SS_ASK : SS_KEEP;
++    }
+     if (!*local) return SS_PULL;                                // nothing here
+     if (*base && !strcmp(local, base)) return SS_PULL;          // only the cloud's changed
+     if (*base && !strcmp(remote, base)) return SS_PUSH;         // only this one changed
+@@ -454,21 +458,28 @@ static choice_kind read_choice(char *hash) {
+ }
+ 
+ // ---------- the sync state, backups, the cloud's file ----------
+-static void read_base(const char *save, char *out) {   // <save>.sync: the hash of the save last known to be the same here and in the cloud ("" for none)
+-    char p[PATH_MAX], ln[128]; out[0] = 0;
++// <save>.sync: `base`, the hash of the save last known to be the same here and in the cloud, and `erased`, the hash of the cloud's save while the player still has to
++// say what becomes of it after this device's was erased ("" for none). The second line keeps the question open: a new save made meanwhile is not sent over that one
++static void read_sync(const char *save, char *base, char *erased) {
++    char p[PATH_MAX], ln[128]; base[0] = 0; if (erased) erased[0] = 0;
+     snprintf(p, sizeof p, "%s.sync", save);
+     FILE *f = fopen(p, "r"); if (!f) return;
+-    while (fgets(ln, sizeof ln, f)) if (!strncmp(ln, "base\t", 5) && strspn(ln + 5, "0123456789abcdef") == SS_HASH) { memcpy(out, ln + 5, SS_HASH); out[SS_HASH] = 0; }
++    while (fgets(ln, sizeof ln, f)) {
++        if (!strncmp(ln, "base\t", 5) && strspn(ln + 5, "0123456789abcdef") == SS_HASH) { memcpy(base, ln + 5, SS_HASH); base[SS_HASH] = 0; }
++        else if (erased && !strncmp(ln, "erased\t", 7) && strspn(ln + 7, "0123456789abcdef") == SS_HASH) { memcpy(erased, ln + 7, SS_HASH); erased[SS_HASH] = 0; }
++    }
+     fclose(f);
+ }
++static void read_base(const char *save, char *out) { read_sync(save, out, NULL); }
+ 
+-static void write_base(const char *save, const char *hash) {   // written beside it and renamed over it: a cut-off write must not read as another base
++static void write_sync(const char *save, const char *hash, const char *erased) {   // written beside it and renamed over it: a cut-off write must not read as another base
+     char p[PATH_MAX], t[PATH_MAX + 8];
+     snprintf(p, sizeof p, "%s.sync", save); snprintf(t, sizeof t, "%s.tmp", p);
+     FILE *f = fopen(t, "w");
+     int err = f ? 0 : errno;
+     if (f) {
+-        if (fprintf(f, "# save sync (dm/host/save_sync.h): the save last known to be the same here and in the cloud\nbase\t%s\n", hash) < 0) err = errno;
++        if (fprintf(f, "# save sync (dm/host/save_sync.h): the save last known to be the same here and in the cloud\nbase\t%s\n", hash) < 0 ||
++            (*erased && fprintf(f, "erased\t%s\n", erased) < 0)) err = errno;
+         // Close even after a write error, and keep that error if close or cleanup fails too.
+         if (fclose(f) && !err) err = errno;
+         if (!err && rename(t, p)) err = errno;
+@@ -476,6 +487,7 @@ static void write_base(const char *save, const char *hash) {   // written beside
+     }
+     if (err) SRED("cannot write %s (errno=%d): the next start compares with the sync before", p, err);
+ }
++static void write_base(const char *save, const char *hash) { write_sync(save, hash, ""); }
+ 
+ // A backup this file made for `side`: "YYYY-MM-DD HH.MM.SS <side>", or with " <k>" after it (backup_dir); anything else in <save>-backups is the player's
+ static int is_backup(const char *name, const char *side) {
+@@ -672,14 +684,14 @@ static int64_t backup_bytes(const char *bdir) {
+     return total;
+ }
+ 
+-// The newest start copy's backup folder (<save>-backups/<newest> start), "" when there is none
+-static void newest_start_copy(const char *save, char *out, size_t n) {
++// The newest backup folder of a side (<save>-backups/<newest> <side>), "" when there is none
++static void newest_backup(const char *save, const char *side, char *out, size_t n) {
+     char dir[PATH_MAX], **v; size_t count; out[0] = 0;
+     if (snprintf(dir, sizeof dir, "%s-backups", save) >= (int)sizeof dir) return;
+     if (names_of(dir, &v, &count)) return;
+     const char *best = NULL;
+     for (size_t i = 0; i < count; i++) {
+-        if (!is_backup(v[i], START_SIDE)) continue;
++        if (!is_backup(v[i], side)) continue;
+         if (!best || by_backup_order(&best, &v[i]) < 0) best = v[i];
+     }
+     if (best) {
+@@ -688,6 +700,18 @@ static void newest_start_copy(const char *save, char *out, size_t n) {
+     }
+     free_names(v, count);
+ }
++static void newest_start_copy(const char *save, char *out, size_t n) { newest_backup(save, START_SIDE, out, n); }
++
++// The cloud's save kept in the backups while this device's stays erased: this device's next save goes over it as any change, which keeps no copy. Once for
++// each cloud save, not at every start. 0: the backups hold it
++static int keep_erased_copy(const char *save, int nfolders, const char *bundle, const char *hash) {
++    char newest[PATH_MAX], sub[PATH_MAX], kept[PATH_MAX]; ss_meta m;
++    newest_backup(save, "cloud", newest, sizeof newest);
++    if (*newest && snprintf(sub, sizeof sub, "%s/save", newest) < (int)sizeof sub && !ss_scan_n(sub, nfolders, &m) && !strcmp(m.hash, hash)) return 0;
++    if (backup_cloud_restore(save, bundle, &m, kept, sizeof kept)) return -1;
++    SLOG("the cloud's save is kept in %s", kept);
++    return 0;
++}
+ 
+ // Keep at most KEEP_BACKUPS start copies and at most g_start_budget logical bytes across them, oldest pruned first;
+ // `made` (just published) always stays even if a single save exceeds the budget.
+@@ -1042,7 +1066,7 @@ static int pull(const char *save, const char *bundle, ss_meta *r, char *kept, si
+ // not replaced: the next start decides between the two (ss_decide: the newer one, or the player's choice when a front end asks).
+ // 1 = in step with the cloud, 0 = not: the cloud cannot be read or written now (the next Commit, a flush or the Mac launcher tries again), or it waits for the next start
+ static int send_save_user(const char *save, const char *title, const char *cloud, int user) {
+-    char tmp[PATH_MAX], snap[PATH_MAX], packed[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], dir[PATH_MAX], kept[PATH_MAX], raw[PATH_MAX + 16], t[32];
++    char tmp[PATH_MAX], snap[PATH_MAX], packed[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], erased[SS_HASH + 1], dir[PATH_MAX], kept[PATH_MAX], raw[PATH_MAX + 16], t[32];
+     ss_meta mine, other; ss_cloud_id observed = {0}; int ok = 0, got, damaged = 0, sr;
+     int nfolders = folder_count(user);
+     unsigned bit = (user >= 0 && user < SS_USERS) ? (1u << user) : 1u;
+@@ -1054,7 +1078,7 @@ static int send_save_user(const char *save, const char *title, const char *cloud
+     // locks are released before hashing, packing, cloud I/O, or discarding any partial snapshot on error.
+     if (dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
+     if (ss_pack_n(snap, title, packed, nfolders, &mine)) { SRED("packing %s failed (errno=%d)", save, errno); goto done; }
+-    read_base(save, base);
++    read_sync(save, base, erased);
+     if (!mine.files || !strcmp(mine.hash, base)) { ok = 1; goto done; }   // no save yet, or the one already in step
+     if ((got = fetch_timed(cloud, theirs, FETCH_MS, &observed)) < 0) { SLOG("the cloud's save %s cannot be read now; sending later", cloud); goto done; }
+     if (!got && *base) {   // no save in the cloud, though this device synced one there: removed, or not listed yet (iCloud on a folder picked again); the next start decides
+@@ -1073,6 +1097,11 @@ static int send_save_user(const char *save, const char *title, const char *cloud
+         goto done;
+     }
+     else if (got && !strcmp(other.hash, mine.hash)) { write_base(save, mine.hash); ok = 1; goto done; }
++    else if (got && other.files && !strcmp(other.hash, erased)) {
++        static _Atomic unsigned held_mask;
++        if (!(atomic_fetch_or(&held_mask, bit) & bit)) SLOG("not sent: this device's save was erased and the player has not said what becomes of the cloud's; the next start asks");
++        goto done;
++    }
+     else if (got && other.files && strcmp(other.hash, base)) {
+         static _Atomic unsigned told_mask;   // once per user per session: the sender comes here after every Commit
+         when(other.saved, t, sizeof t);
+@@ -1301,7 +1330,7 @@ static void *sender(void *arg) {
+ // and before a sender can pack what is in place; then, with sync on, the cloud's save and this one compared. 0: this device's save may be mounted; -1: it may not
+ // (an interrupted or failed pull could not be put back: what this device's save is made of stays where the journal says, and the next start tries again)
+ static int mount_once_user(const char *save, const char *title, int user, int allow_choice) {
+-    char cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], kept[PATH_MAX], t[32], t2[32], chosen[SS_HASH + 1];
++    char cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], erased[SS_HASH + 1], kept[PATH_MAX], t[32], t2[32], chosen[SS_HASH + 1];
+     ss_meta mine, other; memset(&other, 0, sizeof other); kept[0] = 0;
+     int nfolders = folder_count(user);
+     sync_slot_t *sl = &g_slots[user];
+@@ -1326,13 +1355,18 @@ static int mount_once_user(const char *save, const char *title, int user, int al
+     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
+     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); keep_start_copy_n(save, nfolders, NULL); return 0; }   // rm_tree: what an earlier session left
+     if (ss_scan_n(save, nfolders, &mine)) { SRED("this device's save %s cannot be read (errno=%d): off", save, errno); return 0; }
+-    read_base(save, base);
++    read_sync(save, base, erased);
+     int got = fetch_timed(cloud, theirs, FETCH_MS, NULL), both = 0, failed = 0, damaged = 0, pulled = 0, want = 0, pr;
+     int rr = got > 0 ? ss_read(theirs, NULL, &other) : SS_READ_OK;
+     if (got > 0 && rr == SS_READ_UNAVAILABLE) { SRED("the cloud's save %s cannot be verified (errno=%d): not used", cloud, errno); got = -1; }
+     else if (got > 0 && rr == SS_READ_MALFORMED) { SRED("the cloud's save %s is damaged: playing on with this device's, which replaces it (the damaged file is kept)", cloud); got = 0; damaged = 1; }
+     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
+     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
++    // Erased with the question still open, and this device has a save again: it shares no past with that cloud save, so both count as changed
++    if (got > 0 && mine.files && *erased && !strcmp(other.hash, erased)) base[0] = 0;
++    int gone = got > 0 && !mine.files && other.files && *base && !strcmp(other.hash, base);   // erased here since the last sync, the cloud's unchanged
++    // Erased, and the cloud's cannot be seen now (not read, or not listed): a save made this session must not go over it unasked when it shows again
++    if (got <= 0 && !damaged && !mine.files && *base) write_sync(save, base, base);
+     ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
+     // The player's choice, for the save it was made on (the cloud's may have changed between the check and this mount)
+     const char *now = got > 0 && other.files ? other.hash : "none";
+@@ -1341,12 +1375,17 @@ static int mount_once_user(const char *save, const char *title, int user, int al
+             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
+         else way = choice == CH_CLOUD ? SS_PULL : SS_PUSH;
+     }
++    if (gone && way != SS_PULL && keep_erased_copy(save, nfolders, theirs, other.hash)) {
++        SRED("cannot keep the cloud's save in the backups (errno=%d): this device sends nothing over it", errno);
++        way = SS_ASK;   // held, as a question not answered
++    }
+     switch (way) {
+     case SS_PULL:
+         when(other.saved, t, sizeof t);
+         if ((pr = pull_n(save, nfolders, theirs, &other, kept, sizeof kept))) {
+             if (pr == -2) { SRED("bringing the cloud's save in failed (errno=%d), and this device's could not all be put back: it is not mounted; what is not in %s is kept in %s, and the next start tries again", errno, save, kept); rm_tree(tmp); return -1; }
+             SRED("bringing the cloud's save in failed (errno=%d): playing on with this device's", errno);
++            if (gone) write_sync(save, base, base);   // a new save made now is not sent over the one that did not come in
+             failed = 1; break;
+         }
+         write_base(save, other.hash);
+@@ -1367,7 +1406,8 @@ static int mount_once_user(const char *save, const char *title, int user, int al
+             // sync before is forgotten and the sender may send over none; a cloud save that turns up meanwhile is then one it did not compare, and is not replaced
+             if (choice != CH_LOCAL) SRED("the cloud has no save for this game, though this device synced one there; with no front end to ask, this device's is sent");
+             write_base(save, "");
+-        }
++        } else if (*erased) write_base(save, base);   // the player chose this device's: nothing is held any more
++        if (gone) { SLOG("this device's save was erased and the player keeps it so: the cloud's stays there until this device saves again"); break; }
+         when(mine.saved, t, sizeof t); when(other.saved, t2, sizeof t2);
+         SLOG("this device's save (saved %s) %s: it goes to the cloud", t,
+              damaged ? "replaces the cloud's damaged save"
+@@ -1378,12 +1418,21 @@ static int mount_once_user(const char *save, const char *title, int user, int al
+         break;
+     case SS_ASK:
+         when(other.saved, t, sizeof t); when(mine.saved, t2, sizeof t2);
++        if (gone) {
++            write_sync(save, base, base);
++            SLOG("this device's save was erased since the last sync: the cloud's (from %s, saved %s) is neither brought back nor removed until the player chooses at the next start", other.device, t);
++            failed = 1; break;
++        }
+         if (!got || !other.files) { SLOG("the cloud has no save for this game, though this device synced one there (removed, or not listed yet): playing on with this device's (saved %s), not sent until the player chooses at the next start", t2); failed = 1; break; }
+         SLOG("both changed: the cloud's save (from %s, saved %s) and this device's (saved %s); playing on with this device's, and neither replaces the other until the player chooses at the next start", other.device, t, t2);
+         failed = 1;
+         break;
+     case SS_KEEP:
+         if (got > 0 && mine.files) { write_base(save, mine.hash); SLOG("in step with the cloud"); }
++        else if (gone) {
++            if (*erased) write_base(save, base);   // no one is asked any more
++            SLOG("this device's save was erased since the last sync: the cloud's is neither brought back nor removed; this device's next save replaces it");
++        }
+         else if (!got) SLOG("no save here or in the cloud yet");
+         break;
+     }
+@@ -1411,15 +1460,15 @@ static int mount_once(const char *save, const char *title) { return mount_once_u
+ // through the same front-end call, so on the iPhone the report is what downloads a file iCloud has only listed. It goes to a file of its own under <save>.sync-tmp:
+ // a report the front end stopped waiting for may still be fetching when the next one starts, or when the game's mount clears the folder.
+ int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n) {
+-    char dd[PATH_MAX], cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], dev[64];
++    char dd[PATH_MAX], cloud[PATH_MAX], tmp[PATH_MAX], theirs[PATH_MAX], base[SS_HASH + 1], erased[SS_HASH + 1], dev[64];
+     static _Atomic int seq;
+     ss_meta mine, other; int got = -1, both = 0, same = 1, damaged = 0, on;
+-    memset(&other, 0, sizeof other); base[0] = 0;
++    memset(&other, 0, sizeof other);
+     if (!save || !*save || !title || !*title || !out || !n || user < 0 || user >= SS_USERS) return -1;
+     int nfolders = folder_count(user);
+     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
+     if (ss_scan_n(dd, nfolders, &mine)) return -1;
+-    read_base(dd, base);
++    read_sync(dd, base, erased);
+     if ((on = cloud_path_user(folder ? folder : getenv("DM_SAVE_SYNC"), title, user, cloud, sizeof cloud))) {
+         snprintf(tmp, sizeof tmp, "%s.sync-tmp", dd);
+         snprintf(theirs, sizeof theirs, "%s/report-%d-%d.dmsync", tmp, (int)getpid(), atomic_fetch_add(&seq, 1));
+@@ -1434,6 +1483,7 @@ int save_sync_report_user(const char *save, const char *title, const char *folde
+         }
+         if (got > 0 && strcasecmp(other.title, title)) same = 0;
+     }
++    if (got > 0 && mine.files && *erased && !strcmp(other.hash, erased)) base[0] = 0;   // as the mount compares it
+     pull_journal j; int pending = journal_read(dd, &j) != 0;   // a pull that did not finish: what is in place may be half the cloud's, so no comparison is offered;
+     if (got >= 0 && same && !pending) ss_decide(mine.hash, damaged ? "" : base, got > 0 ? other.hash : "", mine.saved, other.saved, 1, &both);   // the mount puts this device's save back, then compares
+     snprintf(dev, sizeof dev, "%s", other.device); for (char *s = dev; *s; s++) if (*s == ' ' || *s == '=') *s = '_';
+diff --git a/dm/host/save_sync.h b/dm/host/save_sync.h
+index 679ea22..a024f64 100644
+--- a/dm/host/save_sync.h
++++ b/dm/host/save_sync.h
+@@ -9,6 +9,8 @@
+ // player (the Mac and iPhone launchers, from save_sync_report below) sets DM_SAVE_SYNC_CHOICE (save_sync.c, read_choice): with no choice, neither replaces the other, the game plays on with this device's and nothing is sent;
+ // with one, the chosen save wins. Without DM_SAVE_SYNC_CHOICE the newer one wins. Only the start decides: a send replaces a cloud save only when it is no save, the
+ // one last synced, damaged, or the one the start chose against. A cloud that changed since (or that the start could not read) waits for the next start.
++// A save erased here since the last sync (the cloud's unchanged) is neither brought back nor removed by itself: a front end that asks, asks, and <DM_SAVE>.sync keeps
++// the question open until the player answers (an `erased` line); with no front end, this device's next save replaces the cloud's, which is kept in the backups first.
+ // Every save this replaces, here or in the cloud, is kept first in <DM_SAVE>-backups/<date> <side>; the newest 10 of each side stay.
+ // With sync on or off (unless DM_SAVE_BACKUPS=0), the first save mount also stages and atomically publishes a clone of the save the game starts from in
+ // <DM_SAVE>-backups/<date> start when its hash differs from the newest start copy's (checked via <backup>/.hash without re-hashing the backup); the newest
+@@ -39,7 +41,8 @@ int ss_read(const char *bundle, const char *into, ss_meta *m);
+ typedef enum { SS_KEEP, SS_PULL, SS_PUSH, SS_ASK } ss_way;
+ // Which way, from the three hashes ("" for none: no save here, no sync yet, nothing in the cloud). *both = both changed: then SS_ASK when a front end asks the
+ // player (`ask`), else the newer one by the times (the same time: this device's). No save in the cloud while this device has a sync base (it synced one there) counts as
+-// both changed too: the save may be removed, or not listed yet (iCloud on a folder picked again, after a reinstall), so it is asked about, not sent over at once
++// both changed too: the save may be removed, or not listed yet (iCloud on a folder picked again, after a reinstall), so it is asked about, not sent over at once.
++// No save here while the cloud's is still the base (erased since the last sync) is asked about too, and kept on both sides when there is no one to ask
+ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_t local_saved, int64_t remote_saved, int ask, int *both);
+ 
+ // ---- what a front end asks the player with (docs/frontends.md, The cloud saves folder) ----
+diff --git a/dm/host/tests/t_save_sync.c b/dm/host/tests/t_save_sync.c
+index b17ff43..78a6aa6 100644
+--- a/dm/host/tests/t_save_sync.c
++++ b/dm/host/tests/t_save_sync.c
+@@ -24,6 +24,10 @@
+ //   (17) the cloud shows no save though this device synced one there (removed, wrong folder, or iCloud has not listed it yet): with a front end that asks,
+ //        the report says conflict=1 cloud=0, the start sends nothing, nor does the launcher after the host; the player's local:none sends; no front end sends, as before
+ //   (18) conflict cloud backup rotates to newest 10 and keeps user folders
++//   (24) a save the game erased: the next start does not bring the cloud's back and does not remove it; with no front end this device's next save goes out and the
++//        cloud's is kept in the backups first (once, not at every start); with a front end that asks, a new save made before the player chose is not sent; the player's
++//        choice of the cloud's brings it back, of this one keeps it erased; a cloud save another device changed meanwhile still comes in; a <save>.sync written before
++//        this (a base line alone) is read as before
+ //   (19) a copy of the save at each start ("start"), sync on or off: one when the save changed since the newest copy, none when it did not, when DM_SAVE_BACKUPS=0,
+ //        or when there is no save; the oldest beyond 10 go while sync's backups and player folders stay; an unwritable backups folder does not stop the game;
+ //        with sync on, the copy is the save the game starts from (the cloud's when it came in); after a pull that did not finish, the copy is this device's save put back,
+@@ -288,7 +292,7 @@ static int launcher_send(const char *save, int user) {
+ // One start of the game on a device: the save mount (the cloud's save comes in), then, with a file, the game writing it and committing, then a flush (the iPhone app
+ // going to the background). cloud NULL: sync off; choice: DM_SAVE_SYNC_CHOICE; cf: the cloud's file, made unreadable as `reach` says.
+ // Returns the child's failed steps, plus NOT_SENT when the flush did not leave the save in step with the cloud
+-static int run(const char *save, const char *cloud, const char *file, const char *value, const char *choice, const char *cf, int reach) {
++static int run(const char *save, const char *cloud, const char *file, const char *value, const char *choice, const char *cf, int reach) {   // value NULL: the game erases the file
+     fflush(stdout); fflush(stderr);
+     if (reach != READABLE) chmod(cf, 0);
+     pid_t p = fork();
+@@ -298,7 +302,7 @@ static int run(const char *save, const char *cloud, const char *file, const char
+         if (choice) setenv("DM_SAVE_SYNC_CHOICE", choice, 1); else unsetenv("DM_SAVE_SYNC_CHOICE");
+         int bad = h_fs_MountSave("save", NULL) != RES_OK;
+         if (reach == LATE) chmod(cf, 0644);
+-        if (file) { char gp[256]; snprintf(gp, sizeof gp, "save:/%s", file); bad += write_save(gp, value) != RES_OK; bad += h_fs_Commit("save") != RES_OK; }
++        if (file) { char gp[256]; snprintf(gp, sizeof gp, "save:/%s", file); bad += (value ? write_save(gp, value) : h_fs_DeleteFile(gp)) != RES_OK; bad += h_fs_Commit("save") != RES_OK; }
+         if (cloud && save_sync_flush(10000) != 1) bad += NOT_SENT;
+         fflush(stdout); fflush(stderr); _exit(bad);
+     }
+@@ -401,6 +405,25 @@ int main(int argc, char **argv) {
+     CHECK(ss_decide("L", "B", "", 0, 0, 1, &both) == SS_ASK && both, "a front end asks: the same with this device's save changed");
+     CHECK(ss_decide("L", "", "", 0, 0, 1, &both) == SS_PUSH && !both, "a front end asks: nothing in the cloud and never synced: send");
+     CHECK(ss_decide("B", "B", "", 0, 0, 0, &both) == SS_PUSH && both, "no front end: no save in the cloud though this device synced one: send, as before");
++    {   // every case: here (none, the base, changed), the base (none, B), the cloud (none, the base, the same as here's change, another)
++        static const struct { const char *l, *b, *r; ss_way newer_cloud, newer_here, asked; int both; } T[] = {
++            {"",  "",  "",  SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"",  "",  "B", SS_PULL, SS_PULL, SS_PULL, 0}, {"",  "",  "L", SS_PULL, SS_PULL, SS_PULL, 0}, {"",  "",  "R", SS_PULL, SS_PULL, SS_PULL, 0},
++            {"B", "",  "",  SS_PUSH, SS_PUSH, SS_PUSH, 0}, {"B", "",  "B", SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"B", "",  "L", SS_PULL, SS_PUSH, SS_ASK,  1}, {"B", "",  "R", SS_PULL, SS_PUSH, SS_ASK,  1},
++            {"L", "",  "",  SS_PUSH, SS_PUSH, SS_PUSH, 0}, {"L", "",  "B", SS_PULL, SS_PUSH, SS_ASK,  1}, {"L", "",  "L", SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"L", "",  "R", SS_PULL, SS_PUSH, SS_ASK,  1},
++            {"",  "B", "",  SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"",  "B", "B", SS_KEEP, SS_KEEP, SS_ASK,  1}, {"",  "B", "L", SS_PULL, SS_PULL, SS_PULL, 0}, {"",  "B", "R", SS_PULL, SS_PULL, SS_PULL, 0},
++            {"B", "B", "",  SS_PUSH, SS_PUSH, SS_ASK,  1}, {"B", "B", "B", SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"B", "B", "L", SS_PULL, SS_PULL, SS_PULL, 0}, {"B", "B", "R", SS_PULL, SS_PULL, SS_PULL, 0},
++            {"L", "B", "",  SS_PUSH, SS_PUSH, SS_ASK,  1}, {"L", "B", "B", SS_PUSH, SS_PUSH, SS_PUSH, 0}, {"L", "B", "L", SS_KEEP, SS_KEEP, SS_KEEP, 0}, {"L", "B", "R", SS_PULL, SS_PUSH, SS_ASK,  1},
++        };
++        int bad = 0, n = (int)(sizeof T / sizeof *T);
++        for (int i = 0; i < n; i++) {
++            int b1, b2, b3;
++            ss_way w1 = ss_decide(T[i].l, T[i].b, T[i].r, 10, 20, 0, &b1), w2 = ss_decide(T[i].l, T[i].b, T[i].r, 20, 10, 0, &b2), w3 = ss_decide(T[i].l, T[i].b, T[i].r, 10, 20, 1, &b3);
++            if (w1 != T[i].newer_cloud || w2 != T[i].newer_here || w3 != T[i].asked || b1 != T[i].both || b2 != T[i].both || b3 != T[i].both) {
++                printf("    here=%s base=%s cloud=%s: %d/%d/%d both %d/%d/%d\n", T[i].l, T[i].b, T[i].r, w1, w2, w3, b1, b2, b3); bad++;
++            }
++        }
++        CHECK(!bad, "the %d cases of the table (%d wrong)", n, bad);
++    }
+ 
+     char A[1200], B[1200], cloud[1200], cf[1400], id[24], back[1400];
+     snprintf(A, sizeof A, "%s/mac/save", root); snprintf(B, sizeof B, "%s/iphone/save", root); snprintf(cloud, sizeof cloud, "%s/iCloud Drive/nxnative Saves", root);
+@@ -1546,6 +1569,105 @@ int main(int argc, char **argv) {
+         }
+         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
+     }
++    printf("(24) a save the game erased\n");
++    {   char H[1200], G[1200], cloud9[1200], cf9[1400], ln9[2048], sf[1300], sync[256];
++        snprintf(H, sizeof H, "%s/iphone9/save", root); snprintf(G, sizeof G, "%s/mac10/save", root);
++        snprintf(cloud9, sizeof cloud9, "%s/iCloud Drive/Ninth Saves", root); snprintf(cf9, sizeof cf9, "%s/%s/save.dmsync", cloud9, id);
++        snprintf(sf, sizeof sf, "%s.sync", H);
++        mkd(H); mkd(G); mkd(cloud9);
++        snprintf(p, sizeof p, "%s/game.dat", H); put(p, "progress");
++        CHECK(session(H, cloud9, NULL, NULL) == 0 && cloud_has(cf9, root, "game.dat", "progress"), "the iPhone sends its progress");
++        CHECK(run(H, cloud9, "game.dat", NULL, NULL, NULL, READABLE) == 0 && !exists(p) && cloud_has(cf9, root, "game.dat", "progress"), "the game erases its only save file: nothing to send");
++        CHECK(!launcher_report(H, cloud9, 0, 0, ln9, sizeof ln9) && strstr(ln9, "cloud=1 ") && strstr(ln9, "local=- ") && strstr(ln9, "files=0 ") && strstr(ln9, "conflict=1"),
++              "the report: a choice to make (%s)", ln9);
++        CHECK(session(H, cloud9, NULL, NULL) == 0 && !exists(p) && cloud_has(cf9, root, "game.dat", "progress"),
++              "no front end: the next start brings nothing back and removes nothing");
++        backup_of(H, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
++        CHECK(*back && same(q, "progress") && backups(H, "cloud") == 1, "the cloud's save is kept in the backups (%s)", back);
++        CHECK(session(H, cloud9, NULL, NULL) == 0 && !exists(p) && backups(H, "cloud") == 1, "once, not at every start (%d)", backups(H, "cloud"));
++        CHECK(session(H, cloud9, "game.dat", "new-game") == 0 && cloud_has(cf9, root, "game.dat", "new-game") && same(q, "progress"),
++              "the next save of this device goes out, the old one still in the backups");
++
++        // a front end that asks, and no answer yet
++        CHECK(run(H, cloud9, "game.dat", NULL, "ask", NULL, READABLE) == 0 && !exists(p), "the game erases it again");
++        CHECK(run(H, cloud9, "game.dat", "auto-save", "ask", NULL, READABLE) == NOT_SENT && same(p, "auto-save") && cloud_has(cf9, root, "game.dat", "new-game"),
++              "a start with no choice yet, where the game writes a save at once: the cloud's is not replaced");
++        CHECK(!launcher_report(H, cloud9, 0, 0, ln9, sizeof ln9) && strstr(ln9, "files=1 ") && strstr(ln9, "conflict=1"), "the report still asks (%s)", ln9);
++        setenv("DM_SAVE_SYNC", cloud9, 1);
++        CHECK(launcher_send(H, 0) == 0 && cloud_has(cf9, root, "game.dat", "new-game"), "nor does the send after the host replace it");
++        unsetenv("DM_SAVE_SYNC");
++        CHECK(run(H, cloud9, "game.dat", "auto-save2", "ask", NULL, READABLE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "new-game"), "nor the start after that");
++        CHECK(run(H, cloud9, NULL, NULL, choice_of("local", cf9), NULL, READABLE) == 0 && cloud_has(cf9, root, "game.dat", "auto-save2"), "the player keeps this device's: it goes out");
++        backup_of(H, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
++        CHECK(*back && same(q, "new-game"), "the one it replaces is kept (%s)", back);
++        CHECK(read_small(sf, sync, sizeof sync) && strstr(sync, "base\t"), "<save>.sync");
++        {   size_t k = 0; FILE *f = fopen(sf, "r"); char all[512]; if (f) { k = fread(all, 1, sizeof all - 1, f); fclose(f); } all[k] = 0;
++            CHECK(!strstr(all, "erased"), "and no question left in it"); }
++
++        // the player's choice of the cloud's
++        CHECK(run(H, cloud9, "game.dat", NULL, "ask", NULL, READABLE) == 0 && run(H, cloud9, NULL, NULL, "ask", NULL, READABLE) == 0 && !exists(p), "erased, then a start with no choice yet");
++        CHECK(run(H, cloud9, NULL, NULL, choice_of("cloud", cf9), NULL, READABLE) == 0 && same(p, "auto-save2"), "the player chooses the cloud's: it comes back");
++
++        // the player keeps it erased
++        CHECK(run(H, cloud9, "game.dat", NULL, "ask", NULL, READABLE) == 0, "erased");
++        CHECK(run(H, cloud9, NULL, NULL, choice_of("local", cf9), NULL, READABLE) == 0 && !exists(p) && cloud_has(cf9, root, "game.dat", "auto-save2"),
++              "the player keeps it erased: nothing comes back, the cloud keeps its copy");
++        CHECK(run(H, cloud9, "game.dat", "again", "ask", NULL, READABLE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "auto-save2"),
++              "a new save in a later start with no choice: asked about again, not sent");
++        CHECK(run(H, cloud9, NULL, NULL, NULL, NULL, READABLE) == 0 && same(p, "again") && cloud_has(cf9, root, "game.dat", "again"),
++              "the player turns the question off: the newer one wins, and it goes out");
++        backup_of(H, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
++        CHECK(*back && same(q, "auto-save2"), "the cloud's is kept (%s)", back);
++
++        // another device saved meanwhile: that one comes in
++        CHECK(session(H, cloud9, "game.dat", NULL) == 0 && session(G, cloud9, NULL, NULL) == 0, "the iPhone erases, the Mac brings the cloud's in");
++        snprintf(q, sizeof q, "%s/game.dat", G);
++        CHECK(same(q, "again") && session(G, cloud9, "game.dat", "mac-progress") == 0, "and plays on");
++        CHECK(run(H, cloud9, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "mac-progress"), "the iPhone's next start: the Mac's newer progress comes in");
++
++        // a <save>.sync from before (a base line alone) reads as before
++        ss_meta now; CHECK(!ss_scan(H, &now), "scan");
++        snprintf(u, sizeof u, "# save sync (dm/host/save_sync.h): the save last known to be the same here and in the cloud\nbase\t%s\n", now.hash); put(sf, u);
++        put(p, "after-old-sync");
++        CHECK(session(H, cloud9, NULL, NULL) == 0 && cloud_has(cf9, root, "game.dat", "after-old-sync"), "only this device's changed since that base: it goes out");
++
++        // the backups cannot be written: the cloud's save is not replaced
++        CHECK(session(H, cloud9, "game.dat", NULL) == 0, "erased");
++        snprintf(q, sizeof q, "%s-backups", H); char aside[1400]; snprintf(aside, sizeof aside, "%s.aside", q);
++        CHECK(!rename(q, aside), "the backups folder put aside"); mkd(q); chmod(q, 0555);
++        CHECK(run(H, cloud9, "game.dat", "unsafe", NULL, NULL, READABLE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "after-old-sync"),
++              "a cloud save that cannot be kept in the backups is not sent over");
++        chmod(q, 0755);
++        rmdir(q); rename(aside, q);
++        CHECK(run(H, cloud9, NULL, NULL, NULL, NULL, READABLE) == 0 && cloud_has(cf9, root, "game.dat", "unsafe"), "the backups can be written again: the next start sends it, the cloud's kept");
++
++        // no one is asked any more after a question left open: the next save goes out in that session
++        CHECK(run(H, cloud9, "game.dat", NULL, "ask", NULL, READABLE) == 0 && run(H, cloud9, NULL, NULL, "ask", NULL, READABLE) == 0, "erased, a question left open");
++        CHECK(run(H, cloud9, "game.dat", "no-question", NULL, NULL, READABLE) == 0 && cloud_has(cf9, root, "game.dat", "no-question"), "the question turned off: the next save goes out at once");
++
++        // erased, and the cloud's cannot be seen at the next start (not listed, then not read): the save made then does not go over it
++        char hid[1500]; snprintf(hid, sizeof hid, "%s.hidden", cf9);
++        CHECK(session(H, cloud9, "game.dat", NULL) == 0, "erased");
++        rename(cf9, hid);
++        CHECK(run(H, cloud9, "game.dat", "while-hidden", "ask", NULL, READABLE) == NOT_SENT && !exists(cf9), "the cloud's not listed: the new save is not sent");
++        rename(hid, cf9);
++        CHECK(run(H, cloud9, NULL, NULL, "ask", NULL, READABLE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "no-question"), "listed again: asked, not replaced");
++        CHECK(run(H, cloud9, NULL, NULL, choice_of("cloud", cf9), NULL, READABLE) == 0 && same(p, "no-question"), "the player takes the cloud's");
++        CHECK(session(H, cloud9, "game.dat", NULL) == 0, "erased");
++        CHECK(run(H, cloud9, "game.dat", "while-unread", NULL, cf9, LATE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "no-question"),
++              "the cloud's not read at the start: the new save is not sent over it that session");
++        CHECK(session(H, cloud9, NULL, NULL) == 0 && cloud_has(cf9, root, "game.dat", "while-unread"), "the next start sends it");
++        backup_of(H, "cloud", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
++        CHECK(*back && same(q, "no-question"), "and keeps the cloud's (%s)", back);
++
++        // the cloud's chosen and not brought in (here: a size record that is not a file): a new save does not go over it
++        char sz[1300]; snprintf(sz, sizeof sz, "%s.size", H);
++        CHECK(session(H, cloud9, "game.dat", NULL) == 0, "erased");
++        mkd(sz);
++        CHECK(run(H, cloud9, "game.dat", "after-failed-pull", choice_of("cloud", cf9), NULL, READABLE) == NOT_SENT && cloud_has(cf9, root, "game.dat", "while-unread"),
++              "the pull fails: the new save is not sent over the cloud's");
++        rmdir(sz);
++    }
+     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
+     if (!fails) rm_tree(root);
+     return fails != 0;
+diff --git a/docs/frontends.md b/docs/frontends.md
+index 3ef64be..ea783eb 100644
+--- a/docs/frontends.md
++++ b/docs/frontends.md
+@@ -150,7 +150,7 @@ The folder a Mac app's save is synced through ([Cloud saves](settings.md#cloud-s
+ - **The order** is that of the saved choices: `DM_SAVE_SYNC` in the launch environment wins (a folder for this start only, or `0` to start without cloud saves), then an `env.txt`, then this key. `DM_SAVE_SYNC=icloud` is iCloud Drive › nxnative Saves.
+ - **One folder serves every game.** Each game keeps its own `<title ID>/save.dmsync` in it, so a front end can write the same path into each app's domain to give its whole library one cloud folder. A path that already ends in the game's title ID is taken as that game's own folder.
+ - **The iPhone app** keeps its folder as a security-scoped bookmark that only its own folder picker can make, so it is chosen there.
+-- **The player's choice.** When the cloud's save and this device's both changed since the last sync (or the device has never synced and both have a save), the host takes the newer one, and the other is kept in `<DM_SAVE>-backups`. A front end that asks the player instead sets `DM_SAVE_SYNC_CHOICE` at every start; then the host replaces neither until the player has chosen: it plays with this device's and sends nothing. The front end compares the two before the start with `save_sync_report()` (`dm/host/save_sync.h`: one line of the two saves' hashes, dates, sizes and the cloud's device, found and fetched as the mount will; the Mac and iPhone launchers read it through `SaveSyncReport.swift`), or by itself (the header of `save.dmsync` has the cloud's hash, save time and device; `<DM_SAVE>.sync` has the hash last synced, in a `base` line; `dm/host/save_sync.c` has both formats), and passes what the player chose (a Mac app whose `Info.plist` has the integer `DMSaveSyncChoice=1` reads it): `ask` when there was nothing to choose (the two were the same, or only one changed), `cloud:<hash>` brings in the cloud's save with that hash, `local:<hash>` lets this device's replace the cloud's save with that hash (the cloud's hash, not this device's; `local:none` when the cloud had none), and the one not chosen is kept in `<DM_SAVE>-backups`. A choice holds only for the cloud save it names: if that save changed after the check, the choice is not used, and a save that changed on both sides is replaced on neither. `offline` says the player chose to play without the cloud (or the cloud could not be read before the start): the host neither waits for the cloud nor sends during that session (including on Mac post-exit). Pass `ask` only after a comparison: with a choice set and nothing compared, a save that changed on both sides stays on neither side's until a start that asks. With or without a front end, a send never replaces a cloud save that changed after the start compared it, or one the start could not read: the next start decides. **No save in the cloud, though this device synced one there** (a `base` in `<DM_SAVE>.sync`) is not taken as an empty cloud: iCloud may not have listed the file yet (a folder picked again, as after a reinstall, when the old bookmark no longer resolves), or it was removed. The report says `conflict=1` with `cloud=0`, and a front end that asks lets the player send this device's save (`local:none`), try again, or play without sending; with no front end the start still sends it (and says so in red), and a send during the game never goes over a missing cloud save.
++- **The player's choice.** When the cloud's save and this device's both changed since the last sync (or the device has never synced and both have a save), the host takes the newer one, and the other is kept in `<DM_SAVE>-backups`. A front end that asks the player instead sets `DM_SAVE_SYNC_CHOICE` at every start; then the host replaces neither until the player has chosen: it plays with this device's and sends nothing. The front end compares the two before the start with `save_sync_report()` (`dm/host/save_sync.h`: one line of the two saves' hashes, dates, sizes and the cloud's device, found and fetched as the mount will; the Mac and iPhone launchers read it through `SaveSyncReport.swift`), or by itself (the header of `save.dmsync` has the cloud's hash, save time and device; `<DM_SAVE>.sync` has the hash last synced, in a `base` line; `dm/host/save_sync.c` has both formats), and passes what the player chose (a Mac app whose `Info.plist` has the integer `DMSaveSyncChoice=1` reads it): `ask` when there was nothing to choose (the two were the same, or only one changed), `cloud:<hash>` brings in the cloud's save with that hash, `local:<hash>` lets this device's replace the cloud's save with that hash (the cloud's hash, not this device's; `local:none` when the cloud had none), and the one not chosen is kept in `<DM_SAVE>-backups`. A choice holds only for the cloud save it names: if that save changed after the check, the choice is not used, and a save that changed on both sides is replaced on neither. `offline` says the player chose to play without the cloud (or the cloud could not be read before the start): the host neither waits for the cloud nor sends during that session (including on Mac post-exit). Pass `ask` only after a comparison: with a choice set and nothing compared, a save that changed on both sides stays on neither side's until a start that asks. With or without a front end, a send never replaces a cloud save that changed after the start compared it, or one the start could not read: the next start decides. **No save in the cloud, though this device synced one there** (a `base` in `<DM_SAVE>.sync`) is not taken as an empty cloud: iCloud may not have listed the file yet (a folder picked again, as after a reinstall, when the old bookmark no longer resolves), or it was removed. The report says `conflict=1` with `cloud=0`, and a front end that asks lets the player send this device's save (`local:none`), try again, or play without sending; with no front end the start still sends it (and says so in red), and a send during the game never goes over a missing cloud save. **A save erased on this device** (no files here while the cloud still has the save last synced) is neither brought back nor removed by itself. The report says `conflict=1` with `files=0`; `cloud:<hash>` takes the cloud's back, `local:<hash>` keeps this device without it (the cloud keeps its copy until this device saves again, which then goes out). A front end that asks and has no answer yet makes the host note the question in `<DM_SAVE>.sync` (an `erased` line beside `base`), so that a new save made meanwhile is not sent over the cloud's before the player chose. With no front end, the next save of this device replaces the cloud's, which the start has kept in `<DM_SAVE>-backups` first.
+ 
+ ## Cheats
+ 

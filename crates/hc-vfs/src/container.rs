@@ -36,18 +36,6 @@ pub enum Kind {
     Unknown,
 }
 
-/// The file extensions of the containers this crate reads: `.nsp`, `.nsz`, `.xci`, `.xcz`, and a
-/// bare `.ncz`.  Detection itself goes by magic ([`detect`]), not by name; this is for a caller that
-/// filters a picker or a folder walk.
-pub const EXTENSIONS: [&str; 5] = ["nsp", "nsz", "xci", "xcz", "ncz"];
-
-/// Whether `path`'s extension (any case) is one of [`EXTENSIONS`] — `.xcz` included.
-pub fn has_container_extension(path: &std::path::Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| EXTENSIONS.iter().any(|k| k.eq_ignore_ascii_case(e)))
-}
-
 /// Reads the first bytes of `file` (from offset 0, whatever its cursor) and says what it holds.
 /// `file_len` is the container's size.
 pub fn detect(file: &mut File, file_len: u64) -> Result<Kind, Error> {
@@ -187,15 +175,7 @@ mod tests {
     }
 
     #[test]
-    fn an_xcz_extension_is_accepted_and_an_xcz_is_an_xci_by_magic() {
-        use std::path::Path;
-        for name in ["g.nsp", "g.nsz", "g.xci", "g.xcz", "G.XCZ", "g.ncz"] {
-            assert!(has_container_extension(Path::new(name)), "{name}");
-        }
-        assert!(
-            !has_container_extension(Path::new("g.zip"))
-                && !has_container_extension(Path::new("xcz"))
-        );
+    fn an_xcz_is_an_xci_by_magic() {
         // The extension decides nothing: an XCI whose HFS0 holds `.ncz` entries is an `Xci`.
         let xcz = crate::testgen::xci(&[("p.ncz", vec![1, 2, 3])]);
         assert!(matches!(detect_bytes(&xcz), Kind::Xci { root: 0x1000 }));

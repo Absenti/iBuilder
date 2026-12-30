@@ -1,47 +1,27 @@
 //! AES-128-CTR-Ex, the `EncryptionType = 4` of a game-update NCA section.
 //!
-//! CTR-Ex is the CTR of [`crate::ctr`] with two additions, both read out of the section's FS
-//! header: the section is cut into **buckets** whose bounds and 32-bit counter values live in a
-//! *bucket tree* (`BKTR`), and each bucket's counter is the section's `UpperCounter` with its low
-//! 32 bits replaced by that bucket's value.  Bytes at an absolute NCA media offset `o` therefore
-//! use the counter block
+//! CTR-Ex is the CTR of [`crate::ctr`] with the section cut into **buckets** (a `BKTR` *bucket
+//! tree*), each with a 32-bit value that replaces the low 32 bits of the section's `UpperCounter`.
+//! Bytes at an absolute NCA media offset `o` use the counter block
 //!
 //! ```text
 //! [ BE64(upper) with bytes 4..8 := BE32(bucket value) ][ BE64(o / 0x10) ]
 //! ```
 //!
-//! and the block is incremented as a big-endian 128-bit integer every 16 bytes — the same walk as
-//! [`crate::ctr::Ctr`], only with a different starting block.
+//! incremented as a big-endian 128-bit integer every 16 bytes. A section carries one of two tables:
 //!
-//! Two different tables carry buckets, and a section uses one of them:
+//! * [`PatchInfo`] (`FsHeader + 0x100`): update NCAs. The *indirect* mapping (base RomFS → patch
+//!   RomFS, 0x14-byte entries `{ virtual offset u64, physical offset u64, source u32 }`; a range
+//!   ends at the next entry's virtual offset; see [`IndirectSource`]) and the *AES-CTR-Ex* table
+//!   proper (0x10-byte entries `{ start offset u64, encryption u8, reserved[3], generation u32 }`).
+//!   Both sit at the end of the section's data and are encrypted with **plain** CTR (no per-bucket
+//!   value).
+//! * [`SparseInfo`] (`FsHeader + 0x148`): sparse base applications. Its table lives at an absolute
+//!   NCA offset and is decrypted with a counter whose generation field is replaced by `generation <<
+//!   16`. The remapping belongs to [`crate::sparse`]; this module only parses the table.
 //!
-//! * [`PatchInfo`] (`FsHeader + 0x100`): update NCAs.  Two `BucketInfo`s, the *indirect* mapping
-//!   (base RomFS → patch RomFS, entry size 0x14: `{ virtual offset u64, physical offset u64,
-//!   source u32 }` — no length, a range ends at the next entry's virtual offset, and `source` 0/1
-//!   picks base NCA section offset / update section offset; see [`IndirectSource`]) and the
-//!   *AES-CTR-Ex* table proper (entry size
-//!   0x10: `{ start offset u64, encryption u8, reserved[3], generation u32 }`).  The tables sit at
-//!   the end of the section's data and are themselves encrypted with **plain** CTR (the section's
-//!   upper counter, no per-bucket value); only the section payload before them is CTR-Ex.
-//! * [`SparseInfo`] (`FsHeader + 0x148`): sparse base applications.  Its table lives at an absolute
-//!   NCA offset, is decrypted with an upper counter whose own generation field is replaced by
-//!   `generation << 16`, and maps virtual to physical offsets.  The sparse *virtual* offset is also
-//!   the CTR low half for reads of the sparse layer; that remapping belongs to the IO layer, which
-//!   is [`crate::sparse`] — this module only parses the table.
-//!
-//! # What is verified
-//!
-//! The `PatchInfo` path is verified against a real update NCA of Mario Kart 8 Deluxe
-//! (`d6b077ff7faf99d85179ab145182db0b.nca`, section 0, `EncryptionType = 4`, inside the `secure`
-//! partition of a SuperXCI): four buckets, and the RomFS superblock at section offset 0x24000
-//! decrypts to `header_size = 0x50` with its four table extents ascending and in range; the string
-//! table at 0xa32e00 decrypts to the game's font names (`DFP_GBZY7.TTF`, `DFT_C7.ttc`,
-//! `FOT-NewRodinProN-B.otf`).  The bucket values are load-bearing: any other generation gives noise.
-//! That test is `#[ignore]`d because it needs the 12 GB image; see `measured_update_section`.
-//!
-//! The `SparseInfo` layout and table counter are implemented from the format (nxdumptool/LibHac)
-//! but **not** verified here: no sparse NCA was available, and this image's FS headers carry an
-//! all-zero `SparseInfo`.  The module says so rather than pretending otherwise.
+//! Checked against a real update NCA of Mario Kart 8 Deluxe (`measured_update_section`,
+//! `#[ignore]`d: it needs the 12 GB image): any other bucket value gives noise.
 
 #![deny(unsafe_code)]
 
@@ -60,8 +40,7 @@ pub const PATCH_INFO_AT: usize = 0x100;
 pub const UPPER_IV_AT: usize = 0x140;
 /// `FsHeader + 0x148`: [`SparseInfo`], for sections with a sparse layer.
 pub const SPARSE_INFO_AT: usize = 0x148;
-/// `FsHeader + 0x4`: the section's `EncryptionType`.
-pub const ENCRYPTION_AT: usize = 0x4;
+/// The `EncryptionType` of a CTR-Ex section.
 pub const ENCRYPTION_AES_CTR_EX: u8 = 4;
 
 const ENTRY_LEN: usize = 0x10;
@@ -257,18 +236,10 @@ impl PatchInfo {
     }
 }
 
-/// Which storage an `indirect` range is read from.
-///
-/// Measured on the MK8D update NCA (3647 entries): `0` ranges carry offsets **relative to the base
-/// RomFS section's start** (`0xef6c50..0x1aec1eab0`, i.e. inside the base's 7.2 GB section), `1`
-/// ranges carry offsets **relative to the update section's start** (`0..0x11fe58380`, up to the
-/// indirect table itself).  The two populations are 7,326,008,368 and 4,829,965,776 bytes — the
-/// base's RomFS bytes and the update's own payload — and their spans tile the whole virtual section
-/// (`0..0x2d48d7200`) with no hole.
-///
-/// The two are *different* spaces: a base offset counts from the base section (hash layers
-/// included), an update offset from the update section, where the update's own bytes are **packed**
-/// (independent of where they sit virtually).
+/// Which storage an `indirect` range is read from (measured on the MK8D update: the ranges of both
+/// tile the whole virtual section). `0`: offsets **relative to the base RomFS section's start**
+/// (hash layers included); `1`: offsets **relative to the update section's start**, where the
+/// update's own bytes are **packed**, independent of where they sit virtually.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndirectSource {
     /// Read from the base NCA's section, at `physical_offset` from the section's start.
@@ -440,19 +411,14 @@ impl SparseInfo {
     }
 
     /// Parses `SparseInfo` for a section that **has** a sparse layer (`generation != 0`), without
-    /// refusing `entry_count == 0`.
-    ///
-    /// The layout is exactly `FsHeader + 0x148`:
+    /// refusing `entry_count == 0`, a valid layer whose whole section reads as zeros ([`parse`]
+    /// refuses it: that is not a table). `Ok(None)` means `generation == 0`. The layout, at
+    /// `FsHeader + 0x148`:
     ///
     /// ```text
     /// +0x148 table offset u64   +0x150 table size u64   +0x158 "BKTR"/version/entry_count/reserved
     /// +0x168 physical offset u64   +0x170 generation u16   +0x172 reserved [u8; 6]
     /// ```
-    ///
-    /// `generation != 0 && entry_count == 0` is a valid sparse layer whose whole section reads as
-    /// zeros: [`crate::sparse`] presents it as such, and there is no table to decrypt.  [`parse`]
-    /// still refuses a `BKTR` with no entry, because that is not a table — this constructor is the
-    /// one the sparse IO layer uses.  `Ok(None)` means `generation == 0` (no sparse layer).
     pub fn parse_sparse_layer(fs_header: &[u8]) -> Result<Option<SparseInfo>, Error> {
         let at = SPARSE_INFO_AT;
         if fs_header.len() < at + Self::LEN {
@@ -493,11 +459,6 @@ impl SparseInfo {
         }))
     }
 
-    /// `generation != 0`: the section has a sparse layer (the format's `ExistsSparseLayer()`).
-    pub fn has_sparse_layer(&self) -> bool {
-        self.generation != 0
-    }
-
     /// Absolute NCA offset of the sparse table, returning `None` on `u64` overflow.
     pub fn checked_table_offset(&self) -> Option<u64> {
         self.physical_offset.checked_add(self.table.offset)
@@ -508,22 +469,16 @@ impl SparseInfo {
         self.physical_offset + self.table.offset
     }
 
-    /// The upper counter used to decrypt the sparse table itself.
-    ///
-    /// `upper` is the 8-byte `NcaAesCtrUpperIv` at `FsHeader + 0x140` read LE: its low 32 bits are
-    /// the section's `Generation`, its high 32 bits the `SecureValue` (`FsHeader + 0x144`).  The
-    /// sparse table's counter replaces the Generation word with `generation << 16`, so once the
-    /// block is written big-endian the 16 bytes are exactly
+    /// The upper counter used to decrypt the sparse table itself. `upper` is the 8-byte
+    /// `NcaAesCtrUpperIv` at `FsHeader + 0x140` read LE: its low 32 bits are the section's
+    /// `Generation`, replaced here by `generation << 16`, its high 32 bits the `SecureValue`, which
+    /// survives. Once written big-endian the counter block is
     ///
     /// ```text
     /// ctr[0..4]  = SecureValue          (FsHeader + 0x144, u32 LE, written BE)
     /// ctr[4..8]  = generation << 16     (u32, written BE)
-    /// ctr[8..16] = (abs_offset >> 4)    (absolute table offset; `counter_block` adds it)
+    /// ctr[8..16] = (abs_offset >> 4)    (SparseInfo.physical_offset + SparseInfo.table.offset; `counter_block` adds it)
     /// ```
-    ///
-    /// `abs_offset = SparseInfo.physical_offset + SparseInfo.table.offset`.  Clearing the high half
-    /// of `upper` and OR-ing `generation << 16` into the low half is what produces those bytes —
-    /// the secure value is the half that survives, never the one replaced.
     pub fn table_upper(&self, upper: u64) -> u64 {
         (upper & 0xFFFF_FFFF_0000_0000) | ((self.generation as u64) << 16)
     }
@@ -543,17 +498,6 @@ pub fn sparse_generation(fs_header: &[u8]) -> Result<u16, Error> {
             need: at + 2,
             got: fs_header.len(),
         })
-}
-
-/// The section's `EncryptionType` byte (FS header + 0x4).
-pub fn section_encryption(fs_header: &[u8]) -> Result<u8, Error> {
-    if fs_header.len() <= ENCRYPTION_AT {
-        return Err(Error::TooShort {
-            need: ENCRYPTION_AT + 1,
-            got: fs_header.len(),
-        });
-    }
-    Ok(fs_header[ENCRYPTION_AT])
 }
 
 /// The section's `UpperCounter` (FS header + 0x140), little-endian.
@@ -596,16 +540,6 @@ pub struct Bucket {
     pub end: u64,
     pub generation: u32,
     pub encryption: Encryption,
-}
-
-impl Bucket {
-    pub fn len(&self) -> u64 {
-        self.end - self.start
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.start == self.end
-    }
 }
 
 /// The 16-byte AES-CTR block CTR-Ex uses: `BE64(upper)`, with `BE32(generation)` written over bytes
@@ -765,20 +699,6 @@ impl CtrEx {
         }
         Ok(())
     }
-
-    /// Decrypts the section's whole CTR-Ex payload (`[start, end)`).  The `BKTR` tables at the tail
-    /// are *not* part of it and stay as they are.
-    pub fn decrypt_section(&self, section: &mut [u8]) -> Result<(), Error> {
-        let start = self.start();
-        let end = self.end();
-        if (section.len() as u64) < end {
-            return Err(Error::TooShort {
-                need: end as usize,
-                got: section.len(),
-            });
-        }
-        self.decrypt_range(start, &mut section[start as usize..end as usize])
-    }
 }
 
 /// Parses the offset node and every entry node of an AES-CTR-Ex table.
@@ -919,6 +839,7 @@ pub(crate) fn walk_nodes<'t>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testgen::indirect_table;
 
     fn header(entry_count: u32) -> BucketTreeHeader {
         BucketTreeHeader {
@@ -961,45 +882,11 @@ mod tests {
         table
     }
 
-    /// Builds a decrypted indirect table the way an NCA stores it: offset node, then entry nodes of
-    /// 0x14-byte `{ virtual, physical, source }` entries.
-    fn build_indirect(end: u64, entries: &[(u64, u64, u32)]) -> Vec<u8> {
-        let sets = entries.len().div_ceil(INDIRECT_PER_NODE);
-        let mut table = vec![0u8; NODE_LEN * (1 + sets)];
-        table[0..4].copy_from_slice(&0u32.to_le_bytes());
-        table[4..8].copy_from_slice(&(sets as u32).to_le_bytes());
-        table[8..16].copy_from_slice(&end.to_le_bytes());
-        for k in 0..sets {
-            let start = entries[k * INDIRECT_PER_NODE].0;
-            table[0x10 + 8 * k..0x18 + 8 * k].copy_from_slice(&start.to_le_bytes());
-        }
-        for k in 0..sets {
-            let base = NODE_LEN * (1 + k);
-            let n = (entries.len() - k * INDIRECT_PER_NODE).min(INDIRECT_PER_NODE);
-            let node_end = if k + 1 < sets {
-                entries[(k + 1) * INDIRECT_PER_NODE].0
-            } else {
-                end
-            };
-            table[base..base + 4].copy_from_slice(&(k as u32).to_le_bytes());
-            table[base + 4..base + 8].copy_from_slice(&(n as u32).to_le_bytes());
-            table[base + 8..base + 16].copy_from_slice(&node_end.to_le_bytes());
-            for i in 0..n {
-                let (virtual_offset, physical_offset, source) = entries[k * INDIRECT_PER_NODE + i];
-                let at = base + NODE_HEADER_LEN + i * INDIRECT_ENTRY_LEN;
-                table[at..at + 8].copy_from_slice(&virtual_offset.to_le_bytes());
-                table[at + 8..at + 16].copy_from_slice(&physical_offset.to_le_bytes());
-                table[at + 0x10..at + 0x14].copy_from_slice(&source.to_le_bytes());
-            }
-        }
-        table
-    }
-
     /// The 0x14-byte entry: its source says which storage, and its length is the next entry's
     /// virtual offset (nothing is stored).  Values are the shape the MK8D update NCA has.
     #[test]
     fn indirect_entries_carry_their_source_and_span() {
-        let table = build_indirect(
+        let table = indirect_table(
             0x8000,
             &[(0, 0xef6c50, 0), (0x2000, 0x100, 1), (0x6000, 0x3000, 1)],
         );
@@ -1028,7 +915,7 @@ mod tests {
             .map(|i| (i * 0x200, i * 0x200, (i & 1) as u32))
             .collect();
         let end = 819 * 0x200;
-        let table = build_indirect(end, &entries);
+        let table = indirect_table(end, &entries);
         let indirect = IndirectTable::parse(&header(819), &table).unwrap();
         assert_eq!(indirect.entries().len(), 819);
         assert_eq!(indirect.entries()[818].virtual_offset, 818 * 0x200);
@@ -1041,15 +928,15 @@ mod tests {
 
     #[test]
     fn an_indirect_table_with_a_bad_source_or_order_is_refused() {
-        let good = build_indirect(0x4000, &[(0, 0, 0), (0x2000, 0, 1)]);
+        let good = indirect_table(0x4000, &[(0, 0, 0), (0x2000, 0, 1)]);
         // Source 2 is neither base nor update: named, not guessed.
-        let bad = build_indirect(0x4000, &[(0, 0, 2), (0x2000, 0, 1)]);
+        let bad = indirect_table(0x4000, &[(0, 0, 2), (0x2000, 0, 1)]);
         assert!(matches!(
             IndirectTable::parse(&header(2), &bad),
             Err(Error::BadSource(2))
         ));
         // A second entry that does not move forward.
-        let bad = build_indirect(0x4000, &[(0x2000, 0, 0), (0, 0, 1)]);
+        let bad = indirect_table(0x4000, &[(0x2000, 0, 0), (0, 0, 1)]);
         assert!(matches!(
             IndirectTable::parse(&header(2), &bad),
             Err(Error::NotAscending { .. })
@@ -1100,7 +987,6 @@ mod tests {
     #[test]
     fn patch_info_reads_both_buckets_and_the_upper_counter() {
         let mut fs = vec![0u8; FS_HEADER_LEN];
-        fs[ENCRYPTION_AT] = ENCRYPTION_AES_CTR_EX;
         fs[UPPER_IV_AT..UPPER_IV_AT + 8].copy_from_slice(&0x0000_0004_0000_0015u64.to_le_bytes());
         for (i, (offset, size, count)) in [(0xa62a00u64, 0x8000u64, 15u32), (0xa6aa00, 0x8000, 4)]
             .into_iter()
@@ -1117,7 +1003,6 @@ mod tests {
         assert_eq!(patch.aes_ctr_ex.offset, 0xa6aa00);
         assert_eq!(patch.aes_ctr_ex.header.entry_count, 4);
         assert_eq!(patch.indirect.header.entry_count, 15);
-        assert_eq!(section_encryption(&fs).unwrap(), 4);
         assert_eq!(section_upper_counter(&fs).unwrap(), 0x0000_0004_0000_0015);
 
         let zeros = vec![0u8; FS_HEADER_LEN];
@@ -1270,22 +1155,6 @@ mod tests {
         assert_eq!(&block[..4], &[0x00, 0x00, 0x00, 0x01]);
         assert_eq!(&block[4..8], &0xABCDu32.to_be_bytes());
         assert_eq!(&block[8..], &(offset / 0x10).to_be_bytes());
-    }
-
-    #[test]
-    fn the_full_section_api_stops_at_the_bucket_tables() {
-        let end = 0x800u64;
-        let table = build_table(end, &[(0, 0, 1), (0x400, 0, 2)]);
-        let ctr = CtrEx::new(&[0x22; 16], 0, 0, &header(2), &table).unwrap();
-        let mut section = vec![0u8; end as usize + 0x100];
-        let before = section.clone();
-        ctr.decrypt_section(&mut section).unwrap();
-        assert_ne!(&section[..end as usize], &before[..end as usize]);
-        assert_eq!(&section[end as usize..], &before[end as usize..]);
-        assert!(matches!(
-            ctr.decrypt_section(&mut section[..0x100]),
-            Err(Error::TooShort { .. })
-        ));
     }
 
     /// The measured Mario Kart 8 Deluxe update NCA: 4 buckets, RomFS header at 0x24000, font names in

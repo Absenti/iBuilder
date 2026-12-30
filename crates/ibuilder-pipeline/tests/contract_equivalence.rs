@@ -1,15 +1,12 @@
-//! Predictors against the operations they predict (AGENTS.md: « Alignement complet des contrats », « Tests d'équivalence et matriciels »).
+//! Predictors against the operations they predict (AGENTS.md: « Alignement complet des contrats »).
 //!
 //! Each property draws a random on-disk state per seed ([`ibuilder_pipeline::testutil::prop_check`]: deterministic, `IBUILDER_PROP_SEED=<n>` replays one,
-//! `IBUILDER_PROP_CASES=<n>` runs a longer soak), runs the PREDICTOR on it, checks that it left the state as it found it, then runs the REAL operation on the same
-//! state and compares what the predictor said with what happened. The states are drawn so that every condition the real operation looks at varies: pack folders with
-//! and without rows, seed lists in either form, near the thresholds, oversized, damaged; `refresh.txt` valid and invalid; `refresh-applied.txt` stamps current and stale;
-//! the app's own packs and an exported game's; `pack.txt` rows; the settings that decide AIR; markers.
+//! `IBUILDER_PROP_CASES=<n>` runs a longer soak), runs the PREDICTOR on it, checks that it left the state as it found it, then runs the REAL operation on the
+//! same state and compares. The states vary every condition the real operation looks at.
 //!
-//! Pairs covered here:
-//! * `profile::pso_nowait_default` (+ `shaderpack::predicted_seed_lines`) against the boot's own steps (`set_shader_pack` → `top_up_pack` → `refresh_pack_tables`,
-//!   `set_shader_map`, `set_game_env` → `set_pso_nowait`): the `DM_PSO_NOWAIT` the boot sets, and the seed list the host then reads;
-//! * the same predictor before a stage 3 BUILD makes the pack (the chain writes the settings sheet after stage 2), against the build then the boot;
+//! * `profile::pso_nowait_default` (+ `shaderpack::predicted_seed_lines`) against the boot's own steps (`set_shader_pack` → `top_up_pack` →
+//!   `refresh_pack_tables`, `set_shader_map`, `set_game_env` → `set_pso_nowait`): the `DM_PSO_NOWAIT` the boot sets, and the seed list the host then reads;
+//! * the same predictor before a stage 3 BUILD makes the pack, against the build then the boot;
 //! * `shaderpack::library_state` against `install_shader_packs` + `set_shader_pack`;
 //! * `shaders::shaders_will_build` against stage 3 (`do_shaders`: does it translate), and the fixed point: after a build, it predicts no build.
 
@@ -147,13 +144,23 @@ struct World {
     drawn: Drawn,
 }
 
-/// The game's table sources (derived, bundle, upstream cache), each with or without its game.tsv and seed lists
+/// The game's table sources (derived, bundle, the list the app downloaded, upstream cache), each with or without its game.tsv and seed lists, and the bundle's index of the lists
+/// it no longer carries, with the game's mesh pairs or without
 fn draw_sources(rng: &mut Rng, fx: &Fx, drawn: &mut Drawn) {
     let docs = fx.ctx.docs.clone();
     let bundle = fx.ctx.bundle.clone();
+    if rng.coin() {
+        let mut index = String::from("# lists\nfile\tx.bin\t1\taa\n");
+        for i in 0..*rng.pick(&[0, 1, 3]) {
+            index.push_str(&format!("G\t{TID}\t{}\t{}\n", map_key(i), map_key(i + 1)));
+        }
+        write(bundle.join("dm/games/pso_lists.tsv"), index);
+        drawn.note("an index of the lists");
+    }
     let dirs = [
         ("derived", docs.derived_dir(TID)),
         ("bundle", bundle.join("dm/games").join(TID)),
+        ("downloaded", docs.root().join("seed-lists").join(TID)),
         ("cache", docs.profiles_cache().join(TID)),
     ];
     for (i, (label, d)) in dirs.iter().enumerate() {
@@ -161,7 +168,7 @@ fn draw_sources(rng: &mut Rng, fx: &Fx, drawn: &mut Drawn) {
             continue;
         }
         fs::create_dir_all(d).unwrap();
-        if rng.chance(3, 4) {
+        if *label != "downloaded" && rng.chance(3, 4) {
             write(d.join("game.tsv"), format!("title_id\t{TID}\n"));
         }
         for (name, gz) in [(SEED_GZ, true), (SEED_TSV, false)] {
@@ -201,10 +208,13 @@ fn draw_programs(rng: &mut Rng, fx: &Fx, drawn: &mut Drawn) {
     for (i, id) in ids[..2].iter().enumerate() {
         for (name, gz) in [(SEED_GZ, true), (SEED_TSV, false)] {
             if rng.coin() {
-                put_seed(rng, &games.join(id).join(name), gz, 30 + i as u64);
+                // in the app, or downloaded
+                let lists = fx.ctx.docs.root().join("seed-lists");
+                let at = if rng.coin() { &games } else { &lists }.join(id).join(name);
+                put_seed(rng, &at, gz, 30 + i as u64);
                 drawn.note(format!(
                     "program {id}/{name}: {:?} lines",
-                    seed_list_lines(&games.join(id).join(name)).ok()
+                    seed_list_lines(&at).ok()
                 ));
             }
         }
@@ -712,11 +722,10 @@ fn library_state_is_what_the_boot_finds() {
 
 // ---- will stage 3 translate? ---------------------------------------------------------------------------------------------------------------
 
-/// `shaders_will_build` (what the memory restart between the rewrite and the shaders asks: `markers::restart_for_shaders`) against stage 3 itself (`do_shaders`: a
-/// `shader_manifest` folder is post-rewritten instead, else `build_shaders`) on the same state: whether it
-/// translated (the backend was asked to split or to build). The states vary everything the build looks at before it translates: the chain, `shader_build`, `shader_manifest`, a
-/// library of this chain or another, its map, `pack.txt` (made where, split version, DLC, AIR row and fingerprint, partial), the `.none` marker and its rows, the add-on images,
-/// the AIR settings (per game, environment, app), a GL / Vulkan layer library, the inputs (RomFS, main, profile table), a `<id>.shaders.tar` waiting, an install a kill cut short.
+/// `shaders_will_build` against stage 3 itself (`do_shaders`) on the same state: whether it translated (the backend was asked to split or to build). The states
+/// vary everything the build looks at before it translates: the chain, `shader_build`, `shader_manifest`, a library of this chain or another, its map,
+/// `pack.txt`, the `.none` marker, the add-on images, the AIR settings, a GL / Vulkan layer library, the inputs, a waiting `<id>.shaders.tar`, an install a
+/// kill cut short.
 #[test]
 fn shaders_will_build_is_whether_the_build_translates() {
     let _one = BUILD_ONE_AT_A_TIME
@@ -1116,20 +1125,24 @@ fn regression_before_the_build_the_old_folders_list_does_not_count() {
     assert_eq!(predicted, booted);
 }
 
-/// A waiting tar is installed before the boot looks at the pack: « Ready » for the pack in place was wrong when the tar replaces it (here with another chain's library)
+/// A waiting tar is installed before the boot looks at the pack: « Ready » for the pack in place was wrong when the tar replaces it. One made for another engine does not replace the right
+/// library (`shaderpack::replaces_the_only_library`): the pack in place is what the boot finds
 #[test]
 fn regression_a_waiting_tar_beside_a_ready_pack_is_what_the_player_sees() {
     let w = ready_app_pack();
     let map = shader_map(MAP_KEYS);
-    make_pack(
-        &w.fx.p(&format!("{TID}.shaders.tar")),
-        TID,
-        &[
-            ("shader_map.tsv", map.as_str()),
-            ("b-0123456789ab.img", "IMG"),
-        ],
-    );
-    assert_eq!(library_state(&w.fx.ctx, TID), LibraryState::TarWaiting);
+    let ours = format!("b-{CHAIN}.img");
+    for (image, state) in [
+        (ours.as_str(), LibraryState::TarWaiting),
+        ("b-0123456789ab.img", LibraryState::Ready),
+    ] {
+        make_pack(
+            &w.fx.p(&format!("{TID}.shaders.tar")),
+            TID,
+            &[("shader_map.tsv", map.as_str()), (image, "IMG")],
+        );
+        assert_eq!(library_state(&w.fx.ctx, TID), state, "{image}");
+    }
 }
 
 /// The stage 3 state a memory restart is decided on: the game, its inputs and a backend that counts what it is asked

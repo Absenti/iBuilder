@@ -3,7 +3,8 @@ name = "ibuilder-ooz"
 # the vendored crate keeps its own edition (oozextract 0.5.7 is 2021)
 edition = "2021"
 version = "0.5.7"
-license = "MIT"
+# a port of powzix/ooz: its licence, whatever the crate it was vendored from declares (NOTICE.md)
+license = "GPL-3.0-or-later"
 description = "oozextract 0.5.7 (Kraken / Mermaid / Selkie / Leviathan / LZNA / BitKnit decoder), vendored with every input-dependent panic turned into an error: the workspace builds with panic = abort, so a panic in the decoder would end the app"
 publish = false
 

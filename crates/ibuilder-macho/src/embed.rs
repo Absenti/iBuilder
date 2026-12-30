@@ -23,11 +23,9 @@ pub enum Mode {
 
 /// The `# KEY<TAB>VALUE` header of a `<module>.fixups.tsv`.
 ///
-/// Python (gen_embed.py `pieces`, current engine) reads it as
-/// `dict(line[2:].split(maxsplit=1) for line in fixups if line.startswith('# '))`: only `# ` lines count, each is a key and the
-/// REST of the line (a record such as `# ALIAS_CUT<TAB>off<TAB>old<TAB>new` has several fields after its key); a `# ` line with a
-/// key and nothing after it is a `ValueError`; a later key wins. The older reader wanted exactly two tokens on every line and
-/// failed stage 4 of every game whose rewrite wrote an `ALIAS_CUT` record (2026-12-07).
+/// As gen_embed.py `pieces` reads it: only `# ` lines count, each is a key and the REST of the line (`#
+/// ALIAS_CUT<TAB>off<TAB>old<TAB>new` has several fields after its key); a `# ` line with a key and nothing after it is an error;
+/// a later key wins.
 #[derive(Clone, Debug, Default)]
 pub struct FixupsHeader {
     map: HashMap<String, String>,

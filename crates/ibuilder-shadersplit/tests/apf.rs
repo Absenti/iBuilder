@@ -1,6 +1,7 @@
 //! Vector Unit APF packages (`FPUV`, version 7: Beach Buggy Racing 2), end to end on a synthetic package: entries stored, zlib and LZ4, the directory and header sums, the refusals.
 //! No game data: the package and the GLSLC outputs in it are generated here.
 
+use crate::common::{glslc, lcg, shader};
 use ibuilder_shadersplit::apf::fnv1a32;
 use ibuilder_shadersplit::ctl::*;
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitOptions, split};
@@ -17,58 +18,6 @@ fn temp(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
-/// a control section + code area of stage `st` (as tests/synthetic.rs makes them)
-fn shader(seed: u64, st: St) -> (Vec<u8>, Vec<u8>) {
-    let (n, ncode) = (0x850usize, 0x100usize);
-    let mut code = lcg(seed, ncode);
-    let mut ctl = lcg(seed + 1, n);
-    ctl[..4].copy_from_slice(&CTL_MAGIC);
-    ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
-    ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
-    for buf in [&mut ctl[4..], &mut code[..]] {
-        let mut i = 0;
-        while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
-            buf[i + p] ^= 0x55;
-            i += p + 1;
-        }
-    }
-    code[..4].copy_from_slice(&GFX_MAGIC);
-    let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
-    code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
-    (ctl, code)
-}
-
-/// a GLSLC output of one stage (tests/synthetic.rs)
-fn glslc(seed: u64, st: St) -> Vec<u8> {
-    let (ctl, code) = shader(seed, st);
-    let hdr = 0x90 + 0x90;
-    let total = hdr + ctl.len() + code.len();
-    let mut d = vec![0u8; total];
-    d[..4].copy_from_slice(&GLSLC_MAGIC);
-    d[0x44..0x48].copy_from_slice(&(total as u32).to_le_bytes());
-    d[0x4c..0x50].copy_from_slice(&1u32.to_le_bytes());
-    d[0x90..0x94].copy_from_slice(&((ctl.len() + code.len()) as u32).to_le_bytes());
-    d[0x94..0x98].copy_from_slice(&(hdr as u32).to_le_bytes());
-    d[0x90 + 0x34..0x90 + 0x38].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[0x90 + 0x38..0x90 + 0x3c].copy_from_slice(&(code.len() as u32).to_le_bytes());
-    d[0x90 + 0x3c..0x90 + 0x40].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-    d[hdr..hdr + ctl.len()].copy_from_slice(&ctl);
-    d[hdr + ctl.len()..].copy_from_slice(&code);
     d
 }
 

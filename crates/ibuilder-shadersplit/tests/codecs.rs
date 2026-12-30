@@ -1,78 +1,12 @@
 //! The compression wrappers of `src/codecs.rs`: streams other packers wrote (tests/data/vectors-codecs.txt: crunch64 for Yay0 and MIO0, nintendo-lz for LZ10 and LZ11, snap, ages-prs, the `xz` and
 //! `brotli` tools, nudat for LZ2K), damaged and cut input, size bombs, files that are none of them, and the split end to end. No game data.
 
+use crate::common::{bnsh, lcg};
 use ibuilder_shadersplit::codecs::*;
-use ibuilder_shadersplit::ctl::*;
 use ibuilder_shadersplit::source::MemSource;
 use ibuilder_shadersplit::{Carve, CarveLimits, NoGate, Ruzstd, SplitOptions, split, ttdat};
 use std::io::Write;
 use std::path::PathBuf;
-
-fn lcg(seed: u64, n: usize) -> Vec<u8> {
-    let mut x = seed;
-    (0..n)
-        .map(|_| {
-            x = x
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            (x >> 56) as u8
-        })
-        .collect()
-}
-
-fn shader(seed: u64, st: St) -> (Vec<u8>, Vec<u8>) {
-    let (n, ncode) = (0x850usize, 0x100usize);
-    let mut code = lcg(seed, ncode);
-    let mut ctl = lcg(seed + 1, n);
-    ctl[..4].copy_from_slice(&CTL_MAGIC);
-    ctl[0x20..0x24].copy_from_slice(&(n as u32).to_le_bytes());
-    ctl[0x704..0x708].copy_from_slice(&(ncode as u32).to_le_bytes());
-    for buf in [&mut ctl[4..], &mut code[..]] {
-        let mut i = 0;
-        while let Some(p) = buf[i..].windows(4).position(|w| w == CTL_MAGIC) {
-            buf[i + p] ^= 0x55;
-            i += p + 1;
-        }
-    }
-    if st == St::Cs {
-        code[..4].copy_from_slice(&CS_MAGIC);
-        ctl[0x748..0x758].copy_from_slice(&[64, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
-    } else {
-        code[..4].copy_from_slice(&GFX_MAGIC);
-        let w: u32 = if st == St::Vs { 0x461 } else { 1 | (5 << 10) };
-        code[0x30..0x34].copy_from_slice(&w.to_le_bytes());
-    }
-    (ctl, code)
-}
-
-fn bnsh(seed: u64) -> Vec<u8> {
-    let mut d = vec![0u8; 0x100];
-    d[..8].copy_from_slice(b"BNSH\0\0\0\0");
-    d[0x60..0x64].copy_from_slice(b"grsc");
-    d[0x7c..0x80].copy_from_slice(&1u32.to_le_bytes());
-    d[0x80..0x88].copy_from_slice(&0x100u64.to_le_bytes());
-    d.extend_from_slice(&[0u8; 0x40]);
-    let prog = d.len();
-    d.extend_from_slice(&[0u8; 0x50]);
-    d[0x110..0x118].copy_from_slice(&(prog as u64).to_le_bytes());
-    for (si, st) in [(0usize, St::Vs), (4, St::Ps)] {
-        let (ctl, code) = shader(seed + si as u64, st);
-        let sc = d.len();
-        d.extend_from_slice(&[0u8; 0x20]);
-        let pctl = d.len();
-        d.extend_from_slice(&ctl);
-        let pcode = d.len();
-        d.extend_from_slice(&code);
-        d[sc + 8..sc + 16].copy_from_slice(&(pctl as u64).to_le_bytes());
-        d[sc + 16..sc + 24].copy_from_slice(&(pcode as u64).to_le_bytes());
-        d[sc + 24..sc + 28].copy_from_slice(&(code.len() as u32).to_le_bytes());
-        d[sc + 28..sc + 32].copy_from_slice(&(ctl.len() as u32).to_le_bytes());
-        d[prog + 8 + 8 * si..prog + 16 + 8 * si].copy_from_slice(&(sc as u64).to_le_bytes());
-    }
-    let n = d.len() as u32;
-    d[0x1c..0x20].copy_from_slice(&n.to_le_bytes());
-    d
-}
 
 /// what every vector holds: text with copies near and far, a long run of one byte (the longest copies of each format), a tail
 fn sample() -> Vec<u8> {

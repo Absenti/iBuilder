@@ -1,8 +1,8 @@
 //! Romance of the Three Kingdoms XIV (0100ED7012DB2000): `MATCH_STUBS` of `dm/games/0100ED7012DB2000/patches.py`.
 
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_of};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, f32_bits, word_hex};
+use crate::stubs_games::{GamePort, f32_bits, u32_at, word_hex};
 use crate::{Fail, Res};
 use ibuilder_a64::asm::{self, b};
 
@@ -26,24 +26,6 @@ fn load_s1(address: i64) -> u32 {
     0xbd400101 | ((((address & 0xfff) / 4) as u32) << 10)
 }
 
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed21(w: u32) -> i64 {
-    let v = ((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) as i64;
-    if v & (1 << 20) != 0 { v - (1 << 21) } else { v }
-}
-
-fn adrp_page(w: u32, pc: i64) -> Option<i64> {
-    if (w & 0x9f000000) != 0x90000000 {
-        return None;
-    }
-    Some((pc & !0xfff) + (signed21(w) << 12))
-}
-
 fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchError> {
     // 1. Startup initializer calling nn::oe::SetCpuBoostMode and clearing timing mode `[x8, #8]`.
     let mut boost_callers: Vec<i64> = module
@@ -62,17 +44,6 @@ fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchErr
 
     let img = module.image;
     let text_end = module.text_end;
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort_unstable();
-
-    let fn_of = |addr: i64| -> Option<i64> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        (addr < module.functions[&s]).then_some(s)
-    };
 
     let startup = boost_callers[0];
     let startup_end = module.functions[&startup];
@@ -117,7 +88,7 @@ fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchErr
             disp_hits.len()
         )));
     }
-    let Some(disp_fn) = fn_of(disp_hits[0]) else {
+    let Some((disp_fn, _)) = module.fn_of(disp_hits[0]) else {
         return Err(MatchError(
             "KTGL interval setup outside unwind function".into(),
         ));
@@ -140,8 +111,7 @@ fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchErr
         ) else {
             continue;
         };
-        if let Some(page) = adrp_page(w0, s)
-            && (w0 & 31) == 8
+        if let Some((8, page)) = adrp_of(w0, s)
             && w1 == 0xbd40a000
             && (w2 & 0xffc003ff) == 0xbd400101
             && (w3, w4, w5) == (0x1e212800, 0xbd00a000, 0xd65f03c0)
@@ -197,8 +167,7 @@ fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchErr
         let idx = pos + rel;
         let at = idx as i64 + 8;
         if let (Some(w0), Some(w1)) = (u32_at(img, at), u32_at(img, at + 4))
-            && adrp_page(w0, at) == Some(lit_page)
-            && (w0 & 31) == 8
+            && adrp_of(w0, at) == Some((8, lit_page))
             && (w1 & 0xffc003ff) == 0xbd400101
             && ((w1 >> 10) & 0xfff) == lit_lo
         {
@@ -212,7 +181,7 @@ fn locate_romance_xiv_60fps(module: &mut Image) -> Result<(i64, Found), MatchErr
             cursor_hits.len()
         )));
     }
-    let Some(cursor_fn) = fn_of(cursor_hits[0]) else {
+    let Some((cursor_fn, _)) = module.fn_of(cursor_hits[0]) else {
         return Err(MatchError(
             "map cursor divisor outside unwind function".into(),
         ));

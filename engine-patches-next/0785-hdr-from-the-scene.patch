@@ -1,0 +1,1216 @@
+# iBuilderNX (Claude) 2026-12-24: DM_HDR=3, the light a game's tone map hid, taken from its wide range scene; menus and text stay at the screen's normal white; falls back to the BT.2446 inverse tone map where no scene is found
+diff --git a/dm/games/settings.tsv b/dm/games/settings.tsv
+--- a/dm/games/settings.tsv
++++ b/dm/games/settings.tsv
+@@ -28,7 +28,7 @@ DM_OPMODE	choice	1=Docked,0=Handheld	DM_GAME_OPMODE	always	Game	Console mode		le
+ DM_DISPLAY_RES	choice	auto=Automatic,720=720p,1080=1080p,1440=1440p,2160=4K	auto	vi-res	Game	TV resolution	Higher renders more pixels: slower and warmer.	needs=DM_OPMODE=1
+ DM_PRESENT_UPSCALE	choice	off=Standard,metalfx=MetalFX	off	always	Game	Upscaling	Uses more GPU time and can increase heat.
+ DM_UPSCALER	choice	game=Game's own,metalfx=MetalFX	game	DM_GAME_UPSCALER_N!=0	Game	Game's upscaler
+-DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter picture on an HDR (EDR) screen. A brighter screen uses more power.
++DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr,3=Scene?gfxapi:nvn	0	always	Game	HDR	Brighter picture on an HDR (EDR) screen. A brighter screen uses more power.
+ DM_NVN_ANISO	choice	0=Game default,2=2x,4=4x,8=8x,16=16x	0	platform:mac&gfxapi:nvn	Game	Texture filtering	Sharper ground and walls seen at an angle. 16x costs little on a Mac.
+ DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
+ DM_AUDIO_MUTE	toggle	-	0	always	Game	Mute sound
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -3,6 +3,7 @@
+ //   fs           an 8-bit window into an 8-bit drawable: the stored colour bytes, alpha 1 (the SDR present)
+ //   fs_hdr_itm   an 8-bit window into the RGBA16Float EDR drawable: sRGB decode, then BT.2446 Method A, a target luminance never below SDR's, applied in ICtCp (1.0 = the screen's SDR white)
+ //   fs_pq_linear a PQ (BT.2100) window into the EDR drawable: PQ decode, divided by the paper white vi reports, so that white is EDR 1.0, BT.2020 to BT.709 (extended: no clip)
++//   fs_hdr_scene an 8-bit window into the EDR drawable with DM_HDR=3: the light the game's own tone map hid, where the picture is the scene's (nvn_scenehdr.h); the HUD as fs shows it
+ //   fs_pq_to_sdr a PQ window into an 8-bit drawable or capture: PQ decode, / paper white, BT.2020 to BT.709, clipped to 1, sRGB encode
+ // The inverse tone map and the PQ curves are ported from mtld3d (unix/unix/src/metal/present.msl); P_SDR follows BT.2446's formula for 100 nits (mtld3d's 5.4395 is 87 nits)
+ #include <metal_stdlib>
+@@ -213,15 +214,34 @@ static float bt2446_a(float y_sdr, float4 u) {
+ // primary can leave the gamut and is clipped at 0. The matrices assume BT.709 primaries, which the HDR layer (kCGColorSpaceExtendedLinearSRGB) shows as the SDR layer (kCGColorSpaceSRGB) shows its bytes. Alpha is 1:
+ // the Switch's scan-out ignores the window's alpha. The numbers behind ITM_SMOOTH and the ranges: docs/reference/rendering.md, HDR output
+ constant float ITM_SMOOTH = 0.12f;   // ln luminance: under the smallest gap of Method A over SDR at L_HDR 1000 for an 8-bit grey code (0.134 at code 1; wider above 1000)
+-fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
+-    float3 lin = srgb_eotf(saturate(src_sample(in, t, s, c).rgb));
++static float3 itm_bt2446(float3 lin, constant Crop& c) {
+     float w = c.pq.x, y = max(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 1e-20f), ys = y * w, ya = max(bt2446_a(y, c.itm), 1e-30f);
+     float k = clamp(c.itm.x / w - 1.0f, 0.0f, ITM_SMOOTH), a = log(ys), b = log(ya);
+-    if (b <= a - k) return float4(lin, 1);
++    if (b <= a - k) return lin;
+     float h = k > 0.0f ? max(k - abs(a - b), 0.0f) / k : 0.0f, yo = exp(max(a, b) + k * h * h * 0.25f);
+     float r = pq_oetf(float3(yo)).x / max(pq_oetf(float3(ys)).x, 1e-9f);
+     float3 ictcp = M_LMS_PQ_TO_ICTCP * pq_oetf(M_BT709_TO_LMS * (lin * w));
+-    return float4(max(M_LMS_TO_BT709 * pq_eotf(M_ICTCP_TO_LMS_PQ * (ictcp * r)), 0.0f) / w, 1);
++    return max(M_LMS_TO_BT709 * pq_eotf(M_ICTCP_TO_LMS_PQ * (ictcp * r)), 0.0f) / w;
++}
++fragment float4 fs_hdr_itm(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant Crop& c [[buffer(0)]]) {
++    return float4(itm_bt2446(srgb_eotf(saturate(src_sample(in, t, s, c).rgb)), c), 1);
++}
++// DM_HDR=3 (nvn_scenehdr.h; the constants from sh_present_uniforms, behind Crop in the same buffer). map: the scene's darkest and brightest log2 luminance around each point (sh_map), in the
++// picture's own coordinates. The curve gives what the picture should show there. A pixel that shows that is the scene's, and past the curve's knee it gets the light the curve took from it, as
++// far as the screen can show now; any other pixel (the HUD) keeps its value, 1.0 being the screen's normal white. vote: the same asked of its surroundings (sh_vote). p.x: 0 the inverse tone map alone, 1 this alone (the change from one to the
++// other takes half a second)
++struct Scene { float4 p, q; float4 f[16], gain[16], inv[16]; };   // p: mix, amp, log2 headroom, 1 = the window is stored bottom-up; q: x0, the picture's size in pixels
++static float tab(constant float4 *v, float x) { x = clamp(x, 0.0f, 63.0f); int i = min(int(x), 62), k = i + 1; return mix(v[i >> 2][i & 3], v[k >> 2][k & 3], x - float(i)); }
++struct CropScene { Crop c; Scene h; };
++fragment float4 fs_hdr_scene(V in [[stage_in]], texture2d<float> t [[texture(0)]], texture2d<float> map [[texture(1)]], texture2d<float> vote [[texture(2)]], sampler s [[sampler(0)]], constant CropScene& u [[buffer(0)]]) {
++    float3 lin = srgb_eotf(saturate(src_sample(in, t, s, u.c).rgb)); constant Scene& h = u.h;
++    float ly = log2(clamp(dot(lin, float3(0.2126f, 0.7152f, 0.0722f)), 0.001953125f, 1.0f));   // SH_Y0 to white
++    float2 at = float2(in.uv.x, h.p.w > 0.5f ? 1.0f - in.uv.y : in.uv.y), m = map.sample(s, at).rg, b = (m - h.q.x) * 4.0f - 0.5f;
++    float fh = tab(h.f, b.y), tol = mix(0.35f, 0.15f, smoothstep(-1.2f, -0.3f, fh)), w = (1.0f - smoothstep(0.175f, 0.35f, tab(h.f, b.x) - ly)) * (1.0f - smoothstep(0.5f * tol, tol, ly - fh));   // sh_near
++    float l = clamp(tab(h.inv, (ly + 9.0f) * 7.0f), m.x, m.y), g = tab(h.gain, (l - h.q.x) * 4.0f - 0.5f) * w * h.p.y, room = h.p.z;
++    if (g > 0.0f) g *= vote.sample(s, at * h.q.yz / (16.0f * float2(vote.get_width(), vote.get_height()))).r;
++    float3 scene = lin * exp2(room > 0.001f ? room * (1.0f - exp2(-1.4427f * g / room)) : 0.0f);
++    return float4(h.p.x > 0.999f ? scene : mix(itm_bt2446(lin, u.c), scene, h.p.x), 1.0f);
+ }
+ // The PQ window in linear BT.709 values, which the HDR layer (kCGColorSpaceExtendedLinearSRGB, as for fs_hdr_itm) shows as the SDR present shows its bytes. A colour
+ // outside BT.709 keeps its negative values, which the extended colour space shows as the colour the game drew
+diff --git a/dm/gfx/msl/scenehdr.metal b/dm/gfx/msl/scenehdr.metal
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/msl/scenehdr.metal
+@@ -0,0 +1,56 @@
++// The scene HDR's own passes (DM_HDR=3; nvn_scenehdr.inc encodes them after a frame's last draw, nvn_scenehdr.h has the maths and says why):
++//   sh_learn  over a grid of points, one count per point in a histogram of the scene's log2 luminance against the window picture's
++//   sh_map    at half the picture's size, the scene's darkest and brightest log2 luminance around each texel: what the present needs of the scene, whose texture the next frame draws over
++//   sh_vote, sh_poll   for each tile of 16 x 16 pixels, whether the picture shows the scene around it or something drawn over it (nvn_scenehdr.h sh_ballot)
++// The present's part is fs_hdr_scene in present.metal
++#include <metal_stdlib>
++using namespace metal;
++constant int SB = 64, FB = 96, SPS = 4;           // nvn_scenehdr.h SH_SB, SH_FB, SH_SPS
++constant float Y0 = -9.0f, Y1 = 0.25f;            // SH_Y0, SH_Y1
++constant float DARK = 6.1e-5f;                    // 2^-14: a scene point under it is black, and counts nowhere
++constant float3 LUMA = float3(0.2126f, 0.7152f, 0.0722f);
++struct In { float4 scene, window; float2 jitter; float x0; float pad; uint2 grid; uint2 pad2; };   // rectangles in texture coordinates (origin, size; a scene stored the other way up has a negative height)
++static float scene_luma(texture2d<float> t, sampler s, float2 uv) { return dot(fmin(fmax(t.sample(s, uv, level(0)).rgb, 0.0f), 65504.0f), LUMA); }   // fmax drops a NaN
++kernel void sh_learn(texture2d<float> scene [[texture(0)]], texture2d<float> window [[texture(1)]], sampler smp [[sampler(0)]], constant In &in [[buffer(0)]], device atomic_uint *h [[buffer(1)]],
++                     uint2 id [[thread_position_in_grid]]) {
++    float2 p = (float2(id) + in.jitter) / float2(in.grid);
++    float s = scene_luma(scene, smp, in.scene.xy + p * in.scene.zw);
++    if (!(s > DARK)) return;
++    float3 c = window.read(min(uint2((in.window.xy + p * in.window.zw) * float2(window.get_width(), window.get_height())), uint2(window.get_width() - 1, window.get_height() - 1))).rgb;
++    float y = dot(select(pow((c + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= float3(0.04045f)), LUMA);
++    int i = clamp(int(floor((log2(s) - in.x0) * SPS)), 0, SB - 1), j = clamp(int(floor((log2(max(y, 0.001f)) - Y0) / (Y1 - Y0) * FB)), 0, FB - 1);
++    atomic_fetch_add_explicit(&h[i * FB + j], 1u, memory_order_relaxed);
++}
++kernel void sh_map(texture2d<float> scene [[texture(0)]], texture2d<float, access::write> map [[texture(2)]], sampler smp [[sampler(0)]], constant In &in [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
++    float2 size = float2(map.get_width(), map.get_height()), uv = in.scene.xy + (float2(id) + 0.5f) / size * in.scene.zw;
++    float2 step = max(abs(in.scene.zw) / size, 1.0f / float2(scene.get_width(), scene.get_height()));   // a texel of the map, or of the scene when that is larger
++    float2 a = in.scene.xy, b = in.scene.xy + in.scene.zw, half_texel = 0.5f / float2(scene.get_width(), scene.get_height());
++    float2 lo_uv = min(a, b) + half_texel, hi_uv = max(a, b) - half_texel;   // never past the part of the texture the scene was drawn in
++    float l = scene_luma(scene, smp, clamp(uv, lo_uv, hi_uv)), lo = l, hi = l;
++    for (int k = 0; k < 4; k++) {
++        l = scene_luma(scene, smp, clamp(uv + step * float2(k & 1 ? 1.0f : -1.0f, k & 2 ? 1.0f : -1.0f), lo_uv, hi_uv));
++        lo = min(lo, l); hi = max(hi, l);
++    }
++    map.write(float4(log2(max(float2(lo, hi), DARK)), 0.0f, 0.0f), id);
++}
++struct Scene { float4 p, q; float4 f[16], gain[16], inv[16]; };   // present.metal Scene; q: x0, then the picture's size in pixels
++static float tab(constant float4 *v, float x) { x = clamp(x, 0.0f, 63.0f); int i = min(int(x), 62), k = i + 1; return mix(v[i >> 2][i & 3], v[k >> 2][k & 3], x - float(i)); }
++static float2 ballot(texture2d<float> window, texture2d<float> map, sampler smp, constant In &in, constant Scene &h, float2 p, float2 wh) {   // what one point says (x) and how much it counts (y)
++    if (any(p >= 1.0f)) return 0.0f;
++    float2 m = map.sample(smp, p, level(0)).rg, b = (m - h.q.x) * float(SPS) - 0.5f; float fh = tab(h.f, b.y), w = smoothstep(-1.75f, -1.0f, fh);   // sh_weigh: SH_KNEE - 0.75, SH_KNEE
++    if (w <= 0.0f) return 0.0f;
++    float3 c = window.read(uint2(min((in.window.xy + p * in.window.zw) * wh, wh - 1.0f))).rgb;
++    float ly = log2(clamp(dot(select(pow((c + 0.055f) / 1.055f, float3(2.4f)), c / 12.92f, c <= float3(0.04045f)), LUMA), 0.001953125f, 1.0f)), tol = mix(0.35f, 0.15f, smoothstep(-1.2f, -0.3f, fh));   // sh_near
++    return float2(w * (1.0f - smoothstep(0.175f, 0.35f, tab(h.f, b.x) - ly)) * (1.0f - smoothstep(0.5f * tol, tol, ly - fh)), w);
++}
++kernel void sh_vote(texture2d<float> window [[texture(1)]], texture2d<float, access::write> tiles [[texture(2)]], texture2d<float> map [[texture(3)]], sampler smp [[sampler(0)]], constant In &in [[buffer(0)]],
++                    constant Scene &h [[buffer(2)]], uint2 id [[thread_position_in_grid]]) {   // SH_VOTE x SH_VOTE points of each tile
++    float2 wh = float2(window.get_width(), window.get_height()), sum = 0.0f;
++    for (int k = 0; k < 16; k++) sum += ballot(window, map, smp, in, h, (float2(id) * 16.0f + float2(k & 3, k >> 2) * 4.0f + 2.0f) / h.q.yz, wh);
++    tiles.write(float4(sum / 16.0f, 0.0f, 0.0f), id);
++}
++kernel void sh_poll(texture2d<float, access::write> vote [[texture(2)]], texture2d<float> tiles [[texture(3)]], uint2 id [[thread_position_in_grid]]) {   // SH_AREA x SH_AREA tiles
++    int2 n = int2(tiles.get_width(), tiles.get_height()); float2 sum = 0.0f;
++    for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { int2 p = int2(id) + int2(x, y); if (all(p >= 0) && all(p < n)) sum += tiles.read(uint2(p)).rg; }
++    vote.write(float4(sum.y > 0.03f ? smoothstep(0.3f, 0.55f, sum.x / sum.y) : 1.0f), id);
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -141,7 +141,7 @@ void mtl_present_edr(float potential, float live);   // the screen's EDR headroo
+ #define MTL_HDR_PAPER_WHITE 203   // nits: BT.2408's reference white, the paper white vi reports and the HDR present's EDR 1.0
+ // HDR modes (DM_HDR: 0 Off, 1 BT.2446, 2 Game's HDR), for a front end's menu. Any thread
+ int mtl_hdr_requested(void);                                         // DM_HDR as the host reads it now
+-void mtl_hdr_set_requested(int mode);                                // change the HDR mode while the game runs (0..2, anything else is 0); avoids runtime setenv
++void mtl_hdr_set_requested(int mode);                                // change the HDR mode while the game runs (0..3, anything else is 0); avoids runtime setenv
+ int mtl_hdr_game_native(void);                                       // the game can render HDR itself: its modules import nn::vi::QueryDisplayHdrStatus
+ int mtl_hdr_mode_shown(int requested, int game_native);              // the mode that runs: Game's HDR for a game without HDR is BT.2446
+ int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr); // Off always; the HDR modes on a screen with EDR headroom, Game's HDR for a game with HDR
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -849,7 +849,7 @@ static int dm_low_memory(void) {
+ static void geo_mesh_ft_change(void);   // nvn_geometry.inc
+ static uint64_t g_vbuf_resolve, g_vbuf_reuse, g_vbuf_set, g_vbuf_skip, g_vbuf_copies, g_vbuf_copy_bytes;   // copies: vertex streams at addresses not 4-byte aligned (vbuf_unaligned)
+ static id<MTL4ArgumentTable> g_present_args;
+-enum { PRESENT_UNIFORMS = 16 };   // floats of the present pass's constants (present.metal Crop: crop rectangle, edges, BT.2446 terms, paper white; present_uniforms)
++enum { SH_UNIFORMS = 200, PRESENT_UNIFORMS = 16 + SH_UNIFORMS };   // floats of the present pass's constants (present.metal Crop: crop rectangle, edges, BT.2446 terms, paper white; present_uniforms), then msl/present.metal Scene (nvn_scenehdr.inc sh_route)
+ static id<MTLBuffer> g_present_uv[6];
+ static uint64_t g_present_alloc_fence[6];
+ // Under g_pq_mu: per present allocator, the newest ticket its commit feedback reported done on the GPU. present_now resets an allocator only once this reaches the ticket that
+@@ -2288,7 +2288,7 @@ static void mtl_init_once(void) {
+     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
+     g_up_ct = [g_dev newArgumentTableWithDescriptor:atd error:&ate]; if (!g_up_ct) MDIE("failed to create the upload compute argument table: %s", ate.localizedDescription.UTF8String);
+     MTL4ArgumentTableDescriptor *pad = [MTL4ArgumentTableDescriptor new];
+-    pad.maxTextureBindCount = 1; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;
++    pad.maxTextureBindCount = 3; pad.maxSamplerStateBindCount = 1; pad.maxBufferBindCount = 1;   // textures 1, 2: DM_HDR=3's map and vote
+     g_present_args = [g_dev newArgumentTableWithDescriptor:pad error:&ate];
+     if (!g_present_args) MDIE("failed to create the present argument table: %s", ate.localizedDescription.UTF8String);
+     for (int i = 0; i < 3; i++) {
+@@ -4213,6 +4213,7 @@ void mtl_prepare(void) {
+ // engine-patches-next/0770, DM_PRESENT_DIRECT (nvn_direct.inc): the passes into the window's texture draw into the drawable itself. g_dr_watch is 0 while the switch is off or the game is
+ // left alone, and g_dr_pass 0 in every other pass, so each hook below is one int test
+ #include "nvn_direct.h"
++static int g_sh_watch; static void sh_note(MTL4RenderPassDescriptor *pd);   // DM_HDR=3 (nvn_scenehdr.inc): the wide range surfaces the frame draws into
+ static int g_dr_mode = -1, g_dr_watch, g_dr_pass, g_dr_miss;   // mode: the switch, -1 = not read yet; pass: the open one draws into a texture the game presents (1), into the drawable (2); miss: the last draw's pipeline for it is not built yet
+ static int dr_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only);  // rp_begin_ex_: 1 when it attached the drawable itself (attach not called)
+ static void dr_vis(MTL4RenderPassDescriptor *pd);                             // the same, after the game's visibility buffer
+@@ -13834,7 +13835,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     if (g_fsm_np) { if (g_fsp_pass) fsm_attach(pd); g_fsm_np = 0; }   // later face-split draws of the same level size moved into this pass (fsm_plan)
+     if (g_nrtm) rt_mirror_layers(pd);   // after fsm_attach so joined CPU-visible targets also take renderTargetArrayLength
+     { void td_note(id pd, NSUInteger nc); td_note(pd, (NSUInteger)R.rt.n);
+-      void ts_note(id pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n);
++      void ts_note(id pd, NSUInteger nc); ts_note(pd, (NSUInteger)R.rt.n); if (g_sh_watch == 1) sh_note(pd);
+       if (__builtin_expect(g_ks_left != 0, 0)) ks_note(pd, (NSUInteger)R.rt.n); }
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the copy encoder the shadows' blocks were moved in with (bcrt_attach)
+     g_ua_rp_draws = g_stat_draw; g_ua_rp_bar = g_fb_bar;
+@@ -39446,14 +39447,14 @@ void mtl_present_test_hold(id<MTLSharedEvent> ev, uint64_t v) {
+ // clipped at 0, as before, about 2 % of Mario Kart World's title frame moved by a ΔE_ITP above 10 (docs/reference/rendering.md, HDR output). Not a PQ layer (RGB10A2 with ITUR_2100_PQ): there EDR 1.0 is fixed at 100 nits and the output scale is
+ // ignored for normalized formats (CAEDRMetadata.h), so the paper white vi reports could not be the screen's SDR white. EDR 1.0 is that paper white, MTL_HDR_PAPER_WHITE: vi's peak is
+ // the screen's headroom x 203 nits, so the game's own tone map targets the range the screen has now
+-enum { ROUTE_COPY, ROUTE_ITM, ROUTE_PQ_LINEAR, ROUTE_PQ_SDR, ROUTE_N };
+-static const char *const k_route_fn[ROUTE_N] = {"fs", "fs_hdr_itm", "fs_pq_linear", "fs_pq_to_sdr"};
++enum { ROUTE_COPY, ROUTE_ITM, ROUTE_PQ_LINEAR, ROUTE_PQ_SDR, ROUTE_SCENE, ROUTE_N };   // ROUTE_SCENE: ROUTE_ITM with DM_HDR=3 once the scene is known (sh_route)
++static const char *const k_route_fn[ROUTE_N] = {"fs", "fs_hdr_itm", "fs_pq_linear", "fs_pq_to_sdr", "fs_hdr_scene"};
+ enum { HDR_LAYER_SDR, HDR_LAYER_HDR };   // front_layer_hdr's modes (front.h)
+-// DM_HDR as 0, 1 or 2 (anything else is 0): read from the launch environment until a front end's menu or DM_CTL overrides it atomically (no concurrent setenv)
++// DM_HDR as 0, 1, 2 or 3 (anything else is 0): read from the launch environment until a front end's menu or DM_CTL overrides it atomically (no concurrent setenv)
+ static _Atomic int g_hdr_req = -1;
+-static int hdr_mode_parse(const char *e) { return e && (!strcmp(e, "1") || !strcmp(e, "2")) ? e[0] - '0' : 0; }
++static int hdr_mode_parse(const char *e) { return e && (!strcmp(e, "1") || !strcmp(e, "2") || !strcmp(e, "3")) ? e[0] - '0' : 0; }
+ static int hdr_mode(void) { int m = atomic_load_explicit(&g_hdr_req, memory_order_relaxed); return m >= 0 ? m : hdr_mode_parse(getenv("DM_HDR")); }
+-void mtl_hdr_set_requested(int mode) { atomic_store_explicit(&g_hdr_req, mode >= 0 && mode <= 2 ? mode : 0, memory_order_relaxed); }
++void mtl_hdr_set_requested(int mode) { atomic_store_explicit(&g_hdr_req, mode >= 0 && mode <= 3 ? mode : 0, memory_order_relaxed); }
+ // Whether the game can render HDR itself: its modules import nn::vi::QueryDisplayHdrStatus (dm_game_imports: main and the NROs), the call a game makes to learn the display
+ // has HDR. Worked out at the first call and kept: the modules are loaded before the front end starts (main.c host_preload, then front_run), and dm_game_imports counts the
+ // game's NROs loaded or not. A game without it takes the inverse tone map when Game's HDR is asked for (logged at the first present with DM_HDR set, hdr_layer_update)
+@@ -39468,14 +39469,14 @@ int mtl_hdr_game_native(void) {
+ }
+ // The mode the menus show and the present runs, from the one asked for (DM_HDR): Game's HDR for a game that cannot render HDR is BT.2446. A screen without EDR headroom
+ // presents SDR whatever the mode, which is kept for a screen that has it (hdr_layer_want, mtl_hdr_vi)
+-int mtl_hdr_mode_shown(int requested, int game_native) { return requested == 2 && !game_native ? 1 : requested >= 0 && requested <= 2 ? requested : 0; }
++int mtl_hdr_mode_shown(int requested, int game_native) { return requested == 2 && !game_native ? 1 : requested >= 0 && requested <= 3 ? requested : 0; }
+ // Whether a mode can be chosen (the Mac's HDR menu): Off always; the HDR modes need a screen with EDR headroom, Game's HDR a game that renders HDR too
+-int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr) { return mode == 0 || (screen_edr && (mode == 1 || (mode == 2 && game_native))); }
+-// The next mode a cycling shortcut takes (Off, BT.2446, Game's HDR, Off, ...), skipping those not allowed; the shown mode when no other is allowed, and on a screen without
++int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr) { return mode == 0 || (screen_edr && (mode == 1 || mode == 3 || (mode == 2 && game_native))); }
++// The next mode a cycling shortcut takes (Off, BT.2446, Game's HDR, Scene, Off, ...), skipping those not allowed; the shown mode when no other is allowed, and on a screen without
+ // EDR headroom, where the chosen mode is kept for the next EDR screen (the shortcut is not offered there)
+ int mtl_hdr_mode_next(int shown, int game_native, int screen_edr) {
+     if (!screen_edr) return shown;
+-    for (int i = 1; i <= 3; i++) { int m = (shown + i) % 3; if (mtl_hdr_mode_allowed(m, game_native, screen_edr)) return m; }
++    for (int i = 1; i <= 4; i++) { int m = (shown + i) % 4; if (mtl_hdr_mode_allowed(m, game_native, screen_edr)) return m; }
+     return shown;
+ }
+ int mtl_hdr_requested(void) { return hdr_mode(); }
+@@ -39630,11 +39631,11 @@ static int present_env_opt(_Atomic int *slot, const char *env, const char *const
+ // ROUTE_ITM the BT.2446 terms of L_HDR (mtld3d hdr_uniforms: L_HDR, p_hdr = 1 + 32 (L_HDR / 10000)^(1/2.4), log2 p_hdr, 1 / (p_hdr - 1)); the paper white; pq.y = RCAS sharp (0..1); pq.z = FXAA on (1); pq.w = colour profile (ROUTE_COPY) + 16 x pixel filter
+ static void present_uniforms(float u[PRESENT_UNIFORMS], id<MTLTexture> tex, const NSUInteger r[4], int flipped, int route) {
+     NSUInteger tw = tex.width, th = tex.height, cx = r[0], cy = r[1], cw = r[2], ch = r[3];
+-    memset(u, 0, sizeof(float) * PRESENT_UNIFORMS);
++    memset(u, 0, sizeof(float) * 16);
+     u[0] = (float)cx / tw; u[1] = (float)cy / th; u[2] = (float)cw / tw; u[3] = (float)ch / th;
+     u[4] = (cx + 0.5f) / tw; u[5] = (cy + 0.5f) / th; u[6] = (cx + cw - 0.5f) / tw; u[7] = (cy + ch - 0.5f) / th;
+     if (flipped) { u[1] += u[3]; u[3] = -u[3]; }   // lower-left origin: the window image is stored bottom-up
+-    if (route == ROUTE_ITM) {
++    if (route == ROUTE_ITM || route == ROUTE_SCENE) {
+         double l = hdr_itm_lhdr(), p = 1 + 32 * pow(l / 10000, 1 / 2.4);
+         static _Atomic uint64_t logged_at; static _Atomic uint32_t logged; uint64_t now = now_ns();   // a change logged at most once a second
+         if ((uint32_t)l != atomic_load(&logged) && now - atomic_load(&logged_at) >= 1000000000ull) {
+@@ -40323,9 +40324,11 @@ static int up_mfx_encode(NvShader *cs) {
+ }
+ // The present pass: src's valid rectangle drawn into dst (the drawable, or a screenshot's texture) as present_encode draws it, through MetalFX first where fx_encode takes it
+ // (fx: the scaler state to use, nil = bilinear). uvb: the pass's crop constants (one buffer per present allocator, written by the CPU)
++#include "nvn_scenehdr.inc"   // DM_HDR=3: the light the game's tone map hid
+ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], id<MTLBuffer> uvb, fx_state *fx) {
+     NSUInteger r[4]; if (!present_crop_rect(src, crop, r)) return 0;
+     int route = present_route(src.pixelFormat, dst.pixelFormat);   // from the window's format: after MetalFX the picture is in the scaler's output format
++    id<MTLTexture> map = nil, vote = nil; if (route == ROUTE_ITM && sh_route((float *)uvb.contents + 16, &map, &vote, t_present_origin_ll)) route = ROUTE_SCENE;   // DM_HDR=3
+     id<MTLRenderPipelineState> ps = present_pipeline(dst.pixelFormat, route);
+     double dw = dst.width, dh = dst.height, pw, ph;
+     present_shape(&pw, &ph);
+@@ -40353,7 +40356,7 @@ static int present_encode_m4(id<MTL4CommandBuffer> cb, id<MTLTexture> src, id<MT
+     if (!en) { MLOG("[RED] failed to create the M4 present render encoder"); return 0; }
+     [en barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+     [en setArgumentTable:g_present_args atStages:MTLRenderStageFragment];
+-    [g_present_args setTexture:tex.gpuResourceID atIndex:0];
++    [g_present_args setTexture:tex.gpuResourceID atIndex:0]; if (map) { [g_present_args setTexture:map.gpuResourceID atIndex:1]; [g_present_args setTexture:vote.gpuResourceID atIndex:2]; }
+     [g_present_args setSamplerState:g_blit_samp.gpuResourceID atIndex:0];
+     present_uniforms(uvb.contents, tex, r, flipped, route);
+     at_addr(g_present_args, uvb.gpuAddress, 0, "present table slot", 1);
+@@ -40682,7 +40685,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+     [q waitForDrawable:dr];
+     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
+     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
+-    int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present);
++    t_sh_frame = frame + 1; int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present); t_sh_frame = 0;
+     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
+     id<MTL4CommandBuffer> buffers[] = {cb};
+     if (!kind) {
+@@ -41689,7 +41692,7 @@ static void gpu_keep_drain(void) {}
+ static void gpu_keep_quit(void) {}
+ #endif
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy);
+-uint64_t mtl_present(const tex_t *t, double period, const int crop[4], unsigned flags, uint64_t *copy) { return present_enqueue(t, period, crop, 0, flags, copy); }
++uint64_t mtl_present(const tex_t *t, double period, const int crop[4], unsigned flags, uint64_t *copy) { if (g_sh_watch || hdr_mode() == 3) sh_frame(t, crop, flags); return present_enqueue(t, period, crop, 0, flags, copy); }
+ void *mtl_device(void) { mtl_init(); return (__bridge void *)g_dev; }
+ void *mtl_nvn_event(void) { return (__bridge void *)g_ev; }
+ void mtl_wait_gl_event(void *event, uint64_t value) {
+diff --git a/dm/gfx/nvn/nvn_scenehdr.h b/dm/gfx/nvn/nvn_scenehdr.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_scenehdr.h
+@@ -0,0 +1,213 @@
++// The decisions of the scene HDR (DM_HDR=3, engine-patches-next/0785; the Metal side is nvn_scenehdr.inc and msl/scenehdr.metal, the present's part fs_hdr_scene in msl/present.metal),
++// without Metal, so that dm/gfx/tests/t_scenehdr.c runs them alone.
++//
++// Most games draw their 3D picture in a wide range format and squash it for the Switch's screen (the tone map), then draw the HUD over it. The inverse tone map of DM_HDR=1 starts from the
++// squashed picture and guesses: a white menu gets as bright as the sun. Here both pictures are read. Every frame the GPU counts, over a grid of points, how bright the scene was against how
++// bright the window's picture is (a histogram of SH_SB x SH_FB counts, in log2 luminance). A tone map shows in it as one ridge: that ridge is the game's curve (sh_solve). What the curve hides
++// is known then: past the point where the picture reaches half of white, the light is taken to go on in proportion to the scene's (sh_extend). A pixel that is not where the curve puts it
++// (a HUD, a dark panel) keeps the value it has. A surface that is not the scene gives no ridge, so the same count says which surface the scene is (sh_quality).
++#ifndef DM_NVN_SCENEHDR_H
++#define DM_NVN_SCENEHDR_H
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++
++enum { SH_SB = 64, SH_FB = 96 };   // bins of the scene's luminance (SH_SPS a stop, from the candidate's own x0) and of the picture's (from SH_Y0 to SH_Y1); msl/scenehdr.metal has the same
++enum { SH_SPS = 4, SH_HW = 3 };    // scene bins a stop; half width of the ridge in picture bins
++#define SH_Y0 (-9.0f)              // log2 of the picture's linear luminance at the first bin's edge
++#define SH_Y1 (0.25f)              // and at the last's (white is 0)
++#define SH_X0 (-10.0f)             // where a candidate's scene range starts until its own median is known (sh_center)
++#define SH_KNEE (-1.0f)            // the light goes on past the picture's half of white (code 188): below it nothing changes
++#define SH_KNEE_SOFT 0.75f         // stops of scene light over which that starts
++#define SH_TOL 0.35f               // stops a pixel may stand away from the curve and still be the scene (glow, colour filters, vignettes, edges)
++#define SH_TOL_WHITE 0.15f         // over it where the curve is near white: there the squashed scene has little left to spread, and white letters are close
++#define SH_KEEP 0.90f              // what the counts keep from one frame to the next (about ten frames)
++
++typedef struct {
++    float x0;                      // log2 scene luminance at the first bin's edge
++    float h[SH_SB][SH_FB];         // the counts, kept from frame to frame (SH_KEEP)
++    float y[SH_SB], share[SH_SB];  // the curve (log2 picture luminance at each bin's centre) and the part of the bin that stands on it, 0-1
++    float n[SH_SB];                // counts a bin
++    int lo, hi;                    // the first and last bins the curve was learned in (lo > hi: none)
++    float err, spread, follow;     // median distance to the curve, and to the picture's median, in stops; part of the counts within half a stop of the curve
++    float total, points;           // counts, and points looked at (a point where the surface is black counts nowhere)
++} sh_curve;
++
++typedef struct {                   // what the shaders need (log2 all over)
++    float f[SH_SB], gain[SH_SB];   // at the scene bins' centres: the picture's luminance, and what it is raised by
++    float inv[SH_SB];              // scene luminance for a picture luminance, at SH_SB even steps from SH_Y0 to 0
++} sh_lut;
++
++static inline float sh_xc(const sh_curve *c, int i) { return c->x0 + (i + 0.5f) / SH_SPS; }
++static inline float sh_yc(int j) { return SH_Y0 + (j + 0.5f) * (SH_Y1 - SH_Y0) / SH_FB; }
++static inline float sh_mix(float a, float b, float t) { return a + (b - a) * t; }
++static inline float sh_clamp(float v, float a, float b) { return v < a ? a : v > b ? b : v; }
++static inline float sh_smooth(float a, float b, float v) { float t = sh_clamp((v - a) / (b - a), 0, 1); return t * t * (3 - 2 * t); }
++
++static inline void sh_reset(sh_curve *c) { float x0 = c->x0; memset(c, 0, sizeof *c); c->x0 = x0; c->lo = 1; c->hi = 0; }
++
++// The scene's own range: games light in any unit (a median of 0.06 in one, of 500 in another). The bins hold 16 stops, the median is wanted 9 stops up. A candidate whose median is more than
++// 2.5 stops away from there moves by whole bins, and its counts move along. Returns the bins moved by (0: it stays)
++static inline int sh_center(sh_curve *c) {
++    float t = 0, s = 0; int m = 0;
++    for (int i = 0; i < SH_SB; i++) t += c->n[i];
++    if (!(t > 0)) return 0;
++    for (; m < SH_SB - 1 && (s += c->n[m]) * 2 < t; m++) {}
++    int d = m - 9 * SH_SPS;
++    if (d >= -10 && d <= 10) return 0;
++    static const float zero[SH_FB];
++    for (int k = 0; k < SH_SB; k++) { int i = d > 0 ? k : SH_SB - 1 - k, from = i + d; memcpy(c->h[i], from >= 0 && from < SH_SB ? c->h[from] : zero, sizeof c->h[i]); }
++    c->x0 += (float)d / SH_SPS; c->lo = 1; c->hi = 0;
++    for (int i = 0; i < SH_SB; i++) { c->n[i] = 0; for (int j = 0; j < SH_FB; j++) c->n[i] += c->h[i][j]; }
++    return d;
++}
++
++// One frame's counts, of `points` points looked at, join the ones before (keep: SH_KEEP, or 0 to start over)
++static inline void sh_add(sh_curve *c, const uint32_t *h, float points, float keep) {
++    c->points = c->points * keep + points;
++    for (int i = 0; i < SH_SB; i++) { float s = 0; for (int j = 0; j < SH_FB; j++) s += c->h[i][j] = c->h[i][j] * keep + (float)h[i * SH_FB + j]; c->n[i] = s; }
++}
++
++// The part of one frame's counts that stands within half a stop of the curve learned so far (a cut to another view: it falls)
++static inline float sh_follow(const sh_curve *c, const uint32_t *h) {
++    float in = 0, all = 0; const float step = (SH_Y1 - SH_Y0) / SH_FB;
++    if (c->lo > c->hi) return 0;
++    for (int i = 0; i < SH_SB; i++) for (int j = 0; j < SH_FB; j++) { uint32_t v = h[i * SH_FB + j]; if (!v) continue; all += v; if (i >= c->lo && i <= c->hi && fabsf(SH_Y0 + (j + 0.5f) * step - c->y[i]) < 0.5f) in += v; }
++    return all > 0 ? in / all : 0;
++}
++
++static inline float sh_wmedian(const float *w, int n, float total) { float s = 0; for (int i = 0; i < n; i++) if ((s += w[i]) * 2 >= total) return (float)i + 0.5f; return (float)n; }
++
++// The curve: the path through the bins, never falling, at most 2.2 stops of picture a stop of scene, that has the most counts within SH_HW bins of it, each scene bin weighing as much as the
++// next (a HUD spreads over all scene bins at its own brightness: many counts in all, few in any one place of the path)
++static inline void sh_solve(sh_curve *c) {
++    const int up = (int)(2.2f / SH_SPS / ((SH_Y1 - SH_Y0) / SH_FB) + 0.999f);   // bins of picture a bin of scene
++    float best[SH_FB], next[SH_FB], cum[SH_FB + 1]; uint8_t from[SH_SB][SH_FB]; int path[SH_SB]; float all = 0;
++    const float slope = 1.0f / SH_SPS / ((SH_Y1 - SH_Y0) / SH_FB);
++    for (int i = 0; i < SH_SB; i++) all += c->n[i];
++    c->total = all; c->lo = 1; c->hi = 0; c->err = c->spread = 9; c->follow = 0;
++    if (!(all > 0)) return;
++    memset(best, 0, sizeof best);
++    for (int i = 0; i < SH_SB; i++) {
++        cum[0] = 0; for (int j = 0; j < SH_FB; j++) cum[j + 1] = cum[j] + c->h[i][j];
++        float w = c->n[i] > 0 ? fminf(sqrtf(c->n[i] / all * SH_SB), 2) / c->n[i] : 0;
++        for (int j = 0; j < SH_FB; j++) {
++            float b = -1e9f; int bk = 0;
++            for (int k = 0; k <= up && (i ? k <= j : k < 1); k++) { float v = best[j - k] - 0.002f * fabsf(k - slope); if (v > b) { b = v; bk = k; } }
++            int a = j - SH_HW < 0 ? 0 : j - SH_HW, z = j + SH_HW + 1 > SH_FB ? SH_FB : j + SH_HW + 1;
++            next[j] = b + w * (cum[z] - cum[a]); from[i][j] = (uint8_t)bk;
++        }
++        memcpy(best, next, sizeof best);
++    }
++    int e = 0; for (int j = 1; j < SH_FB; j++) if (best[j] > best[e]) e = j;
++    for (int i = SH_SB - 1; i >= 0; i--) { path[i] = e; e -= from[i][e]; }
++    // each bin's value: the mean of the counts around the path; a bin with too few, or too little of it on the path, is not learned
++    const float need = all * 0.0004f > 3 ? all * 0.0004f : 3; int lo = SH_SB, hi = -1;
++    for (int i = 0; i < SH_SB; i++) {
++        float m = 0, s = 0; int a = path[i] - SH_HW < 0 ? 0 : path[i] - SH_HW, z = path[i] + SH_HW >= SH_FB ? SH_FB - 1 : path[i] + SH_HW;
++        for (int j = a; j <= z; j++) { m += c->h[i][j]; s += c->h[i][j] * sh_yc(j); }
++        c->share[i] = c->n[i] >= need ? m / c->n[i] : 0; c->y[i] = m > 0 ? s / m : sh_yc(path[i]);
++        if (c->share[i] > 0.2f) { if (i < lo) lo = i; hi = i; }
++    }
++    if (hi < lo) return;
++    for (int i = lo, k = lo; i <= hi; i++) if (c->share[i] > 0.2f) {   // between two learned bins, a straight line
++        for (int j = k + 1; j < i; j++) c->y[j] = sh_mix(c->y[k], c->y[i], (float)(j - k) / (i - k));
++        k = i; }
++    for (int i = lo + 1; i <= hi; i++) if (c->y[i] < c->y[i - 1]) c->y[i] = c->y[i - 1];
++    c->lo = lo; c->hi = hi;
++    for (int i = 0; i < lo; i++) c->y[i] = fmaxf(c->y[lo] - (float)(lo - i) / SH_SPS, SH_Y0);
++    float rise = hi - SH_SPS >= lo ? c->y[hi] - c->y[hi - SH_SPS] : 0.5f;   // past the last one: half its slope, never above white
++    rise = sh_clamp(rise, 0, 1) * 0.5f / SH_SPS;
++    for (int i = hi + 1; i < SH_SB; i++) c->y[i] = fminf(fmaxf(c->y[hi], fminf(c->y[hi] + rise * (i - hi), 0)), 0.05f);
++    // how well it explains the picture
++    float marg[SH_FB] = {0}, dist[SH_FB] = {0}, in = 0; const float step = (SH_Y1 - SH_Y0) / SH_FB;
++    for (int i = 0; i < SH_SB; i++) for (int j = 0; j < SH_FB; j++) { float v = c->h[i][j]; if (!(v > 0)) continue; marg[j] += v; float d = fabsf(sh_yc(j) - c->y[i]); if (d < 0.5f) in += v; int k = (int)(d / step); dist[k < SH_FB ? k : SH_FB - 1] += v; }
++    float med = sh_wmedian(marg, SH_FB, all), md[SH_FB] = {0}; for (int j = 0; j < SH_FB; j++) { int k = (int)fabsf(j + 0.5f - med); md[k < SH_FB ? k : SH_FB - 1] += marg[j]; }
++    c->err = sh_wmedian(dist, SH_FB, all) * step; c->spread = sh_wmedian(md, SH_FB, all) * step; c->follow = in / all;
++}
++
++// A copy of the finished picture: some games keep it, HUD and all, in a wide range format too before the last blit (Unity's URP). It explains the picture perfectly and holds nothing more: the
++// same luminance in every bin, and none above white
++static inline int sh_copy(const sh_curve *c) {
++    if (c->lo > c->hi || c->follow < 0.6f || c->err > 0.1f || sh_xc(c, c->hi) > 0.25f) return 0;
++    float off = 0, all = 0;   // by weight, and not in the dark, where the window's 8 bits are a tenth of a stop and more apart
++    for (int i = c->lo; i <= c->hi; i++) if (c->share[i] > 0.2f && c->y[i] > -6) { all += c->n[i]; if (fabsf(c->y[i] - fminf(sh_xc(c, i), 0)) > 0.15f) off += c->n[i]; }
++    return all > 0 && off < 0.1f * all;
++}
++// How well a surface explains the picture, 0 (not at all) to 1: the part of the picture's own variety that is gone once the curve is known. A surface that is not the scene, or a menu drawn
++// over a scene that does not show, stays under a half; a picture of one brightness says nothing (0), and neither does a copy, nor a surface that is black over most of it (particles alone)
++// kept: the surface is the scene already (a view of it without a light looks like a copy)
++static inline float sh_quality(const sh_curve *c, int kept) {
++    if (c->lo > c->hi || c->hi - c->lo < 2 * SH_SPS || c->spread < 0.25f || (!kept && sh_copy(c))) return 0;
++    return sh_clamp(1 - c->err / c->spread, 0, 1) * sh_smooth(0.2f, 0.4f, c->follow) * sh_smooth(0.2f, 0.4f, c->points > 0 ? c->total / c->points : 0);
++}
++#define SH_GOOD 0.6f    // a surface is taken as the scene
++#define SH_FAIR 0.45f   // and kept
++
++// The shaders' tables: past the knee the light goes on in proportion to the scene's, as far as the bin's own share on the curve is sure
++static inline void sh_extend(const sh_curve *c, sh_lut *t) {
++    float xa = 1e9f, y, last = 0;
++    for (int i = 0; i < SH_SB; i++) t->f[i] = c->y[i];
++    if (c->y[0] >= SH_KNEE) xa = sh_xc(c, 0);
++    else for (int i = 1; i < SH_SB; i++) if (c->y[i] >= SH_KNEE) { xa = sh_xc(c, i - 1) + (SH_KNEE - c->y[i - 1]) / fmaxf(c->y[i] - c->y[i - 1], 1e-4f) / SH_SPS; break; }
++    for (int i = 0; i < SH_SB; i++) {
++        float x = sh_xc(c, i), g = x > xa ? fmaxf(x - xa - (c->y[i] - SH_KNEE), 0) * sh_smooth(0, SH_KNEE_SOFT, x - xa) : 0;
++        float sure = i <= c->hi ? sh_smooth(0.2f, 0.4f, c->share[i] > 0.2f ? c->share[i] : 0.5f) : sh_smooth(0.2f, 0.4f, c->lo <= c->hi ? c->share[c->hi] : 0);
++        g *= sure; if (g < last) g = last;   // brighter light never shows darker
++        t->gain[i] = last = c->lo <= c->hi ? g : 0;
++    }
++    for (int k = 0, i = 0; k < SH_SB; k++) {   // the scene's luminance for a picture's
++        y = SH_Y0 + (0 - SH_Y0) * k / (SH_SB - 1); while (i < SH_SB - 1 && c->y[i + 1] < y) i++;
++        float a = c->y[i], b = i < SH_SB - 1 ? c->y[i + 1] : a; t->inv[k] = sh_xc(c, i) + (b > a ? sh_clamp((y - a) / (b - a), 0, 1) : 0) / SH_SPS;
++    }
++}
++// From one frame's tables to the next ones: a tenth of the way, a twentieth of a stop at the most (3 stops a second: an exposure that adapts is followed, a lamp of a few pixels that the points
++// catch or miss makes no light flicker)
++static inline void sh_ease(sh_lut *t, const sh_lut *to) { float *a = (float *)t; const float *b = (const float *)to; for (int i = 0; i < 3 * SH_SB; i++) a[i] += sh_clamp((b[i] - a[i]) * 0.1f, -0.05f, 0.05f); }
++static inline float sh_at(const float *v, float p) { p = sh_clamp(p, 0, SH_SB - 1); int i = (int)p; if (i > SH_SB - 2) i = SH_SB - 2; return sh_mix(v[i], v[i + 1], p - i); }
++#define SH_P(x) (((x) - x0) * SH_SPS - 0.5f)
++// Whether a pixel is where the curve puts it, 0-1: ly its log2 luminance, lo and hi the scene's darkest and brightest around it
++static inline float sh_near(const sh_lut *t, float x0, float ly, float lo, float hi) {
++    float fh = sh_at(t->f, SH_P(hi)), under = sh_at(t->f, SH_P(lo)) - ly, over = ly - fh, tol = sh_mix(SH_TOL, SH_TOL_WHITE, sh_smooth(-1.2f, -0.3f, fh));
++    return (1 - sh_smooth(SH_TOL * 0.5f, SH_TOL, under)) * (1 - sh_smooth(tol * 0.5f, tol, over));
++}
++// White letters on a dark panel over a bright sky are where the curve puts the sky behind them, one by one; the panel around them is not. So the light a pixel gets also asks its surroundings
++// (sh_vote and sh_poll in msl/scenehdr.metal: SH_VOTE x SH_VOTE points a tile of SH_TILE pixels, SH_AREA x SH_AREA tiles): of the points where the scene is bright, the part that shows it. Under a third: a HUD.
++// Over a half, or no bright point at all: the scene. A lamp in the dark is asked about itself alone
++enum { SH_TILE = 16, SH_AREA = 5, SH_VOTE = 4 };
++static inline float sh_weigh(const sh_lut *t, float x0, float l) { return sh_smooth(SH_KNEE - 0.75f, SH_KNEE, sh_at(t->f, SH_P(l))); }   // how much a point counts
++static inline float sh_ballot(float yes, float all) { return all > 0.5f ? sh_smooth(0.3f, 0.55f, yes / all) : 1; }
++// The present's sum for one pixel (fs_hdr_scene is the same): room the screen's headroom (log2), amp 0-1 (the lights coming up, and the vote). Returns what the pixel is raised by (log2)
++static inline float sh_pixel(const sh_lut *t, float x0, float ly, float lo, float hi, float room, float amp) {
++    float l = sh_clamp(sh_at(t->inv, (sh_clamp(ly, SH_Y0, 0) - SH_Y0) / (0 - SH_Y0) * (SH_SB - 1)), lo, hi), g = sh_at(t->gain, SH_P(l)) * sh_near(t, x0, ly, lo, hi) * amp;
++    return room > 0.001f ? room * (1 - exp2f(-1.4427f * g / room)) : 0;   // the first of it in full, the screen's peak never passed
++}
++#undef SH_P
++
++// ---------- Which surface, and how much of it, from frame to frame ----------
++// A surface is the scene once it has explained the picture for SH_LOCK frames. The picture then goes over from the inverse tone map to the scene's light in SH_TURN frames (mix), and the lights
++// come up in SH_RISE (amp). While the scene does not show (a menu, a loading screen, a cut to another view) the lights go down in SH_FALL frames and the picture stays plain: going back to the
++// inverse tone map would make every menu flash. After SH_LOST_S seconds without a scene it does go back, as in a game that has none
++enum { SH_LOCK = 20, SH_TURN = 30, SH_RISE = 20, SH_FALL = 5, SH_LOST_S = 60 };
++typedef struct { int good, locked, cut; float mix, amp, usual; double lost_at; uint64_t cuts, locks; } sh_state;
++enum { SH_EV_NONE, SH_EV_LOCK, SH_EV_LOST };
++// One frame: q the chosen surface's quality (0: no surface), now in seconds. SH_EV_LOCK, SH_EV_LOST: what the log says
++static inline int sh_step(sh_state *s, float q, double now) {
++    int ev = SH_EV_NONE;
++    if (q >= (s->locked ? SH_FAIR : SH_GOOD)) { s->good++; s->lost_at = 0; } else { s->good = 0; if (!(s->lost_at > 0)) s->lost_at = now; }
++    if (!s->locked && s->good >= SH_LOCK) { s->locked = 1; s->locks++; ev = SH_EV_LOCK; }
++    if (s->locked && s->lost_at > 0 && now - s->lost_at >= SH_LOST_S) { s->locked = 0; ev = SH_EV_LOST; }
++    if (s->cut > 0) s->cut--;
++    const int lit = s->locked && s->good > 0 && !s->cut;
++    s->amp = sh_clamp(s->amp + (lit ? 1.0f / SH_RISE : -1.0f / SH_FALL), 0, 1);
++    s->mix = sh_clamp(s->mix + (s->locked ? 1.0f / SH_TURN : -1.0f / SH_TURN), 0, 1);
++    if (s->amp < 0.01f) s->amp = 0; if (s->amp > 0.99f) s->amp = 1; if (s->mix < 0.01f) s->mix = 0; if (s->mix > 0.99f) s->mix = 1;   // the sums of thirds and fifths
++    return ev;
++}
++// A frame's own agreement with the curve against what it usually is: 1 when the game cut to another view (the counts start over, the lights come up again)
++static inline int sh_cut(sh_state *s, float follow) {
++    if (s->usual > 0.3f && follow < s->usual * 0.5f) { s->cut = 4; s->usual = 0; s->cuts++; return 1; }
++    s->usual = s->usual > 0 ? sh_mix(s->usual, follow, 0.1f) : follow;
++    return 0;
++}
++#endif
+diff --git a/dm/gfx/nvn/nvn_scenehdr.inc b/dm/gfx/nvn/nvn_scenehdr.inc
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_scenehdr.inc
+@@ -0,0 +1,232 @@
++// DM_HDR=3, the scene HDR (engine-patches-next/0785): the Metal side of nvn_scenehdr.h, which says what it is for. Included by nvn_mtl.m before the present.
++//
++// Three hooks. sh_note, as a pass opens: the wide range surfaces of the window's order of size the frame draws into. sh_frame, as the game's present is replayed (mtl_present): a submission of its
++// own behind the frame's work, two small compute passes (msl/scenehdr.metal): the counts, and the scene's luminance at half size (the map), which the present needs and the next frame's
++// drawing would overwrite. sh_route, in the present pass: ROUTE_SCENE instead of ROUTE_ITM once a scene is known. The counts are read on the replay thread when the GPU is done with them, one or
++// two frames later, never waited for: what the present does with them (the curve) changes slowly, and a pixel that does not follow it is left alone.
++//
++// Nothing here runs unless DM_HDR is 3 and the screen has EDR headroom: g_sh_watch is 0 and the present takes the routes it took before.
++#include "nvn_scenehdr.h"
++enum { SH_RING = 4, SH_SURF = 12, SH_CAND = 4, SH_HYP = 2 * SH_CAND, SH_GX = 240, SH_GY = 135 };   // frames in flight; surfaces noted a frame, tried a frame (each both ways up); the grid of points
++enum { SH_TALLY = SH_SB * SH_FB * 4, SH_KEYS = 12 };   // bytes of one count; surfaces remembered
++typedef struct { uint32_t pf, w, h; uint16_t ord, flip; } sh_key;   // a surface from frame to frame: its format and size, which of those it is in the frame, and the way up. Not its texture: some engines take another one every frame
++typedef struct { uint64_t serial, draws; __strong id<MTLTexture> t; float vp[4]; uint64_t vp_draws; uint16_t ord; } sh_surf;
++typedef struct { sh_key k; sh_curve c; uint64_t seen, looked; float q; int cut; } sh_try;
++typedef struct { float rect[8]; float jitter[2], x0, pad; uint32_t grid[2], pad2[2]; } sh_in;   // msl/scenehdr.metal In
++typedef struct {
++    __strong id<MTLBuffer> tally, in; __strong id<MTLTexture> map, vote, tiles, old[3]; float pw, ph; uint64_t frame, fence; int n, read, has_map; sh_key k[SH_HYP]; float x0[SH_HYP];
++    sh_lut lut; float lx0;
++} sh_slot;
++static int g_sh_watch, g_sh_left;   // the replay thread's: 1 while DM_HDR=3 runs on a screen that can show it, 2 while it is put away (g_sh_left presents: those on their way may still read a map)
++static sh_surf g_sh_surf[SH_SURF]; static int g_sh_nsurf, g_sh_open = -1; static uint64_t g_sh_open_draws; static NSUInteger g_sh_w = 1280, g_sh_h = 720;   // the window's picture, as last presented
++static sh_slot g_sh_ring[SH_RING]; static uint64_t g_sh_n;   // frames looked at
++static sh_try g_sh_try[SH_KEYS]; static int g_sh_at = -1;     // the surface taken for the scene (g_sh_try), -1: none
++static uint64_t g_sh_serial;                                  // its texture's in the last frame, 0: not known (another surface was just taken)
++static sh_state g_sh_st; static sh_lut g_sh_lut; static float g_sh_lx0; static int g_sh_lut_ok;
++static os_unfair_lock g_sh_lk = OS_UNFAIR_LOCK_INIT;          // the ring's maps, luts and frames, and the two below: written by the replay thread, read by the present's
++static float g_sh_mix, g_sh_amp;                              // sh_state's, as of the last frame
++static id<MTLComputePipelineState> g_sh_ps[4]; static id<MTL4ArgumentTable> g_sh_args; static id<MTLSamplerState> g_sh_samp; static int g_sh_ok = -1;
++static struct { uint64_t frames, scene, skipped, none; double cpu, since; int told_none; } g_sh_stat;
++static _Atomic int g_present_discard;       // defined with the present queue, below
++static _Thread_local uint64_t t_sh_frame;   // present_now: the frame it shows + 1 (0: a picture drawn for a capture, which takes no scene)
++enum { SH_UNIFORMS_F = 8 + 3 * SH_SB };     // floats of msl/present.metal Scene
++_Static_assert(SH_UNIFORMS_F <= SH_UNIFORMS, "nvn_mtl.m SH_UNIFORMS");
++
++static int sh_fmt(MTLPixelFormat f) { return f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA16Float || f == MTLPixelFormatRGB9E5Float || f == MTLPixelFormatRGBA32Float; }
++static void sh_close(void) {   // the draws of the pass that was open are its surface's
++    if (g_sh_open < 0) return;
++    sh_surf *s = &g_sh_surf[g_sh_open]; uint64_t n = g_stat_draw - g_sh_open_draws; g_sh_open = -1;
++    s->draws += n;
++}
++static void sh_note(MTL4RenderPassDescriptor *pd) {
++    sh_close();
++    for (int i = 0; i < R.rt.n && i < 8; i++) {
++        MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; id<MTLTexture> t = c.texture;
++        if (!t || !R.rt.color[i] || c.level || c.slice || !sh_fmt(t.pixelFormat) || t.textureType != MTLTextureType2D || t.sampleCount != 1 || t.storageMode == MTLStorageModeMemoryless) continue;
++        if (t.width * 3 < g_sh_w || t.height * 3 < g_sh_h || !(t.usage & MTLTextureUsageShaderRead)) continue;
++        int k = 0, ord = 0; for (; k < g_sh_nsurf && g_sh_surf[k].serial != R.rt.color[i]->serial; k++) ord += g_sh_surf[k].t.pixelFormat == t.pixelFormat && g_sh_surf[k].t.width == t.width && g_sh_surf[k].t.height == t.height;
++        if (k == SH_SURF) continue;
++        sh_surf *s = &g_sh_surf[k];
++        if (k == g_sh_nsurf) { *s = (sh_surf){.serial = R.rt.color[i]->serial, .ord = (uint16_t)ord, .vp = {0, 0, 1, 1}}; g_sh_nsurf++; }
++        s->t = t;
++        // The part of it the frame uses (dynamic resolution draws into a corner of its surface): the viewport of the last pass with draws in it, when it is a picture's
++        const float *v = S.vp[0]; float w = (float)t.width, h = (float)t.height;
++        if (S.has_vp && v[0] >= 0 && v[1] >= 0 && v[2] * 3 >= g_sh_w && v[3] * 3 >= g_sh_h && v[0] + v[2] <= w + 0.5f && v[1] + v[3] <= h + 0.5f) { s->vp[0] = v[0] / w; s->vp[1] = v[1] / h; s->vp[2] = v[2] / w; s->vp[3] = v[3] / h; }
++        if (g_sh_open < 0) { g_sh_open = k; g_sh_open_draws = g_stat_draw; }
++    }
++}
++static int sh_make(void) {
++    if (g_sh_ok >= 0) return g_sh_ok;
++    NSError *e = nil; id<MTLLibrary> lib = host_lib("scenehdr", &e);
++    static NSString *const fn[4] = {@"sh_learn", @"sh_map", @"sh_vote", @"sh_poll"};
++    for (int i = 0; i < 4 && lib; i++) { id<MTLFunction> f = [lib newFunctionWithName:fn[i]]; g_sh_ps[i] = f ? dev_cps(f, &e) : nil; }
++    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new]; d.maxTextureBindCount = 4; d.maxBufferBindCount = 3; d.maxSamplerStateBindCount = 1;
++    g_sh_args = [g_dev newArgumentTableWithDescriptor:d error:&e];
++    MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new]; sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear; sd.supportArgumentBuffers = YES;
++    g_sh_samp = [g_dev newSamplerStateWithDescriptor:sd];
++    g_sh_ok = g_sh_ps[0] && g_sh_ps[1] && g_sh_ps[2] && g_sh_ps[3] && g_sh_args && g_sh_samp;
++    if (!g_sh_ok) MLOG("[RED] HDR scene: cannot be made (%s); the BT.2446 inverse tone map stays", e.localizedDescription.UTF8String);
++    return g_sh_ok;
++}
++static void sh_ring_drop(void) {   // the replay thread: memory back once the GPU is done with it
++    os_unfair_lock_lock(&g_sh_lk);
++    for (int i = 0; i < SH_RING; i++) { sh_slot *s = &g_sh_ring[i]; if (s->tally) defer_obj_release(s->tally); if (s->in) defer_obj_release(s->in); if (s->map) defer_obj_release(s->map); if (s->vote) defer_obj_release(s->vote); if (s->tiles) defer_obj_release(s->tiles); for (int k = 0; k < 3; k++) if (s->old[k]) defer_obj_release(s->old[k]); *s = (sh_slot){0}; }
++    os_unfair_lock_unlock(&g_sh_lk);
++}
++static void sh_forget(void) { for (int i = 0; i < SH_SURF; i++) g_sh_surf[i] = (sh_surf){0}; g_sh_nsurf = 0; g_sh_open = -1; }
++static void sh_off(void) {
++    if (g_sh_watch == 2 && --g_sh_left <= 0) { sh_ring_drop(); g_sh_n = 0; g_sh_watch = 0; }
++    if (g_sh_watch != 1) return;
++    g_sh_watch = 2; g_sh_left = 2 * 8; sh_forget(); g_sh_at = -1; g_sh_serial = 0; g_sh_st = (sh_state){0}; g_sh_lut_ok = 0; memset(g_sh_try, 0, sizeof g_sh_try);
++    os_unfair_lock_lock(&g_sh_lk); for (int i = 0; i < SH_RING; i++) { g_sh_ring[i].has_map = 0; g_sh_ring[i].read = 1; } g_sh_mix = g_sh_amp = 0; os_unfair_lock_unlock(&g_sh_lk);
++}
++static int sh_key_same(const sh_key *a, const sh_key *b) { return a->pf == b->pf && a->w == b->w && a->h == b->h && a->ord == b->ord && a->flip == b->flip; }
++static sh_try *sh_find(const sh_key *k) {
++    int old = -1;
++    for (int i = 0; i < SH_KEYS; i++) { if (g_sh_try[i].seen && sh_key_same(&g_sh_try[i].k, k)) return &g_sh_try[i]; if (i != g_sh_at && (old < 0 || g_sh_try[i].seen < g_sh_try[old].seen)) old = i; }
++    sh_try *t = &g_sh_try[old]; memset(t, 0, sizeof *t); t->k = *k; t->c.x0 = SH_X0; t->c.lo = 1; t->seen = atomic_load(&g_cur_frame) + 1;
++    return t;
++}
++// A finished frame's counts: each surface's curve, and which of them is the scene. Returns the quality of the one taken (0: none)
++static float sh_read(sh_slot *s) {
++    s->read = 1; float q = 0; int touched = 0;
++    for (int i = 0; i < s->n; i++) {
++        sh_try *t = sh_find(&s->k[i]); const uint32_t *h = (const uint32_t *)((const char *)s->tally.contents + (size_t)i * SH_TALLY); const int kept = g_sh_at >= 0 && t == &g_sh_try[g_sh_at];
++        t->seen = s->frame + 1; t->looked++;
++        if (t->c.x0 != s->x0[i]) continue;   // counted before the surface's range moved
++        float keep = SH_KEEP;
++        if (kept && g_sh_st.locked && sh_cut(&g_sh_st, sh_follow(&t->c, h))) { keep = 0; g_sh_lut_ok = 0; }
++        sh_add(&t->c, h, SH_GX * SH_GY, keep);
++        if (sh_center(&t->c)) { if (kept) g_sh_lut_ok = 0; continue; }
++        if (!kept && ((t->looked + (uint64_t)i) & 3)) continue;   // the others: one frame in four is enough to know them, not all in the same one
++        sh_solve(&t->c); t->q = sh_quality(&t->c, kept && g_sh_st.locked); touched |= kept;
++    }
++    // The one that explains the picture best; the one taken stays unless it no longer does and another does, or it looks like a copy of the picture and another does not
++    int best = -1; for (int i = 0; i < SH_KEYS; i++) if (g_sh_try[i].seen + 8 > s->frame && g_sh_try[i].c.total > 0 && (best < 0 || g_sh_try[i].q > g_sh_try[best].q)) best = i;
++    const int fresh = g_sh_at >= 0 && g_sh_try[g_sh_at].seen + 8 > s->frame; float mine = fresh ? g_sh_try[g_sh_at].q : 0;
++    if (best >= 0 && fresh && g_sh_st.locked && sh_copy(&g_sh_try[g_sh_at].c)) { best = -1; for (int i = 0; i < SH_KEYS; i++) if (i != g_sh_at && g_sh_try[i].seen + 40 > s->frame && g_sh_try[i].q >= SH_GOOD && (best < 0 || g_sh_try[i].q > g_sh_try[best].q)) best = i; if (best >= 0) mine = 0; }
++    if (best >= 0 && best != g_sh_at && g_sh_try[best].q > 0 && (mine < SH_FAIR || g_sh_try[best].q > mine + 0.25f)) { if (g_sh_try[best].q >= SH_GOOD || !g_sh_st.locked) { g_sh_at = best; g_sh_serial = 0; mine = g_sh_try[best].q; g_sh_lut_ok = 0; touched = 1; if (g_sh_st.locked) g_sh_st.cut = SH_FALL; g_sh_st.usual = 0; } }
++    if (g_sh_at < 0) return 0;
++    if (touched) {
++        sh_lut l; const sh_curve *c = &g_sh_try[g_sh_at].c; sh_extend(c, &l);
++        if (!g_sh_lut_ok || g_sh_lx0 != c->x0) { g_sh_lut = l; g_sh_lx0 = c->x0; g_sh_lut_ok = 1; } else sh_ease(&g_sh_lut, &l);
++    }
++    return q = mine;
++}
++static void sh_say(int ev, float q) {
++    const double now = CACurrentMediaTime();
++    if (ev == SH_EV_LOCK) { const sh_try *t = &g_sh_try[g_sh_at]; float top = 0; for (int i = t->c.lo; i <= t->c.hi; i++) top = fmaxf(top, g_sh_lut.gain[i]);
++        MLOG("HDR scene: found, %ux%u format %u, number %u of its kind in the frame%s; the curve explains %.0f %% of the picture (%.2f stop off, %.2f without it); the lights it hid go up to x%.1f", t->k.w, t->k.h, t->k.pf, t->k.ord + 1,
++             t->k.flip ? ", stored the other way up" : "", 100 * q, t->c.err, t->c.spread, exp2f(top)); }
++    if (ev == SH_EV_LOST) MLOG("HDR scene: no surface explained the picture for %d s; back to the BT.2446 inverse tone map until one does", SH_LOST_S);
++    if (!g_sh_st.locked && !g_sh_stat.told_none && g_sh_stat.frames >= 1200) { g_sh_stat.told_none = 1; float b = 0; int n = 0; for (int i = 0; i < SH_KEYS; i++) if (g_sh_try[i].seen) { n++; b = fmaxf(b, g_sh_try[i].q); }
++        MLOG("HDR scene: not found in %llu frames (%d tries, the best explains %.0f %% of the picture, %.0f wanted); the BT.2446 inverse tone map stays until it is", (unsigned long long)g_sh_stat.frames, n, 100 * b, 100 * SH_GOOD); }
++    if (g_sh_stat.frames && g_sh_stat.frames % 3600 == 0) MLOG("HDR scene: %llu frames, %llu with the scene's light, %llu cuts, %llu frames the GPU was too late for; CPU %.3f ms a frame", (unsigned long long)g_sh_stat.frames, (unsigned long long)g_sh_stat.scene,
++        (unsigned long long)g_sh_st.cuts, (unsigned long long)g_sh_stat.skipped, g_sh_stat.cpu * 1e3 / (double)g_sh_stat.frames);
++    g_sh_stat.since = now;
++}
++// Why the mode does not look at this present (NULL: it does). Frame generation shows pictures between two frames, which have no scene: with it the inverse tone map stays
++static const char *sh_refuse(id<MTLTexture> src) {
++    if (fg_on()) return "frame generation draws pictures of its own";
++    if (!present_fmt_8bit(src.pixelFormat)) return "the window is not an 8-bit one";
++    return NULL;
++}
++static void sh_frame(const tex_t *t, const int crop[4], unsigned flags) {
++    if (hdr_mode() != 3 || !t || t->serial >= EXT_SERIAL || !hdr_capable()) { sh_off(); return; }
++    if (!on_sub_thread()) return;
++    if (g_cb || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended) || atomic_load(&g_gpu_lost)) { sh_forget(); return; }   // off the screen no GPU work is allowed, and nothing is shown
++    id<MTLTexture> src = tex_made(t); if (!src) { sh_forget(); return; }
++    const char *no = sh_refuse(src); static const char *told;
++    if (no) { if (told != no) MLOG("HDR scene: %s: the BT.2446 inverse tone map stays", no); told = no; sh_off(); return; }
++    if (g_sh_watch != 1) { g_sh_watch = 1; told = NULL; g_sh_stat = (typeof(g_sh_stat)){0}; MLOG("HDR scene: looking for the picture the game draws before its tone map (DM_HDR=3); the BT.2446 inverse tone map meanwhile"); return; }
++    const double c0 = CACurrentMediaTime(); sh_close();
++    float q = 0; int read = 0; const uint64_t done = atomic_load(&g_done);
++    for (uint64_t n = g_sh_n > SH_RING ? g_sh_n - SH_RING : 0; n < g_sh_n; n++) { sh_slot *s = &g_sh_ring[n % SH_RING]; if (s->fence && !s->read && s->fence <= done) { q = sh_read(s); read = 1; } }
++    NSUInteger r[4];
++    if (!sh_make() || !present_crop_rect(src, crop, r)) { sh_forget(); return; }
++    g_sh_w = r[2]; g_sh_h = r[3];
++    if (!g_sh_nsurf && !read && g_sh_at < 0) { sh_forget(); return; }
++    g_sh_stat.frames++;
++    if (read) sh_say(sh_step(&g_sh_st, q, c0), q);
++    else if (!g_sh_nsurf) sh_say(sh_step(&g_sh_st, 0, c0), 0);   // nothing was drawn that could be the scene
++    if (g_sh_st.locked && g_sh_st.amp > 0) g_sh_stat.scene++;
++    sh_slot *s = &g_sh_ring[g_sh_n % SH_RING];
++    if (s->fence > done) { g_sh_stat.skipped++; sh_forget(); return; }
++    for (int k = 0; k < 3; k++) if (s->old[k]) { defer_obj_release(s->old[k]); s->old[k] = nil; }   // replaced a turn of the ring ago: no present reads it any more
++    // The surfaces to try: the one taken first; while none explains the picture, those most drawn into, each both ways up. Once one does, the others are looked at one frame in thirty
++    sh_key *mine = g_sh_at >= 0 ? &g_sh_try[g_sh_at].k : NULL; int at[SH_CAND], n = 0, me = -1;
++    for (int i = 0; mine && i < g_sh_nsurf; i++) { sh_surf *f = &g_sh_surf[i]; if (f->serial != g_sh_serial || f->ord == mine->ord || f->t.pixelFormat != mine->pf || f->t.width != mine->w || f->t.height != mine->h) continue;
++        sh_key k = *mine; k.ord = f->ord; for (int j = 0; j < SH_KEYS; j++) if (g_sh_try[j].seen && sh_key_same(&g_sh_try[j].k, &k)) g_sh_try[j].seen = 0;   // the same texture, another place in the frame: a pass before it came or went
++        *mine = k; break; }
++    for (int i = 0; i < g_sh_nsurf; i++) { sh_surf *f = &g_sh_surf[i]; id o = f->t && own_tex_live(f->serial) ? tex_get(f->serial) : nil; if (!o || (o != (id)f->t && o != (id)f->t.parentTexture)) continue;   // gone since: its memory is another's
++        if (mine && f->t.pixelFormat == mine->pf && f->t.width == mine->w && f->t.height == mine->h && f->ord == mine->ord) { g_sh_serial = f->serial; me = n; if (n < SH_CAND) at[n++] = i; else at[me = SH_CAND - 1] = i; continue; }
++        if (n < SH_CAND) at[n++] = i;
++        else { int l = -1; for (int k = 0; k < n; k++) if (k != me && (l < 0 || g_sh_surf[at[k]].draws < g_sh_surf[at[l]].draws)) l = k; if (l >= 0 && g_sh_surf[at[l]].draws < f->draws) at[l] = i; } }
++    const int sure = g_sh_st.locked && g_sh_st.good > 0 && me >= 0 && g_sh_n % 30; const int map = me >= 0 && (g_sh_st.locked || g_sh_st.good > 0);
++    if (n) {
++        if (!s->tally) { s->tally = [g_dev newBufferWithLength:(NSUInteger)SH_HYP * SH_TALLY options:MTLResourceStorageModeShared]; s->in = [g_dev newBufferWithLength:SH_HYP * 256 + SH_UNIFORMS * 4 options:MTLResourceStorageModeShared];
++            if (!s->tally || !s->in) { s->tally = nil; s->in = nil; sh_forget(); return; }
++            s->tally.label = @"HDR scene counts"; res_add(s->tally); res_add(s->in); }
++        else memset(s->tally.contents, 0, (size_t)(s->n > 0 ? s->n : SH_HYP) * SH_TALLY);
++        const NSUInteger mw = (r[2] + 1) / 2, mh = (r[3] + 1) / 2;
++        if (map && (!s->map || s->map.width != mw || s->map.height != mh)) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float width:mw height:mh mipmapped:NO]; d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++            id<MTLTexture> m = [g_dev newTextureWithDescriptor:d]; d.pixelFormat = MTLPixelFormatR8Unorm; d.width = (r[2] + SH_TILE - 1) / SH_TILE; d.height = (r[3] + SH_TILE - 1) / SH_TILE; id<MTLTexture> v = m ? [g_dev newTextureWithDescriptor:d] : nil; d.pixelFormat = MTLPixelFormatRG8Unorm; id<MTLTexture> p = v ? [g_dev newTextureWithDescriptor:d] : nil;
++            if (p) { m.label = @"HDR scene map"; v.label = @"HDR scene vote"; p.label = @"HDR scene tiles"; res_add(m); res_add(v); res_add(p); } else m = v = nil;
++            os_unfair_lock_lock(&g_sh_lk); s->old[0] = s->map; s->old[1] = s->vote; s->old[2] = s->tiles; s->map = m; s->vote = v; s->tiles = p; s->has_map = 0; os_unfair_lock_unlock(&g_sh_lk); }
++        res_commit();
++        id<MTLTexture> raw = present_raw_src(src); __strong id<MTLTexture> tx[SH_HYP]; uint64_t in_at[SH_HYP], h_at[SH_HYP]; int nh = 0, mk = -1;
++        const float jx = (float)fmod((double)g_sh_n * 0.7548776662466927, 1), jy = (float)fmod((double)g_sh_n * 0.5698402909980532, 1);   // R2: the points move from frame to frame, evenly
++        for (int i = 0; i < n; i++) for (int flip = 0; flip < 2; flip++) {
++            const sh_surf *f = &g_sh_surf[at[i]]; const sh_key k = {(uint32_t)f->t.pixelFormat, (uint32_t)f->t.width, (uint32_t)f->t.height, f->ord, (uint16_t)flip}; const int is = mine && i == me && flip == mine->flip;
++            if (sure && !is) continue;
++            sh_in *u = (sh_in *)((char *)s->in.contents + nh * 256); const float *v = f->vp;
++            *u = (sh_in){.rect = {v[0], flip ? v[1] + v[3] : v[1], v[2], flip ? -v[3] : v[3], (float)r[0] / src.width, (float)r[1] / src.height, (float)r[2] / src.width, (float)r[3] / src.height}, .jitter = {jx, jy}, .x0 = sh_find(&k)->c.x0, .grid = {SH_GX, SH_GY}};
++            s->k[nh] = k; s->x0[nh] = u->x0; tx[nh] = f->t; in_at[nh] = s->in.gpuAddress + (uint64_t)nh * 256; h_at[nh] = s->tally.gpuAddress + (uint64_t)nh * SH_TALLY; if (is) mk = nh;
++            nh++;
++        }
++        id<MTLTexture> mt = map && mk >= 0 && g_sh_lut_ok ? s->map : nil, vt = mt ? s->vote : nil, pt = mt ? s->tiles : nil; const uint64_t lut_at = s->in.gpuAddress + SH_HYP * 256; { float *u = (float *)((char *)s->in.contents + SH_HYP * 256); memset(u, 0, 32); u[4] = g_sh_lx0; u[5] = (float)r[2]; u[6] = (float)r[3]; memcpy(u + 8, &g_sh_lut, sizeof g_sh_lut); }
++        NSArray<id<MTLTexture>> *keep = [NSArray arrayWithObjects:tx count:(NSUInteger)nh]; NSData *ina = [NSData dataWithBytes:in_at length:sizeof in_at], *ha = [NSData dataWithBytes:h_at length:sizeof h_at];
++        mtl_sub_begin();
++        rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) {   // on the encoding thread when it runs (iOS's default)
++            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder]; const uint64_t *ia = ina.bytes, *hp = ha.bytes;
++            [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];   // the frame's drawing, and the present that read the map last
++            [ce setArgumentTable:g_sh_args]; [g_sh_args setSamplerState:g_sh_samp.gpuResourceID atIndex:0]; [g_sh_args setTexture:raw.gpuResourceID atIndex:1];
++            [ce setComputePipelineState:g_sh_ps[0]];
++            for (NSUInteger i = 0; i < keep.count; i++) { [g_sh_args setTexture:keep[i].gpuResourceID atIndex:0]; [g_sh_args setAddress:ia[i] atIndex:0]; [g_sh_args setAddress:hp[i] atIndex:1]; [ce dispatchThreads:MTLSizeMake(SH_GX, SH_GY, 1) threadsPerThreadgroup:MTLSizeMake(16, 9, 1)]; }
++            if (mt) { [ce setComputePipelineState:g_sh_ps[1]]; [g_sh_args setTexture:keep[(NSUInteger)mk].gpuResourceID atIndex:0]; [g_sh_args setTexture:mt.gpuResourceID atIndex:2]; [g_sh_args setAddress:ia[mk] atIndex:0]; [ce dispatchThreads:MTLSizeMake(mt.width, mt.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
++                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++                [ce setComputePipelineState:g_sh_ps[2]]; [g_sh_args setTexture:pt.gpuResourceID atIndex:2]; [g_sh_args setTexture:mt.gpuResourceID atIndex:3]; [g_sh_args setAddress:lut_at atIndex:2]; [ce dispatchThreads:MTLSizeMake(vt.width, vt.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
++                [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
++                [ce setComputePipelineState:g_sh_ps[3]]; [g_sh_args setTexture:vt.gpuResourceID atIndex:2]; [g_sh_args setTexture:pt.gpuResourceID atIndex:3]; [ce dispatchThreads:MTLSizeMake(vt.width, vt.height, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)]; }
++            [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
++            [ce endEncoding];
++        });
++        uint64_t fence = mtl_sub_commit();
++        os_unfair_lock_lock(&g_sh_lk);
++        s->frame = atomic_load(&g_cur_frame); s->fence = fence; s->n = nh; s->read = 0; s->has_map = mt != nil; s->lut = g_sh_lut; s->lx0 = g_sh_lx0; s->pw = (float)r[2]; s->ph = (float)r[3];
++        os_unfair_lock_unlock(&g_sh_lk);
++        g_sh_n++;
++    }   // else no scene in this frame (a menu alone): the last map goes on, its lights on their way down
++    os_unfair_lock_lock(&g_sh_lk); g_sh_mix = g_sh_st.mix; g_sh_amp = g_sh_lut_ok ? g_sh_st.amp : 0; os_unfair_lock_unlock(&g_sh_lk);
++    sh_forget(); g_sh_stat.cpu += CACurrentMediaTime() - c0; (void)flags;
++}
++// The present pass: 1 when it draws the window by ROUTE_SCENE, with the map and constants of the frame it shows (or the newest one's: a pixel that does not follow is left alone)
++static int sh_route(float u[SH_UNIFORMS], id<MTLTexture> *map, id<MTLTexture> *vote, int flipped) {
++    if (!t_sh_frame || hdr_mode() != 3) return 0;
++    const float room = (float)log2(fmax(hdr_itm_lhdr() / MTL_HDR_PAPER_WHITE, 1)); int ok = 0;
++    os_unfair_lock_lock(&g_sh_lk);
++    const sh_slot *s = NULL; for (int i = 0; i < SH_RING; i++) { const sh_slot *c = &g_sh_ring[i]; if (!c->has_map || !c->map) continue; if (c->frame + 1 == t_sh_frame) { s = c; break; } if (!s || c->frame > s->frame) s = c; }
++    if (s && g_sh_mix > 0) {
++        ok = 1; *map = s->map; *vote = s->vote; memset(u, 0, sizeof(float) * SH_UNIFORMS);
++        u[0] = g_sh_mix; u[1] = g_sh_amp; u[2] = room; u[3] = flipped ? 1 : 0; u[4] = s->lx0; u[5] = s->pw; u[6] = s->ph;
++        memcpy(u + 8, &s->lut, sizeof s->lut);
++    }
++    os_unfair_lock_unlock(&g_sh_lk);
++    return ok;
++}
++static void sh_teardown(void) {   // the game ends: the device's objects go with it
++    sh_forget(); g_sh_watch = 0; g_sh_at = -1; g_sh_serial = 0; g_sh_n = 0; g_sh_st = (sh_state){0}; g_sh_lut_ok = 0; memset(g_sh_try, 0, sizeof g_sh_try);
++    os_unfair_lock_lock(&g_sh_lk); for (int i = 0; i < SH_RING; i++) g_sh_ring[i] = (sh_slot){0}; os_unfair_lock_unlock(&g_sh_lk);
++    for (int i = 0; i < 4; i++) g_sh_ps[i] = nil; g_sh_args = nil; g_sh_samp = nil; g_sh_ok = -1;
++}
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -151,7 +151,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_lock(&g_pq_mu);
+     fg_owe_clear_locked();
+     for (uint64_t k = g_pq_read + 1; k <= g_pq_in; k++) pq_drop_item(&g_pq[(k - 1) % PQ]);
+-    memset(g_pq, 0, sizeof g_pq); dr_teardown();   // 0770
++    memset(g_pq, 0, sizeof g_pq); dr_teardown(); sh_teardown();   // 0770, 0785
+     g_ext_retire = nil;
+     g_pq_inflight = 0;
+     g_fg_shown = 0; g_fg_owing = 0; g_fg_late = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -371,6 +371,18 @@ t_present_direct_cb: $(OBJ_DIR)/t/t_present_direct_cb.m.o $(MTL_T_OBJ)
+ check_t_present_direct_cb: t_present_direct_cb
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_present_direct_cb
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_present_direct_cb
++t_scenehdr: t_scenehdr.c ../nvn/nvn_scenehdr.h
++	clang -O1 -Wall -Wno-misleading-indentation -o $@ t_scenehdr.c -lm
++.PHONY: check_t_scenehdr
++check_t_scenehdr: t_scenehdr
++	./t_scenehdr
++# DM_HDR=3 on real textures, queues and drawables, replayed on the caller's thread and on the encoding thread (iOS's default)
++t_scenehdr_mtl: $(OBJ_DIR)/t/t_scenehdr_mtl.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_scenehdr_mtl
++check_t_scenehdr_mtl: t_scenehdr_mtl
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_scenehdr_mtl
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_scenehdr_mtl
+ t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
+ 	clang -O1 -Wall -o $@ t_link_latch.c
+ t_gpu_keep: t_gpu_keep.c ../nvn/nvn_gpu_keep.h
+diff --git a/dm/gfx/tests/t_present_crop.m b/dm/gfx/tests/t_present_crop.m
+--- a/dm/gfx/tests/t_present_crop.m
++++ b/dm/gfx/tests/t_present_crop.m
+@@ -224,10 +224,11 @@ static void hdr_checks(void) {
+     g_hdr_test_peak=15;EXPECTF("  at a headroom of 15: 3045",3045,hdr_itm_lhdr(),1e-6);
+     g_hdr_test_peak=60;EXPECTF("  at a headroom of 60: PQ's 10000",10000,hdr_itm_lhdr(),1e-6);g_hdr_test_peak=0;
+     setenv("DM_HDR","1",1);EXPECT("DM_HDR=1 (BT.2446 for every game): vi reports SDR",0,mtl_hdr_vi(&peak));EXPECT("  and the present follows it",0,atomic_load(&g_hdr_vi_on));
+-    setenv("DM_HDR","3",1);EXPECT("DM_HDR=3 is off",0,hdr_mode());setenv("DM_HDR","2",1);
++    setenv("DM_HDR","4",1);EXPECT("DM_HDR=4 is off",0,hdr_mode());setenv("DM_HDR","3",1);EXPECT("DM_HDR=3 (Scene)",3,hdr_mode());EXPECT("  vi reports SDR",0,mtl_hdr_vi(&peak));setenv("DM_HDR","2",1);
+     mtl_hdr_set_requested(1);EXPECT("mtl_hdr_set_requested overrides env to 1",1,mtl_hdr_requested());
+     mtl_hdr_set_requested(0);EXPECT("mtl_hdr_set_requested overrides env to 0",0,mtl_hdr_requested());
+-    mtl_hdr_set_requested(3);EXPECT("mtl_hdr_set_requested clamps invalid to 0",0,mtl_hdr_requested());
++    mtl_hdr_set_requested(4);EXPECT("mtl_hdr_set_requested clamps invalid to 0",0,mtl_hdr_requested());
++    mtl_hdr_set_requested(3);EXPECT("mtl_hdr_set_requested sets 3, the scene HDR",3,mtl_hdr_requested());
+     mtl_hdr_set_requested(2);EXPECT("mtl_hdr_set_requested sets 2",2,mtl_hdr_requested());
+     atomic_store(&g_hdr_req,-1);
+     pthread_mutex_lock(&g_hdr_mu);g_edr_pot=1;g_edr_live=1;g_hdr_cap=0;g_hdr_cap_raw=0;g_hdr_s_at=0;pthread_mutex_unlock(&g_hdr_mu);
+@@ -249,8 +250,9 @@ static void hdr_checks(void) {
+     EXPECT("Game's HDR allowed: a game with HDR on an EDR screen",1,mtl_hdr_mode_allowed(2,1,1));EXPECT("  not for a game without HDR",0,mtl_hdr_mode_allowed(2,0,1));
+     EXPECT("BT.2446 allowed for a game without HDR",1,mtl_hdr_mode_allowed(1,0,1));
+     EXPECT("  BT.2446 not on a screen without EDR",0,mtl_hdr_mode_allowed(1,1,0));EXPECT("  Off always",1,mtl_hdr_mode_allowed(0,0,0));
+-    EXPECT("cycle Off -> BT.2446",1,mtl_hdr_mode_next(0,1,1));EXPECT("cycle BT.2446 -> Game's HDR",2,mtl_hdr_mode_next(1,1,1));EXPECT("cycle Game's HDR -> Off",0,mtl_hdr_mode_next(2,1,1));
+-    EXPECT("cycle without HDR in the game: Off -> BT.2446",1,mtl_hdr_mode_next(0,0,1));EXPECT("  and back to Off",0,mtl_hdr_mode_next(1,0,1));
++    EXPECT("cycle Off -> BT.2446",1,mtl_hdr_mode_next(0,1,1));EXPECT("cycle BT.2446 -> Game's HDR",2,mtl_hdr_mode_next(1,1,1));EXPECT("cycle Game's HDR -> Scene",3,mtl_hdr_mode_next(2,1,1));EXPECT("cycle Scene -> Off",0,mtl_hdr_mode_next(3,1,1));
++    EXPECT("cycle without HDR in the game: Off -> BT.2446",1,mtl_hdr_mode_next(0,0,1));EXPECT("  then Scene, not Game's HDR",3,mtl_hdr_mode_next(1,0,1));EXPECT("  and back to Off",0,mtl_hdr_mode_next(3,0,1));
++    EXPECT("Scene: allowed for every game on an EDR screen",1,mtl_hdr_mode_allowed(3,0,1));EXPECT("  not without EDR",0,mtl_hdr_mode_allowed(3,1,0));EXPECT("  shown as itself",3,mtl_hdr_mode_shown(3,0));
+     EXPECT("cycle on a screen without EDR: not offered, Off stays",0,mtl_hdr_mode_next(0,1,0));EXPECT("  and Game's HDR is kept",2,mtl_hdr_mode_next(2,1,0));
+     EXPECT("  and BT.2446 is kept",1,mtl_hdr_mode_next(1,0,0));
+     atomic_store(&g_hdr_game_native,1);EXPECT("the game's HDR support as decided at load",1,mtl_hdr_game_native());
+diff --git a/dm/gfx/tests/t_scenehdr.c b/dm/gfx/tests/t_scenehdr.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_scenehdr.c
+@@ -0,0 +1,83 @@
++// The decisions of the scene HDR (DM_HDR=3, nvn_scenehdr.h) over pictures made here: the curve learned from counts, which surface is the scene, what each pixel is raised by, and what happens
++// from frame to frame. The Metal side: t_scenehdr_mtl.m
++#include <stdio.h>
++#include <stdlib.h>
++#include "../nvn/nvn_scenehdr.h"
++static int checks, failed;
++#define CHECK(name, ok) do { int p_ = !!(ok); checks++; failed += !p_; if (!p_ || getenv("V")) printf("%s: %s\n", name, p_ ? "PASS" : "FAIL"); } while (0)
++static uint32_t rnd(void) { static uint32_t s = 2463534242u; s ^= s << 13; s ^= s >> 17; s ^= s << 5; return s; }
++static float u01(void) { return (rnd() >> 8) / 16777216.0f; }
++static float gauss(void) { float s = 0; for (int i = 0; i < 12; i++) s += u01(); return s - 6; }
++static float filmic(float x) { return x * (2.51f * x + 0.03f) / (x * (2.43f * x + 0.59f) + 0.14f); }   // ACES (Narkowicz), what Unreal and Unity's tone maps look like
++static float clip(float x) { return x < 1 ? x : 1; }
++// One frame of n points: the scene's log2 luminance around med with 2 stops of spread and a few lamps, drawn through tone (exposure e), graded a little; a part hud of it under a HUD of fixed greys
++typedef struct { float med, e, hud, lamps, grade; float (*tone)(float); int kind; } pic;   // kind: 0 the scene, 1 another picture, 2 a copy of the finished picture, 3 black but for a corner
++static const pic base = {.med = -2, .e = 1, .hud = 0.15f, .lamps = 0.01f, .grade = 0.1f, .tone = filmic};
++static void count(uint32_t *h, const pic *p, float x0, int n) {
++    static const float greys[4] = {1, 0.9f, 0.03f, 0.35f}; memset(h, 0, SH_SB * SH_FB * 4);
++    for (int k = 0; k < n; k++) {
++        float s = exp2f(p->med + 2 * gauss()); if (u01() < p->lamps) s = exp2f(p->med + 5 + 3 * u01());
++        float y = clip(p->tone(s * p->e)) * exp2f(p->grade * gauss()); if (y > 1) y = 1;
++        if (u01() < p->hud) y = greys[rnd() & 3];
++        if (p->kind == 1) s = exp2f(p->med + 2 * gauss());
++        if (p->kind == 2) s = y;
++        if (p->kind == 3 && u01() < 0.9f) continue;
++        int i = (int)floorf((log2f(s) - x0) * SH_SPS), j = (int)floorf((log2f(fmaxf(y, 0.001f)) - SH_Y0) / (SH_Y1 - SH_Y0) * SH_FB);
++        h[(i < 0 ? 0 : i >= SH_SB ? SH_SB - 1 : i) * SH_FB + (j < 0 ? 0 : j >= SH_FB ? SH_FB - 1 : j)]++;
++    }
++}
++static int learn(sh_curve *c, const pic *p, int frames) {   // returns the frames it took to find the range
++    static uint32_t h[SH_SB * SH_FB]; int moved = 0; memset(c, 0, sizeof *c); c->x0 = SH_X0; c->lo = 1;
++    for (int f = 0; f < frames; f++) { count(h, p, c->x0, 8000); sh_add(c, h, 8000, SH_KEEP); if (sh_center(c)) { moved = f + 1; continue; } sh_solve(c); }
++    return moved;
++}
++int main(void) {
++    static sh_curve c; static sh_lut t; static uint32_t h[SH_SB * SH_FB]; const float room = 1.585f;   // x3
++    learn(&c, &base, 12);
++    float off = 0; for (float x = -5; x < 2; x += 0.1f) off = fmaxf(off, fabsf(sh_at(c.y, (x - c.x0) * SH_SPS - 0.5f) - log2f(filmic(exp2f(x)))));
++    CHECK("the tone map is found under a HUD, within a sixth of a stop", off < 0.17f);
++    CHECK("the scene is taken for the scene", sh_quality(&c, 0) > SH_GOOD && !sh_copy(&c));
++    sh_extend(&c, &t);
++#define RAISE(x, y) sh_pixel(&t, c.x0, log2f(y), x, x, room, 1)
++    CHECK("a mid grey does not move", RAISE(-2.f, filmic(0.25f)) == 0);
++    CHECK("a lamp four stops over the knee gets most of the screen's room", RAISE(4.f, filmic(16)) > 0.8f * room && RAISE(4.f, filmic(16)) <= room);
++    CHECK("a white menu over the same mid grey stays white", RAISE(-2.f, 1.f) == 0);
++    CHECK("a dark panel over the lamp stays dark", RAISE(4.f, 0.05f) == 0);
++    CHECK("white text over a bright wall does not glow more than the wall", RAISE(0.5f, 1.f) <= RAISE(0.5f, filmic(1.414f)) + 1e-4f);
++    float last = -99, steep = 0; int falls = 0, past = 0;
++    for (float x = c.x0; x < c.x0 + 16; x += 0.02f) { float y = filmic(exp2f(x)); float o = log2f(clip(y)) + RAISE(x, fminf(y, 1)); if (o < last - 0.02f) falls++; if (o > room + 1e-3f) past++; if (last > -90) steep = fmaxf(steep, o - last); last = o; }
++    CHECK("more light never shows darker", !falls); CHECK("nothing passes the screen's peak", !past); CHECK("no jump between two close lights", steep < 0.12f);
++    int none = 1; for (float x = -8; x < 6; x += 0.1f) for (float y = 0.05f; y <= 1; y += 0.05f) none &= sh_pixel(&t, c.x0, log2f(y), x, x, 0, 1) == 0;
++    CHECK("full sun, no room above white: the picture as it is", none);
++    CHECK("the edge of a lamp: the dark side stays dark", sh_pixel(&t, c.x0, log2f(filmic(0.25f)), -2, 4, room, 1) < 0.02f && sh_pixel(&t, c.x0, 0, -2, 4, room, 1) > 0.3f);
++
++    pic p = base; p.kind = 1; learn(&c, &p, 12); CHECK("another surface is not the scene", sh_quality(&c, 0) < 0.1f);
++    p = base; p.kind = 2; p.lamps = 0; learn(&c, &p, 12); CHECK("nor is a copy of the finished picture", sh_copy(&c) && sh_quality(&c, 0) == 0);
++    p = base; p.kind = 3; learn(&c, &p, 12); CHECK("nor a surface that is black over most of it", sh_quality(&c, 0) < 0.1f);
++    p = base; p.hud = 0.9f; learn(&c, &p, 12); CHECK("a menu over nearly all of the scene: not sure enough", sh_quality(&c, 0) < SH_GOOD);
++    p = base; p.hud = 0.45f; learn(&c, &p, 12); CHECK("a menu over half of it: still the scene", sh_quality(&c, 0) >= SH_FAIR);
++    static const float units[] = {4096, 64, 1.0f / 64, 1.0f / 512};
++    for (int i = 0; i < 4; i++) { p = base; p.med += log2f(units[i]); p.e = 1 / units[i]; int m = learn(&c, &p, 16); sh_extend(&c, &t);
++        CHECK("light in another unit: its range is found", m && m <= 4 && sh_quality(&c, 0) > SH_GOOD); CHECK("  and the same lamp gets the same light", fabsf(RAISE(4 + log2f(units[i]), filmic(16)) - 0.93f * room) < 0.12f * room); }
++    p = base; p.tone = clip; p.e = 1; p.grade = 0.02f; p.lamps = 0.03f; learn(&c, &p, 12); sh_extend(&c, &t);
++    CHECK("a game without a tone map: the light it cut at white", !sh_copy(&c) && RAISE(2.f, 1.f) > 0.6f && RAISE(-1.5f, 0.3536f) == 0);
++
++    // From frame to frame
++    { static sh_lut a, b; float big = 0; learn(&c, &base, 12); sh_extend(&c, &a); b = a; for (int i = 0; i < SH_SB; i++) b.gain[i] += 1.5f; sh_lut o = a; int n = 0;
++      while (n < 200 && fabsf(a.gain[10] - b.gain[10]) > 0.05f) { sh_ease(&a, &b); for (int i = 0; i < 3 * SH_SB; i++) big = fmaxf(big, fabsf(((float *)&a)[i] - ((float *)&o)[i])); o = a; n++; }
++      CHECK("the tables follow without a jump, within a second", big <= 0.0501f && n < 60); }
++    learn(&c, &base, 12); count(h, &base, c.x0, 8000); float same = sh_follow(&c, h); p = base; p.e = 0.08f; count(h, &p, c.x0, 8000); float cut = sh_follow(&c, h);
++    CHECK("the same view follows the curve, another exposure does not", same > 0.6f && cut < same * 0.5f);
++    sh_state s = {0}; double now = 100; int lock = 0, ev = 0;
++    for (int f = 1; f <= 60; f++, now += 1 / 60.) if (sh_step(&s, 0.8f, now) == SH_EV_LOCK) lock = f;
++    CHECK("the scene is taken after a third of a second", lock == SH_LOCK); CHECK("and the picture has gone over", s.mix == 1 && s.amp == 1);
++    int f = 0; while (s.amp > 0 && f < 100) { sh_step(&s, 0.1f, now); now += 1 / 60.; f++; }
++    CHECK("a menu: the lights go down in a tenth of a second", f == SH_FALL); for (int i = 0; i < 600; i++, now += 1 / 60.) ev |= sh_step(&s, 0.1f, now);
++    CHECK("and the picture does not go back to the inverse tone map for it", s.locked && s.mix == 1 && !ev);
++    f = 0; while (s.amp < 1 && f < 100) { sh_step(&s, 0.8f, now); now += 1 / 60.; f++; } CHECK("they come back in a third of one", f == SH_RISE);
++    for (int i = 0; i < 61 * 60; i++, now += 1 / 60.) ev |= sh_step(&s, 0, now); CHECK("a minute without a scene: it does", ev == SH_EV_LOST && !s.locked && s.mix == 0);
++    s = (sh_state){0}; for (int i = 0; i < 200; i++, now += 1 / 60.) { sh_step(&s, i & 1 ? 0.7f : 0.5f, now); } CHECK("a surface that comes and goes is not taken", !s.locked);
++    s = (sh_state){.locked = 1, .good = 50, .mix = 1, .amp = 1}; int cuts = 0; for (int i = 0; i < 100; i++) cuts += sh_cut(&s, 0.7f + 0.1f * (i & 1)); CHECK("no cut in a view that goes on", !cuts);
++    CHECK("a cut is seen at its first frame", sh_cut(&s, 0.2f)); float low = 1; for (int i = 0; i < 30; i++, now += 1 / 60.) { sh_step(&s, 0.8f, now); low = fminf(low, s.amp); } CHECK("the lights dip and come up again", low < 0.5f && s.amp == 1);
++    printf("t_scenehdr: %d checks, %d failed\n", checks, failed); return failed != 0;
++}
+diff --git a/dm/gfx/tests/t_scenehdr_mtl.m b/dm/gfx/tests/t_scenehdr_mtl.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_scenehdr_mtl.m
+@@ -0,0 +1,146 @@
++// The scene HDR (DM_HDR=3, nvn_scenehdr.inc) through the real replay (mtl_exec of hand-made records), its own passes, the present queue and the display link's callback, called by hand on a layer
++// that is on no screen (its drawables are read back). A frame draws another surface of the scene's format, the scene (wide range), then the window: the same scene through a tone map, sRGB, with a
++// HUD over it. Checked: the scene is found among the surfaces, whichever way up it is stored and however small a part of its texture it fills; each pixel of the drawable against nvn_scenehdr.h
++// run on the CPU; the HUD at the bytes DM_HDR=0 would show; what a menu, a screen without room, another mode do; and that no other mode runs or changes anything. Every wait is bounded
++#include "../nvn/nvn_mtl.m"
++@interface FakeLinkUpdate : NSObject
++@property id<CAMetalDrawable> drawable;
++@property CFTimeInterval targetPresentationTimestamp;
++@property CFTimeInterval targetTimestamp;
++@end
++@implementation FakeLinkUpdate
++@end
++static CAMetalLayer *g_test_layer;
++void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { W = 320, H = 180 };
++static uint8_t *commands; static size_t used;
++static void emit(unsigned op, const void *p, size_t n) { size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size}; memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size; }
++static pool_t g_pool; static int64_t g_next_off;
++enum { P_SCENE, P_FLIP, P_OTHER, P_WINDOW, P_MENU, P_COPY, P_N }; static prog_t g_prog[P_N];
++static tex_t g_win[2], g_scene, g_other, g_cpy;
++static tex_t target(uint64_t serial, unsigned format, int w, int h) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = format, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = w, .height = h, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull); mtl_tex_init(&t); return t;
++}
++static void pass(tex_t *t, int prog, int w, int h) {
++    p_set_rt rt = {.n = 1}; rt.color[0] = t; emit(OP_SET_RT, &rt, sizeof rt); p_viewports v = {.n = 1}; v.v[0][2] = w; v.v[0][3] = h; emit(OP_VIEWPORTS, &v, sizeof v);
++    p_bind_program bp = {&g_prog[prog], 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp); p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr);
++}
++enum { F_FLIP = 1, F_SMALL = 2, F_MENU = 4, F_COPY = 8, F_NONE = 16 };
++static uint64_t g_frame = 10;
++static void frame(tex_t *t, int what) {
++    mtl_set_frame(g_frame++); used = 0;
++    if (!(what & (F_MENU | F_NONE))) { pass(&g_other, P_OTHER, W, H); if (what & F_COPY) pass(&g_cpy, P_COPY, W, H); pass(&g_scene, what & F_FLIP ? P_FLIP : P_SCENE, what & F_SMALL ? 256 : W, what & F_SMALL ? 144 : H); }
++    pass(t, what & F_MENU ? P_MENU : P_WINDOW, W, H); emit(OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end(); mtl_sub_commit();
++}
++static NvMetalDisplayLinkDelegate *g_delegate;
++static id<MTLTexture> tick(void) {
++    static double last; while (CACurrentMediaTime() < last + 0.004) usleep(200);
++    last = CACurrentMediaTime();
++    @autoreleasepool { FakeLinkUpdate *u = [FakeLinkUpdate new]; id<CAMetalDrawable> d = [g_test_layer nextDrawable]; id<MTLTexture> t = d.texture; if (!d) { CHECK("the layer has a drawable for the tick", 0); return nil; }
++        u.drawable = d; u.targetTimestamp = last + 0.0165; u.targetPresentationTimestamp = last + 0.050; [g_delegate metalDisplayLink:(CAMetalDisplayLink *)(id)u needsUpdate:(CAMetalDisplayLinkUpdate *)u]; return t; }
++}
++static id<MTLTexture> show(tex_t *t, unsigned flags) { mtl_present(t, 1. / 60, NULL, flags, NULL); return tick(); }
++static id<MTLTexture> run(int n, int what, unsigned flags) { id<MTLTexture> d = nil; for (int i = 0; i < n; i++) { frame(&g_win[i & 1], what); d = show(&g_win[i & 1], flags); mtl_finish_gpu(); } return d; }
++static float *g_px[4];   // read back: a drawable (RGBA), the map (RG), the vote (R), the window (RGBA codes)
++static void grab(int k, id<MTLTexture> t) {
++    static id<MTLCommandQueue> q; if (!q) q = [g_dev newCommandQueue]; mtl_finish_gpu(); pthread_mutex_lock(&g_pq_mu); struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5; while (g_pq_inflight && pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) != ETIMEDOUT) {} pthread_mutex_unlock(&g_pq_mu);
++    NSUInteger w = t.width, h = t.height, bpp = t.pixelFormat == MTLPixelFormatRGBA16Float ? 8 : t.pixelFormat == MTLPixelFormatR8Unorm ? 1 : 4, row = (w * bpp + 255) & ~255ul; id<MTLBuffer> b = [g_dev newBufferWithLength:row * h options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * h]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    int nc = k == 1 ? 2 : k == 2 ? 1 : 4; free(g_px[k]); g_px[k] = malloc(w * h * 16); const uint8_t *p = b.contents;
++    for (NSUInteger y = 0; y < h; y++) for (NSUInteger x = 0; x < w; x++) for (int c = 0; c < nc; c++) g_px[k][(y * w + x) * (NSUInteger)nc + (NSUInteger)c] = bpp == 8 || k == 1 ? (float)((const __fp16 *)(p + y * row))[x * (NSUInteger)nc + (NSUInteger)c] : p[y * row + x * bpp + (NSUInteger)c] / 255.0f;
++}
++static float dec(float c) { return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f); }
++static float bil(const float *a, int w, int h, int nc, int c, float x, float y) { x = sh_clamp(x - 0.5f, 0, (float)w - 1); y = sh_clamp(y - 0.5f, 0, (float)h - 1); int i = (int)x, j = (int)y, i1 = i + 1 < w ? i + 1 : i, j1 = j + 1 < h ? j + 1 : j;
++    return sh_mix(sh_mix(a[(j * w + i) * nc + c], a[(j * w + i1) * nc + c], x - (float)i), sh_mix(a[(j1 * w + i) * nc + c], a[(j1 * w + i1) * nc + c], x - (float)i), y - (float)j); }
++// The drawable against nvn_scenehdr.h on the CPU, from the map, the vote and the table the frame used. Returns the largest difference, in log2; *top: the brightest pixel; *hud: the brightest one of the white HUD box
++static float compare(id<MTLTexture> d, tex_t *win, int ll, float *top, float *hud) {
++    const sh_slot *s = &g_sh_ring[(g_sh_n - 1) % SH_RING]; if (!s->has_map || !d) return 99;
++    grab(0, d); grab(1, s->map); grab(2, s->vote); grab(3, present_raw_src(tex_made(win))); float worst = 0; const int mw = (int)s->map.width, mh = (int)s->map.height, vw = (int)s->vote.width, vh = (int)s->vote.height; *top = *hud = 0;
++    const float room = (float)log2(hdr_itm_lhdr() / MTL_HDR_PAPER_WHITE);
++    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const int wy = ll ? H - 1 - y : y; const float *c = g_px[3] + 4 * (wy * W + x), *o = g_px[0] + 4 * (y * W + x); float l[3] = {dec(c[0]), dec(c[1]), dec(c[2])}, yy = 0.2126f * l[0] + 0.7152f * l[1] + 0.0722f * l[2];
++        float mx = (x + 0.5f) / W * mw, my = (wy + 0.5f) / H * mh, lo = bil(g_px[1], mw, mh, 2, 0, mx, my), hi = bil(g_px[1], mw, mh, 2, 1, mx, my), v = bil(g_px[2], vw, vh, 1, 0, (x + 0.5f) / SH_TILE, (wy + 0.5f) / SH_TILE);
++        float g = sh_pixel(&s->lut, s->lx0, log2f(sh_clamp(yy, 0.001953125f, 1)), lo, hi, room, g_sh_amp * v), got = 0.2126f * o[0] + 0.7152f * o[1] + 0.0722f * o[2]; if (yy < 0.01f) continue;
++        worst = fmaxf(worst, fabsf(log2f(got) - log2f(yy) - g)); *top = fmaxf(*top, got); if (y >= 20 && y < 40 && x >= 20 && x < 80) *hud = fmaxf(*hud, got); }
++    return worst;
++}
++int main(void) { @autoreleasepool {
++    alarm(150); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1);
++    setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LATCH", "0", 1); setenv("DM_RT", "0", 1); setenv("DM_PRESENT_SNAP", "0", 1); setenv("DM_PRESENT_QUEUE", "0", 1);
++    unsetenv("DM_PRESENT_UPSCALE"); unsetenv("DM_HDR"); unsetenv("DM_NVN_SHOT"); unsetenv("DM_PRESENT_DIRECT"); unsetenv("DM_FRAMEGEN");
++    mtl_init();
++    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.pixelFormat = MTLPixelFormatRGBA16Float; g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(W, H); [g_q4 addResidencySet:g_test_layer.residencySet];
++    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 1 << 20)) abort(); memset(memory, 0, 1 << 20); mtl_pool_add(memory, 1 << 20); commands = memory;
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 16 << 20)) abort(); memset(pm, 0, 16 << 20);
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 16 << 20};
++    // The scene: sky, ground and shapes over ten stops, three lamps of 12 to 30; the window: it through ACES' curve, sRGB, a white box, a dark panel with white letters over the brightest sky
++    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; float2 uv; };\n"
++        "vertex V v(uint n [[vertex_id]]) { float2 uv = float2((n << 1) & 2, n & 2); V o; o.p = float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1); o.uv = uv; return o; }\n"
++        "static float3 scene(float2 u) { float l = u.y < 0.55 ? mix(1.6, 0.35, u.y / 0.55) + 0.25 * sin(u.x * 21) : exp2(-1.5 - 5 * (0.5 + 0.5 * sin(u.x * 13 + u.y * 31)));\n"
++        "  l *= 0.75 + 0.25 * sin(u.x * 60) * sin(u.y * 47); if (distance(u * float2(16, 9), float2(5, 6.5)) < 0.6) l = 12; if (distance(u * float2(16, 9), float2(10, 7.5)) < 0.4) l = 30; return max(l, 0.002) * mix(float3(1.1, 1, 0.8), float3(0.8, 1, 1.2), u.x); }\n"
++        "static float3 tone(float3 x) { return saturate(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)); }\n"
++        "static float3 hud(float2 u, float3 c) { float2 p = u * float2(320, 180); if (all(p >= float2(20, 20)) && all(p < float2(80, 40))) return 1; if (all(p >= float2(180, 8)) && all(p < float2(300, 56))) return fract(p.x / 12) < 0.35 && fract(p.y / 24) < 0.6 ? 1 : 0.03; return c; }\n"
++        "fragment float4 f_scene(V in [[stage_in]]) { return float4(scene(in.uv), 1); }\n"
++        "fragment float4 f_flip(V in [[stage_in]]) { return float4(scene(float2(in.uv.x, 1 - in.uv.y)), 1); }\n"
++        "fragment float4 f_other(V in [[stage_in]]) { return float4(float3(exp2(3 * sin(in.uv.x * 9 + 40 * in.uv.y * in.uv.x) - 1)), 1); }\n"
++        "fragment float4 f_window(V in [[stage_in]]) { float3 l = hud(in.uv, tone(scene(in.uv))); return float4(select(1.055 * pow(l, 1 / 2.4) - 0.055, l * 12.92, l <= 0.0031308), 1); }\n"
++        "fragment float4 f_menu(V in [[stage_in]]) { return float4(float3(hud(in.uv, 0.2)), 1); }\n"
++        "fragment float4 f_copy(V in [[stage_in]]) { return float4(hud(in.uv, tone(scene(in.uv))), 1); }\n";
++    NSError *error = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error]; if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
++    static NSString *const fn[P_N] = {@"f_scene", @"f_flip", @"f_other", @"f_window", @"f_menu", @"f_copy"};
++    for (int i = 0; i < P_N; i++) { g_prog[i].serial = 987101 + (uint64_t)i; NvProg *pr = [NvProg new];
++        pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil); pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->fn = fn4_note([lib newFunctionWithName:fn[i]], lib, fn[i], nil); pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
++        serial_put(g_prog[i].serial, pr); }   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++    g_win[0] = target(987001, NVN_FORMAT_RGBA8, W, H); g_win[1] = target(987002, NVN_FORMAT_RGBA8, W, H); g_other = target(987003, NVN_FORMAT_R11G11B10F, W, H); g_scene = target(987004, NVN_FORMAT_R11G11B10F, W, H); g_cpy = target(987005, NVN_FORMAT_R11G11B10F, W, H);
++    mtl_present_layer(1920, 1080); g_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:[CAMetalLayer layer]];
++    g_dm_present_link = 1; g_link_started = 1; g_link_owns_layer = 1; g_link_applied = 1; g_link_mode = 1; g_present_link_env = 1; g_delegate = [NvMetalDisplayLinkDelegate new];
++
++    // ---- 1. the other modes: nothing of it runs, whatever the screen
++    mtl_present_edr(8, 3); g_hdr_test_peak = 3; mtl_hdr_set_requested(1); id<MTLTexture> d = run(3, 0, 0); grab(0, d); float *itm = g_px[0]; g_px[0] = NULL; const uint64_t f0 = g_fence; frame(&g_win[0], 0); show(&g_win[0], 0); const uint64_t per = g_fence - f0;
++    CHECK("1. BT.2446: no surface noted, no submission of its own", !g_sh_watch && !g_sh_n && !g_sh_nsurf && per == 1);
++    // ---- 2. DM_HDR=3: the inverse tone map until the scene is known, then the scene's light
++    mtl_hdr_set_requested(3); d = run(3, F_COPY, 0); grab(0, d); int same = 1; for (int i = 0; i < W * H * 4; i++) same &= g_px[0][i] == itm[i]; CHECK("2. until the scene is known: the inverse tone map, bit for bit", same && g_sh_watch == 1);
++    d = run(80, F_COPY, 0); float top, hud, off = compare(d, &g_win[1], 0, &top, &hud); const sh_key *k = g_sh_at >= 0 ? &g_sh_try[g_sh_at].k : NULL;
++    CHECK("2. the scene is found among three surfaces of its size and format", g_sh_st.locked && k && k->ord == 2 && !k->flip && k->w == W); CHECK("2. the change is over and the lights are up", g_sh_mix == 1 && g_sh_amp == 1);
++    fprintf(stderr, "2. the drawable against nvn_scenehdr.h: at most %.3f stop off; brightest x%.2f of 3, the HUD's white x%.4f\n", off, top, hud);
++    CHECK("2. each pixel is what nvn_scenehdr.h says", off < 0.02f); CHECK("2. the lamps are above white, within the screen's room", top > 2 && top < 3.01f); CHECK("2. the HUD's white is the screen's normal white", fabsf(hud - 1) < 0.002f);
++    float letters = 0; for (int y = 8; y < 56; y++) for (int x = 180; x < 300; x++) letters = fmaxf(letters, g_px[0][4 * (y * W + x) + 1]); CHECK("2. so are white letters on a panel over the bright sky", letters < 1.002f);
++    // ---- 3. stored the other way up; and the window bottom-up as well
++    d = run(100, F_FLIP | F_COPY, 0); off = compare(d, &g_win[1], 0, &top, &hud); k = &g_sh_try[g_sh_at < 0 ? 0 : g_sh_at].k; CHECK("3. a scene stored the other way up", g_sh_st.locked && k->flip && off < 0.02f && top > 2 && hud < 1.002f);
++    d = run(6, F_FLIP | F_COPY, PRESENT_ORIGIN_LL); off = compare(d, &g_win[1], 1, &top, &hud); CHECK("3. a window stored bottom-up", off < 0.02f && top > 2);
++    const uint64_t locks = g_sh_st.locks; float dim = 1; for (int i = 0; i < 12; i++) { run(1, i & 1 ? F_FLIP : F_FLIP | F_COPY, 0); dim = fminf(dim, g_sh_amp); } CHECK("3. a pass that comes and goes before the scene's: no light flickers", dim == 1 && g_sh_st.locks == locks);
++    // ---- 4. dynamic resolution: the scene in a corner of its texture (the rest holds older frames)
++    d = run(100, F_SMALL, 0); off = compare(d, &g_win[1], 0, &top, &hud); CHECK("4. a scene in a part of its texture", g_sh_st.locked && !g_sh_try[g_sh_at].k.flip && off < 0.02f && top > 2 && hud < 1.002f);
++    // ---- 5. a menu alone, then the game again
++    d = run(12, F_MENU, 0); grab(0, d); float white = 0, grey = 0; for (int i = 0; i < W * H; i++) white = fmaxf(white, g_px[0][4 * i]); grey = g_px[0][4 * (100 * W + 100)];
++    CHECK("5. a menu is shown as it is: white is white, a grey the same grey", g_sh_mix == 1 && !g_sh_amp && fabsf(white - 1) < 0.002f && fabsf(grey - dec(roundf(255 * 0.2f) / 255)) < 0.001f);
++    d = run(40, 0, 0); CHECK("5. the lights come back with the scene", g_sh_amp == 1 && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2);
++    // ---- 6. the screen in full sun: no room above white
++    g_hdr_test_peak = 1; d = run(4, 0, 0); grab(0, d); grab(3, present_raw_src(tex_made(&g_win[1]))); float diff = 0; for (int i = 0; i < W * H * 4; i++) if (i % 4 != 3) diff = fmaxf(diff, fabsf(g_px[0][i] - dec(g_px[3][i]))); CHECK("6. no room above white: the game's picture", diff < 0.002f); g_hdr_test_peak = 3;
++    // ---- 7. another mode while the game runs, and back; the memory goes
++    mtl_hdr_set_requested(1); d = run(3, F_COPY, 0); grab(0, d); same = 1; for (int i = 0; i < W * H * 4; i++) same &= g_px[0][i] == itm[i]; CHECK("7. back to BT.2446: its picture, bit for bit, at once", same);
++    run(20, 0, 0); CHECK("7. and nothing of the scene's is left", !g_sh_watch && !g_sh_ring[0].tally && !g_sh_ring[0].map);
++    mtl_hdr_set_requested(3); d = run(90, 0, 0); CHECK("7. chosen again: found again", g_sh_st.locked && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2);
++    // ---- 8. frames that hold no scene from the start: the inverse tone map stays
++    mtl_hdr_set_requested(0); run(20, 0, 0); mtl_hdr_set_requested(3); d = run(60, F_NONE, 0); grab(0, d); same = 1; for (int i = 0; i < W * H * 4; i++) same &= g_px[0][i] == itm[i]; CHECK("8. a game with no such surface keeps the inverse tone map, bit for bit", same && !g_sh_st.locked);
++    // ---- 9. a capture is the SDR picture
++    { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO]; td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; td.storageMode = MTLStorageModePrivate; run(80, 0, 0);
++      id<MTLTexture> cap = [g_dev newTextureWithDescriptor:td]; int zero[4] = {0}; CHECK("9. a capture is drawn", present_offscreen_wait(tex_made(&g_win[1]), zero, cap)); grab(0, cap); float *c = g_px[0]; g_px[0] = NULL; grab(3, tex_made(&g_win[1])); same = 1; for (int i = 0; i < W * H * 4; i++) if (i % 4 != 3) same &= c[i] == g_px[3][i]; CHECK("9. and it is the game's own bytes", same); free(c); }
++    // ---- 9b. the copy of the finished picture taken by mistake: the scene is taken back
++    run(120, F_COPY, 0); for (int i = 0; i < SH_KEYS; i++) if (g_sh_try[i].seen && g_sh_try[i].k.ord == 1 && !g_sh_try[i].k.flip) { g_sh_at = i; g_sh_serial = 0; g_sh_lut_ok = 0; }
++    CHECK("9b. (the copy)", g_sh_at >= 0 && g_sh_try[g_sh_at].k.ord == 1); d = run(400, F_COPY, 0); CHECK("9b. the scene is taken back from a copy", g_sh_try[g_sh_at].k.ord == 2 && g_sh_amp == 1 && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2 && hud < 1.002f);
++    // ---- 10. the game leaves the screen: no GPU work of its own
++    { atomic_store(&g_present_suspended, 1); const uint64_t n = g_sh_n, f = g_fence; frame(&g_win[0], 0); mtl_present(&g_win[0], 1. / 60, NULL, 0, NULL); CHECK("10. off the screen: nothing is sent to the GPU", g_sh_n == n && g_fence == f + 1 && !g_sh_nsurf); atomic_store(&g_present_suspended, 0);
++      d = run(40, 0, 0); CHECK("10. and back", g_sh_amp == 1 && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2); }
++    CHECK("no GPU error", !mtl_last_commit_error());
++    printf("t_scenehdr_mtl: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }
+diff --git a/dm/host/front_mac.m b/dm/host/front_mac.m
+--- a/dm/host/front_mac.m
++++ b/dm/host/front_mac.m
+@@ -209,7 +209,7 @@ static void hdr_apply(void) {   // main thread
+     hdr_menu_log("layer");
+ }
+ void front_layer_hdr(int mode) { if (atomic_exchange(&g_hdr_want, mode) != mode) dispatch_async(dispatch_get_main_queue(), ^{ hdr_apply(); }); }
+-// The Window menu's HDR submenu: Off, BT.2446, Game's HDR (DM_HDR 0, 1, 2), the running mode ticked, and Next HDR Mode (⌃⌘H) cycling through those that can be chosen.
++// The Window menu's HDR submenu: Off, BT.2446, Game's HDR, Scene (DM_HDR 0, 1, 2, 3), the running mode ticked, and Next HDR Mode (⌃⌘H) cycling through those that can be chosen.
+ // A choice calls mtl_hdr_set_requested (atomic, no runtime setenv): the present and vi read it at use, so it takes effect on the next frame. Game's HDR is greyed out for a game
+ // that cannot render HDR (mtl_hdr_game_native: its modules do not import nn::vi::QueryDisplayHdrStatus), and Game's HDR asked for runs and shows as BT.2446 there. BT.2446 and
+ // Game's HDR are greyed out while the window's screen has no EDR headroom: the mode stays as chosen, the present shows SDR, and moving to an EDR screen resumes it. The state
+@@ -217,7 +217,7 @@ static void hdr_apply(void) {   // main thread
+ // choice launcher.DM_HDR in the app's preferences domain (docs/frontends.md, Saved choices; Off, the tested default, removes it), so the next start begins in it
+ int mtl_hdr_requested(void); void mtl_hdr_set_requested(int mode); int mtl_hdr_game_native(void);   // nvn_mtl.h
+ int mtl_hdr_mode_shown(int requested, int game_native); int mtl_hdr_mode_allowed(int mode, int game_native, int screen_edr); int mtl_hdr_mode_next(int shown, int game_native, int screen_edr);
+-static NSString *const k_hdr_titles[3] = {@"Off", @"BT.2446", @"Game's HDR"};
++static NSString *const k_hdr_titles[4] = {@"Off", @"BT.2446", @"Game's HDR", @"Scene"};
+ static NSMenu *g_hdr_menu;
+ static int hdr_screen_edr(void) { NSScreen *s = g_win.screen; return s && s.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0; }   // main thread
+ static int env_key_listed(const char *list, const char *k) {   // k in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
+@@ -242,7 +242,7 @@ static void mute_save_choice(int muted) {
+ }
+ // Persist the Window › HDR choice as launcher.DM_HDR (docs/frontends.md, Saved choices; Off removes it), when dm/launcher.json offers this value of DM_HDR.
+ static void hdr_save_choice(int mode) {
+-    if (mode < 0 || mode > 2) return;
++    if (mode < 0 || mode > 3) return;
+     const char *title = k_hdr_titles[mode].UTF8String;
+     CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
+     NSString *v = [NSString stringWithFormat:@"%d", mode];
+@@ -2504,7 +2504,7 @@ void front_run(void (*guest)(void)) {
+         {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
+             static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
+             NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;
+-            for (int i = 0; i < 3; i++) { NSMenuItem *it = [hm addItemWithTitle:k_hdr_titles[i] action:@selector(pick:) keyEquivalent:@""]; it.tag = i; it.target = hdrm; }
++            for (int i = 0; i < 4; i++) { NSMenuItem *it = [hm addItemWithTitle:k_hdr_titles[i] action:@selector(pick:) keyEquivalent:@""]; it.tag = i; it.target = hdrm; }
+             [hm addItem:[NSMenuItem separatorItem]];
+             NSMenuItem *cy = [hm addItemWithTitle:@"Next HDR Mode" action:@selector(cycle:) keyEquivalent:@"h"];
+             cy.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand; cy.target = hdrm;
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -284,7 +284,7 @@ static void *ctl_main(void *arg) {
+                 if (!strncmp(line, "cvari ", 6)) { void dm_ctl_cvar_i32(uint64_t off, int32_t v); char *e2; uint64_t off = strtoull(line + 6, &e2, 16); dm_ctl_cvar_i32(off, (int32_t)strtol(e2, NULL, 0)); continue; }
+                 if (!strncmp(line, "cvarf ", 6)) { void dm_ctl_cvar_f32(uint64_t off, float v); char *e2; uint64_t off = strtoull(line + 6, &e2, 16); dm_ctl_cvar_f32(off, strtof(e2, NULL)); continue; }
+                 if (!strncmp(line, "env ", 4)) { char *eq = strchr(line + 4, '='); if (eq) { *eq = 0;
+-                                                     if (!strcmp(line + 4, "DM_HDR")) { int m = !strcmp(eq + 1, "1") ? 1 : !strcmp(eq + 1, "2") ? 2 : 0; mtl_hdr_set_requested(m); LOG("DM_CTL: env DM_HDR=%d", m); continue; }
++                                                     if (!strcmp(line + 4, "DM_HDR")) { int m = !strcmp(eq + 1, "1") ? 1 : !strcmp(eq + 1, "2") ? 2 : !strcmp(eq + 1, "3") ? 3 : 0; mtl_hdr_set_requested(m); LOG("DM_CTL: env DM_HDR=%d", m); continue; }
+                                                      setenv(line + 4, eq + 1, 1); LOG("DM_CTL: env %s=%s", line + 4, eq + 1);
+                                                      if (!strncmp(line + 4, "DM_IMU_", 7) || !strcmp(line + 4, "DM_SIX_DELAY")) { void imu_env_reread(void); imu_env_reread(); } } continue; }   // the IMU's switches are read again
+                 if (!strncmp(line, "texdump ", 8)) { void dm_gfx_texdump_next(const char *path); dm_gfx_texdump_next(line + 8); LOG("DM_CTL: colour targets of the next frame → %s (as DM_NVN_TEXDUMP)", line + 8); continue; }
+diff --git a/dm/tools/tests/test_launcher_settings.py b/dm/tools/tests/test_launcher_settings.py
+--- a/dm/tools/tests/test_launcher_settings.py
++++ b/dm/tools/tests/test_launcher_settings.py
+@@ -53,12 +53,12 @@ class LauncherSettingsTests(unittest.TestCase):
+                 with self.subTest(platform=platform, api=api):
+                     s = build(gid, api, platform)['DM_HDR']   # no modules: no HDR query, so no Game's HDR
+                     self.assertEqual((s['kind'], s['section'], s['default']), ('choice', 'Game', '0'))
+-                    self.assertEqual(s['options'], [['0', 'Off'], ['1', 'BT.2446']])
++                    self.assertEqual(s['options'], [['0', 'Off'], ['1', 'BT.2446']] + ([['3', 'Scene']] if api == 'nvn' else []))   # the scene is read in the NVN replay (nvn_scenehdr.inc)
+ 
+     def test_games_hdr_is_listed_only_when_main_or_an_nro_imports_the_hdr_query(self):
+         """vi-hdr: main or an NRO nro.tsv lists imports nn::vi::QueryDisplayHdrStatus, as the host's dm_game_imports reads them (nvn_mtl.m mtl_hdr_game_native)"""
+         schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+-        sdr, hdr = [['0', 'Off'], ['1', 'BT.2446']], [['0', 'Off'], ['1', 'BT.2446'], ['2', "Game's HDR"]]
++        sdr, hdr = [['0', 'Off'], ['1', 'BT.2446'], ['3', 'Scene']], [['0', 'Off'], ['1', 'BT.2446'], ['2', "Game's HDR"], ['3', 'Scene']]
+         nro_rows = '# name\tsha256\tsize\tnrr\twhere\nrefused\t' + '0' * 64 + '\t0\nloop\t' + '1' * 64 + '\t4096\n'
+         for case, files, options in [
+                 ('no modules', {}, sdr),
+@@ -77,8 +77,8 @@ class LauncherSettingsTests(unittest.TestCase):
+                     self.assertEqual(conforms(listed, schema, schema), [])
+ 
+     def test_games_hdr_counts_the_other_programs_modules(self):   # build_ipa.sh and the NSP script's Mac app pass every program's rewritten modules
+-        hdr = [['0', 'Off'], ['1', 'BT.2446'], ['2', "Game's HDR"]]
+-        for case, other, options in [('its main imports it', 'main.patched.bin', hdr), ('an unlisted module of it imports it', 'subsdk0.patched.bin', hdr[:2])]:
++        hdr = [['0', 'Off'], ['1', 'BT.2446'], ['2', "Game's HDR"], ['3', 'Scene']]
++        for case, other, options in [('its main imports it', 'main.patched.bin', hdr), ('an unlisted module of it imports it', 'subsdk0.patched.bin', hdr[:2] + hdr[3:])]:
+             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp, \
+                     patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+                 first, second = Path(tmp) / 'p0', Path(tmp) / 'p1'
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1357,6 +1357,8 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - material pipelines spill registers even when every sampler uses a native Metal border colour. → [Unused border corrections retain sample registers](../reference/rendering.md#unused-border-corrections-retain-sample-registers)
+ - the process ends at once (the window vanishes), with `-[MTLTextureDescriptorInternal validateWithDevice:]` failing an assertion such as `requests 9 mipmap levels, but the dimensions (1, 1, 1) can only support 1`, or `sampleCount must be > 1 for multisample textures`. → [Texture fields Metal refuses](../reference/rendering.md#texture-fields-metal-refuses)
+ - in an Unreal Engine game, textures and lighting turn blurry and muddy about a second after an area loads and stay that way, whatever the frame rate, render scale or upscaling; no red line. → [Unreal's texture streaming pool](../reference/rendering.md#unreals-texture-streaming-pool)
++- distant models are coarse or missing, shadows blurred and edges jagged in an Unreal or Unity game, on any host: Asterix & Obelix: Mission Babylon draws no ship on the horizon, Horizon Chase 2 simplifies the towers at the end of the road and has no antialiasing at all. → [The quality settings a Switch release turned down](../reference/rendering.md#the-quality-settings-a-switch-release-turned-down)
++- on a phone (19.5:9) a game has black bars on both sides, and stretching its picture distorts it. Changing the 16:9 constants of its code (`aspect_ratio.rs`) only helps a game that has them: neither Asterix (Unity) nor Horizon Chase 2 (Unreal) does. → [A picture wider than 16:9 that the game draws itself](../reference/rendering.md#a-picture-wider-than-169-that-the-game-draws-itself)
+ - large static and mesh-shader models (Ocarina of Time's castle town wall, rocks, trees, Lon Lon Ranch's barn) draw black for exactly one frame, with the fog in front and the terrain untouched, in pairs four or five frames apart; a few times a minute in play, at fixed places of a route. → [Models black for one frame when a streaming step replaces their textures](../reference/rendering.md#models-black-for-one-frame-when-a-streaming-step-replaces-their-textures)
+ - a patch of scenery (Ocarina of Time's cliff beside the castle town wall) draws darker for exactly one frame, once, as the game gives it a sharper texture; a few times a minute while walking through Hyrule Field. Single frames, not the pairs of the entry above; no red line. → [A streamed texture's first read drew its surface dark for one frame](../reference/rendering.md#a-streamed-textures-first-read-drew-its-surface-dark-for-one-frame)
+ - the first frame after a scene cut is dark where newly visible materials are: PRAGMATA's cut from the tower to the tablet draws the cockpit and tablet with their G-buffer base colour at 0.068 on that frame against 0.18 on the next. → [A sparse pool's streamed textures read 0 at their first read](../reference/rendering.md#a-sparse-pools-streamed-textures-read-0-at-their-first-read)
+@@ -1439,6 +1441,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - the Metal HUD shows 5120×2880 on a 3840×2160 display. With MetalFX enabled the log shows `present upscaling: MetalFX spatial scaler 2560x1440 → 5120x2880`. → [Fullscreen uses a 5K drawable on a 4K display](../reference/rendering.md#fullscreen-uses-a-5k-drawable-on-a-4k-display)
+ - a game that renders below the screen's resolution looks soft on a phone, in a large Mac window or on a 4K screen. → [The present upscales through MetalFX](../reference/rendering.md#the-present-upscales-through-metalfx)
+ - on an HDR (EDR) screen every game shows SDR: the layer is `BGRA8Unorm` (sRGB), and vi reports SDR, so a Switch 2 game that renders HDR on an HDR display (Ocarina of Time) never does. Told HDR while the present stays SDR, its PQ window shows washed out: PQ codes taken for sRGB bytes. → [HDR output](../reference/rendering.md#hdr-output)
++- with the BT.2446 inverse tone map (`DM_HDR=1`, HDR output) a menu's white and its text are as bright as the sun, and every mid tone rises: it starts from the game's finished picture, in which the light of the scene has been squashed for the Switch's screen, and cannot tell a lamp from a white button. On Horizon Chase 2's menu at a headroom of 3, the buttons and titles show at 3.0 times the screen's normal white and the picture's mean luminance goes from 0.23 to 0.43. → [HDR from the scene](../reference/rendering.md#hdr-from-the-scene)
+ - on a Mac with a P3 screen (a built-in XDR screen), both HDR modes (`DM_HDR` 1 and 2) show every color more saturated than Off: sRGB red as Display P3 red. After the layer goes back to SDR (Off from Window › HDR, or the window moved to a screen without EDR headroom), Off is just as saturated for the rest of the run. On Mario Kart World's title logo (window captures, saturation as the median distance from white in u′v′ against Off): Off after HDR 17 % more saturated, Game's HDR 26 %, BT.2446 31 %. In Game's HDR a color the game draws outside BT.709 is clipped: on Mario Kart World's title frame about 2 % of the pixels moved by a ΔE_ITP (BT.2124) above 10, up to 31; on Donkey Kong Bananza's mode menu 77 % of its lit pixels; Ocarina of Time draws none. → [HDR colors more saturated than Off, and Off after HDR](../reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr)
+ - in handheld mode the picture fills only two thirds of the screen's width and height, in the bottom-left corner (the top-left with the upper-left origin), the rest black. → [The NVN present crops by the vi layer crop](../reference/rendering.md#the-nvn-present-crops-by-the-vi-layer-crop)
+ - a scene turns narrow, with black bars at its sides, while the swapchain or window textures keep their size; circles come out as tall ovals. The log has `vi::SetLayerCrop 0,0 1200x960` and `present upscaling: ... 1200x960 → 1800x1440` in a 2560x1440 window. → [A crop only picks texels; the picture has the layer's shape](../reference/rendering.md#a-crop-only-picks-texels-the-picture-has-the-layers-shape)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -118,7 +118,7 @@ DM_GUEST_FILE_DIR	path	Folder for `DM_GUEST_FILE`'s files (default the user's te
+ DM_GUEST_FILE_HOST	switch	`=<size>` (whole MB, K / M / G; `0` for none): the host's own memory that the iOS rule for `DM_GUEST_FILE` counts beside the game's memory pool, instead of half the pool (`hle_svc.c`, `guest_host_margin`; measured from a tenth of the pool to all of it)
+ DM_GUEST_FILE_MIN_FREE	switch	`=<size>` (whole MB, K / M / G; default 2G, `0` never): with `DM_GUEST_FILE=1`, the game is stopped (exit code 87) when the guest files' disk has less room than that: its free space less what the files' dirty pages may still take. When `f_bavail` alone is short it counts what the system can purge (`NSURLVolumeAvailableCapacityForImportantUsageKey`), as long as `f_bavail` keeps half the minimum
+ DM_GUEST_FILE_PUNCH	diagnostic	`0` keeps the disk blocks of guest memory the game gives back (with `DM_GUEST_FILE=1`); by default they are punched out (`F_PUNCHHOLE`, which also drops the pages): the heap's at once, the alias region's by a sweep every 10 s once they have stayed given back over a whole interval
+-DM_HDR	player	The launcher's HDR, on a screen with EDR headroom (`nvn_mtl.m`, HDR output): `1` (BT.2446) presents in an RGBA16Float layer with extended range content; vi reports SDR, so every game renders SDR and every window takes the BT.2446-A inverse tone map (SDR 100 nits in, L_HDR = the screen's headroom, smoothed and taken in 5 % steps, x 203 out, within PQ's range of 10000 nits, so white reaches the screen's peak; each pixel's target luminance is never below its SDR luminance, and no grey ends darker). `2` (Game's HDR): the same layer, and `vi::QueryDisplayHdrStatus` reports HDR output with a peak of that headroom x 203 nits (`hle_vi.c`), so a Switch 2 game that renders HDR (Ocarina of Time) writes a PQ window, converted from BT.2020 to BT.709 (a colour outside it kept) and shown as Off shows its colours (extended linear sRGB) with its 203-nit paper white at the screen's SDR white; an 8-bit window takes the inverse tone map. The menus offer `2` when main or an NRO imports `nn::vi::QueryDisplayHdrStatus`; a game that never asks vi keeps its SDR window, which takes the inverse tone map, so `2` gives it the picture of `1`. The Mac's Window › HDR menu sets it while the game runs (⌃⌘H cycles) and keeps it as the saved choice. `0` (Off, the default): the SDR present, vi reports SDR and nothing new is logged. `1` or `2` on a screen without EDR headroom: the SDR present too, vi reports SDR, and the log has the import, headroom and vi lines. Read at every present and query, so `DM_CTL`'s `env` changes it while the game runs. With `1` or `2` the vi answer and the layer HDR metadata the game sets are logged when they change, each at most once a second
++DM_HDR	player	The launcher's HDR, on a screen with EDR headroom (`nvn_mtl.m`, HDR output): `1` (BT.2446) presents in an RGBA16Float layer with extended range content; vi reports SDR, so every game renders SDR and every window takes the BT.2446-A inverse tone map (SDR 100 nits in, L_HDR = the screen's headroom, smoothed and taken in 5 % steps, x 203 out, within PQ's range of 10000 nits, so white reaches the screen's peak; each pixel's target luminance is never below its SDR luminance, and no grey ends darker). `2` (Game's HDR): the same layer, and `vi::QueryDisplayHdrStatus` reports HDR output with a peak of that headroom x 203 nits (`hle_vi.c`), so a Switch 2 game that renders HDR (Ocarina of Time) writes a PQ window, converted from BT.2020 to BT.709 (a colour outside it kept) and shown as Off shows its colours (extended linear sRGB) with its 203-nit paper white at the screen's SDR white; an 8-bit window takes the inverse tone map. The menus offer `2` when main or an NRO imports `nn::vi::QueryDisplayHdrStatus`; a game that never asks vi keeps its SDR window, which takes the inverse tone map, so `2` gives it the picture of `1`. `3` (Scene): vi as with `1`; the light the game's tone map hid is taken from its wide range scene (`nvn_scenehdr.inc`, docs/reference/rendering.md « HDR from the scene »), menus and text stay at the screen's SDR white, and until a scene is found, or with frame generation, the picture is that of `1` (NVN games). The Mac's Window › HDR menu sets it while the game runs (⌃⌘H cycles) and keeps it as the saved choice. `0` (Off, the default): the SDR present, vi reports SDR and nothing new is logged. `1`, `2` or `3` on a screen without EDR headroom: the SDR present too, vi reports SDR, and the log has the import, headroom and vi lines. Read at every present and query, so `DM_CTL`'s `env` changes it while the game runs. With `1` or `2` the vi answer and the layer HDR metadata the game sets are logged when they change, each at most once a second
+ DM_HEAT_GEARS	player	`0` leaves the thermal cap alone to answer the heat; by default, while the device reports a serious or critical thermal state, a docked game that follows a console mode change is first told that the console left its dock and renders its handheld picture, and the frame step holds 30 fps only when the device is still hot a minute later (`host/heat_gear.h`; engine-patches-next/0711). The front end changes it while the game runs (`dm_heat_gears_set`)
+ DM_HEAT_GPU_TIME	switch	`1`: while the device is hot, the GPU times a game reads from its counter reports are told up to half longer (`nvn_gpu_stretch.h`: 1.15, 1.3, 1.5, a step every 15 s), so that a game with a dynamic resolution lowers it before the GPU is out of time; off by default (a frame's start can then read earlier than the CPU time the game submitted it at; engine-patches-next/0710)
+ DM_HEAT_SPEED	diagnostic	`=<1..60>`: the heat gearbox's waits run that many times faster, so that a whole cycle fits in a bench run (with `DM_OE_SCRIPT` `thermal=`)
+diff --git a/docs/frontends.md b/docs/frontends.md
+--- a/docs/frontends.md
++++ b/docs/frontends.md
+@@ -174,12 +174,12 @@ An app that links the host and the front end's game view into its own process (a
+ - **`front_message`**: a front end that replaces nxnative's Mac or iOS front end may implement it to show the error applet's dialog (`title`: the error code or heading; `text`: the game's message, both valid UTF-8 literal text), blocking the calling thread until the player closes it and returning `1`, or `-1` with no window / unable to present. Without it, `hle_err.c`'s weak default returns `-1` (log line only).
+ - **`dm_set_game_image_header`** (iOS): names the image that carries the game's embedded sections (rewritten modules, packed NROs, and any embedded JIT image from `gen_embed.py`), when the app links them into a framework it `dlopen`s from its signed bundle instead of into the image that holds the host. Call it with that image's mach header before `dm_host_preload_start`; unset (or `NULL`), they are read from the image that holds the host (executable or framework). The host's own registration tables always come from the image that holds the host.
+ 
+-A front end that replaces nxnative's own game view (`front_mac.m`, `front_ios.m`) and wants the [HDR](settings.md#hdr) setting (`DM_HDR=1` or `2`) to work implements two more functions of `dm/host/front.h`. Without them the graphics layer's weak defaults keep the SDR present, and vi reports SDR to the game.
++A front end that replaces nxnative's own game view (`front_mac.m`, `front_ios.m`) and wants the [HDR](settings.md#hdr) setting (`DM_HDR=1`, `2` or `3`) to work implements two more functions of `dm/host/front.h`. Without them the graphics layer's weak defaults keep the SDR present, and vi reports SDR to the game.
+ 
+ - **`front_layer_hdr(mode)`**: the present thread asks for a layer: 0 SDR (`BGRA8Unorm` in `kCGColorSpaceSRGB`, set by the front end when it makes the layer and again whenever it leaves HDR, never left to the format's default; never NULL, which turns colour matching off), 1 HDR for both HDR routes, the BT.2446 inverse tone map and a PQ window (`RGBA16Float`, `wantsExtendedDynamicRangeContent`, `kCGColorSpaceExtendedLinearSRGB` on any screen). The present writes BT.709 values in either route, and a PQ window's colours outside BT.709 as negative values, shown as the SDR layer shows its bytes. Change the format, colour space and extended range in one `CATransaction` with actions disabled. Never leave an `RGBA16Float` layer without a colour space. No `CAEDRMetadata`. Apply it on the main thread without blocking the caller. The present reads the drawable's format at every frame and, as its last step before presenting, drops a drawable whose format the layer no longer has; a change that lands after that check can still show one frame at the wrong brightness.
+ - **`front_edr_poll()`**: read the game view's screen's EDR headroom on the main thread and pass it to `mtl_present_edr(potential, live)` (`dm/gfx/nvn/nvn_mtl.h`): on the Mac `NSScreen`'s `maximumPotentialExtendedDynamicRangeColorComponentValue` and `maximumExtendedDynamicRangeColorComponentValue`, on iOS `UIScreen`'s `potentialEDRHeadroom` and `currentEDRHeadroom`. It is called every 32 presents while `DM_HDR` is set. Both bundled views also push the headroom on screen refresh before boot so games querying HDR once at startup see it.
+ 
+-A front end that lets the player switch the HDR mode while the game runs, as the Mac app's Window › HDR menu does (`front_mac.m` `DmHdrMenu`), calls `mtl_hdr_set_requested(mode)` (`0` Off, `1` BT.2446, `2` Game's HDR) instead of mutating `DM_HDR` in the process's environment: the present and vi read it atomically at every frame, so it takes effect at once. It reads the menu's state from `dm/gfx/nvn/nvn_mtl.h`, any thread:
++A front end that lets the player switch the HDR mode while the game runs, as the Mac app's Window › HDR menu does (`front_mac.m` `DmHdrMenu`), calls `mtl_hdr_set_requested(mode)` (`0` Off, `1` BT.2446, `2` Game's HDR, `3` Scene) instead of mutating `DM_HDR` in the process's environment: the present and vi read it atomically at every frame, so it takes effect at once. It reads the menu's state from `dm/gfx/nvn/nvn_mtl.h`, any thread:
+ 
+ - `mtl_hdr_requested()`: `DM_HDR` as the host reads it now.
+ - `mtl_hdr_game_native()`: the game can render HDR itself (its modules import `nn::vi::QueryDisplayHdrStatus`); known once the modules are loaded.
+diff --git a/docs/reference/rendering.md b/docs/reference/rendering.md
+--- a/docs/reference/rendering.md
++++ b/docs/reference/rendering.md
+@@ -1242,7 +1242,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+   - Not a PQ layer (`RGB10A2Unorm` with `kCGColorSpaceITUR_2100_PQ`): there EDR 1.0 is fixed at 100 nits and the output scale is ignored for normalized formats (`CAEDRMetadata.h`), so the paper white could not be the screen's SDR white.
+   - The route is chosen at every present from the window's format, the drawable's actual format and vi's last answer to the game at the moment the game queued the frame (read on the game's thread in `nvn_queue_present`, and at the entry of `mtl_present_ext` for Vulkan and OpenGL, then carried with the frame), so a window that changes format, or a vi answer that changes while frames are still queued, does not change the decode of a queued frame: 8-bit into 8-bit `fs` (the SDR present); 8-bit into `RGBA16Float` `fs_hdr_itm`; PQ into `RGBA16Float` `fs_pq_linear` (PQ decode / W, BT.2020 to BT.709, keeping negative values for colours outside BT.709); PQ into 8-bit `fs_pq_to_sdr` (PQ decode / W, BT.2020 to BT.709, clipped, sRGB encode: screenshots, and PQ frames still queued when the layer goes back to SDR). A PQ window is a 10-bit one (RGB10A2, BGR10A2) that the game queued while vi's last answer to it was HDR; a 10-bit window queued after an SDR answer is shown as 8-bit values. MetalFX scales the window's own values and the route runs after it, from a half-float scaler output; it never writes an HDR drawable itself.
+   - The inverse tone map is BT.2446 Method A: the SDR picture is L_SDR = 100 nits, the output nits are divided by W, and L_HDR = the screen's headroom, smoothed and taken in 5 % steps as for vi, x 203 within PQ's range (10000 nits, also Method A's; a headroom above 49), so white reaches the screen's peak. Mid grey 0.18 shows at 0.37 of SDR white at a headroom of 4.93 (L_HDR 1000, Method A's design point), 0.53 at 8, 0.83 at 15 and 0.87 at 16 (an XDR panel at a low brightness setting); Y 0.41 shows at 2.52 at 15.
+-  - L_HDR follows the screen past Method A's design point, as in mtld3d, so a strong screen is used in full. The trade-off: white UI and text reach the peak too, with the screen's full power on a white page. No switch lowers it. The anchor stays W = 203 (mtld3d takes SDR white as 100 nits), so EDR 1.0 is the screen's SDR white on both HDR routes.
++  - L_HDR follows the screen past Method A's design point, as in mtld3d, so a strong screen is used in full. The trade-off: white UI and text reach the peak too, with the screen's full power on a white page. No switch lowers it; `DM_HDR=3` ([HDR from the scene](#hdr-from-the-scene)) leaves them at white. The anchor stays W = 203 (mtld3d takes SDR white as 100 nits), so EDR 1.0 is the screen's SDR white on both HDR routes.
+   - For an L_HDR below 1000 Method A darkens the mid tones below SDR (mid grey at 0.114 of SDR white for L_HDR 203, 0.155 for 305: a headroom of 1 and 1.5), so each pixel takes a smooth maximum of the SDR luminance and Method A's, in ln luminance: max(a, b) + k h² / 4 with h = max(k − |a − b|, 0) / k and width k = min(0.12, L_HDR / W − 1). It is never below either curve, non-decreasing in the pixel and the headroom, and its slope is continuous where the curves cross: a hard maximum's slope jumped there (1.0 to 1.76 at a headroom of 1.25, crossing at sRGB 231; 1.0 to 1.39 at 1.5, code 200), which can band a bright gradient, and the largest slope change from one quarter code to the next falls from 0.68 to 0.042 (1.25) and from 0.28 to 0.013 (1.5). The width is 0 at a headroom of 1, which gives exactly the SDR picture (Method A for L_HDR 203 lies below Y x W for every Y); from L_HDR 1000 on Method A lies at least 0.134 above SDR in ln for every 8-bit grey code (Y from about 3e-4), 0.57 at 3248, so the result there is pure Method A; a darker luminance (a dark colour, a filtered or MetalFX-scaled value) is lifted by under 0.7 % at 1000 and not at all from about 1200 on. Up to L_HDR 10000 every value stays finite: white's LMS PQ code reaches 1.0, about half of where the PQ decode's divisor reaches 0, and the output is at most 49.3, within half-float range. The new luminance scales the pixel's I, Ct and Cp by one PQ-domain ratio: that keeps the ICtCp hue angle and Ct / I, while in linear light a saturated highlight gains saturation and a strong primary can leave the gamut and clip at 0 (at L_HDR 1000, before the clip, green's red channel is −0.35 and blue's luminance 0.92 of its target; after it the primaries end 1.09 (red), 1.03 (green) and 1.28 (blue) times their target luminance). The matrices assume BT.709 primaries, matching the layer's `kCGColorSpaceExtendedLinearSRGB` colour space (the same primaries as the SDR layer's `kCGColorSpaceSRGB`). `P_SDR` is 5.6969577 from its formula; mtld3d's 5.4395 is an SDR white of 87 nits. The LMS and ICtCp inverses are exact inverses of the forward matrices (mtld3d's are off by up to 7e-4).
+   - Screenshots (`DM_NVN_SHOT`, `DM_CTL` `shot`) of a window that is not 8-bit are drawn through the present's route into an 8-bit picture of the window's size, with `DM_HDR` off too.
+ - **Cost:** on an M5 Max at 2560x1440 the present command buffer took 0.032 ms (SDR), 0.040 ms (PQ) and 0.097-0.103 ms (BT.2446, the inverse tone map, measured at L_HDR 1000) at the median; frame and game GPU times were unchanged. From L_HDR 1000 on the shader takes its full path for every 8-bit grey (Method A lies above SDR there), so the cost holds for a larger L_HDR.
+@@ -1260,6 +1260,26 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
+   - `RGBA16Float` (scRGB) windows: the 8-bit route with a `[RED]` line. HDR video frames, the Bezier curve and the HDR-to-SDR metadata are not applied.
+ - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#hdr) (v131072).
+ 
++### HDR from the scene
++
++- **Symptom:** with the BT.2446 inverse tone map (`DM_HDR=1`, [HDR output](#hdr-output)) a menu's white and its text are as bright as the sun, and every mid tone rises: it starts from the game's finished picture, in which the light of the scene has been squashed for the Switch's screen, and cannot tell a lamp from a white button. On Horizon Chase 2's menu at a headroom of 3, the buttons and titles show at 3.0 times the screen's normal white and the picture's mean luminance goes from 0.23 to 0.43.
++- **Cause:** the light is in the frame, before the tone map: 77 % of the games whose pipeline lists we hold draw their 3D into a wide range target (`RG11B10Float`, `RGBA16Float`). Nothing read it.
++- **Fix:** `DM_HDR=3` (engine-patches-next/0785; `nvn_scenehdr.h` the decisions, `nvn_scenehdr.inc` the Metal side, `msl/scenehdr.metal`, `present.metal` `fs_hdr_scene`), offered for games drawn through NVN, never a default:
++  - **Which surface is the scene.** `sh_note` keeps the wide range 2D targets of at least a third of the window's size that the frame's passes draw into (level 0, one sample), with the viewport they were drawn through (a game with dynamic resolution draws into a corner). As the present is replayed, up to four of them, each both ways up (Unity stores its scene the other way up), are counted against the finished picture over 240 x 135 points that move from frame to frame: a histogram of the surface's log2 luminance (64 bins of a quarter stop, the range following the surface's median: games light in any unit) against the picture's (96 bins). A tone map shows as one ridge. `sh_solve` finds it (the best path that never falls, each scene bin weighing the same, so a HUD, which spreads over all scene bins at its own brightness, does not pull it), and `sh_quality` is the part of the picture's variety the curve explains. On real frames of three games the scene gets 0.48 to 0.96, and everything else 0: a deferred light buffer, a particle buffer, the same scene upside down, another picture. A copy of the finished picture in a wide range format (Unity's URP keeps one, HUD included) explains it best of all and holds nothing: `sh_copy` recognises it by its identity curve that ends at white, and one taken by mistake is given up as soon as another surface explains the picture.
++  - A surface over 0.6 for 20 frames is taken; the picture goes over from the inverse tone map in 30 frames and the lights come up in 20. It is known from frame to frame by its texture, or by format, size and place among those of its kind for an engine that takes another texture every frame (Frostbite). While none explains the picture (a menu, a loading screen) the lights go down in 5 frames and the picture stays plain: going back to the inverse tone map would make every menu flash. After 60 s without a scene it does go back.
++  - **What it adds.** The counts are kept from frame to frame (0.9) and the tables follow by a tenth of the way a frame, at most a twentieth of a stop (`sh_ease`), so no light flickers; a frame of which less than half of what usually follows the curve follows it is a cut, and the counts start over. Where the curve reaches half of white, the light goes on in proportion to the scene's instead (`sh_extend`), with a soft start and a soft end at the screen's live headroom, so a screen in full sun (headroom 1) shows the game's picture unchanged.
++  - **What it leaves alone.** A pixel is raised only when it shows what the curve gives for the scene there: within 0.35 stop, 0.15 above the curve near white (`sh_near`). The scene there is its darkest and brightest in a small neighbourhood, in a map of half the picture's size (`sh_map`, `RG16Float`) made with the counts, since the next frame draws over the scene before the present runs. White letters on a dark panel over a bright sky do match one by one, so each tile of 16 x 16 pixels also asks the 5 x 5 tiles around it which part of the bright scene shows (`sh_vote`, `sh_poll`): under 30 % it is a HUD.
++  - The counts are read on the replay thread when the GPU is done with them, one or two frames later, and never waited for. The two passes are a submission of their own behind the frame's (`mtl_sub_begin`), so the retirement of the game's textures counts them.
++  - **Beside the rest:** the present pass filters, sharpens and scales the picture first, then this runs, so MetalFX, the crop and a bottom-up window need nothing. Captures and shots stay the SDR picture. The direct present (`DM_PRESENT_DIRECT`, 0770) refuses any HDR mode. With frame generation, whose pictures between two frames have no scene, the inverse tone map stays (one log line); so it does for a 10-bit window and for Vulkan and OpenGL games.
++- **Cost:** on an M1 Pro at 1920x1080, best of 300: counts 0.05 ms, map 0.03 (`RG11B10Float`) to 0.06 ms (`RGBA16Float`), vote 0.05 ms, 0.11 to 0.16 ms together; the present pass at 2096x1179 0.39 ms against 0.42 ms for the inverse tone map. 0.08 to 0.17 ms of CPU a frame, the submission included (the maths alone 0.03). 9 MB (four frames of maps and counts at 1080p). Nothing at all in the other modes. Not measured on an iPhone.
++- **Check:** `t_scenehdr`: the curve found under a HUD within a sixth of a stop, other surfaces, copies and particle buffers refused, light in units 4096 times larger or smaller, a game without a tone map, no light darker for more scene light and none past the headroom, headroom 1, letters over a bright wall, the lock, menus, cuts and the return after a minute. `t_scenehdr_mtl` (Metal, with the debug layer, on the caller's thread and on the encoding thread): the scene found among three surfaces of its size and format, stored the other way up, drawn in a part of its texture, in a window stored bottom-up; every pixel of the drawable within 0.001 stop of `nvn_scenehdr.h` on the CPU; the HUD's white at 1.000; a menu, headroom 1, a change of mode while the game runs, and `DM_HDR=1` bit for bit as without any of this. Run on Horizon Chase 2 (Unreal), Plants vs. Zombies: Battle for Neighborville (Frostbite, whose scene is another texture every frame and the second of its kind) and Asterix & Obelix: Mission Babylon (Unity) on an offscreen `RGBA16Float` layer at a headroom of 3: the scene found in each; the sun at 2.5 times white, every button, title and dialog at 1.0; the tables move by under 0.1 stop from one frame to the next over 2,000 frames.
++- **Not covered:**
++  - The panel itself: nobody has looked at it on an iPhone yet.
++  - A scene whose memory is drawn over before the frame ends, or one with MSAA that a copy resolves, is not found: the inverse tone map stays.
++  - A light's colour: the light goes on with the hue the tone map gave it.
++  - A game that hides little light (Asterix: 0 to 1 % of its pixels) looks as with HDR off.
++- **Found on:** Horizon Chase 2 (its menu and sun).
++
+ ### HDR colors more saturated than Off, and Off after HDR
+ 
+ - **Symptom:** on a Mac with a P3 screen (a built-in XDR screen), both HDR modes (`DM_HDR` 1 and 2) show every color more saturated than Off: sRGB red as Display P3 red. After the layer goes back to SDR (Off from Window › HDR, or the window moved to a screen without EDR headroom), Off is just as saturated for the rest of the run. On Mario Kart World's title logo (window captures, saturation as the median distance from white in u′v′ against Off): Off after HDR 17 % more saturated, Game's HDR 26 %, BT.2446 31 %. In Game's HDR a color the game draws outside BT.709 is clipped: on Mario Kart World's title frame about 2 % of the pixels moved by a ΔE_ITP (BT.2124) above 10, up to 31; on Donkey Kong Bananza's mode menu 77 % of its lit pixels; Ocarina of Time draws none.
+diff --git a/docs/settings.md b/docs/settings.md
+--- a/docs/settings.md
++++ b/docs/settings.md
+@@ -97,9 +97,10 @@ For a screen that shows HDR (Apple calls it EDR: a MacBook Pro's or an iPad Pro'
+ 
+ - **BT.2446:** every game is told the screen is SDR, renders its usual picture, and the app brightens it (the BT.2446 Method A inverse tone map). The whole picture gets brighter, not only the highlights: white goes as bright as the screen allows, and mid tones rise with it. On a MacBook Pro's XDR screen at a low brightness setting (room for about 15 times the usual white), a mid grey goes from 0.18 to about 0.8 to 0.9 of the usual white, and white menus and text are as bright as the brightest highlight. No grey gets darker than with Off.
+ - **Game's HDR:** a Switch 2 game that renders HDR (Ocarina of Time) is told the screen has HDR and shows its own HDR picture: highlights brighter than white, while its menus and text stay at the screen's usual white. A game that cannot render HDR (it never asks whether the display has it) runs as BT.2446. For such a game the settings screen (iPhone and Mac) does not list Game's HDR, and a Game's HDR choice saved earlier goes back to Off. `DM_HDR=2` in `env.txt` still fixes the row, as any `env.txt` value does, and runs as BT.2446; the row then shows no value.
++- **Scene:** only the game's own lights go past the usual white. Most games draw their 3D picture with far more light than a normal screen shows and squash it at the end; the app reads that picture before it is squashed and gives back what was lost to the sun, fire, lamps and reflections, while menus, text and the rest of the picture keep the brightness they have with Off. It is found while you play, in about a second of 3D; until then, in a game that draws no such picture, and with [Frame generation](#frame-generation), the picture is that of BT.2446. A game that hides no light looks as with Off. Listed for games that draw through NVN.
+ - **Brightness** follows the screen's brightness setting. With BT.2446, white goes to the top of the room the screen has above its usual white at that setting and mid tones rise with it, so less room gives less, and with no room left the picture is the same as with Off. With Game's HDR, a game that renders HDR keeps its menus and text at the screen's usual white, and its highlights go as far above it as the screen has room for. At a low brightness setting there is more room above white than at full brightness.
+ - **On a screen without HDR** nothing changes: the picture is the same as with Off. Moving the window to such a screen goes back to SDR within about a second, and back to the chosen mode on an HDR screen.
+-- **While you play (Mac):** Window › HDR switches between Off, BT.2446 and Game's HDR at once, and **Next HDR Mode** (⌃⌘H) steps through them. The current mode is ticked. Game's HDR is greyed out for a game that cannot render HDR, and both HDR modes and Next HDR Mode while the window is on a screen without HDR (your choice stays and comes back on an HDR screen). The choice is kept for the next start, as the settings window keeps it.
++- **While you play (Mac):** Window › HDR switches between Off, BT.2446, Game's HDR and Scene at once, and **Next HDR Mode** (⌃⌘H) steps through them. The current mode is ticked. Game's HDR is greyed out for a game that cannot render HDR, and both HDR modes and Next HDR Mode while the window is on a screen without HDR (your choice stays and comes back on an HDR screen). The choice is kept for the next start, as the settings window keeps it.
+ - **Cost:** bright pictures use more of the screen's power, which matters on a battery; the GPU time is a fraction of a millisecond.
+ 
+ ### Texture filtering
+@@ -408,7 +409,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under
+ | Players on this network | `DM_LAN_PEERS` | comma-separated IPv4 addresses on this LAN (`lan` only) |
+ | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
+ | Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
+-| HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR |
++| HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR, `3` Scene |
+ | Texture filtering (Mac, NVN) | `DM_NVN_ANISO` | `0` game default, or `2` to `16` |
+ | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
+ | Metal 4 pipelines | `DM_PSO_MTL4` | `1`, `0` |

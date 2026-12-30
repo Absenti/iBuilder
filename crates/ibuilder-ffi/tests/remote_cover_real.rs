@@ -288,6 +288,7 @@ fn upload_door_against_a_real_sshd() {
                 pin.as_ptr(),
                 from.as_ptr(),
                 to.as_ptr(),
+                c"test".as_ptr(),
                 cancel,
                 progress,
             )
@@ -347,6 +348,7 @@ fn upload_door_against_a_real_sshd() {
         ibuilder_ffi::E_IO
     );
     assert!(last_error().contains("ne part jamais"), "{}", last_error());
-    assert!(!base.join("prod.keys.part").exists());
+    let part = ibuilder_sftp::part_name(&base.join("prod.keys").to_string_lossy(), "test");
+    assert!(!Path::new(&part).exists());
     let _ = fs::remove_dir_all(&base);
 }

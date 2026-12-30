@@ -449,3 +449,439 @@ fn deleting_a_mod_that_is_a_link_keeps_what_it_points_to() {
     assert!(fs::symlink_metadata(mods_root.join("Linked")).is_err());
     assert!(outside.join("romfs/keep.bin").is_file());
 }
+
+/// Variants of one thing in one archive used to make one mod, the files of one written over the other's.
+#[test]
+fn variant_folders_make_one_mod_each_and_one_is_on() {
+    let t = Tmp::new();
+    let zip = t.0.join("FPS pack.zip");
+    let other = PCH.replace("1F2003D5", "C0035FD6");
+    let exefs = |v: &str| format!("{v}/atmosphere/contents/{TID}/exefs/x.pchtxt");
+    let (a, b) = (exefs("30fps"), exefs("60fps"));
+    make_zip(
+        &zip,
+        &[
+            (&a, PCH.as_bytes(), true),
+            (&b, other.as_bytes(), true),
+            (
+                "HD/atmosphere/contents/0100ABCDEF012000/romfs/a",
+                b"hd",
+                false,
+            ),
+        ],
+        false,
+    );
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert_eq!(r.mods, ["30fps", "60fps", "HD"]);
+    assert_eq!(r.kept, 3);
+    assert_eq!(
+        r.notes,
+        [
+            "plusieurs variantes : 30fps, 60fps ; seule « 30fps » est activée, choisis dans la liste des mods"
+        ]
+    );
+    let l = manage::list(&t.docs(), TID);
+    assert!(find(&l, "30fps").enabled && find(&l, "HD").enabled);
+    assert!(!find(&l, "60fps").enabled);
+    let dir = t.docs().join("games").join(TID).join("mods");
+    assert_eq!(
+        fs::read(dir.join("30fps/exefs/x.pchtxt")).unwrap(),
+        PCH.as_bytes()
+    );
+    assert_eq!(
+        fs::read(dir.join("60fps/exefs/x.pchtxt")).unwrap(),
+        other.as_bytes()
+    );
+
+    // the player's choice stays when the archive is imported again, and the note names what is on
+    manage::set(&t.docs(), TID, "mod", "30fps", None, false).unwrap();
+    manage::set(&t.docs(), TID, "mod", "60fps", None, true).unwrap();
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    let l = manage::list(&t.docs(), TID);
+    assert!(!find(&l, "30fps").enabled && find(&l, "60fps").enabled);
+}
+
+/// An older app made one mod of the two variants, under the archive's name: left on, it wrote the files of one of them whichever was picked.
+#[test]
+fn the_mod_an_older_app_merged_from_the_variants_is_switched_off() {
+    let t = Tmp::new();
+    let zip = t.0.join("FPS pack.zip");
+    let other = PCH.replace("1F2003D5", "C0035FD6");
+    let exefs = |v: &str| format!("{v}/atmosphere/contents/{TID}/exefs/x.pchtxt");
+    let (a, b) = (exefs("30fps"), exefs("60fps"));
+    make_zip(
+        &zip,
+        &[(&a, PCH.as_bytes(), true), (&b, other.as_bytes(), true)],
+        false,
+    );
+    let mods = t.docs().join("games").join(TID).join("mods");
+    let put = |rel: &str| {
+        let p = mods.join("FPS pack").join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, &other).unwrap();
+    };
+    put("exefs/x.pchtxt");
+    manage::set(&t.docs(), TID, "mod", "FPS pack", None, true).unwrap();
+
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert_eq!(r.mods, ["30fps", "60fps"]);
+    assert_eq!(r.notes.len(), 2, "{:?}", r.notes);
+    assert!(
+        r.notes[1].starts_with("« FPS pack »") && r.notes[1].contains("désactivé"),
+        "{:?}",
+        r.notes
+    );
+    let l = manage::list(&t.docs(), TID);
+    assert!(!find(&l, "FPS pack").enabled && find(&l, "30fps").enabled);
+    assert!(
+        mods.join("FPS pack/exefs/x.pchtxt").is_file(),
+        "not deleted"
+    );
+    // already off: nothing more to say about it
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+
+    // a mod of that name which holds anything else is the player's own: its state is kept
+    put("romfs/own.bin");
+    manage::set(&t.docs(), TID, "mod", "FPS pack", None, true).unwrap();
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert!(find(&manage::list(&t.docs(), TID), "FPS pack").enabled);
+}
+
+/// The same folder name twice never merges, whether it names the mod or only tells a variant.
+#[test]
+fn folders_of_the_same_name_are_told_apart() {
+    let t = Tmp::new();
+    let src = t.0.join("Pack");
+    let write = |rel: &str, body: &str| {
+        let p = src.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    };
+    write("v1/opt/atmosphere/contents/0100ABCDEF012000/romfs/a", "1");
+    write("v2/opt/atmosphere/contents/0100ABCDEF012000/romfs/a", "2");
+    write("en/Lang/romfs/t", "en");
+    write("fr/Lang/romfs/t", "fr");
+    let r = manage::import_path(&t.docs(), TID, &src).unwrap();
+    assert_eq!(r.mods, ["Lang", "Lang (fr)", "opt", "opt (v2)"]);
+    assert_eq!(r.kept, 4);
+    let l = manage::list(&t.docs(), TID);
+    assert!(find(&l, "Lang").enabled && find(&l, "opt").enabled);
+    assert!(!find(&l, "Lang (fr)").enabled && !find(&l, "opt (v2)").enabled);
+    assert_eq!(r.notes.len(), 1);
+    assert!(
+        r.notes[0].contains("seules « Lang », « opt » sont activées"),
+        "{:?}",
+        r.notes
+    );
+}
+
+#[test]
+fn one_folder_keeps_the_source_name_and_two_files_for_one_place_are_refused() {
+    let t = Tmp::new();
+    let zip = t.0.join("One.zip");
+    make_zip(
+        &zip,
+        &[
+            (
+                "Stuff/atmosphere/contents/0100ABCDEF012000/romfs/a",
+                b"1",
+                false,
+            ),
+            // the same bytes twice (base and update title ids): one file, no conflict
+            (
+                "Stuff/atmosphere/contents/0100ABCDEF012800/romfs/a",
+                b"1",
+                false,
+            ),
+            // the same name in two layouts, different files: merged as before
+            ("mods/contents/0100ABCDEF012000/M/romfs/b", b"2", false),
+            ("load/0100ABCDEF012000/M/romfs/c", b"3", false),
+        ],
+        false,
+    );
+    let r = manage::import_path(&t.docs(), TID, &zip).unwrap();
+    assert_eq!(r.mods, ["M", "One"]);
+    assert_eq!(r.kept, 3);
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+    assert!(manage::list(&t.docs(), TID).iter().all(|m| m.enabled));
+
+    let bad = t.0.join("Bad.zip");
+    make_zip(
+        &bad,
+        &[
+            ("atmosphere/contents/0100ABCDEF012000/romfs/a", b"1", false),
+            ("atmosphere/contents/0100ABCDEF012800/romfs/a", b"2", false),
+        ],
+        false,
+    );
+    let e = manage::import_path(&t.docs(), TID, &bad).unwrap_err();
+    assert!(
+        e.contains("012000/romfs/a") && e.contains("012800/romfs/a"),
+        "{e}"
+    );
+    assert_eq!(manage::list(&t.docs(), TID).len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_subfolder_refuses_the_import_and_keeps_the_old_mod() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = Tmp::new();
+    let src = t.0.join("Mod");
+    fs::create_dir_all(src.join("romfs/deep")).unwrap();
+    fs::write(src.join("romfs/a"), b"a").unwrap();
+    fs::write(src.join("romfs/deep/b"), b"b").unwrap();
+    manage::import_path(&t.docs(), TID, &src).unwrap();
+    let deep = src.join("romfs/deep");
+    fs::set_permissions(&deep, fs::Permissions::from_mode(0o000)).unwrap();
+    let unreadable = fs::read_dir(&deep).is_err(); // not for root
+    let again = manage::import_path(&t.docs(), TID, &src);
+    fs::set_permissions(&deep, fs::Permissions::from_mode(0o755)).unwrap();
+    if unreadable {
+        let e = again.unwrap_err();
+        assert!(e.starts_with("romfs/deep : illisible"), "{e}");
+    }
+    assert_eq!(manage::list(&t.docs(), TID)[0].romfs_files, 2);
+}
+
+/// A DLC's title id is the application's + 0x1000 + the DLC's index: its part of a mod is stored for that DLC's mount, another
+/// program of a collection (application + 1 to 15) is kept, and another game's files are still left out.
+#[test]
+fn the_dlc_part_of_a_mod_goes_to_its_dlc() {
+    let t = Tmp::new();
+    let docs = t.docs();
+    let zip = t.0.join("Pack.zip");
+    make_zip(
+        &zip,
+        &[
+            (
+                "atmosphere/contents/0100ABCDEF012000/romfs/a.bin",
+                b"base",
+                false,
+            ),
+            (
+                "atmosphere/contents/0100abcdef013001/romfs/d/a.bin",
+                b"dlc one",
+                false,
+            ),
+            (
+                "atmosphere/contents/0100ABCDEF012001/romfs/p.bin",
+                b"program",
+                false,
+            ),
+            (
+                "atmosphere/contents/0100ABCDEF014001/romfs/x.bin",
+                b"other",
+                false,
+            ),
+        ],
+        false,
+    );
+    let report = manage::import_path(&docs, TID, &zip).unwrap();
+    assert_eq!(report.mods, vec!["Pack".to_string()]);
+    assert_eq!(report.kept, 3, "{report:?}");
+    assert!(
+        report.notes.iter().any(|n| n.contains("0100ABCDEF014001"))
+            && !report.notes.iter().any(|n| n.contains("0100ABCDEF013001"))
+            && report.notes.iter().any(|n| n.contains("collection")),
+        "{:?}",
+        report.notes
+    );
+    let root = docs.join("games").join(TID).join("mods/Pack");
+    assert_eq!(fs::read(root.join("aoc/1/d/a.bin")).unwrap(), b"dlc one");
+    assert_eq!(fs::read(root.join("romfs/a.bin")).unwrap(), b"base");
+    assert_eq!(fs::read(root.join("romfs/p.bin")).unwrap(), b"program");
+    let listed = manage::list(&docs, TID);
+    assert_eq!(find(&listed, "Pack").romfs_files, 3);
+    assert_eq!(find(&listed, "Pack").bytes, 4 + 7 + 7);
+    let mut env = std::collections::BTreeMap::new();
+    ibuilder_mods::apply_boot(&docs, TID, &mut |_| {}, &mut env).unwrap();
+    assert_eq!(
+        env["DM_AOC_OVERLAY_1"],
+        root.join("aoc/1").to_string_lossy()
+    );
+    assert_eq!(
+        env["DM_ROMFS_OVERLAY"],
+        root.join("romfs").to_string_lossy()
+    );
+
+    // two programs of a collection with another file at the same place: the first program's stays, whatever comes first in the archive
+    for (n, order) in [["2000", "2002"], ["2002", "2000"]].iter().enumerate() {
+        let both = t.0.join(format!("HD{n}.zip"));
+        let paths = order.map(|id| format!("contents/0100ABCDEF01{id}/romfs/ui/font.bin"));
+        make_zip(
+            &both,
+            &[
+                (&paths[0], order[0].as_bytes(), false),
+                (&paths[1], order[1].as_bytes(), false),
+            ],
+            false,
+        );
+        let report = manage::import_path(&docs, TID, &both).unwrap();
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.contains("laissé de côté : 1 fichier(s) RomFS")),
+            "{:?}",
+            report.notes
+        );
+        let kept = docs
+            .join("games")
+            .join(TID)
+            .join(format!("mods/HD{n}/romfs/ui/font.bin"));
+        assert_eq!(fs::read(kept).unwrap(), b"2000");
+    }
+
+    // a mod of DLC files only is a mod of this game
+    let only = t.0.join("Only.zip");
+    make_zip(
+        &only,
+        &[("contents/0100ABCDEF013002/romfs/b.bin", b"two", false)],
+        false,
+    );
+    assert_eq!(manage::import_path(&docs, TID, &only).unwrap().kept, 1);
+    assert!(
+        docs.join("games")
+            .join(TID)
+            .join("mods/Only/aoc/2/b.bin")
+            .is_file()
+    );
+
+    // a game whose NACP counts its DLC from elsewhere: the image a build made of one says where
+    let aoc = docs.join("games").join(TID).join("aoc");
+    fs::create_dir_all(&aoc).unwrap();
+    let title = 0x0100_ABCD_EF01_5003u64;
+    fs::write(
+        aoc.join("3.img.inputs.json"),
+        format!("{{\"direct\":true,\"inputs\":{{\"container\":\"d.nsp\",\"title_id\":{title},\"version\":0}}}}"),
+    )
+    .unwrap();
+    let custom = t.0.join("Custom.zip");
+    make_zip(
+        &custom,
+        &[("contents/0100ABCDEF015003/romfs/c.bin", b"three", false)],
+        false,
+    );
+    manage::import_path(&docs, TID, &custom).unwrap();
+    assert!(
+        docs.join("games")
+            .join(TID)
+            .join("mods/Custom/aoc/3/c.bin")
+            .is_file()
+    );
+}
+
+/// An NSO header with the build id `bid` (32 hex digits) and empty segments.
+fn nso(bid: &str) -> Vec<u8> {
+    let mut h = vec![0u8; 0x100];
+    h[..4].copy_from_slice(b"NSO0");
+    for i in 0..16 {
+        h[0x40 + i] = u8::from_str_radix(&bid[2 * i..2 * i + 2], 16).unwrap();
+    }
+    h
+}
+
+const BID2: &str = "A1A2A3A4A5A6A7A8A9AAABACADAEAFB0";
+
+/// A collection's other programs have their build ids recorded too: their cheat files are of this game, as they are; their code patches are said
+/// not to be supported; a patch for another version is said on the mod's card.
+#[test]
+fn a_collection_s_cheats_are_of_this_game_and_unapplied_patches_are_noted() {
+    let t = Tmp::new();
+    let docs = t.docs();
+    let extract = t.0.join("extract");
+    fs::create_dir_all(extract.join("ExeFS")).unwrap();
+    fs::create_dir_all(extract.join("program/1/ExeFS")).unwrap();
+    fs::write(extract.join("ExeFS/main"), nso(BID)).unwrap();
+    fs::write(extract.join("program/1/ExeFS/main"), nso(BID2)).unwrap();
+    let gdir = docs.join("games").join(TID);
+    fs::create_dir_all(&gdir).unwrap();
+
+    // imported before any build: everything is kept, the build then says what it cannot apply
+    let pch = |bid: &str| format!("@nsobid-{bid}\n// 60 FPS\n@enabled\n00000200 1F2003D5\n");
+    for (name, text) in [
+        ("Old", pch("FFFFFFFFFFFFFFFF")),
+        ("Sunshine", pch(BID2)),
+        ("Good", pch(BID)),
+    ] {
+        let dir = t.0.join(name).join("exefs");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("p.pchtxt"), text).unwrap();
+        manage::import_path(&docs, TID, &t.0.join(name)).unwrap();
+    }
+    // one file a version: the one that matches is enough
+    let both = t.0.join("Both/exefs");
+    fs::create_dir_all(&both).unwrap();
+    fs::write(both.join("v1.pchtxt"), pch("EEEEEEEEEEEEEEEE")).unwrap();
+    fs::write(both.join("v2.pchtxt"), pch(BID)).unwrap();
+    manage::import_path(&docs, TID, &t.0.join("Both")).unwrap();
+
+    let plan = || {
+        ibuilder_mods::plan(
+            &docs,
+            TID,
+            &extract.join("ExeFS"),
+            &["main".to_string()],
+            &mut |_| {},
+            false,
+        )
+        .unwrap()
+    };
+    plan();
+    assert_eq!(
+        fs::read_to_string(gdir.join("mods-unapplied.tsv")).unwrap(),
+        "Old\tother-build\nSunshine\tother-program\n"
+    );
+    assert_eq!(
+        fs::read_to_string(gdir.join("build_ids.txt")).unwrap(),
+        format!(
+            "main\t{BID}{}\nprogram/1/main\t{BID2}{}\n",
+            "0".repeat(32),
+            "0".repeat(32)
+        )
+    );
+    // a patch of another program gets no switch: it would switch nothing
+    assert!(
+        find(&manage::list(&docs, TID), "Sunshine")
+            .patches
+            .is_empty()
+    );
+
+    // once built, the other program's cheat file is taken and is for this game as it is
+    let cheats = t.0.join("Coins/cheats");
+    fs::create_dir_all(&cheats).unwrap();
+    let file = format!("{}.txt", &BID2[..16]);
+    fs::write(cheats.join(&file), "[Coins]\n04100000 00012340 000F423F\n").unwrap();
+    let report = manage::import_path(&docs, TID, &t.0.join("Coins")).unwrap();
+    assert_eq!(report.kept, 1, "{report:?}");
+    let mut env = std::collections::BTreeMap::new();
+    ibuilder_mods::apply_boot(&docs, TID, &mut |_| {}, &mut env).unwrap();
+    let said = fs::read_to_string(gdir.join("cheats-report.tsv")).unwrap();
+    assert!(said.contains("\texact\t1\t0"), "{said}");
+    assert!(gdir.join("cheats-run").join(&file).is_file());
+
+    // its code patches are refused with the reason, not as another version's
+    let ips = t.0.join("Ips/exefs");
+    fs::create_dir_all(&ips).unwrap();
+    fs::write(
+        ips.join(format!("{BID2}.ips")),
+        b"PATCH\x00\x02\x00\x00\x01\xaaEOF",
+    )
+    .unwrap();
+    let refused = manage::import_path(&docs, TID, &t.0.join("Ips")).unwrap_err();
+    assert!(
+        refused.contains("jeux de la collection") && !refused.contains("autre version"),
+        "{refused}"
+    );
+
+    // nothing left to say: the report goes
+    for m in ["Old", "Sunshine"] {
+        manage::delete(&docs, TID, m).unwrap();
+    }
+    plan();
+    assert!(!gdir.join("mods-unapplied.tsv").exists());
+}

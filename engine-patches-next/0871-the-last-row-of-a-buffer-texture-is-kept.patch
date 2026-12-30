@@ -1,0 +1,353 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative f731b3638: a texture buffer read as 2D rows whose last, partly filled row ends past its pool's buffer keeps that row, through a second mapping of the same pages with zeros after them (nvn_rows.h); the row was dropped, up to 16,383 elements read as 0 (The Adventures of Elliot: black and brown bands on the floor).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7b66fc6..80df332 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -50,6 +50,7 @@
+ #include "nvn_dbnd.h"   // depth bounds (OP_DEPTH_BOUNDS)
+ #include "nvn_refl.h"
+ #include "nvn_border.h"
++#include "nvn_rows.h"
+ #include "nvn_primitive.h"
+ #include "nvn_link_drain.h"
+ #include "nvn_link_latch.h"
+@@ -1168,8 +1169,8 @@ static void cb_end(id cb, id<MTLResidencySet> also) {
+ // A classic command buffer on g_q, the sets named (nothing else calls commandBuffer on g_q: the same test)
+ static id<MTLCommandBuffer> cl_cb(void) { id<MTLCommandBuffer> cb = [g_q commandBuffer]; res_name(cb, nil); return cb; }
+ static NSHashTable *g_res_objects;
+-static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers
+-static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n ? MTL4VisibilityOptionResourceAlias : 0); }
++static _Atomic unsigned g_image_heap_n, g_image_heap_comp_n, g_big_n, g_pair_n, g_sparse_n, g_rows_alias_n;   // g_big_n: large pools in chunks, whose buffers overlap (BIG_MIN); g_pair_n: storage pairs (pair_texture); g_sparse_n: sparse virtual pools whose runs alias physical pools and replaced run buffers; g_rows_alias_n: second mappings of buffer-texture rows (nvn_rows_alias)
++static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n || g_big_n || g_pair_n || g_sparse_n || g_rows_alias_n ? MTL4VisibilityOptionResourceAlias : 0); }
+ void mtl_sparse_alias_delta(int delta) {
+     if (delta > 0) atomic_fetch_add(&g_sparse_n, (unsigned)delta);
+     else if (delta < 0) atomic_fetch_sub(&g_sparse_n, (unsigned)(-delta));
+@@ -1952,6 +1953,18 @@ static void defer_drain_wait(void) {
+         if (back) sched_yield();
+     }
+ }
++// Associated with a second mapping of a texture buffer's 2D rows (nvn_rows_alias): keeps the pool's buffer alive (its address identifies the rows), tells defer_drain_buffers which
++// pool buffer the alias stands for, and keeps MTL4VisibilityOptionResourceAlias on while any aliased rows live (as NvStoragePair does for g_pair_n)
++static char g_tb2_src_key;
++@interface NvRowsAlias : NSObject { @public id<MTLBuffer> src; } @end
++@implementation NvRowsAlias
++- (void)dealloc { atomic_fetch_sub(&g_rows_alias_n, 1); }
++@end
++static inline id<MTLBuffer> rows_alias_src(id o) {
++    if (!o) return nil;
++    NvRowsAlias *a = objc_getAssociatedObject(o, &g_tb2_src_key);
++    return a ? a->src : nil;
++}
+ static inline id<MTLBuffer> tex_root_buf(id o) {
+     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) return nil;
+     id<MTLTexture> t = (id<MTLTexture>)o;
+@@ -1968,7 +1981,8 @@ static void defer_drain_buffers(CFSetRef bufs) { @autoreleasepool {
+         for (NvDeferredRelease *d in g_deferred) {
+             id obj = d->object;
+             id<MTLBuffer> rb = tex_root_buf(obj);
+-            if ((obj && CFSetContainsValue(bufs, (__bridge const void *)obj)) || (rb && CFSetContainsValue(bufs, (__bridge const void *)rb))) [ready addObject:d];
++            id<MTLBuffer> asrc = rows_alias_src(rb ? (id)rb : obj);
++            if ((obj && CFSetContainsValue(bufs, (__bridge const void *)obj)) || (rb && CFSetContainsValue(bufs, (__bridge const void *)rb)) || (asrc && CFSetContainsValue(bufs, (__bridge const void *)asrc))) [ready addObject:d];
+             else [keep addObject:d];
+         }
+         if (ready.count) g_deferred = keep;
+@@ -7154,7 +7168,7 @@ static BOOL obj_is_tex(id object) {
+     return is_texture;
+ }
+ 
+-static int g_red_once[194];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
++static int g_red_once[195];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+ #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
+ // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
+ // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
+@@ -15913,11 +15927,18 @@ static void treg_finish_submission(void) {
+ typedef struct { uint32_t pf, l0, nl, s0, ns; uint8_t tt, sw[4], pad[3]; } vc_key;
+ enum { VC_WAYS = 8, VC_WAYS_MAX = 64, VC_MAX = 16384 };   // inline 8 ways, grown up to 64 when a mip chain or array texture holds more distinct views (avoids FIFO thrashing on retired registrations)
+ struct vc_set { const void *pool; unsigned n, cap, next; vc_key *k; void **view; vc_key k0[VC_WAYS]; void *v0[VC_WAYS];   // view: retained
+-                void *rows; uint64_t rows_rid, rows_n; };   // rows: a texture buffer as 2D rows (tbuf_as_2d; retained, resident), rows_n: its element count
++                void *rows, *rows_src; uint64_t rows_rid, rows_n, rows_off; };   // rows: a texture buffer as 2D rows (tbuf_as_2d; retained, resident), rows_n: its element count, rows_src, rows_off: the pool's buffer and the offset in it
+ static nvn_hmap g_vc = {.klen = 8};   // the Metal texture's address → vc_set
+ static uint64_t g_vc_hit, g_vc_new, g_vc_uncached;
+ static inline uint64_t vc_addr(id<MTLTexture> t) { return (uint64_t)(uintptr_t)(__bridge void *)t; }
+-static void vc_rows_drop(vc_set *s) { if (s->rows) { defer_obj_release((__bridge id)s->rows); CFRelease(s->rows); s->rows = NULL; s->rows_rid = s->rows_n = 0; } }
++// Lets a texture buffer's rows go, with the second mapping they view when it is not the pool's own buffer src (nvn_rows_alias)
++static void tb2_retire(void *rows, const void *src) {
++    id<MTLTexture> v = (__bridge id)rows; id<MTLBuffer> b = v.buffer;
++    defer_obj_release(v);
++    if (b && (__bridge const void *)b != src) defer_obj_release(b);
++    CFRelease(rows);
++}
++static void vc_rows_drop(vc_set *s) { if (s->rows) { tb2_retire(s->rows, s->rows_src); s->rows = s->rows_src = NULL; s->rows_rid = s->rows_n = s->rows_off = 0; } }
+ static vc_set *vc_set_new(const void *pool) {
+     vc_set *s = calloc(1, sizeof *s);
+     if (!s) return NULL;
+@@ -16059,7 +16080,6 @@ static void vc_drop_pool(const void *pool) {   // caller holds g_rmu
+     if (src.storageMode == MTLStorageModePrivate || !src.contents) { RED_ONCE(137, "texture buffer at pool offset %#zx (not a multiple of the %lu-byte linear-texture alignment) in a pool the CPU cannot access: the slot reads 0", off, (unsigned long)al); return nil; }
+     unsigned k = (unsigned)(((uintptr_t)(__bridge void *)t >> 4) % TB2_STAGE);
+     if (g_tb2_stage[k].src == t && g_tb2_stage[k].epoch == g_fence + 1) { *rid = g_tb2_stage[k].rid; return g_tb2_stage[k].view; }   // copied for this submission already
+-    while (h > 1 && off + (uint64_t)row * h > src.length) h--;   // as the aligned rows: a last row running past the pool buffer
+     size_t need = (size_t)row * h, n = src.length - off < need ? src.length - off : need;
+     id<MTLBuffer> ab; size_t ao = arena_alloc(need + (al > 256 ? al : 0), &ab); ao = (ao + al - 1) / al * al;
+     memcpy((uint8_t *)ab.contents + ao, (const uint8_t *)src.contents + off, n); memset((uint8_t *)ab.contents + ao + n, 0, need - n);
+@@ -16095,7 +16115,7 @@ static MTLPixelFormat tbuf_view_format(MTLPixelFormat pf, int dpf) {
+ static struct { void *buf; uint64_t off, n, vf, rid; void *v; } g_tb2_gone[TB2_WAYS];
+ static int g_tb2_gone_n;
+ static void tb2_gone_clear(void) {
+-    for (int i = 0; i < TB2_WAYS; i++) if (g_tb2_gone[i].v) { defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); }
++    for (int i = 0; i < TB2_WAYS; i++) if (g_tb2_gone[i].v) { tb2_retire(g_tb2_gone[i].v, g_tb2_gone[i].buf); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); }
+     g_tb2_gone_n = 0;
+ }
+ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller holds g_rmu
+@@ -16104,7 +16124,7 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
+     for (int i = 0; i < TB2_WAYS && nb > 0; i++) {
+         if (!g_tb2_gone[i].v) continue;
+         for (int j = 0; j < nb; j++) if (g_tb2_gone[i].buf == bufs[j]) {
+-            defer_obj_release((__bridge id)g_tb2_gone[i].v); CFRelease(g_tb2_gone[i].v); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); g_tb2_gone_n--;
++            tb2_retire(g_tb2_gone[i].v, g_tb2_gone[i].buf); memset(&g_tb2_gone[i], 0, sizeof g_tb2_gone[i]); g_tb2_gone_n--;
+             break;
+         }
+     }
+@@ -16164,8 +16184,8 @@ static void big_drop_chunk_textures(NSArray<id<MTLBuffer>> *old_bufs, int gpu_dr
+         vc_set *s = g_vc.vals[i];
+         if (!s) { i++; continue; }
+         uint64_t a; memcpy(&a, g_vc.keys + (size_t)i * 8, 8);
+-        id<MTLBuffer> rb = s->rows ? tex_root_buf((__bridge id)s->rows) : nil;
+-        if ((dropped_objs && CFSetContainsValue(dropped_objs, (const void *)(uintptr_t)a)) || (rb && CFSetContainsValue(buf_set, (__bridge const void *)rb))) {
++        const void *rb = s->rows ? s->rows_src : NULL;
++        if ((dropped_objs && CFSetContainsValue(dropped_objs, (const void *)(uintptr_t)a)) || (rb && CFSetContainsValue(buf_set, rb))) {
+             nvn_hm_del(&g_vc, &a);
+             vc_set_free(s);
+             continue;
+@@ -16304,7 +16324,7 @@ static void big_prepare_gmem(void) {
+     uint64_t ra = vc_addr(root); vc_set *s = nvn_hm_get(&g_vc, &ra);   // kept with the buffer texture the rows are of
+     if (s && s->rows) {   // the rows hold what the buffer they view holds, whichever descriptor asks: Unreal Engine 5.4's vertex factories register new ones over the same memory, and comparing the texture as well made a new view per bind (Yoshi and the Mysterious Book: 14.7 million over 14.8 million binds)
+         id<MTLTexture> rv = (__bridge id<MTLTexture>)s->rows;
+-        if (rv.buffer == buf && rv.bufferOffset == goff && rv.pixelFormat == vf && s->rows_n == gn) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
++        if (s->rows_src == gbuf && s->rows_off == goff && rv.pixelFormat == vf && s->rows_n == gn) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
+     }
+     NSUInteger al = tbuf_align([g_dev minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat]);
+     int rows = buf && bw == 1 && bh == 1 && nvn_tbuf_rows((uint32_t)gn, bpb, (uint32_t)al, &w, &h, &row);
+@@ -16316,17 +16336,34 @@ static void big_prepare_gmem(void) {
+         if (!g_tb2_fail++) MLOG("[RED] texture buffer (texture ID %d, %llu elements of format %#x at pool offset %llu) has no 2D-row form for a wrapped 1D fetch: the slot reads 0", tid, (unsigned long long)gn, tt->d.format, (unsigned long long)goff);
+         return nil;
+     }
+-    while (h > 1 && goff + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
++    // The rows are whole, the elements need not fill the last one, and a pool may end with them: Metal refuses a view past the buffer, so the rows are then of a second mapping of the same
++    // pages with zeros after them. Dropping the row instead lost the elements in it (The Adventures of Elliot: The Millennium Tales: the last 7,380 vertex tangents of a floor)
++    id<MTLBuffer> vb = buf; size_t voff = (size_t)goff;
++    if (goff + (uint64_t)row * h > buf.length) {
++        id<MTLBuffer> ab = nvn_rows_alias(g_dev, buf, (size_t)goff, (size_t)row * h, &voff);
++        if (ab) {
++            int had_alias = (resource_vis() & MTL4VisibilityOptionResourceAlias) != 0;
++            NvRowsAlias *tok = [NvRowsAlias new]; tok->src = buf;
++            atomic_fetch_add(&g_rows_alias_n, 1);
++            objc_setAssociatedObject(ab, &g_tb2_src_key, tok, OBJC_ASSOCIATION_RETAIN);
++            vb = ab; res_add(ab);
++            if (!had_alias && g_cb_enc) [(id<MTL4CommandEncoder>)g_cb_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
++        } else {
++            RED_ONCE(194, "the last 2D row of a texture buffer (%ux%u, row %u) ends past its pool's buffer (offset %#llx of %#lx), which cannot be mapped again: its elements read 0", w, h, row, (unsigned long long)goff, (unsigned long)buf.length);
++            while (h > 1 && goff + (uint64_t)row * h > buf.length) h--;
++            if (goff + (uint64_t)row * h > buf.length) return nil;
++        }
++    }
+     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:vf width:w height:h mipmapped:NO];
+-    d.resourceOptions = buf.resourceOptions; d.usage = MTLTextureUsageShaderRead;
+-    id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:goff bytesPerRow:row];
+-    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %llu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long long)goff); return nil; }
++    d.resourceOptions = vb.resourceOptions; d.usage = MTLTextureUsageShaderRead;
++    id<MTLTexture> v = [vb newTextureWithDescriptor:d offset:voff bytesPerRow:row];
++    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %llu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long long)goff); if (vb != buf) defer_obj_release(vb); return nil; }
+     if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %llu elements; first case)", w, h, row, tid, (unsigned long long)gn);
+     res_add(v);
+     *rid = v.gpuResourceID._impl; g_tb2_binds++;
+-    if ((s = vc_set_for(root, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_rid = *rid; s->rows_n = gn; }
++    if ((s = vc_set_for(root, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_src = gbuf; s->rows_off = goff; s->rows_rid = *rid; s->rows_n = gn; }
+     else {   // a texture the owner no longer holds: kept by what they view, which descriptors of other textures over the same memory share
+-        if (g_tb2_gone[gi].v) { defer_obj_release((__bridge id)g_tb2_gone[gi].v); CFRelease(g_tb2_gone[gi].v); }
++        if (g_tb2_gone[gi].v) tb2_retire(g_tb2_gone[gi].v, g_tb2_gone[gi].buf);
+         else g_tb2_gone_n++;
+         g_tb2_gone[gi].buf = gbuf; g_tb2_gone[gi].off = goff; g_tb2_gone[gi].n = gn; g_tb2_gone[gi].vf = gvf; g_tb2_gone[gi].rid = *rid; g_tb2_gone[gi].v = (void *)CFBridgingRetain(v);
+     }
+diff --git a/dm/gfx/nvn/nvn_rows.h b/dm/gfx/nvn/nvn_rows.h
+new file mode 100644
+index 0000000..2339656
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_rows.h
+@@ -0,0 +1,29 @@
++// The memory behind a texture buffer's 2D rows (nvn_mtl.m tbuf_as_2d) when the last row ends past the pool's buffer; used by nvn_mtl.m and tests/t_tbuf2d.m
++#pragma once
++#import <Metal/Metal.h>
++#include <mach/mach.h>
++#include <stdint.h>
++#include <sys/mman.h>
++#include <unistd.h>
++// A buffer over the same pages as [off, end of src), followed by zero pages up to need bytes from off; *at is where off lies in it. The pages are mapped a second time, not copied, so what
++// the CPU or the GPU writes to the pool is read here too. For reading only. nil when src has no page-aligned CPU mapping (private storage) or the system refuses one
++static inline id<MTLBuffer> nvn_rows_alias(id<MTLDevice> dev, id<MTLBuffer> src, size_t off, size_t need, size_t *at) {
++    if (!dev || !src || !need || !at || src.storageMode == MTLStorageModePrivate || off >= src.length) return nil;
++    size_t pg = (size_t)getpagesize(), lo = off & ~(pg - 1), rel = off - lo;
++    if (rel > SIZE_MAX - need || rel + need > SIZE_MAX - (pg - 1) || src.length - lo > SIZE_MAX - (pg - 1)) return nil;
++    size_t real = (src.length - lo + pg - 1) & ~(pg - 1), len = (rel + need + pg - 1) & ~(pg - 1);
++    uintptr_t from = (uintptr_t)src.contents;
++    if (!from || from % pg) return nil;
++    if (real > len) real = len;
++    vm_address_t base = 0, to; vm_prot_t cur = 0, max = 0;
++    if (vm_allocate(mach_task_self(), &base, len, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return nil;
++    to = base;
++    id<MTLBuffer> b = nil;
++    // Writable, as the pool's own pages may be write-protected by the dirty tracker, which this mapping leaves alone
++    if (vm_remap(mach_task_self(), &to, real, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(), (vm_address_t)(from + lo), FALSE, &cur, &max, VM_INHERIT_NONE) == KERN_SUCCESS
++        && !mprotect((void *)base, len, PROT_READ | PROT_WRITE))
++        b = [dev newBufferWithBytesNoCopy:(void *)base length:len options:src.resourceOptions deallocator:^(void *p, NSUInteger n) { vm_deallocate(mach_task_self(), (vm_address_t)p, n); }];
++    if (!b) { vm_deallocate(mach_task_self(), base, len); return nil; }
++    *at = rel;
++    return b;
++}
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 4d307c4..1136a0c 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -286,7 +286,7 @@ t_builtin: t_builtin.m ../nvn/nvn_builtin.h ../nvn/host_msl.m $(MSL_H)
+ 	clang -O1 -g -Wall -I$(dir $(MSL_H)) -fobjc-arc -o $@ t_builtin.m ../nvn/host_msl.m -framework Metal -framework Foundation
+ t_vin: t_vin.m
+ 	clang -O1 -g -Wall -fobjc-arc -o $@ t_vin.m -framework Metal -framework Foundation
+-t_tbuf2d: t_tbuf2d.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h
++t_tbuf2d: t_tbuf2d.m ../nvn/nvn_tex.c ../nvn/nvn_tex.h ../nvn/nvn_rows.h
+ 	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf2d.m ../nvn/nvn_tex.c -framework Metal -framework Foundation
+ t_tbuf_align: t_tbuf_align.m
+ 	clang -O1 -g -Wall -fobjc-arc -o $@ t_tbuf_align.m -framework Metal -framework Foundation
+diff --git a/dm/gfx/tests/t_tbuf2d.m b/dm/gfx/tests/t_tbuf2d.m
+index 679c471..9c81e6f 100644
+--- a/dm/gfx/tests/t_tbuf2d.m
++++ b/dm/gfx/tests/t_tbuf2d.m
+@@ -1,11 +1,13 @@
+ // A texture buffer read through a slot the translator made a 2D read of wrapped 1D fetches (InstEmitTexture.cs nxnative: x & 0x3FFF, x >> 14): nvn_mtl.m tbuf_as_2d binds a linear
+ // 2D texture of 16384-texel rows (nvn_tbuf_rows) over the same buffer bytes. Checks, for element counts from 1 to 1,048,576, pool offsets at the linear-texture alignment and two
+ // formats, that every element read through the alias at the wrapped address equals the texture_buffer view's read and the memory itself; and that a one-row 2D texture (how the
+-// host creates a 1D texture) reads the same at x & 0x3FFF, x >> 14 as at (x, 0)
++// host creates a 1D texture) reads the same at x & 0x3FFF, x >> 14 as at (x, 0). And that rows whose last one ends past the pool's buffer (nvn_rows_alias) read every element, also those
++// written after the mapping was made, and 0 past the pool
+ #import <Metal/Metal.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include "../nvn/nvn_tex.h"
++#include "../nvn/nvn_rows.h"
+ 
+ static const char *k_msl =
+     "#include <metal_stdlib>\nusing namespace metal;\n"
+@@ -63,6 +65,37 @@ int main(void) {
+         check("a 16384-wide one-row 2D texture (a 1D texture) reads the same at the wrapped address", bad < 0, "differs");
+         free(v);
+     }
++    for (int oi = 0; oi < 2; oi++) {   // a pool that ends with the texture buffer, before its last row does (The Adventures of Elliot: 924,884 RGBA8 elements in a pool of 0x388000 bytes)
++        const uint32_t n = 924884; size_t pg = (size_t)getpagesize(), off = oi ? 256 : 0, len = (off + (size_t)n * 4 + pg - 1) & ~(pg - 1), at = 0; uint32_t w, h, row;
++        nvn_tbuf_rows(n, 4, 256, &w, &h, &row);
++        vm_address_t pool = 0; vm_allocate(mach_task_self(), &pool, len, VM_FLAGS_ANYWHERE);
++        uint32_t *v = (uint32_t *)(pool + off);
++        for (uint32_t i = 0; i < n; i++) v[i] = i * 2654435761u ^ 5;
++        id<MTLBuffer> b = [dev newBufferWithBytesNoCopy:(void *)pool length:len options:MTLResourceStorageModeShared deallocator:nil];
++        check("the last row ends past the pool", off + (size_t)row * h > len, "the case does not test it");
++        mprotect((void *)pool, len, PROT_READ);   // as the dirty tracker leaves an uploaded pool
++        id<MTLBuffer> a = nvn_rows_alias(dev, b, off, (size_t)row * h, &at);
++        mprotect((void *)pool, len, PROT_READ | PROT_WRITE);
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:w height:h mipmapped:NO]; d.resourceOptions = a.resourceOptions; d.usage = MTLTextureUsageShaderRead;
++        id<MTLTexture> t = a ? [a newTextureWithDescriptor:d offset:at bytesPerRow:row] : nil;
++        if (!t) { check("rows of a second mapping", 0, "not created"); vm_deallocate(mach_task_self(), pool, len); continue; }
++        v[n - 1] = 0xC0FFEE;   // the CPU, after the mapping
++        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++        [be fillBuffer:b range:NSMakeRange(off + (size_t)(n - 3) * 4, 4) value:0x5A]; [be endEncoding];   // the GPU, through the pool's own buffer
++        [cb commit]; [cb waitUntilCompleted];
++        uint32_t all = w * h; id<MTLBuffer> o = [dev newBufferWithLength:(size_t)all * 32 options:MTLResourceStorageModeShared];
++        cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
++        [ce setComputePipelineState:p1]; [ce setTexture:t atIndex:1]; [ce setBuffer:o offset:0 atIndex:0]; [ce setBytes:&all length:4 atIndex:1];
++        [ce dispatchThreads:MTLSizeMake(all, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)]; [ce endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        const uint32_t *r = o.contents; int bad = -1, tail = -1; uint32_t inpool = (uint32_t)((len - off) / 4);
++        for (uint32_t i = 0; i < n && bad < 0; i++) if (r[8 * i + 4] != v[i]) bad = (int)i;
++        for (uint32_t i = inpool; i < all && tail < 0; i++) if (r[8 * i + 4]) tail = (int)i;
++        char det[96]; snprintf(det, sizeof det, "element %d", bad >= 0 ? bad : tail);
++        check(oi ? "last row past the pool, at an offset: every element, CPU and GPU writes" : "last row past the pool: every element, CPU and GPU writes", bad < 0 && r[8 * (n - 1) + 4] == 0xC0FFEE && r[8 * (n - 3) + 4] == 0x5A5A5A5A, det);
++        check("0 past the pool", tail < 0, det);
++        t = nil; a = nil; b = nil;
++        vm_deallocate(mach_task_self(), pool, len);
++    }
+     printf("== %d checks, %d failed ==\n", g_n, g_fail);
+     return g_fail != 0;
+ }
+diff --git a/dm/gfx/tests/t_tbuf_live.m b/dm/gfx/tests/t_tbuf_live.m
+index bbd5378..ea43490 100644
+--- a/dm/gfx/tests/t_tbuf_live.m
++++ b/dm/gfx/tests/t_tbuf_live.m
+@@ -122,6 +122,38 @@ static void row_case(id<MTLLibrary> library) {
+         CHECK(good, "live row addressing carries the offset across the 16384-texel boundary");
+     }
+     P(nvnTextureFinalize)(&texture);
++    // A tightly sized pool whose last 2D row overhangs the pool buffer (nvn_rows_alias): intra-submission GPU writes into the pool must be visible through the aliased row view
++    {   size_t page = (size_t)getpagesize(), tail_len = (0x14000 + page - 1) & ~(page - 1);
++        uint8_t *tail_mem = mmap(NULL, tail_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        require(tail_mem != MAP_FAILED, "overhanging row pool storage allocates");
++        NVNmemoryPool tail_pool; NVNmemoryPoolBuilder tpb = {0};
++        P(nvnMemoryPoolBuilderSetDefaults)(&tpb); P(nvnMemoryPoolBuilderSetDevice)(&tpb, &device);
++        P(nvnMemoryPoolBuilderSetStorage)(&tpb, tail_mem, tail_len);
++        P(nvnMemoryPoolBuilderSetFlags)(&tpb, 0x24);
++        require(P(nvnMemoryPoolInitialize)(&tail_pool, &tpb), "overhanging row pool initializes");
++        NVNbufferAddress tail_base = P(nvnMemoryPoolGetBufferAddress)(&tail_pool);
++        texture_init_n(&texture, &tail_pool, 0, (unsigned)(tail_len / 4));
++        memset(memory + OUTPUT, 0xcd, COUNT * 8);
++        P(nvnMemoryPoolFlushMappedRange)(&pool, OUTPUT, COUNT * 8);
++        P(nvnCommandBufferBeginRecording)(&command);
++        for (int v = 0; v < 2; v++) {
++            P(nvnCommandBufferCopyBufferToBuffer)(&command, base + (v ? SECOND : FIRST), tail_base + 4 * 16380, COUNT * 4, 0);
++            bind_reader(v * COUNT * 4);
++        }
++        gated_submit(P(nvnCommandBufferEndRecording)(&command));
++        CHECK(atomic_load(&g_rows_alias_n) > 0, "overhanging last row created a live row-alias buffer");
++        for (int v = 0; v < 2; v++) {
++            int good = 1; for (int i = 0; i < COUNT; i++) good &= ((uint32_t *)(memory + OUTPUT))[v * COUNT + i] == literal(v, i);
++            CHECK(good, v ? "aliased last row sees later intra-submission GPU writes" : "aliased last row reads initial intra-submission GPU writes");
++        }
++        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&tail_pool);
++        P(nvnCommandBufferBeginRecording)(&command);
++        P(nvnCommandBufferCopyBufferToBuffer)(&command, base + FIRST, base + OUTPUT, 4, 0);
++        gated_submit(P(nvnCommandBufferEndRecording)(&command));
++        defer_drain_wait(); res_commit();
++        CHECK(atomic_load(&g_rows_alias_n) == 0, "finalizing overhanging row pool releases its alias buffer");
++        munmap(tail_mem, tail_len);
++    }
+     compiled->sh[5] = shader;
+     NVNmemoryPool private_pool; NVNmemoryPoolBuilder pb = {0};
+     P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetDevice)(&pb, &device);
+diff --git a/dm/gfx/tests/t_vc_lifetime.m b/dm/gfx/tests/t_vc_lifetime.m
+index 4a7e009..6835549 100644
+--- a/dm/gfx/tests/t_vc_lifetime.m
++++ b/dm/gfx/tests/t_vc_lifetime.m
+@@ -94,6 +94,30 @@ int main(void) { @autoreleasepool {
+         mtl_reg_tex(2, NULL, NULL); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bpool);
+         CHECK(!cached(root), "the pool's finalization drops them"); }
+ 
++    // An overhanging buffer texture's aliased rows (nvn_rows_alias) are drained immediately by big_drop_chunk_textures -> defer_drain_buffers, releasing the alias buffer and its pool retention
++    {   size_t pg = (size_t)getpagesize(), olen = (0x14000 + pg - 1) & ~(pg - 1);
++        uint8_t *om = mmap(NULL, olen, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (om == MAP_FAILED) abort();
++        pool_t opool = {0}; pool_builder_t opb = {.mem=om, .size=olen, .flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&opool, (const NVNmemoryPoolBuilder *)&opb), "overhanging pool initialized");
++        NVNtextureBuilder ob; NVNtexture otex = {0}; h_nvnTextureBuilderSetDefaults(&ob);
++        h_nvnTextureBuilderSetTarget(&ob, NVN_TEXTURE_TARGET_BUFFER); h_nvnTextureBuilderSetWidth(&ob, (int)(olen / 4)); h_nvnTextureBuilderSetFormat(&ob, NVN_FORMAT_R32F);
++        h_nvnTextureBuilderSetStorage(&ob, (NVNmemoryPool *)&opool, 0);
++        CHECK(h_nvnTextureInitialize(&otex, &ob), "overhanging buffer texture initialized");
++        mtl_reg_tex(3, (const tex_t *)&otex, NULL);
++        mtl_sub_begin(); os_unfair_lock_lock(&g_rmu);
++        id<MTLTexture> ot = tex_by_id(3); uint64_t rid = 0;
++        id<MTLTexture> orows = ot ? tbuf_as_2d(3, ot, tbuf_lead(3, ot), NVN_DPF_FLOAT, &rid, NULL) : nil;
++        os_unfair_lock_unlock(&g_rmu); mtl_wait(mtl_sub_commit(), 5000000000ull);
++        id<MTLBuffer> pbuf = ot.buffer; __weak id<MTLBuffer> weak_alias = orows.buffer;
++        CHECK(orows && pbuf && weak_alias && weak_alias != pbuf && atomic_load(&g_rows_alias_n) == 1, "overhanging buffer texture builds an aliased 2D-row view");
++        orows = nil; ot = nil;
++        big_drop_chunk_textures(@[pbuf], 1);
++        res_commit();
++        CHECK(weak_alias == nil && atomic_load(&g_rows_alias_n) == 0, "big_drop_chunk_textures immediately drains the aliased row view and alias buffer");
++        pbuf = nil;
++        mtl_reg_tex(3, NULL, NULL); h_nvnTextureFinalize(&otex); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&opool);
++        munmap(om, olen); }
++
+     // More objects released between two commits than the owner lists: the commit then checks every texture it keeps, dropping those no longer held and keeping the rest
+     {   MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:4 height:4 mipmapped:NO];
+         id<MTLTexture> x = [g_dev newTextureWithDescriptor:d], y = [g_dev newTextureWithDescriptor:d], noise = [g_dev newTextureWithDescriptor:d];

@@ -1,0 +1,629 @@
+# 1042-nvn-a-converted-shader-that-ends-the-compiler-goes-back-to-its-text
+#
+# Ours. What 0996 left out. Dragon's Dogma 2's pixel shader fbe42941330f4706, converted (AIR), ends Metal's compiler service every time on an A17 Pro (iOS 27.2.1, "Compilation failed due to an
+# interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED"), when its pipeline is made; its Metal text does not. The service takes every compile under way down with it, so an error alone does not say
+# whose death it was, and 0996 noted none: the draws were missing for good, and those of two sound neighbours with them.
+#
+# Change. A pipeline that died at every try (1029: FN_DIED_RETRY_MAX, and for a dispatch CPS_DIED_RETRY_MAX) with a converted shader in it is taken as refused (air_refuse_pipe: the key goes to
+# DM_NVN_AIR_REFUSED, host/0017 asks for the text) when one of its tries died with nothing else being compiled, from its beginning to its end (counted in the gate every compile goes through already,
+# plus ungated ser_beside_enter/leave under g_ser_mu for host/0007 src_compile so Metal source compiles count without blocking behind archive writes).
+#   - One that only died beside others is built again apart (air_alone): one such pipeline at a time, in the background, once no compile is under way if that comes within 5 s (yielding on teardown or
+#     background suspension so no build starts during teardown and background deaths are never blamed). A sound one passes, is drawn, and stays converted. After 4 foreground rounds (16 tries, each with
+#     the retries Metal makes itself), never alone, it is taken as the cause: in a game that never stops compiling the culprit would stay there for good, while an innocent would have to meet a deadly
+#     neighbour 16 times in a row. If that happens it only costs a slower first compile.
+#   - Bounds a play: 16 pipelines noted for a death (AIR_DIED_MAX; the 64 of 0996 count them too), 64 built apart. Past that it is the device (memory, heat) and all goes as before. One shader of the
+#     800 run on the phone did it. Nothing is concluded from a death in the background, where the system ends the service, nor against a shader whose partner is noted already.
+#   - The game's thread waits for none of it: draws are skipped while their pipeline is built apart, without the frame's budget (DM_PSO_NOWAIT_MS), and it no longer builds a noted pipeline itself "for
+#     the message" or steals its queued pso_pend slot (nw_error_take before pso_pend_take_a), which ended the service once more. g_nw_error is cleared on teardown and g_air_sound under g_air_sound_lk.
+#     Where nothing dies: two additions under a lock already held for each compile, one read a submission.
+# No new variable, no new export.
+#
+# Not covered: the pipelines of the rasterizer discard, transform feedback and geometry capture are noted when they died alone, not built apart; a per-vertex mesh pipeline (nvn_pv_mesh.inc) takes its
+# text at the next start; a function specialization lost at every try leaves a shader without its constants, which 0996 already sends back to its text whoever ended the service. air_refuse_pipe and
+# g_air_alone_n bounds are kept lock-free by design (at worst one extra shader noted or a few extra apart builds; avoids a mutex with file I/O on the submit thread).
+# The host series applies on top as before (host/0007 calls ser_beside_enter/leave in src_compile).
+#
+# Tests: t_air_died (new, both compiler paths, a played service, real frames on this Mac's GPU): 43 checks, 45 with the host series. Without the fixes 7 checks fail (and without 1042, 16 of 31 fail).
+# t_air_refused: its frame scaffolding is no longer behind HOST_AIR_TEXT. Not run on an iPhone: this Mac's compiler takes the real shader.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 3011ac0..9d325d5 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -176,9 +176,23 @@ static id missing_pipeline_function(NSString *stage, NSError **out) {
+ static int err_compiler_died(NSError *e);
+ // The pipeline builds are tried again like dev_fn. A caller with a fallback without sparse textures sets t_pso_no_retry around its first try: there the death is the shader's own
+ static _Thread_local int t_pso_no_retry;
++// 1042: a death of the service says something of the pipeline only when nothing else was being compiled: it takes down every compile under way. The error a build ends with is marked (err_own)
++// when one of its tries died like that, with the app in front (in the background the system ends the service itself)
++static __thread int t_ser_alone;   // the last compile this thread ended had no other beside it, from its beginning to its end (ser_compile_leave)
++#define SER_BESIDE_COUNT 1
++static void ser_beside_enter(void); static void ser_beside_leave(void);   // 1042: ungated compiles (e.g. host/0007 src_compile) counted without blocking behind g_ser_want
++static _Atomic int g_present_suspended;
++static char g_err_own;
++static int err_own(NSError *e) { return e && objc_getAssociatedObject(e, &g_err_own); }
++static void err_own_set(NSError *e) { objc_setAssociatedObject(e, &g_err_own, @1, OBJC_ASSOCIATION_RETAIN); }
+ static int pso_retry(id ps, NSError *e, int n) {
+-    if (ps || n == FN_DIED_RETRY_MAX || t_pso_no_retry || !err_compiler_died(e)) return 0;
+-    usleep(50000u << n); return 1;
++    static _Thread_local int alone;
++    if (!n) alone = 0;
++    if (ps || !err_compiler_died(e)) return 0;
++    alone |= t_ser_alone && !atomic_load(&g_present_suspended);
++    if (n < FN_DIED_RETRY_MAX && !t_pso_no_retry) { usleep(50000u << n); return 1; }
++    if (alone) err_own_set(e);
++    return 0;
+ }
+ static id<MTLFunction> dev_fn(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **out) {
+     for (int n = 0;; n++) {
+@@ -4564,9 +4578,11 @@ void mtl_prepare(void) {
+ static void mab_frame(uint64_t f); static void mab_pass(MTL4RenderPassDescriptor *pd);
+ enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
+        MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_KEPT, MLZ_W_N };
++static _Atomic int g_air_sound_n; static void air_sound_take(void);   // 1042
+ void mtl_sub_begin(void) {
+     dm_frame_wg_frame_begin(0);
+     if (dm_frame_deadline_on()) dm_frame_deadline_begin(fdl_now());
++    if (__builtin_expect(atomic_load_explicit(&g_air_sound_n, memory_order_relaxed), 0)) air_sound_take();   // 1042
+     mtl_init(); g_sub_serial++; atomic_store_explicit(&g_sub_serial_pub, g_sub_serial, memory_order_relaxed); g_seg = 0; g_seg_work = 0; g_vis_need = 1; g_fb_tiled_bar = 0;   // until its first samples-passed reset or report (vis_need_scan)
+     g_msf_n = 0;   // 0542: a plan names an op of one submission's command memory (freed after it; a new one can reuse the address)
+     big_retired_chunks_flush();   // buffer-backed textures over chunks retired by lengthening or fallback promotion
+@@ -16371,7 +16387,8 @@ static int lib_copy_mode(void) {
+ // ---------- 0996: a converted library that Metal refuses gives way to the shader's Metal text ----------
+ // The app turns most shaders into .metallib files itself (AIR), and the library then holds no text for them. When Metal refuses one, its library, an entry point or a pipeline made of it, the
+ // shader's key goes to DM_NVN_AIR_REFUSED: the app translates that shader again, as text, into DM_MSL_LEARNED (host/0017 asks for it), and its next build keeps it as text. The text is taken
+-// here as soon as it is there. A compiler service that died says nothing of the shader (err_compiler_died). A wrong picture Metal accepts is not seen here
++// here as soon as it is there. A compiler service that died says nothing of the shader (err_compiler_died), but for a pipeline that ends it by itself (1042, err_own). A wrong picture Metal accepts
++// is not seen here
+ static want_list g_air_refused = WANT_LIST("DM_NVN_AIR_REFUSED");
+ static _Atomic int g_air_refused_n, g_air_refused_pipes;   // in this play
+ static __thread int t_lib_text;   // what lib_or_text gave this thread last is the text of a refused library
+@@ -16384,7 +16401,7 @@ static int air_key(NSString *path, char key[17]) {   // the shader of a library'
+ }
+ static int air_refuse(const char *key, const char *what, NSError *e) {   // 1: noted now
+     const char *list = getenv("DM_NVN_AIR_REFUSED");
+-    if (!list || !*list || err_compiler_died(e) || want_has(&g_air_refused, key)) return 0;
++    if (!list || !*list || (err_compiler_died(e) && !err_own(e)) || want_has(&g_air_refused, key)) return 0;
+     want_note(&g_air_refused, key);
+     int n = atomic_fetch_add(&g_air_refused_n, 1) + 1;
+     if (n <= 32 || !(n & (n - 1))) MLOG("[RED] shader %.16s: Metal refuses its converted %s (%s): it goes back to its Metal text (%d in this play)", key, what, e ? e.localizedDescription.UTF8String : "no reason given", n);
+@@ -16432,18 +16449,75 @@ static int air_refuse(const char *key, const char *what, NSError *e) {   // 1: n
+     if (!lib && err) *err = e;
+     return lib;
+ }
+-// Metal refused a pipeline and does not say which of its shaders it was: every converted one of the two is noted. A sound one kept as text only compiles more slowly the first time
++// ---------- 1042: a converted shader under which Metal's compiler service dies ----------
++// Dragon's Dogma 2's pixel shader fbe42941330f4706, converted, ends the service every time on an A17 Pro (iOS 27.2.1); its text does not. A pipeline that dies at all its tries (1029) is laid to its
++// converted shaders, as a refused one, when it died with no other compile under way (err_own). One that only died beside others goes to air_alone: the pipelines in doubt are built there again
++// one at a time, in the background, each time once no compile is under way if that comes within AIR_CALM_MS. An innocent passes there and keeps its conversion. One that dies at every try of
++// AIR_ROUNDS such rounds (16 tries in all, each with the retries Metal makes itself) is laid to its shaders too: a game that never stops compiling would leave the culprit there for good
++#define AIR_DIED_MAX 16   // pipelines a play: past that it is the device (memory, heat). One shader of the 800 run on the phone did it, so a play that meets 2,000 new ones has 2 or 3
++enum { AIR_ROUNDS = 4, AIR_CALM_MS = 5000 };
++static int g_air_calm_ms = AIR_CALM_MS;   // tests may adjust
++static _Atomic int g_air_died_pipes, g_air_alone_n;   // in this play: those laid to their shaders, those built apart
++static os_unfair_lock g_air_sound_lk = OS_UNFAIR_LOCK_INIT; static NSMutableArray<dispatch_block_t> *g_air_sound;   // what the submit thread does for a pipeline that built after all
++static int air_converted(NvShader *s, char key[17]) {
++    if (!s || s->air_text || strlen(s->key) < 17) return 0;
++    NSString *p = [NSString stringWithFormat:@"%@/%s.metallib", msl_dir_at(s->msl_lib), s->key];
++    return air_key(p, key) && (msl_own(p) || msl_learned(p));
++}
++static int air_noted(NvShader *a, NvShader *b) {   // 1: one of the two is noted already, 0: a converted one, none noted, -1: none is converted, or no app to tell
++    const char *list = getenv("DM_NVN_AIR_REFUSED"); char key[17]; int r = -1;
++    if (list && *list) for (int i = 0; i < 2; i++) if (air_converted(i ? b : a, key)) { if (want_has(&g_air_refused, key)) return 1; r = 0; }
++    return r;
++}
++// Metal refused a pipeline and does not say which of its shaders it was: every converted one of the two is noted. A sound one kept as text only compiles more slowly the first time.
++// 1042: one the service died under only when that is its own doing, a dispatch's once it has no try left, and none beside a noted one, which is the cause
+ static void air_refuse_pipe(NvShader *a, NvShader *b, NSError *e) {
+-    if (!e || err_compiler_died(e) || atomic_load(&g_air_refused_pipes) >= AIR_PIPES_MAX) return;
+-    int n = 0;
+-    for (int i = 0; i < 2; i++) { NvShader *s = i ? b : a;
+-        if (!s || s->air_text || strlen(s->key) < 17) continue;
+-        NSString *p = [NSString stringWithFormat:@"%@/%s.metallib", msl_dir_at(s->msl_lib), s->key]; char key[17];
+-        if (air_key(p, key) && (msl_own(p) || msl_learned(p))) n += air_refuse(key, "pipeline", e);
+-    }
+-    if (n) atomic_fetch_add(&g_air_refused_pipes, 1);
++    int died = err_compiler_died(e), n = 0; char key[17];
++    if (!e || atomic_load(&g_air_refused_pipes) >= AIR_PIPES_MAX) return;
++    if (died && (!err_own(e) || atomic_load(&g_air_died_pipes) >= AIR_DIED_MAX || (a && a->stage == 5 && !a->cps_failed) || air_noted(a, b))) return;
++    for (int i = 0; i < 2; i++) if (air_converted(i ? b : a, key)) n += air_refuse(key, died ? "pipeline, which ends its compiler service" : "pipeline", e);
++    if (n) { atomic_fetch_add(&g_air_refused_pipes, 1); if (died) atomic_fetch_add(&g_air_died_pipes, 1); }
++}
++static int air_doubt(NvShader *a, NvShader *b, NSError *e) {   // whether the pipeline is to be built again apart (air_alone)
++    return err_compiler_died(e) && !err_own(e) && atomic_load(&g_air_died_pipes) < AIR_DIED_MAX && atomic_load(&g_air_alone_n) < AIR_PIPES_MAX && !air_noted(a, b);
++}
++static int air_stop(void) { return atomic_load(&g_warm_stop) || atomic_load(&g_gfx_teardown); }
++static void ser_calm(int ms);
++static void air_alone(NvShader *a, NvShader *b, NSError *first, id (^build)(NSError **), void (^done)(id ps, NSError *e)) {   // done, in the background: the pipeline, or its last error
++    static dispatch_queue_t q; static dispatch_once_t once;   // serial: the pipelines in doubt are never beside one another
++    dispatch_once(&once, ^{ q = dispatch_queue_create("dm.nvn.pso-alone", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
++    atomic_fetch_add(&g_air_alone_n, 1);
++    bg_async(q, ^{
++        NSError *e = first; id ps = nil; int n = 0;
++        while (n < AIR_ROUNDS && !ps && err_compiler_died(e) && !err_own(e) && !air_noted(a, b) && !air_stop()) {
++            if (atomic_load(&g_present_suspended)) { usleep(20000); continue; }
++            ser_calm(g_air_calm_ms);
++            if (air_stop()) break;
++            if (atomic_load(&g_present_suspended)) continue;
++            e = nil; ps = build(&e);
++            if (!atomic_load(&g_present_suspended) && !air_stop()) n++;
++        }
++        if (!ps && n == AIR_ROUNDS && err_compiler_died(e) && !atomic_load(&g_present_suspended) && !air_stop()) err_own_set(e);
++        MLOG("pipeline of %s and %s: the compiler service died under it beside other compiles; built again apart: %s (%d rounds)", a ? a->key : "-", b ? b->key : "-", ps ? "sound" : e.localizedDescription.UTF8String, n);
++        if (!ps) air_refuse_pipe(a, b, e);
++        done(ps, e);
++    });
++}
++// A pipeline built apart whose failure the submit thread had already kept: undo, run there at the next submission, forgets it, and its next draw or dispatch asks Metal's cache for it
++static void air_sound(dispatch_block_t undo) {
++    os_unfair_lock_lock(&g_air_sound_lk); if (!g_air_sound) g_air_sound = [NSMutableArray array]; [g_air_sound addObject:[undo copy]]; os_unfair_lock_unlock(&g_air_sound_lk);
++    atomic_store(&g_air_sound_n, 1);
++}
++static void air_sound_take(void) {
++    atomic_store(&g_air_sound_n, 0);
++    os_unfair_lock_lock(&g_air_sound_lk); NSArray<dispatch_block_t> *all = g_air_sound; g_air_sound = nil; os_unfair_lock_unlock(&g_air_sound_lk);
++    for (dispatch_block_t undo in all) undo();
++}
++static void air_refused_teardown(void) {
++    want_forget(&g_air_refused); atomic_store(&g_air_refused_n, 0); atomic_store(&g_air_refused_pipes, 0);
++    atomic_store(&g_air_died_pipes, 0); atomic_store(&g_air_alone_n, 0); atomic_store(&g_air_sound_n, 0);
++    os_unfair_lock_lock(&g_air_sound_lk); g_air_sound = nil; os_unfair_lock_unlock(&g_air_sound_lk);   // 1042
+ }
+-static void air_refused_teardown(void) { want_forget(&g_air_refused); atomic_store(&g_air_refused_n, 0); atomic_store(&g_air_refused_pipes, 0); }
+ #define lib_from_file lib_or_text   // for every reader below
+ #undef MTLCompileOptions   // engine-patches/0535: the span paches/0007's src_compile lands in ends here
+ // NVN depth mode (nvnDeviceSetDepthMode): every vertex library has two entry points (dmsh_entry.py vs_depth): main0 rewrites z for the GL convention (near = -w, NVN's default),
+@@ -22896,6 +22970,9 @@ @implementation WarmPrepareState @end
+ static _Atomic uint64_t g_ser_game_ns;   // when a compile the game asked for last began or ended
+ static WarmPrepareState *g_ser_left;   // 0995: the workers the player's skip left in Metal after g_prepare_cut_ms (g_ser_mu): their compiles may be sound, so a write waits for them (ser_begin_quiet)
+ static int g_ser_yield, g_ser_gated;   // writes waiting for a quiet moment; compiles a write holds back, until they have gone on (g_ser_mu)
++static uint64_t g_ser_begun; static int g_ser_beside; static __thread uint64_t t_ser_first;   // 1042: compiles begun so far, ungated compiles under way (host/0007 src_compile; g_ser_mu); this thread's number among them, 0 when it began beside another
++static void ser_beside_enter(void) { pthread_mutex_lock(&g_ser_mu); g_ser_begun++; g_ser_beside++; pthread_mutex_unlock(&g_ser_mu); }
++static void ser_beside_leave(void) { pthread_mutex_lock(&g_ser_mu); g_ser_beside--; pthread_mutex_unlock(&g_ser_mu); }
+ // Whether a compile runs on the SUBMIT path (engine-patches/0504, review L6): the stall watchdog does not count seconds in which one does. A compile is on that path when its thread is inside a
+ // graphics API call (dm_host_work, set by gfx_enter) or is the encode thread; the prewarm head and tail, the archive's queue and the Metal 4 harvesters are not (their threads are not)
+ static __thread unsigned t_fg_bits;   // one bit per nested compile of this thread, 1 when it was on the submit path
+@@ -22917,6 +22994,7 @@ static void ser_compile_enter(int plain) {
+         ws->ser_active++;
+         if (ws->ser_detached) g_ser_detached_compiles++;
+     }
++    g_ser_begun++; t_ser_first = g_ser_compiles || g_ser_beside ? 0 : g_ser_begun;   // 1042
+     g_ser_compiles++; g_ser_plain += plain; pthread_mutex_unlock(&g_ser_mu);
+ }
+ static void ser_compile_begin(void) { ser_compile_enter(0); }
+@@ -22930,6 +23008,7 @@ static void ser_compile_leave(int plain) {
+         ws->ser_active--;
+         if (ws->ser_detached) g_ser_detached_compiles--;
+     }
++    t_ser_alone = t_ser_first && t_ser_first == g_ser_begun;   // 1042: nothing else began since
+     g_ser_plain -= plain;
+     if (--g_ser_compiles <= g_ser_detached_compiles && (g_ser_want || g_ser_yield)) pthread_cond_broadcast(&g_ser_cv);
+     pthread_mutex_unlock(&g_ser_mu);
+@@ -22984,6 +23063,11 @@ static void ser_behind_yield(void) {
+     while ((g_ser_yield || g_ser_want) && !atomic_load(&g_warm_stop) && !atomic_load(&g_gfx_teardown)) { struct timespec rel = {0, 100 * NSEC_PER_MSEC}; pthread_cond_timedwait_relative_np(&g_ser_cv, &g_ser_mu, &rel); }
+     pthread_mutex_unlock(&g_ser_mu);
+ }
++static void ser_calm(int ms) {   // 1042: until no compile is under way, ms at most (a background thread); nothing is held back for it
++    pthread_mutex_lock(&g_ser_mu);
++    for (uint64_t t0 = bp_now(); (g_ser_compiles > g_ser_detached_compiles || g_ser_beside || g_ser_want) && bp_now() - t0 < (uint64_t)ms * NSEC_PER_MSEC && !air_stop() && !atomic_load(&g_present_suspended); ) { struct timespec rel = {0, 2 * NSEC_PER_MSEC}; pthread_cond_timedwait_relative_np(&g_ser_cv, &g_ser_mu, &rel); }
++    pthread_mutex_unlock(&g_ser_mu);
++}
+ // An optional windowed write must be ready to serialize now. Leave the current period in place if play has resumed or any compile is still under way.
+ static int ser_try_begin(void) {
+     pthread_mutex_lock(&g_ser_mu);
+@@ -25339,17 +25423,25 @@ static dispatch_queue_t nw_queue(void) {
+         for (int i = 0; i < nq; i++) q[i] = dispatch_queue_create("dm.nvn.pso-nowait", a); });
+     return q[atomic_fetch_add_explicit(&next, 1, memory_order_relaxed) % (unsigned)nq];
+ }
++// 1042: g_nw_apart while the pipeline is built apart (air_alone): its draws are skipped without a wait. An NSError once its shaders are noted: the draw takes it (nw_error_take) and does not build
++// the pipeline itself, which would end the service again, with whatever is being compiled then
++static NSNumber *g_nw_apart; static NSError *g_nw_error;   // the latter on the submit thread
++static NSError *nw_error_take(void) { NSError *e = g_nw_error; g_nw_error = nil; return e; }
++static void nw_put(NSData *kd, id v) { pthread_mutex_lock(&g_nw_mu); g_nw[kd] = v; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu); }
++static id nw_failure(NvShader *vs, NvShader *fs, NSError *e) { if (!err_compiler_died(e)) return g_nw_failed; air_refuse_pipe(vs, fs, e); return air_noted(vs, fs) > 0 ? (id)e : (id)g_nw_failed; }
+ static id<MTLRenderPipelineState> pso_nw_get(const pso_key *k, NvShader *vs, NvShader *fs, id<MTLFunction> mfn, int *fresh) {   // the submit thread. mfn: k is a pipeline of nvn_pv_mesh.inc with that mesh function
+     static dispatch_once_t once;
+-    dispatch_once(&once, ^{ g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; });
++    dispatch_once(&once, ^{ g_nw = [NSMutableDictionary dictionary]; g_nw_failed = @0; g_nw_apart = @1; });
+     NSData *kd = [NSData dataWithBytes:k length:sizeof *k]; *fresh = 0;
+     pthread_mutex_lock(&g_nw_mu); id v = g_nw[kd];
+     if (!v) {
+         g_nw[kd] = NSNull.null; *fresh = 1;
+         MTLRenderPipelineDescriptor *d = mfn ? nil : pso_desc(k, vs, fs, nil, 0); uint64_t off = mfn ? 0 : pso_off(k, fs, 0); pso_key kc = *k;
+         bg_async(nw_queue(), ^{
+-            NSError *e = nil; id<MTLRenderPipelineState> built = mfn ? pv_mesh_build(&kc, vs, fs, mfn, &e, NULL) : pso_build(d, off, &e);
+-            pthread_mutex_lock(&g_nw_mu); g_nw[kd] = built ? (id)built : (id)g_nw_failed; pthread_cond_broadcast(&g_nw_cv); pthread_mutex_unlock(&g_nw_mu);
++            id (^build)(NSError **) = ^id(NSError **x) { return mfn ? pv_mesh_build(&kc, vs, fs, mfn, x, NULL) : pso_build(d, off, x); };
++            NSError *e = nil; id built = build(&e);
++            if (built || !air_doubt(vs, fs, e)) { nw_put(kd, built ?: nw_failure(vs, fs, e)); return; }
++            nw_put(kd, g_nw_apart); air_alone(vs, fs, e, build, ^(id ps, NSError *x) { nw_put(kd, ps ?: nw_failure(vs, fs, x)); });
+         });
+         v = NSNull.null;
+     }
+@@ -25360,8 +25452,10 @@ static dispatch_queue_t nw_queue(void) {
+             struct timespec rel = {(time_t)((until - now) / 1000000000ull), (long)((until - now) % 1000000000ull)}; pthread_cond_timedwait_relative_np(&g_nw_cv, &g_nw_mu, &rel); }
+         v = g_nw[kd]; nw_spend_ns(bp_now() - t0);
+     }
++    if (v == g_nw_apart) v = NSNull.null;   // 1042
+     if (v && v != NSNull.null) [g_nw removeObjectForKey:kd];   // built (the draw puts it in g_pso), or failed (its draw builds it and reports the failure)
+     pthread_mutex_unlock(&g_nw_mu);
++    if ([v isKindOfClass:NSError.class]) { g_nw_error = v; v = g_nw_failed; }   // 1042
+     if (v == g_nw_failed) { *fresh = -1; return nil; }
+     return v == NSNull.null ? nil : v;
+ }
+@@ -25481,13 +25575,16 @@ static int pso_skip_safe(NvProg *pr) {
+             if (uw <= 8) MLOG("[pso] skip refused (unsafe side-effect/depth pass): vs=%s fs=%s", vs->key, fs ? fs->key : "-");
+         }
+     }
+-    if (!ps && !took) {
++    NSError *dead = nw_error_take();   // 1042: take before pso_pend_take_a so a noted killer does not steal a queued build
++    if (!ps && !took && !dead) {
+         ps = g_pso_lmap ? nil : pso_pend_take_a(&k, &archived);
+         if (ps) g_pp_taken++;
+     } else if (took && ps) g_pp_taken++;
+-    if (!ps) {
+-        MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, g_pso_fsfn, g_pso_lmap != NULL);
+-        ps = pso_build_ex_a(d, pso_off(&k, fs, g_pso_lmap != NULL), &e, 1, &archived);
++    if (!ps && dead) e = dead;
++    else if (!ps) {
++        MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, g_pso_fsfn, g_pso_lmap != NULL); uint64_t off = pso_off(&k, fs, g_pso_lmap != NULL);
++        ps = pso_build_ex_a(d, off, &e, 1, &archived);
++        if (!ps && air_doubt(vs, fs, e)) air_alone(vs, fs, e, ^id(NSError **x) { return pso_build(d, off, x); }, ^(id p, NSError *x) { (void)x; if (p) air_sound(^{ hm_del_id(&g_pso_fail, &k); }); });   // 1042
+     }
+     if (!took && !fast) {   // the draw waited for a compile (built here, made from its queued build, or waited for its running build)
+         uint64_t w = bp_now() - bt - (g_pt_pred_ns - pred0); g_pw_n[why]++; g_pw_ns[why] += w;
+@@ -39738,6 +39835,7 @@ static uint64_t loop_state(NvShader *cs) {
+             MLOG("[RED] failed to create compute pipeline for %s: %s (%s)", cs->key, e.localizedDescription.UTF8String,
+                  retry ? "this dispatch is skipped, a later dispatch can retry"
+                        : interrupted ? "compiler service died repeatedly, its dispatches are skipped" : "its dispatches are skipped");
++            if (!retry && !cs->builtin && air_doubt(cs, nil, e)) air_alone(cs, nil, e, ^id(NSError **x) { return cps_new_b(cs->fn, off, x); }, ^(id p, NSError *x) { (void)x; if (p) air_sound(^{ cs->cps_failed = cs->cps_died_retries = 0; }); });   // 1042
+             return nil;
+         }
+         cs->cps_died_retries = 0;
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+index f96fdc6..5ff0491 100644
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -275,7 +275,7 @@ static id<MTLRenderPipelineState> pv_mesh_pso(NvProg *pr) {
+             ps = pso_nw_draw(&k, vs, fs, mfn, 0, &skip);
+             if (skip) { g_bp_pso_ns += bp_now() - t0; g_pvm.later = 1; return nil; }
+         }
+-        if (!ps) ps = pv_mesh_build(&k, vs, fs, mfn, &e, &archived);
++        if (!ps && !(e = nw_error_take())) ps = pv_mesh_build(&k, vs, fs, mfn, &e, &archived);   // 1042
+         g_bp_pso_n++; g_bp_pso_ns += bp_now() - t0;
+         if (ps) {   // the line of the draw's own pipeline: the next start's prewarm builds this one for it (pv_warm_fn), and a GPU with vertex_value that one
+             pso_skey sk; char hex[sizeof sk * 2 + 1]; pso_skey_from(&drawn, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index f7eb148..ef7be85 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -787,6 +787,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     dm_frame_wg_teardown();
+     g_pso_skip_safe_m = -1; atomic_store(&g_nw_unsafe_waits, 0);
+     pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
++    g_nw_error = nil;   // 1042: do not leak an unclaimed failure into the next session
+     atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_aa, -1, memory_order_release);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 9fb0b3f..0739a5b 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -962,6 +962,14 @@ t_air_refused: $(OBJ_DIR)/t/t_air_refused.m.o $(MTL_T_OBJ)
+ .PHONY: check_t_air_refused
+ check_t_air_refused: t_air_refused
+ 	./t_air_refused
++# 1042: Metal's compiler service, played, dies under a converted shader. The Metal 4 path, then the MTLDevice's
++$(OBJ_DIR)/t/t_air_died.m.o: t_air_refused.m
++t_air_died: $(OBJ_DIR)/t/t_air_died.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_air_died
++check_t_air_died: t_air_died
++	./t_air_died
++	DM_PSO_MTL4=0 ./t_air_died
+ # engine-patches-next/0667: the host-level patches' reading of the library (host/0007, 0008). They change a copy of nvn_mtl.m only, so the test needs that copy:
+ # make t_msl_source GAME=... NVN_MTL=<absolute path of the patched nvn_mtl.m> (build-host.sh leaves it in <HOST_WORK>/out-ios/patched-src-ios/dm/gfx/nvn)
+ t_msl_source: t_msl_source.m $(NVN_MTL) $(MTL_T_OBJ)
+diff --git a/dm/gfx/tests/t_air_died.m b/dm/gfx/tests/t_air_died.m
+new file mode 100644
+index 0000000..4198a35
+--- /dev/null
++++ b/dm/gfx/tests/t_air_died.m
+@@ -0,0 +1,263 @@
++// 1042: a converted shader (AIR) under which Metal's compiler service dies goes back to its Metal text; one that died because of a neighbour keeps its conversion. The service is played: a compile of
++// a chosen library ends it, with every compile under way. Real frames, on this Mac's GPU, with the scaffolding of t_air_refused. Synthetic shaders, no game files
++#define main t_air_refused_main
++#include "t_air_refused.m"
++#undef main
++#import <objc/runtime.h>
++
++// ---- the service: one for the process. in: compiles under way; company: a killer waits (100 ms at most) until so many are, so that who dies with it is not a race
++static _Atomic int svc_in, svc_deaths, svc_kills, svc_kills_game, svc_killing, svc_innocents, svc_company = 1; static NSSet<NSString *> *killers;
++static NSError *lost(void) { return [NSError errorWithDomain:@"AGXMetalG16X" code:2 userInfo:@{NSLocalizedDescriptionKey: @"Compilation failed due to an interrupted connection: XPC_ERROR_CONNECTION_INTERRUPTED. This error occurred after multiple retries."}]; }
++static int kills_it(MTL4FunctionDescriptor *d) {
++    if ([d isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) d = ((MTL4SpecializedFunctionDescriptor *)d).functionDescriptor;
++    id<MTLLibrary> l = [d isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? ((MTL4LibraryFunctionDescriptor *)d).library : nil; NSString *t = l ? objc_getAssociatedObject(l, &g_lib_tag) : nil;
++    return t && [killers containsObject:t];
++}
++static int served(int kills) {   // 0: the service died under it
++    int was = svc_deaths; uint64_t t0 = bp_now(); svc_in++;
++    if (kills) {
++        svc_kills++; svc_killing++; svc_kills_game += pthread_main_np() != 0;
++        while (svc_in < svc_company && bp_now() - t0 < 100 * NSEC_PER_MSEC) usleep(200);
++        usleep(1000); svc_deaths++; svc_killing--;
++    } else while (svc_deaths == was && bp_now() - t0 < (svc_killing ? 200 : 10) * NSEC_PER_MSEC) usleep(200);
++    svc_in--; int lives = svc_deaths == was; svc_innocents += !lives && !kills; return lives;
++}
++static IMP was_rps, was_rps4, was_cps;
++static id s_rps(id self, SEL s, MTLRenderPipelineDescriptor *d, NSError **e) __attribute__((ns_returns_retained));
++static id s_rps(id self, SEL s, MTLRenderPipelineDescriptor *d, NSError **e) { if (!served(kills_it(fn4_of(d.fragmentFunction)))) { if (e) *e = lost(); return nil; } return ((id (*)(id, SEL, id, NSError **))was_rps)(self, s, d, e); }
++static id s_rps4(id self, SEL s, MTL4RenderPipelineDescriptor *d, id o, NSError **e) __attribute__((ns_returns_retained));
++static id s_rps4(id self, SEL s, MTL4RenderPipelineDescriptor *d, id o, NSError **e) {
++    if (!served([d isKindOfClass:MTL4RenderPipelineDescriptor.class] && kills_it(d.fragmentFunctionDescriptor))) { if (e) *e = lost(); return nil; } return ((id (*)(id, SEL, id, id, NSError **))was_rps4)(self, s, d, o, e);
++}
++static id s_cps(id self, SEL s, id<MTLFunction> f, NSError **e) __attribute__((ns_returns_retained));
++static id s_cps(id self, SEL s, id<MTLFunction> f, NSError **e) { if (!served(kills_it(fn4_of(f)))) { if (e) *e = lost(); return nil; } return ((id (*)(id, SEL, id, NSError **))was_cps)(self, s, f, e); }
++// other compiles of the process beside the ones under test: n threads that never stop, sound (they only are there) or one that ends the service each time
++static _Atomic int beside_on; static int beside_kills; static dispatch_group_t beside_g;
++static void beside(int n, int deadly) {
++    beside_on = 1; svc_killing += beside_kills = deadly; if (!beside_g) beside_g = dispatch_group_create();
++    for (int i = 0; i < n; i++) dispatch_group_async(beside_g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ while (beside_on) { plain_compile_begin(); usleep(3000 + 1000 * (unsigned)i); if (deadly) svc_deaths++; plain_compile_end(); } });
++    usleep(10000);
++}
++static void beside_end(void) { beside_on = 0; svc_killing -= beside_kills; beside_kills = 0; dispatch_group_wait(beside_g, DISPATCH_TIME_FOREVER); }
++
++static NSString *key_of(const prog_t *p, int i) { uint8_t m[8]; if (!prog_key((prog_t *)p, (unsigned)i, m)) abort(); return [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7]]; }
++static int noted(const prog_t *p, int i) { return [keys() containsString:key_of(p, i)]; }
++static prog_t *killer(int n, int first, int count) {   // its last stage ends the service, each in its own words (Metal shares the functions that say the same). Red, if it ever draws
++    prog_t *p = program(n, first, count, first == 2 ? [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void main0(threadgroup int *g [[threadgroup(0)]]) { g[0] = %d; }\n", n]
++                                                    : fragment("main0", [NSString stringWithFormat:@"1, 0.0%d, 0, 1", n].UTF8String));
++    NSError *e = nil; id<MTLLibrary> l = lib_from_file(file(folder, [key_of(p, count - 1) stringByAppendingString:@"_b.metallib"]), &e); NSString *t = l ? objc_getAssociatedObject(l, &g_lib_tag) : nil;
++    if (!t) abort();
++    killers = [killers ?: [NSSet set] setByAddingObject:t]; svc_kills = svc_kills_game = 0; svc_company = 1; case_(0); return p;
++}
++static prog_t *sound(int n) { return program(n, 0, 2, fragment("main0", [NSString stringWithFormat:@"0, 1, 0.00%02d, 1", n].UTF8String)); }   // green, in its own words too, or its pipeline is another's
++static void until_noted(const prog_t *p, int i, tex_t *rt, int ms) { for (uint64_t t0 = bp_now(); !noted(p, i) && bp_now() - t0 < (uint64_t)ms * NSEC_PER_MSEC; usleep(2000)) @autoreleasepool { (void)frame(p, NULL, rt); } }
++static uint32_t with_text(const prog_t *p, tex_t *rt) {   // the app lays the text of the program's refused shaders: in the same play with the host series, else at the next one
++#ifdef HOST_AIR_TEXT
++    for (int i = 0; i < 50 && asked.count < (NSUInteger)p->nstage; i++) @autoreleasepool { (void)frame(p, NULL, rt); }
++    app_lays(); return settled(p, NULL, rt, GREEN, 4000);
++#else
++    for (int i = 0; i < (int)p->nstage; i++) if (noted(p, i)) put(learned, [key_of(p, i) stringByAppendingString:@"_b.metal"], app_text[stage_of_key[key_of(p, i)].intValue]);
++    air_refused_teardown(); [g_shcache removeAllObjects]; return settled(again(p), NULL, rt, GREEN, 4000);
++#endif
++}
++
++int main(void) { @autoreleasepool {
++    char tmp[] = "/tmp/t_air_died.XXXXXX"; if (!mkdtemp(tmp)) return 2;
++    NSString *root = @(tmp); folder = file(root, @"msl"); learned = file(root, @"learned"); list = file(root, @"air_refused.txt");
++    for (NSString *d in @[folder, learned]) [NSFileManager.defaultManager createDirectoryAtPath:d withIntermediateDirectories:YES attributes:nil error:nil];
++    setenv("DM_MSL_LEARNED", learned.fileSystemRepresentation, 1); setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1); setenv("DM_PSO_NOWAIT", "1", 1);   // as on iOS
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_NVN_PREDICT", "0", 1);
++    mtl_init(); if (!g_dev) { fprintf(stderr, "no Metal device\n"); return 2; }
++    g_msl_dir = folder; asked = [NSMutableArray array]; stage_of_key = [NSMutableDictionary dictionary]; g_shmap = [NSMutableDictionary dictionary];
++    app_text[0] = VS; app_text[1] = fragment("main0", "0, 1, 0, 1"); app_text[2] = KERNEL;
++#ifdef HOST_AIR_TEXT
++    nvn_live_set(app);
++#endif
++    g_mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (g_mem == MAP_FAILED) abort();
++    g_pl = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .mem = g_mem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED}; mtl_pool_add(g_mem, LEN);
++    tex_t rt = target(); pso4_init(); int m4 = g_comp4 != nil;
++    was_rps = method_setImplementation(class_getInstanceMethod([(id)g_dev class], @selector(newRenderPipelineStateWithDescriptor:error:)), (IMP)s_rps);
++    was_cps = method_setImplementation(class_getInstanceMethod([(id)g_dev class], @selector(newComputePipelineStateWithFunction:error:)), (IMP)s_cps);
++    if (m4) was_rps4 = method_setImplementation(class_getInstanceMethod([(id)g_comp4 class], @selector(newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:)), (IMP)s_rps4);
++    prog_t *none = sound(1); EXPECT("a sound program draws", GREEN, settled(none, NULL, &rt, GREEN, 4000)); EXPECT("and nothing is noted", 0, keys().length);
++    for (int i = 0; i < 100; i++) (void)frame(none, NULL, &rt);   // the target is an old one from here on: a draw into it may be skipped (rt_new_target)
++
++    // 1. alone: laid to its shaders after the tries of one build, none of them the game's thread's; its text draws
++    prog_t *k = killer(2, 0, 2); until_noted(k, 1, &rt, 3000);
++    EXPECT("a shader that ends the compiler alone is noted", 1, noted(k, 1)); EXPECT("after the tries of one build", 1 + FN_DIED_RETRY_MAX, svc_kills); EXPECT("none on the game's thread", 0, svc_kills_game);
++    for (int i = 0; i < 20; i++) (void)frame(k, NULL, &rt);
++    EXPECT("nor any later", 1 + FN_DIED_RETRY_MAX, svc_kills); EXPECT("its text draws", GREEN, with_text(k, &rt));
++
++    // 2. beside two innocents: they die with it at every try, are built apart, and keep their conversions
++    k = killer(3, 0, 2); prog_t *a = sound(4), *b = sound(5); svc_company = 3; svc_innocents = 0; uint32_t pa = 0, pb = 0;
++    for (uint64_t t0 = bp_now(); bp_now() - t0 < 8 * NSEC_PER_SEC && !(noted(k, 1) && pa == GREEN && pb == GREEN); usleep(1000)) @autoreleasepool {
++        (void)frame(k, NULL, &rt); pa = frame(a, NULL, &rt); pb = frame(b, NULL, &rt); if (pa == GREEN && pb == GREEN) svc_company = 1; }
++    EXPECT("two innocents died with it, at every try", 1, svc_innocents >= 2 * (1 + FN_DIED_RETRY_MAX)); EXPECT("the culprit is noted", 1, noted(k, 1)); EXPECT("its neighbours draw", 1, pa == GREEN && pb == GREEN);
++    EXPECT("and are not noted", 0, noted(a, 0) + noted(a, 1) + noted(b, 0) + noted(b, 1)); EXPECT("the game's thread never meets it", 0, svc_kills_game); EXPECT("its text draws too", GREEN, with_text(k, &rt));
++
++    // 3. a game that never stops compiling: the culprit is never alone, and is named after a bounded number of tries; no frame waits meanwhile
++#ifdef AIR_DIED_MAX
++    g_air_calm_ms = 20;
++#endif
++    k = killer(6, 0, 2); beside(3, 0);
++#ifdef AIR_DIED_MAX
++    uint64_t waited = 0; int apart = 0;
++#endif
++    for (uint64_t t0 = bp_now(); !noted(k, 1) && bp_now() - t0 < 8 * NSEC_PER_SEC; usleep(2000)) @autoreleasepool {
++#ifdef AIR_DIED_MAX
++        pthread_mutex_lock(&g_nw_mu); int on = [g_nw.allValues containsObject:g_nw_apart]; pthread_mutex_unlock(&g_nw_mu); (void)frame(k, NULL, &rt); if (on) { apart++; waited += g_nw_spent; }
++#else
++        (void)frame(k, NULL, &rt);
++#endif
++    }
++    beside_end(); EXPECT("one that is never alone is noted", 1, noted(k, 1)); EXPECT("after a bounded number of tries", 1, svc_kills > 1 + FN_DIED_RETRY_MAX && svc_kills <= 5 * (1 + FN_DIED_RETRY_MAX));
++#ifdef AIR_DIED_MAX
++    EXPECT("its draws were skipped meanwhile", 1, apart > 20); EXPECT("without a wait", 0, waited);
++#endif
++    EXPECT("nor a build on the game's thread", 0, svc_kills_game); EXPECT("and its text draws", GREEN, with_text(k, &rt));
++
++    // 4. an innocent the game's thread builds itself (a new target: its first draws are never skipped) beside a deadly neighbour: its draws come back in the same play
++    a = sound(7); case_(0); tex_t fresh = target(); beside(1, 1); (void)frame(a, NULL, &fresh); beside_end();
++    EXPECT("an innocent of the game's thread draws again", GREEN, settled(a, NULL, &fresh, GREEN, 4000)); EXPECT("and is not noted", 0, noted(a, 0) + noted(a, 1));
++
++    // 5. compute: once its dispatches have used all their tries (CPS_DIED_RETRY_MAX)
++    k = killer(8, 2, 1); dispatches(k, CPS_DIED_RETRY_MAX - 1); EXPECT("a kernel with tries left is not noted", 0, noted(k, 0)); dispatches(k, 1); EXPECT("one without is", 1, noted(k, 0));
++    dispatches(k, 5); EXPECT("and is not built again", CPS_DIED_RETRY_MAX * (1 + FN_DIED_RETRY_MAX), svc_kills);
++    a = program(9, 2, 1, nil); [NSFileManager.defaultManager removeItemAtPath:file(folder, [key_of(a, 0) stringByAppendingString:@"_b.metallib"]) error:nil]; compiled(KERNEL, file(folder, [key_of(a, 0) stringByAppendingString:@"_b.metallib"]));
++    beside(1, 1); dispatches(a, CPS_DIED_RETRY_MAX); beside_end(); NvShader *cs = prog_get(a)->sh[5]; EXPECT("an innocent kernel is given up at first", 1, cs && cs->cps_failed);
++    for (int i = 0; i < 1000 && cs->cps_failed; i++) { dispatches(a, 1); usleep(2000); }
++    EXPECT("then runs in the same play", 1, !cs->cps_failed && dispatch_pso(cs)); EXPECT("and is not noted either", 0, noted(a, 0));
++
++    // 6. the app in the background, where the system ends the service itself: nothing is concluded until it is back
++    k = killer(10, 0, 2); atomic_store(&g_present_suspended, 1); until_noted(k, 1, &rt, 1000); EXPECT("nothing is noted in the background", 0, noted(k, 1));
++    atomic_store(&g_present_suspended, 0); until_noted(k, 1, &rt, 3000); EXPECT("the culprit is once the app is back", 1, noted(k, 1));
++
++    // 7. a pipeline of a noted shader dies too: the shader it is with is not to blame
++    case_(0); prog_t *v = program(11, 0, 1, nil), *v2 = program(12, 0, 1, nil), *p = killer(13, 1, 1);
++    for (uint64_t t0 = bp_now(); !noted(p, 0) && bp_now() - t0 < 3 * NSEC_PER_SEC; usleep(2000)) @autoreleasepool { (void)frame(v, p, &rt); }
++    EXPECT("separate programs: the pair is noted", 2, noted(v, 0) + noted(p, 0)); for (int i = 0; i < 300; i++) @autoreleasepool { (void)frame(v2, p, &rt); usleep(2000); }
++    EXPECT("not the shader the culprit is with next", 0, noted(v2, 0));
++
++    // 8. a device whose service dies whatever it is given does not turn the game over to text, and an app that does not know the list changes nothing
++#ifdef AIR_DIED_MAX
++    atomic_store(&g_air_died_pipes, AIR_DIED_MAX); k = killer(14, 0, 2); until_noted(k, 1, &rt, 1500); EXPECT("past so many, nothing is noted", 0, noted(k, 1)); atomic_store(&g_air_died_pipes, 0);
++#endif
++    unsetenv("DM_NVN_AIR_REFUSED"); k = killer(15, 0, 2); NSUInteger was = keys().length; until_noted(k, 1, &rt, 1500); EXPECT("nor without the list", was, keys().length); EXPECT("it draws nothing", BLACK, frame(k, NULL, &rt));
++#ifdef HOST_AIR_TEXT
++    EXPECT("every question carried the shader's bytes", 0, app_bad); nvn_live_set(NULL);
++#endif
++#ifdef AIR_DIED_MAX
++    // 9. B1042-1: stopping during ser_calm skips build(&e)
++    {
++        setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1);
++        prog_t *s9 = sound(18); NvProg *np9 = prog_get(s9);
++        __block _Atomic int built = 0;
++        dispatch_semaphore_t done_s = dispatch_semaphore_create(0);
++        int saved_calm = g_air_calm_ms; g_air_calm_ms = 2000;
++        plain_compile_begin();
++        air_alone(np9->sh[0], np9->sh[1], lost(), ^id(NSError **e) { atomic_fetch_add(&built, 1); if (e) *e = lost(); return nil; }, ^(id p, NSError *e) { (void)p; (void)e; dispatch_semaphore_signal(done_s); });
++        usleep(40000);
++        atomic_store(&g_warm_stop, 1);
++        plain_compile_end();
++        dispatch_semaphore_wait(done_s, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
++        atomic_store(&g_warm_stop, 0); g_air_calm_ms = saved_calm;
++        EXPECT("stop during ser_calm skips build", 0, atomic_load(&built));
++    }
++
++    // 10. B1042-2: moving to background on the 4th round does not set err_own or note an innocent shader
++    {
++        setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1);
++        prog_t *inn = sound(16); NvProg *np = prog_get(inn);
++        __block int calls = 0; __block NSError *last_e = nil;
++        dispatch_semaphore_t done_s = dispatch_semaphore_create(0);
++        int saved_calm = g_air_calm_ms; g_air_calm_ms = 5;
++        air_alone(np->sh[0], np->sh[1], lost(), ^id(NSError **e) {
++            calls++;
++            if (calls == AIR_ROUNDS) atomic_store(&g_present_suspended, 1);
++            if (e) *e = lost();
++            return nil;
++        }, ^(id p, NSError *e) { (void)p; last_e = e; dispatch_semaphore_signal(done_s); });
++        for (int i = 0; i < 200 && !atomic_load(&g_present_suspended); i++) usleep(2000);
++        usleep(30000);
++        atomic_store(&g_warm_stop, 1);
++        dispatch_semaphore_wait(done_s, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
++        atomic_store(&g_warm_stop, 0); atomic_store(&g_present_suspended, 0); g_air_calm_ms = saved_calm;
++        EXPECT("background on 4th round does not mark err_own", 0, err_own(last_e));
++        EXPECT("background on 4th round does not note innocent shader", 0, noted(inn, 0) + noted(inn, 1));
++    }
++
++    // 11. B1042-3: ungated ser_beside_enter/leave marks concurrent compiles non-alone, delays ser_calm, and never blocks behind g_ser_want
++    {
++#ifdef SER_BESIDE_COUNT
++        pthread_mutex_lock(&g_ser_mu); g_ser_want++; pthread_mutex_unlock(&g_ser_mu);
++        ser_beside_enter();
++        pthread_mutex_lock(&g_ser_mu); g_ser_want--; pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu);
++        plain_compile_begin(); plain_compile_end();
++        int alone_with_beside = t_ser_alone;
++        uint64_t t0 = bp_now(); ser_calm(30); uint64_t calm_ms = (bp_now() - t0) / NSEC_PER_MSEC;
++        ser_beside_leave();
++        plain_compile_begin(); plain_compile_end();
++        int alone_after = t_ser_alone;
++        EXPECT("compile beside ser_beside is not alone", 0, alone_with_beside);
++        EXPECT("ser_calm waits for ser_beside", 1, calm_ms >= 20);
++        EXPECT("compile alone after ser_beside_leave is alone", 1, alone_after);
++#ifdef HOST_SRC_TEARDOWN
++        {
++            __block _Atomic int seen_beside = 0;
++            SEL s_sel = @selector(newLibraryWithSource:options:error:);
++            Method s_m = class_getInstanceMethod([(id)g_dev class], s_sel);
++            __block IMP was_src = NULL;
++            was_src = method_setImplementation(s_m, imp_implementationWithBlock(^id(id self_, NSString *tx, MTLCompileOptions *opt, NSError **err_) {
++                pthread_mutex_lock(&g_ser_mu);
++                if (g_ser_beside > 0) atomic_store(&seen_beside, 1);
++                pthread_mutex_unlock(&g_ser_mu);
++                return ((id (*)(id, SEL, id, id, NSError **))was_src)(self_, s_sel, tx, opt, err_);
++            }));
++            NSData *src_data = [VS dataUsingEncoding:NSUTF8StringEncoding];
++            NSError *se = nil;
++            (void)src_compile(@"test_beside.metal", src_data, @"test_beside_digest_b1042_3", &se);
++            method_setImplementation(s_m, was_src);
++            EXPECT("host/0007 src_compile increments g_ser_beside around newLibraryWithSource", 1, atomic_load(&seen_beside));
++        }
++#endif
++#else
++        EXPECT("ser_beside counter exists (B1042-3)", 1, 0);
++#endif
++    }
++
++    // 12. B1042-5: a noted killer returning g_nw_error does not steal a queued build from g_pp via pso_pend_take_a
++    {
++        prog_t *k5 = killer(17, 0, 2); NvProg *np = prog_get(k5);
++        mtl_sub_begin();
++        state_reset(); memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.samples = 1;
++        pso_key pk; pso_key_fill(&pk, np->sh[0], np->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0);
++        MTLRenderPipelineDescriptor *kd_desc = pso_desc(&pk, np->sh[0], np->sh[1], nil, 0);
++        pthread_mutex_lock(&g_pp_mu);
++        int slot = 0; while (slot < PSO_PEND_MAX && g_pp[slot].used) slot++;
++        if (slot < PSO_PEND_MAX) { g_pp[slot].used = 1; g_pp[slot].done = 0; g_pp[slot].run = 0; g_pp[slot].k = pk; g_pp[slot].d = kd_desc; g_pp[slot].off = pso_off(&pk, np->sh[1], 0); }
++        pthread_mutex_unlock(&g_pp_mu);
++        NSData *kdata = [NSData dataWithBytes:&pk length:sizeof pk];
++        nw_put(kdata, lost());
++        uint64_t stolen0 = g_pp_stolen; svc_kills = svc_kills_game = 0;
++        (void)pso_get(np, 0);
++        uint64_t stolen_diff = g_pp_stolen - stolen0;
++        int kills_game = svc_kills_game;
++        pthread_mutex_lock(&g_pp_mu);
++        if (slot < PSO_PEND_MAX) { g_pp[slot].used = 0; g_pp[slot].d = nil; }
++        pthread_mutex_unlock(&g_pp_mu);
++        (void)mtl_wait(mtl_sub_commit(), 5000000000ull);
++        EXPECT("noted killer does not steal queued pso_pend slot", 0, stolen_diff);
++        EXPECT("noted killer is not compiled on game thread via pso_pend_take_a", 0, kills_game);
++    }
++
++    // 13. B1042-6: dm_gfx_teardown clears g_nw_error
++    mtl_drain();
++    g_nw_error = lost();
++    dm_gfx_teardown();
++    EXPECT("teardown clears g_nw_error", 1, g_nw_error == nil);
++#else
++    mtl_drain();
++#endif
++    [NSFileManager.defaultManager removeItemAtPath:root error:nil];
++    printf("t_air_died (%s): %d checks, %d failed\n", m4 ? "Metal 4" : "MTLDevice", checks, failed); return failed != 0;
++} }
+diff --git a/dm/gfx/tests/t_air_refused.m b/dm/gfx/tests/t_air_refused.m
+index 5fba749..e914df6 100644
+--- a/dm/gfx/tests/t_air_refused.m
++++ b/dm/gfx/tests/t_air_refused.m
+@@ -48,8 +48,7 @@ static uint32_t drawn(id<MTLFunction> fn) {   // one pixel of a full-target tria
+ #define GREEN 0xff00ff00u
+ #define BLACK 0xff000000u
+ 
+-#ifdef HOST_AIR_TEXT
+-// host/0017: programs as a game makes them, drawn through command lists, and an app that lays the text when the test says so
++// host/0017 (and t_air_died): programs as a game makes them, drawn through command lists, and an app that lays the text when the test says so
+ enum { LEN = 8 << 20, W = 16 };
+ static uint8_t *g_mem; static pool_t g_pl; static int g_nt;
+ static NSMutableArray<NSString *> *asked; static int app_says, app_bad, app_calls; static NSString *app_text[3];   // the app's answer; its text of a vertex, a pixel and a compute shader
+@@ -62,7 +61,10 @@ static int app(const char *key, const void *ctl, uint32_t nctl, const void *code
+ }
+ static void app_lays(void) {   // every text asked for, then the host is told
+     for (NSString *k in asked) put(learned, [k stringByAppendingString:@"_b.metal"], app_text[stage_of_key[k].intValue]);
+-    app_says = 2; nvn_live_ready();
++    app_says = 2;
++#ifdef HOST_AIR_TEXT
++    nvn_live_ready();
++#endif
+ }
+ static NSString *const VS = @"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 main0(uint i [[vertex_id]]) { return float4(float2(i == 1u, i == 2u) * 4.0f - 1.0f, 0.5f, 1.0f); }\n";
+ static NSString *const KERNEL = @"#include <metal_stdlib>\nusing namespace metal;\nkernel void main0() {}\n";
+@@ -117,6 +119,7 @@ static uint32_t settled(const prog_t *vs, const prog_t *ps, tex_t *rt, uint32_t
+     return px;
+ }
+ static void case_(int says) { [asked removeAllObjects]; app_says = says; }
++#ifdef HOST_AIR_TEXT
+ static void host_cases(void) { @autoreleasepool {
+     const int SETTLE = 4000;
+     air_refused_teardown(); setenv("DM_NVN_AIR_REFUSED", list.fileSystemRepresentation, 1); [NSFileManager.defaultManager removeItemAtPath:list error:nil];

@@ -27,6 +27,16 @@ enum BuiltStateLogic {
         return !seen.isEmpty && seen.allSatisfy { preparationFiles.contains($0) || runtimeSidecarFiles.contains($0) }
     }
 
+    /// What the app writes in `games/<ID>/` when the player adds something to a game that is not built yet: a cover, its DLC list, mods, buttons, options, the guide, account names.
+    static let companionFiles: Set<String> = [
+        "cover.jpg", "dlc.list", "aoc", ".aoc-user", "mods", "mods.tsv", "mods-conflicts.tsv", "touch_layout.json", "controller_map.json", "hyperflags.tsv", "guide", "save.users",
+    ]
+
+    /// The folder holds only that (or nothing any more): it goes with a game the library shows for another reason (its file, or its line in a source), and is no game to build of its own.
+    static func holdsOnlyCompanions(_ names: [String]) -> Bool {
+        names.allSatisfy { $0 == ".DS_Store" || companionFiles.contains($0) || preparationFiles.contains($0) || runtimeSidecarFiles.contains($0) }
+    }
+
     /// The kept build of a game, as `BuildSlots.hasSlot` sees it.
     enum SlotState: Equatable {
         case whole
@@ -66,9 +76,92 @@ enum BuiltStateLogic {
         return parts.joined(separator: " ; ")
     }
 
+    /// The framework stamp says `signature=adhoc-relaxed:jit` (signed ad hoc while JIT was active) and nothing relaxes the signature in this launch
+    /// (`gameapp_relaxed_signing_env()`: « jit », « trollstore », « mac », or empty).  Named TrollStore or a Mac, the JIT cannot be told: the boot decides.
+    static func refusedWithoutJIT(stamp: String?, relaxedEnv: String) -> Bool {
+        guard relaxedEnv.isEmpty else { return false }
+        return (stamp ?? "").split(whereSeparator: \.isNewline).contains { line in
+            line.trimmingCharacters(in: .whitespaces) == "signature=adhoc-relaxed:jit"
+        }
+    }
+
     /// The journal line for a game classified « à construire » although something says it was built.
     static func line(id: String, verdict: String, reason: String) -> String {
         "bibliothèque : \(id.uppercased()) \(verdict) : \(reason)"
+    }
+
+    /// Extracts the first bracketed Switch TitleID (`[0100…]` or `[0400…]`, 16 hex digits), lowercased.
+    static func bracketedTitleID(_ name: String) -> String? {
+        let bytes = Array(name.utf8)
+        var i = 0
+        while i + 17 < bytes.count {
+            guard bytes[i] == 0x5B /* '[' */ else { i += 1; continue }
+            if bytes[i + 17] == 0x5D /* ']' */ {
+                let slice = bytes[(i + 1)..<(i + 17)]
+                if slice.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }),
+                   let id = String(bytes: slice, encoding: .ascii)?.lowercased(),
+                   id.hasPrefix("0100") || id.hasPrefix("0400") {
+                    return id
+                }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Returns add-on names recorded by the previous build (`update.used`, `dlc.used`) that would be missing in the next build.
+    /// Does not alert for `usedUpdateFile` when a separate update is selected, when it names the base container itself (SuperXCI / SuperNSP),
+    /// or when the base container already embeds a patch version `>= usedUpdateVersion`.
+    /// DLC comparison matches bracketed TitleIDs (`[0100…]` or `[0400…]`, 16 hex digits, case-insensitive) first when both names carry one,
+    /// and otherwise falls back to case-insensitive filename comparison, ignoring empty entries.
+    /// A DLC the player took out (`removedDLCNames`, « Retirer ») is not missing.
+    static func missingUsedAddOns(
+        usedUpdateFile: String?,
+        usedUpdateVersion: UInt32,
+        hasSeparateUpdate: Bool,
+        baseContainerName: String?,
+        baseContainerVersion: UInt32?,
+        usedDLCNames: [String],
+        availableDLCNames: [String],
+        embeddedDLCNames: [String] = [],
+        removedDLCNames: [String] = []
+    ) -> [String] {
+        var missing: [String] = []
+        var seen = Set<String>()
+        func add(_ name: String) {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted { missing.append(trimmed) }
+        }
+        if let usedUpd = usedUpdateFile?.trimmingCharacters(in: .whitespacesAndNewlines), !usedUpd.isEmpty, !hasSeparateUpdate {
+            let sameContainer = baseContainerName.map { $0.caseInsensitiveCompare(usedUpd) == .orderedSame } ?? false
+            let coveredByBase: Bool = {
+                guard let baseVer = baseContainerVersion, baseVer > 0 else { return sameContainer }
+                if usedUpdateVersion == 0 { return sameContainer }
+                return baseVer >= usedUpdateVersion
+            }()
+            if !coveredByBase {
+                add(usedUpd)
+            }
+        }
+        let allAvailable = (availableDLCNames + embeddedDLCNames)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let available = Set(allAvailable.map { $0.lowercased() })
+        let availableIDs = Set(allAvailable.compactMap(bracketedTitleID))
+        let removed = Set(removedDLCNames.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        for dlc in usedDLCNames {
+            let trimmed = dlc.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let tid = bracketedTitleID(trimmed), availableIDs.contains(tid) {
+                continue
+            }
+            if !available.contains(trimmed.lowercased()), !removed.contains(trimmed.lowercased()) {
+                add(trimmed)
+            }
+        }
+        return missing
     }
 
     /// Once per change: a library refresh (every slot change, every return to the app) must not write the same line again.
@@ -85,5 +178,35 @@ enum BuiltStateLogic {
             last[k] = reason
             return true
         }
+    }
+}
+
+/// Optional `dm/games/apple9.txt` table listing games that require Apple9 (A17 Pro / M3) or newer for full geometry. Pure: in the logic tests.
+enum Apple9TableLogic {
+    private static func isTitleID(_ s: String) -> Bool {
+        s.utf8.count == 16 && s.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 70) || ($0 >= 97 && $0 <= 102) }
+    }
+
+    /// Parses one 16-hex TitleID per line; `#` comments (full-line or inline), whitespace, and empty lines are tolerated.
+    static func parse(_ text: String) -> Set<String> {
+        var ids = Set<String>()
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let body = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first ?? ""
+            let token = body.trimmingCharacters(in: .whitespaces).uppercased()
+            if isTitleID(token) { ids.insert(token) }
+        }
+        return ids
+    }
+
+    /// Loads `dm/games/apple9.txt` from `bundleURL`; missing or unreadable file yields an empty set.
+    static func load(bundleURL: URL) -> Set<String> {
+        let url = bundleURL.appendingPathComponent("dm/games/apple9.txt")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return parse(text)
+    }
+
+    /// True only when the device is known to be older than Apple9 (`supportsApple9 == false`) and the game is listed.
+    static func needsNotice(titleID: String, table: Set<String>, supportsApple9: Bool?) -> Bool {
+        supportsApple9 == false && table.contains(titleID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
     }
 }

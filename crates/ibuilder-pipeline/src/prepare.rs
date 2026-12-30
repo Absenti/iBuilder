@@ -102,16 +102,22 @@ pub const PROBE_COLD_MS: i64 = 100;
 // ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 // The image index (dm/tools/romfs_image.py: DMROMFS1; the host's reader is `romfs_image_open`)
 
-/// A file of the pack's library image: its name, where its bytes start and how many.
+/// A file of the pack's library image: its name, where its bytes start and how many; `raw`, the file's own size when they are compressed (`ibuilder_libpack`), else the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImageFile {
     pub name: String,
     pub offset: u64,
     pub size: u64,
+    pub raw: u64,
 }
 
 fn le64(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
+}
+
+/// The source stored as these bytes of a library image: themselves, or what their compressed record holds (`ibuilder_libpack`). For the app, which reads the boot head's libraries itself.
+pub fn plain_source(stored: Vec<u8>) -> std::io::Result<Vec<u8>> {
+    ibuilder_libpack::plain(stored)
 }
 
 /// The files of a DMROMFS1 image: a 32-byte header (`DMROMFS1`, index offset, index size, entry count), 24-byte entries (a, b, name offset u32, name length u16, type u8, flags u8), the
@@ -155,11 +161,21 @@ pub fn read_image_index(path: &Path) -> Option<Vec<ImageFile>> {
         if pool + name_at + name_len > index.len() || a as u128 + b as u128 > len as u128 {
             return None;
         }
+        let name =
+            String::from_utf8_lossy(&index[pool + name_at..pool + name_at + name_len]).into_owned();
+        let mut raw = b;
+        if index[e + 23] & ibuilder_libpack::ENTRY_FLAG != 0 && name.ends_with(".metal") {
+            let mut h = [0u8; ibuilder_libpack::HEAD];
+            if b < h.len() as u64 || f.read_exact_at(&mut h, a).is_err() {
+                return None;
+            }
+            raw = ibuilder_libpack::raw_size(&h, b).ok()? as u64;
+        }
         out.push(ImageFile {
-            name: String::from_utf8_lossy(&index[pool + name_at..pool + name_at + name_len])
-                .into_owned(),
+            name,
             offset: a,
             size: b,
+            raw,
         });
     }
     Some(out)
@@ -354,9 +370,9 @@ pub fn used_compute_names(
 
 /// The head of the engine's boot prewarm, as library names (`<key>_b`, or whatever a row names) in the order the host builds them, and how many lines that head is: this device's `pso_user.tsv`
 /// first, then the seed (`pso_manifest.tsv`) with the tasks whose every shader `shader_seen.tsv` names first (engine-patches/0545 `DM_PSO_SEEN_FIRST`), then the seen shaders no list holds,
-/// then the rest of the seed; the first `head_lines` of that order. `head_lines` follows `set_pso_prepare_percent` (`profile.rs`): a seed of no more than [`PSO_PREPARE_HEAD_LINES`] lines is all built
-/// before the first frame (the head is everything); a longer one gives [`pso_head_percent`] of the LINES of both lists (the host applies the percent to both), or the share an environment's
-/// `DM_PSO_PREPARE_PERCENT` says (the app's `env.txt` is in the process environment; 100 = everything). A row names the libraries `names_from_rows` finds in it (`S`, `C`, `R`, `M`).
+/// then the rest of the seed; the first `head_lines` of that order. `head_lines`: a seed of no more than [`PSO_PREPARE_HEAD_LINES`] lines is all of it (the head is everything); a longer one gives
+/// [`pso_head_percent`] of the LINES of both lists, or the share an environment's `DM_PSO_PREPARE_PERCENT` says (the app's `env.txt` is in the process environment; 100 = everything).
+/// The engine builds every line by default (`profile.rs`): this head is the part of them the app compiles libraries for first. A row names the libraries `names_from_rows` finds in it (`S`, `C`, `R`, `M`).
 pub fn boot_head_names(
     user_rows: &str,
     seed_rows: &str,
@@ -429,7 +445,9 @@ pub fn is_service_death(error: &str) -> bool {
 }
 
 fn base_stem(file: &str) -> &str {
-    for sfx in ["x.metal", "f.metal", "v.metal", "p.metal"] {
+    for sfx in [
+        "x.metal", "f.metal", "v.metal", "p.metal", "pv.metal", "m.metal",
+    ] {
         if let Some(stem) = file.strip_suffix(sfx)
             && stem.ends_with("_b")
         {
@@ -439,7 +457,7 @@ fn base_stem(file: &str) -> &str {
     file.strip_suffix(".metal").unwrap_or(file)
 }
 
-/// Stable-partitions `items` so the libraries named by `compute_names` (`<key>_b`; the file may be `<key>_b.metal`, `_bx.metal`, `_bf.metal`, `_bv.metal` or `_bp.metal`) move to the front (the most important). `plan`
+/// Stable-partitions `items` so the libraries named by `compute_names` (`<key>_b`; the file may be `<key>_b.metal` or one of its side libraries) move to the front (the most important). `plan`
 /// uses it twice on its items, for the boot head and then for the compute kernels the game uses.
 pub fn compute_first<T>(
     items: Vec<T>,
@@ -489,16 +507,18 @@ impl Group {
     }
 }
 
-/// A side library of a cut unit: `<key>_bx.metal`, `<key>_bf.metal`, `<key>_bv.metal` or `<key>_bp.metal` (the main one is `<key>_b.metal`).
+/// A side library of a cut unit: `<key>_bx.metal`, `<key>_bf.metal`, `<key>_bv.metal` or `<key>_bp.metal` (the main one is `<key>_b.metal`), or one of the per-vertex attributes' (`_bpv`, `_bm`).
 fn is_side_library(file: &str) -> bool {
     file.ends_with("_bx.metal")
         || file.ends_with("_bf.metal")
         || file.ends_with("_bv.metal")
         || file.ends_with("_bp.metal")
+        || file.ends_with("_bpv.metal")
+        || file.ends_with("_bm.metal")
 }
 
 /// A side library SOURCE (`<key>_bx.metal`, `_bf`, `_bv`, `_bp`, `_bd`) of a unit whose main library the pack holds as AIR (`<key>_b.metallib`). The AIR pack's sources are only those
-/// sides the AIR emitter could not make (vertex pulling `_bp`, bias-clamp depth `_bd`, a few `_bv` / `_bf`): ~15,000 for Super Mario Odyssey, of which a whole session compiled 8 (2026-12-20,
+/// sides the AIR emitter could not make (vertex pulling `_bp`, bias-clamp depth `_bd`, per-vertex mesh `_bm`, a few `_bv` / `_bf`): ~15,000 for Super Mario Odyssey, of which a whole session compiled 8 (2026-12-20,
 /// ~50 ms each, on a worker, no draw waited). A run that compiles them all costs minutes of CPU and battery for libraries the game almost never asks for, and fills Metal's compile cache ring with
 /// them; the engine compiles the rare one it needs at its first use and the cache keeps it. So a plan leaves them out (except a learned one: the game did ask for it, and [`is_used_shadow_source`]).
 fn is_air_side_source(file: &str, air_names: &HashSet<String>) -> bool {
@@ -508,6 +528,7 @@ fn is_air_side_source(file: &str, air_names: &HashSet<String>) -> bool {
         "_bv.metal",
         "_bp.metal",
         "_bd.metal",
+        "_bm.metal",
     ] {
         if let Some(key) = file.strip_suffix(sfx) {
             return air_names.contains(&format!("{key}_b.metallib"));
@@ -517,12 +538,14 @@ fn is_air_side_source(file: &str, air_names: &HashSet<String>) -> bool {
 }
 
 /// The integer-input side (`_bv`) of a shader the game has shown (its own list or a playtest's): the vertex layouts that need it come back with the shader (121 of Pokopia's 1,979
-/// recorded pipelines), and the AIR emitter refuses some of them (`bad_shadow`), so the draw waited for its Metal compile (C-2.15).
+/// recorded pipelines), and the AIR emitter refuses some of them (`bad_shadow`), so the draw waited for its Metal compile (C-2.15). The same for its mesh form (`_bm`: only a game with
+/// per-vertex attributes has any, and only for a GPU before Apple10), which is always a source.
 fn is_used_shadow_source(file: &str, group: Group) -> bool {
-    file.ends_with("_bv.metal") && matches!(group, Group::Played | Group::Seen)
+    (file.ends_with("_bv.metal") || file.ends_with("_bm.metal"))
+        && matches!(group, Group::Played | Group::Seen)
 }
 
-/// The libraries of one library name (`<key>_b` -> its file `<key>_b.metal` and its side libraries `<key>_bx.metal`, `_bf.metal`, `_bv.metal`, `_bp.metal`), in the order a draw asks for them.
+/// The libraries of one library name (`<key>_b` -> its file `<key>_b.metal` and its side libraries `<key>_bx.metal`, `_bf.metal`, `_bv.metal`, `_bp.metal`, `_bpv.metal`, `_bm.metal`), in the order a draw asks for them.
 fn with_sides(
     base: &str,
     have: &HashSet<String>,
@@ -535,6 +558,8 @@ fn with_sides(
         format!("{base}f.metal"),
         format!("{base}v.metal"),
         format!("{base}p.metal"),
+        format!("{base}pv.metal"),
+        format!("{base}m.metal"),
     ] {
         if have.contains(&n) && seen.insert(n.clone()) {
             out.push(n);
@@ -825,6 +850,7 @@ fn load(docs: &Path, shaders_root: &Path, tid: &str, chain: &str) -> Result<Load
         ));
         return Err(Box::new(p));
     }
+    crate::shaderpack::place_downloaded_list(docs, &pack, &tid_up);
     let mut packed: Vec<String> = Vec::new();
     let mut air_names: HashSet<String> = HashSet::new();
     let mut spans: HashMap<String, Item> = HashMap::new();
@@ -850,7 +876,7 @@ fn load(docs: &Path, shaders_root: &Path, tid: &str, chain: &str) -> Result<Load
                     } else if f.name.ends_with(".metal") && !spans.contains_key(&f.name) {
                         spans.insert(
                             f.name.clone(),
-                            item(&f.name, image.clone(), Some((f.offset, f.size)), f.size),
+                            item(&f.name, image.clone(), Some((f.offset, f.size)), f.raw),
                         );
                         packed.push(f.name);
                     }
@@ -888,6 +914,13 @@ fn load(docs: &Path, shaders_root: &Path, tid: &str, chain: &str) -> Result<Load
         }
     }
     if !have_image && !folder.is_dir() {
+        if let Some(api) = crate::layers::layer_of(&pack) {
+            let label = if api == "vk" { "Vulkan" } else { "OpenGL" };
+            p.nothing = Some(format!(
+                "rien à préparer : ce jeu utilise la couche {label} ({api}), pas de bibliothèque Metal"
+            ));
+            return Err(Box::new(p));
+        }
         p.nothing = Some(format!(
             "ce paquet n'a pas de bibliothèque pour la chaîne {chain} : reconstruis le jeu avec cette version de l'app"
         ));
@@ -1252,7 +1285,6 @@ struct Shared {
     digests: Mutex<HashMap<String, bool>>,
     boot_digests: Mutex<HashMap<String, bool>>,
     refresh_boot: AtomicBool,
-    memory_floor: AtomicU64,
     open_imgs: Mutex<HashMap<PathBuf, Arc<File>>>,
     retry_queue: Mutex<std::collections::VecDeque<usize>>,
     retried_xpc: Mutex<std::collections::HashSet<usize>>,
@@ -1377,7 +1409,7 @@ impl Shared {
                 };
                 let mut b = vec![0u8; size as usize];
                 f.read_exact_at(&mut b, off)?;
-                Ok(b)
+                ibuilder_libpack::plain(b)
             }
             None => fs::read(&it.path),
         }
@@ -1489,7 +1521,6 @@ pub fn start(cfg: Config, mut plan: Plan, compiler: Arc<dyn Compiler>) -> Arc<Jo
         digests: Mutex::new(HashMap::new()),
         boot_digests: Mutex::new(HashMap::new()),
         refresh_boot: AtomicBool::new(false),
-        memory_floor: AtomicU64::new(MEMORY_FLOOR),
         open_imgs: Mutex::new(HashMap::new()),
         retry_queue: Mutex::new(std::collections::VecDeque::new()),
         retried_xpc: Mutex::new(std::collections::HashSet::new()),
@@ -1583,10 +1614,6 @@ impl Job {
     /// Tests: how long (ms) the run waits after the compiler service died.
     pub fn set_service_pause_ms(&self, ms: u64) {
         self.sh.service_pause_ms.store(ms, Ordering::Relaxed);
-    }
-    /// Tests: the memory the workers keep for the app (0: none).
-    pub fn set_memory_floor(&self, bytes: u64) {
-        self.sh.memory_floor.store(bytes, Ordering::Relaxed);
     }
     /// Blocks until the run ends (or `timeout` passes); the final state.
     pub fn wait(&self, timeout: Duration) -> Option<RunState> {
@@ -1819,13 +1846,9 @@ fn run(job: Arc<Job>, workers: usize) {
     sh.finish(st);
 }
 
-fn memory_low(sh: &Shared) -> bool {
-    let floor = sh.memory_floor.load(Ordering::Relaxed);
-    if floor == 0 {
-        return false;
-    }
+fn memory_low() -> bool {
     let left = crate::sys::mem::available_bytes();
-    left > 0 && left < floor
+    left > 0 && left < MEMORY_FLOOR
 }
 
 fn worker(sh: Arc<Shared>, id: usize) {
@@ -1867,7 +1890,7 @@ fn worker(sh: Arc<Shared>, id: usize) {
         }
         // pause (the user, a build), heat (fair: one worker; serious: none) and memory
         let allowed = sh.effective();
-        if allowed == 0 || id >= allowed || memory_low(&sh) {
+        if allowed == 0 || id >= allowed || memory_low() {
             if allowed == 0 {
                 sh.flush(true);
                 let t = sh.thermal.load(Ordering::Relaxed);
@@ -2121,19 +2144,29 @@ fn write_pack_identity(path: &Path, id: (u64, u64, u32)) {
     let _ = fs::write(path, format!("{}\t{}\t{}\n", id.0, id.1, id.2));
 }
 
-/// How many of a game's libraries a past run prepared, from the state file alone: `(done rows, header ok)`. The card's "prepared" word on the shelf.
-pub fn prepared_count(docs: &Path, tid: &str, chain: &str, size_level: bool, stamp: &str) -> usize {
-    let p = docs
-        .join("games")
-        .join(tid.to_ascii_uppercase())
-        .join("prepare.tsv");
-    parse_state(&read_text(&p), &state_header(chain, size_level, stamp))
-        .values()
-        .filter(|(_, ms)| *ms >= 0)
-        .count()
+/// Like [`prepared_count_in`], but returns `0` when `prepare.pack` records a different `b-<chain>.img` identity than `pack` currently holds (without removing `prepare.tsv`, so a resumed run can still skip unchanged libraries by content hash).
+#[allow(clippy::too_many_arguments)]
+pub fn prepared_count_for_pack(
+    docs: &Path,
+    pack: &Path,
+    tid: &str,
+    chain: &str,
+    size_level: bool,
+    stamp: &str,
+    items: &[Item],
+) -> usize {
+    let game = docs.join("games").join(tid.to_ascii_uppercase());
+    let saved = read_pack_identity(&game.join("prepare.pack"));
+    let now = pack_identity(&pack.join(format!("b-{chain}.img")));
+    if let (Some(was), Some(now)) = (saved, now)
+        && was != now
+    {
+        return 0;
+    }
+    prepared_count_in(docs, tid, chain, size_level, stamp, items)
 }
 
-/// [`prepared_count`] limited to the libraries of `items` (a plan's): a pack that is partly `.metallib` (the AIR compiler, or a rebuild) keeps the state rows of sources it no longer has,
+/// How many of the libraries of `items` (a plan's) a past run prepared, from the state file: a pack that is partly `.metallib` (the AIR compiler, or a rebuild) keeps the state rows of sources it no longer has,
 /// which must not count as prepared.
 pub fn prepared_count_in(
     docs: &Path,
@@ -2206,9 +2239,18 @@ pub fn done_cap_mib(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// The rows of the state file a run prepared, whatever the plan holds now.
+    fn prepared_count(docs: &Path, tid: &str, chain: &str, size_level: bool, stamp: &str) -> usize {
+        let text = read_text(&docs.join("games").join(tid).join("prepare.tsv"));
+        parse_state(&text, &state_header(chain, size_level, stamp))
+            .values()
+            .filter(|(_, ms)| *ms >= 0)
+            .count()
+    }
 
     /// A DMROMFS1 image of (name, bytes) files, laid out as dm/tools/romfs_image.py does: data first, then the index (root, entries, names).
     pub(crate) fn make_image(files: &[(&str, &[u8])]) -> Vec<u8> {
@@ -2221,7 +2263,14 @@ mod tests {
             while !data.len().is_multiple_of(16) {
                 data.push(0);
             }
-            ents.push((off, b.len() as u64, pool.len() as u32, n.len() as u16));
+            let flags = ibuilder_libpack::entry_flags(b);
+            ents.push((
+                off,
+                b.len() as u64,
+                pool.len() as u32,
+                n.len() as u16,
+                flags,
+            ));
             pool.extend_from_slice(n.as_bytes());
         }
         let count = files.len() as u64 + 1;
@@ -2229,12 +2278,12 @@ mod tests {
         index.extend_from_slice(&1u64.to_le_bytes());
         index.extend_from_slice(&(count - 1).to_le_bytes());
         index.extend_from_slice(&[0u8; 8]);
-        for (a, b, no, nl) in &ents {
+        for (a, b, no, nl, flags) in &ents {
             index.extend_from_slice(&a.to_le_bytes());
             index.extend_from_slice(&b.to_le_bytes());
             index.extend_from_slice(&no.to_le_bytes());
             index.extend_from_slice(&nl.to_le_bytes());
-            index.extend_from_slice(&[1u8, 0u8]);
+            index.extend_from_slice(&[1u8, *flags]);
         }
         index.extend_from_slice(&pool);
         let mut out = data;
@@ -2295,6 +2344,44 @@ mod tests {
         b[..vs.len()].copy_from_slice(vs.as_bytes());
         b[24..24 + fs_.len()].copy_from_slice(fs_.as_bytes());
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// A library whose sources are compressed is prepared as the plain one: the plan counts the sources' own sizes, the compiler gets the sources
+    #[test]
+    fn the_index_of_a_compressed_library_gives_the_sources_own_sizes() {
+        let d = tmp("img-lz4");
+        let src = "fragment float4 main0() { return 1.0; }\n".repeat(50);
+        let rec = ibuilder_libpack::stored("a_b.metal", src.as_bytes(), true).unwrap();
+        assert!(ibuilder_libpack::is_record(&rec));
+        let img = make_image(&[("a_b.metal", &rec), ("c_b.metal", b"cc")]);
+        fs::write(d.join("x.img"), &img).unwrap();
+        let f = read_image_index(&d.join("x.img")).unwrap();
+        assert_eq!((f[0].size, f[0].raw), (rec.len() as u64, src.len() as u64));
+        assert_eq!((f[1].size, f[1].raw), (2, 2));
+        // a compressed .json entry is never read for `raw`: even a corrupt compressed header on .json is skipped, while .metal still gives its uncompressed size
+        let mut bad_json = rec.to_vec();
+        bad_json[11] = 0xff;
+        let with_json = make_image(&[
+            ("a_b.metal", &rec),
+            ("a_b.json", &bad_json),
+            ("c_b.metal", b"cc"),
+        ]);
+        fs::write(d.join("with_json.img"), &with_json).unwrap();
+        let fj = read_image_index(&d.join("with_json.img")).unwrap();
+        assert_eq!(
+            (fj[0].size, fj[0].raw),
+            (rec.len() as u64, src.len() as u64)
+        );
+        assert_eq!(
+            (fj[1].size, fj[1].raw),
+            (bad_json.len() as u64, bad_json.len() as u64)
+        );
+        assert_eq!((fj[2].size, fj[2].raw), (2, 2));
+        // a record that lies about its size on .metal: the library is unreadable, as with a damaged index
+        let mut bad = rec.to_vec();
+        bad[11] = 0xff;
+        fs::write(d.join("bad.img"), make_image(&[("a_b.metal", &bad)])).unwrap();
+        assert!(read_image_index(&d.join("bad.img")).is_none());
     }
 
     #[test]
@@ -4218,6 +4305,33 @@ mod tests {
             prepared_count_in(&docs, "0100AAAA00000000", "cc", true, "stamp1", &p.items),
             1
         );
+    }
+
+    #[test]
+    fn layer_pack_reports_nothing_to_prepare_instead_of_rebuild() {
+        for (dir_name, file_name, api) in [
+            ("vk", "vk_shaders.tsv", "vk"),
+            ("gl", "gl_shaders.tsv", "gl"),
+        ] {
+            let dir = crate::testutil::TempDir::new(&format!("prep-layer-{api}"));
+            let docs = dir.path().join("docs");
+            let shaders = dir.path().join("shaders");
+            let tid = "0100CCCC00000000";
+            let layer_dir = shaders.join(tid).join(dir_name);
+            fs::create_dir_all(&layer_dir).unwrap();
+            fs::create_dir_all(docs.join("games").join(tid)).unwrap();
+            fs::write(layer_dir.join(file_name), "k\n").unwrap();
+            let p = plan(&docs, &shaders, tid, "cc");
+            let msg = p.nothing.as_deref().unwrap_or("");
+            assert!(
+                !msg.contains("reconstruis"),
+                "{api} layer pack must not ask for rebuild: {msg}"
+            );
+            assert!(
+                msg.contains("couche") || msg.contains(api),
+                "{api} layer pack should explain no Metal preparation: {msg}"
+            );
+        }
     }
 
     #[test]

@@ -1,47 +1,28 @@
-//! The stage model: stage numbers and the `gameapp.stage` line the app's UI reads every second (GameAppUi.ParseStage), plus the `Stage` trait
-//! the chain driver runs (workers are plugged in as adapters, see `adapters`).
-//!
-//! `gameapp.stage` is a one-line "where it is right now", overwritten in place on every step, so a user watching a screen that does
-//! nothing for three minutes still sees the current step and can tell a frozen run from a slow one. The line format is a contract:
-//! `stage k/n: text`, with `(i/n: module)` for the rewrite and `(done/total shaders)` for stage 3.
+//! The stage model: stage numbers and the one-line `gameapp.stage` the app's UI reads every second, plus the `Stage` trait the chain driver
+//! runs. The line format is a contract: `stage k/n: text`, with `(i/n: module)` for the rewrite and `(done/total shaders)` for stage 3.
 
 use crate::ctx::Ctx;
 use crate::error::Result;
 use crate::layout::Docs;
 use crate::log::Log;
 
-/// The chain's stages, with the `k/5` numbering the pipeline prints (the container read -- `.nup`, `.nsp` or `.xci` -- and the profile are both "1", assembly and signing are both "4").
+/// The stages the driver runs through [`Stage`] (assembly, signing and the boot are plain calls after them).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum StageId {
     Nup,
     Profile,
     Rewrite,
     Shaders,
-    Assemble,
-    Sign,
-    Boot,
 }
 
 impl StageId {
-    /// `k` of `stage k/5`
-    pub fn number(self) -> u32 {
-        match self {
-            StageId::Nup | StageId::Profile => 1,
-            StageId::Rewrite => 2,
-            StageId::Shaders => 3,
-            StageId::Assemble | StageId::Sign => 4,
-            StageId::Boot => 5,
-        }
-    }
-    /// The key of the status map and the name the timings use (`nup`, `profile`, `rewrite`, `shaders`, `assemble`).
+    /// The key of the status map and the name the timings use.
     pub fn key(self) -> &'static str {
         match self {
             StageId::Nup => "nup",
             StageId::Profile => "profile",
             StageId::Rewrite => "rewrite",
             StageId::Shaders => "shaders",
-            StageId::Assemble | StageId::Sign => "assemble",
-            StageId::Boot => "boot",
         }
     }
 }
@@ -77,9 +58,8 @@ pub fn write_stage(docs: &Docs, k: u32, n: u32, text: &str, log: Option<&dyn Log
     line
 }
 
-/// `write_stage` for a line that changes many times a second (stage 3's shader count, one line every half second from the translation): `gameapp.stage` is rewritten (a whole temporary
-/// file and a rename) at most once every `every`, which is what the app's screen reads it at (once a second); a line held back is written by `flush`, and a `force`d one at once, so the
-/// LAST line offered always lands (review r4 §6.3: ~280 rewrites in a 141 s translation).
+/// `write_stage` for a line that changes many times a second (stage 3's shader count): `gameapp.stage` is rewritten at most once every `every`, the rate the
+/// app's screen reads it at; a line held back is written by `flush`, and a `force`d one at once, so the LAST line offered always lands.
 pub struct StageThrottle {
     every: std::time::Duration,
     last: Option<std::time::Instant>,
@@ -284,26 +264,6 @@ fn within_stage(text: &str) -> f64 {
     0.0
 }
 
-/// `GameAppUi.IsBootStage`: the LAST stage of five, saying it boots the guest -- the moment the app puts the game view on screen.
-pub fn is_boot_stage(line: &str) -> bool {
-    let s = parse_stage(line);
-    s.valid && s.of == 5 && s.step == 5 && s.text.contains("booting the guest")
-}
-
-/// `GameAppResume.StageNumber`: the stage number of a pipeline stage line ("stage 3/5: ..."), 0 when there is none.
-pub fn stage_number(line: &str) -> u32 {
-    let b = line.as_bytes();
-    if line.starts_with("stage ")
-        && b.len() > 7
-        && b[6].is_ascii_digit()
-        && b[7] == b'/'
-        && b.get(8).map(|c| c.is_ascii_digit()).unwrap_or(false)
-    {
-        return (b[6] - b'0') as u32;
-    }
-    0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,32 +340,6 @@ mod tests {
         // another stage count: equal parts
         let p = parse_stage("stage 2/4: x");
         assert!((p.fraction - 0.25).abs() < 1e-9);
-    }
-
-    #[test]
-    fn boot_stage_is_only_the_fifth_of_five_that_boots() {
-        let boot = "stage 5/5: booting the guest (dlopen + dm_host_probe_boot -> nnMain; quit from the gear menu)";
-        assert!(is_boot_stage(boot));
-        assert!(is_boot_stage(&format!("{boot}\n")));
-        assert!(!is_boot_stage(
-            "stage 4/5: signing the framework in-process (zsign, no codesign)"
-        ));
-        assert!(!is_boot_stage(
-            "stage 2/5: rewriting the modules (1/3: main) while booting the guest"
-        ));
-        assert!(!is_boot_stage("stage 5/6: booting the guest"));
-        assert!(!is_boot_stage("stage 5/5: cleaning up"));
-        assert!(!is_boot_stage(
-            "stage 5 boot returned 0, the guest returned 0"
-        ));
-        assert!(!is_boot_stage(""));
-    }
-
-    #[test]
-    fn stage_numbers() {
-        assert_eq!(stage_number("stage 3/5: shaders"), 3);
-        assert_eq!(stage_number("nothing"), 0);
-        assert_eq!(stage_number(""), 0);
     }
 
     #[test]

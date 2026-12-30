@@ -1,0 +1,462 @@
+# 0994-nvn-a-picture-drawn-once-reads-its-textures-whole
+#
+# Ours. Past pool_budget() a texture no shader has read is not made: its entry of the bindless pool table holds a small stand-in or the dummy, and the first read has it made for the next frame. A
+# picture the game draws ONCE keeps what that read found. Dragon's Dogma 2 bakes a character's skin and clothes when a scene loads (a pass without attachments whose pixel shader stores two images,
+# then spread, then packed into BC3): arms, hands, face or clothes were black or made of large squares for the whole session, differently in every run, and most of those reads were not noted at all,
+# as the marks are taken one frame in 30 (pool_mark_off).
+# Now a draw into a target whose passes have just begun (0891's rt_new_target), or into images only, by a program whose pixel shader reads the pool, marks its reads and is waited for. When textures it
+# read were not made, they are, its targets get back what they held, and the command is replayed once. Left alone: a draw with a depth target, other storage writes, transform feedback or a geometry
+# program, a target of the window's shape, the other side of a block-compressed texture, and more than 24 waits a frame. A query counts the samples once.
+# What is kept of a target is what its pass would load: an uncompressed alias written last comes over first (ua_before_read), and a compressed size family last written at another size holds zeros
+# (fam_prepare_write). A program whose pixel shader comes only once its draw waits for it (host/0014, DM_PSO_NOWAIT) is asked about again then (fr_late), unless its command has drawn already.
+# The runs of passes into a target (0891), the window's shape and the pool walk's answer end with the game: the next one in the app took them for its own.
+# DM_NVN_FIRST_READ=0 turns it off.
+# Measured on Dragon's Dogma 2 (M1 Pro): about 105 waits over all the loadings, 0.7 s in total, 55 to 71 ms at most in a frame, none in play.
+# Tests: t_first_read (a colour target and a stored image: off = the fault, on, a texture replaced under a read ID, a target made anew by its pass, a target drawn every frame, the frame's share, a
+# multi-draw, the storage's other textures; with the host series, a library still compiling), t_session_reset.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -15622,6 +15622,7 @@ @interface NvShader : NSObject { @public
+     uint16_t mesh_threads, mesh_payload;   // an NVN2 task (1) or mesh (2) shader's workgroup threads and payload bytes (dmsh_meshstage.py)
+     uint16_t ab_cb_mask;
+     int16_t lists_nb;   // rf.nb it was made for + 1, 0 = not made
++    uint8_t fr;   // what fr_first needs to know of it (sh_fr), 0 = not asked yet
+     char key[24];
+     uint8_t ubd_nu, ubd_ix[23];   // rf.b indices that read a uniform slot (ubd_conflict_ubo); 0 unbuilt, 1..24 = n + 1, 0xff overflow (full stage scan)
+     uint8_t ab_np, ab_ix[23], ab_cb_bix[16], ab_gnp, ab_gix[23];   // rf.b indices for encode_args_patch_cb and g_args_geo_only patching
+@@ -28983,8 +28984,9 @@ static own_dead_stats tu_pass_pressure(int critical) {
+     return tu_pass_ex(idle_ds, UINT32_MAX, alias_idle);
+ }
+ static int pool_mark_skip_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_POOL_MARK_SKIP", 1); return m; }
++static int g_fr_mark;   // a draw being looked back at (fr_first): its reads are marked whatever the frame
+ static int pool_mark_off(void) {
+-    if (!sw_on(pool_mark_skip_mode()) || !g_seen_buf) return 0;
++    if (!sw_on(pool_mark_skip_mode()) || !g_seen_buf || g_fr_mark) return 0;
+     uint64_t f = atomic_load(&g_cur_frame);
+     int mark_on = 0;
+     // Keep shader pool read marks live under residency-budget (>=75%), OS memory pressure, or 0549 headroom watermark so mem_trim's short-idle dead-target eviction has exact per-frame stamps.
+@@ -31869,6 +31871,7 @@ static void vis_need_scan(const uint8_t *next) {   // at a samples-passed reset
+     }
+ }
+ static void draw(const p_draw *dw, const p_draw_idx *di);
++static int g_fr_late; static void fr_late(void);   // fr_first for a program whose stages come only once its draw waits for them (the host series' prog_pend_skip)
+ static void sd_need(sd_att *t, int why) { if (!t->state) { t->state = 1; t->why = (uint8_t)why; } }   // why: 1 a draw reads it as a texture 2 as an attachment, drawn before cleared 3 copy 4 texture clear 5 scanned to the end undecided 6 no start point / index unavailable
+ static void sd_finish(void) {
+     if (!g_nsd) return;
+@@ -42673,6 +42676,138 @@ static void b2b_flush(void) {
+     g_b2b_n = 0; g_b2b_over = 0;
+     g_b2b_notes_pend = 1;   // notify bindless pool tables outside g_rmu at the next command boundary in mtl_exec
+ }
++// ---------- A picture drawn once reads its textures whole ----------
++// Past pool_budget() a texture no shader has read yet is not made: its pool table entry holds a stand-in of 1 KB or the dummy (pool_stand), and the first read, which the shader marks, has it
++// made for the next frame. A scene drawn every frame is right one frame later. A picture drawn ONCE keeps what that first read found: Dragon's Dogma 2 bakes a character's skin when the scene loads
++// (a pass without attachments whose pixel shader stores the albedo and the normals into two images, spread over the seams, then packed into BC3) and reads its textures through the pool there
++// for the first time: arms, hands or face were black, or squares of a few texels, for the whole session, differently in every run. Most of those reads were not even noted: the marks are taken
++// one frame in 30 when nothing streams (pool_mark_off).
++// So a draw into a target whose passes have just begun (rt_new_target; or images its pixel shader stores, with no target at all), by a program that reads the texture pool, marks its reads and is followed by a wait
++// for the GPU; when it was the first to read a texture not made yet, those are made, the targets get back what they held and the command is replayed once more (mtl_exec). Not a draw with a depth
++// target, other storage writes or transform feedback: those cannot be taken back; an occlusion query counts its samples the first time only. DM_NVN_FIRST_READ=0 turns it off. Submit thread only
++enum { FR_TGT = 10, FR_FRAME = 24, FR_RUN = 40 };   // targets one draw may have; draws waited for in one frame; frames a run of draws into stored images is looked back at
++static struct {
++    int on, vis, n; __typeof__(R) r;   // on: 1 the command runs for the first time, 2 once more; vis: a query was counting
++    struct { tex_t t; __strong id<MTLTexture> was; unsigned lv, sl, n; } b[FR_TGT];
++} g_fr;
++static int g_fr_on = -1; static unsigned g_fr_frame_n; static uint64_t g_fr_frame = ~0ull, g_fr_waits, g_fr_again, g_fr_bytes, g_fr_ns, g_fr_draw0;   // g_fr_draw0: g_stat_draw when the command began
++// The bake above draws the character ten times, one frame in two, and its first draws may have an indirect count of 0: a run of draws into images is looked back at for its first FR_RUN frames,
++// where RT_RUN_NEW are enough for a target (a run is rt_new_target's, noted by it just before)
++static uint64_t rt_run_age(const tex_t *t) {
++    uint64_t k = rt_run_key(t); int set = (int)(k >> 56) % RT_RUNS;
++    for (int i = 0; i < RT_RUN_WAYS; i++) if (g_rt_run[set][i].key == k) return atomic_load(&g_cur_frame) - g_rt_run[set][i].start;
++    return 0;
++}
++static int fr_enabled(void) { if (g_fr_on < 0) { const char *e = getenv("DM_NVN_FIRST_READ"); g_fr_on = !(e && !strcmp(e, "0")); } return g_fr_on; }
++// What a stage's shader does that matters here: FR_READS, its pixel shader reads the texture pool; FR_IMGS, and stores into bound images; FR_NO, it writes storage that cannot be taken back
++enum { FR_ASKED = 1, FR_READS = 2, FR_IMGS = 4, FR_NO = 8 };
++static int sh_fr(__unsafe_unretained NvShader *sh, int st) {
++    if (sh->fr) return sh->fr;
++    int v = FR_ASKED;
++    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
++        if (st == 1 && b->kind == NVN_RB_TEXP && b->dtt != MTLTextureTypeTextureBuffer) v |= FR_READS;
++        if ((!b->rw && !b->atom) || (b->kind == NVN_RB_SBUFP && b->reg < 32 && (sh->sb_ro >> b->reg & 1))) continue;
++        if (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ) v |= st != 1 || b->atom || (b->kind == NVN_RB_IMG && b->reg >= 32) ? FR_NO : FR_IMGS;
++        else if (b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM || b->kind == NVN_RB_GMEML) v |= FR_NO; }
++    return sh->fr = (uint8_t)v;
++}
++// 0: never looked back at (its libraries are still compiling, or no pool, or other writes); 1: its pixel shader reads the texture pool; 2: and stores into bound images
++static int prog_fr(__unsafe_unretained NvProg *pr) {
++    if (!pr->sh[1]) return 0;
++    int v = 0; for (int st = 0; st < 6; st++) if (pr->sh[st]) v |= sh_fr(pr->sh[st], st);
++    return v & FR_NO || !(v & FR_READS) ? 0 : v & FR_IMGS ? 2 : 1;
++}
++static void fr_drop(void) { for (int i = 0; i < g_fr.n; i++) { if (g_fr.b[i].was) defer_obj_release(g_fr.b[i].was); g_fr.b[i].was = nil; } g_fr.n = 0; g_fr.on = 0; }
++static void fr_done(void) { g_fr.on = 0; g_fr_mark = 0; PSO_DIRTY(); if (g_fr.vis) { g_fr.vis = 0; g_vis_counting = 1; if (g_enc && !g_enc_has_vis) rp_end(); } }   // the second time is over: the draws after it are counted again
++// Notes n layers of level lv of tx from layer sl on as a target of the draw; keep: what they hold is copied aside (else a recorded clear makes it again)
++static id<MTLTexture> fr_root(const tex_t *tx) { id<MTLTexture> t = tex_mtl_all(tx); while (t.parentTexture) t = t.parentTexture; return t; }
++static int fr_target(const tex_t *tx, unsigned lv, unsigned sl, unsigned n, int keep) {
++    id<MTLTexture> t = fr_root(tx);
++    if (!t || g_fr.n == FR_TGT || t.sampleCount > 1 || (t.textureType != MTLTextureType2D && t.textureType != MTLTextureType2DArray) || mtl_fmt_block(t.pixelFormat) || lv >= t.mipmapLevelCount || sl + n > t.arrayLength) return 0;
++    id<MTLTexture> was = nil;
++    if (keep) {
++        // What the draw is to find there, as its pass and image_prepare make it: a compressed size family last written at another size holds zeros, not that size's blocks (fam_san_c), and what an
++        // uncompressed alias wrote last comes over. Done here, before the copy, else the second time would start from what neither draw was to see
++        if (!fam_is_valid(t)) fam_prepare_write(t, 0);
++        if (!lv) ua_before_read(tx, t);
++        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:MAX(t.width >> lv, 1ul) height:MAX(t.height >> lv, 1ul) mipmapped:NO];
++        d.textureType = MTLTextureType2DArray; d.arrayLength = n; d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
++        if (!(was = [g_dev newTextureWithDescriptor:d])) return 0;
++        res_add(was);
++        for (unsigned i = 0; i < n; i++) enc_b_copy_texture(blit(), t, sl + i, lv, MTLOriginMake(0, 0, 0), MTLSizeMake(d.width, d.height, 1), was, i, 0, MTLOriginMake(0, 0, 0));
++    }
++    g_fr.b[g_fr.n].t = *tx; g_fr.b[g_fr.n].was = was; g_fr.b[g_fr.n].lv = lv; g_fr.b[g_fr.n].sl = sl; g_fr.b[g_fr.n++].n = n;
++    return 1;
++}
++// Before a draw command: 1 when it is one to look back at, its targets kept
++static int fr_first(void) {
++    if (g_fr.on || !g_walk_over || !fr_enabled() || g_rc_skip || S.tf_on || S.rast_discard || g_geo_program || !S.prog || !R.has_rt || R.rt.depth) return 0;
++    __unsafe_unretained NvProg *pr = prog_get(S.prog); int k = pr ? prog_fr(pr) : 0; if (pr && !pr->sh[1]) g_fr_late = 1; if (!k) return 0;   // no pixel shader (yet): asked again if it comes before the command draws (fr_late)
++    tex_t pair;   // a compressed texture's pair is left alone: the pass copies between the two sides
++    int nc = 0; for (int i = 0; i < R.rt.n && i < 8; i++) { const tex_t *t = R.rt.color[i]; if (!t) continue; nc++;
++        if (t->d.target != NVN_TEXTURE_TARGET_2D || t->d.samples > 1 || !rt_new_target(t, 0) || bcp_find(t, &pair)) return 0; }
++    if (!nc && k != 2) return 0;
++    struct { tex_t t; unsigned lv, sl, n; } im[FR_TGT]; int ni = 0;
++    if (k == 2) { __unsafe_unretained NvShader *fs = pr->sh[1]; int fresh = 1;
++        for (int i = 0; i < fs->rf.nb; i++) { const nvn_rbind *b = &fs->rf.b[i];
++            if (!b->rw || (b->kind != NVN_RB_IMG && b->kind != NVN_RB_IMGU && b->kind != NVN_RB_IMGQ)) continue;
++            int tid = b->kind == NVN_RB_IMGU ? ubo_tex_id(ubo_handle(1, b->reg, b->off)) : b->kind == NVN_RB_IMGQ ? ubo_tex_id(push_handle(1, b->off)) : bound_tex_id(bound_img(1, b->reg));
++            if (tid < 0) continue;   // nothing bound: the write goes nowhere
++            if (ni == FR_TGT) return 0;
++            os_unfair_lock_lock(&g_rmu);
++            int ok = tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone; if (ok) { const treg_t *r = &g_treg[tid]; im[ni].t = r->t;
++                im[ni].lv = r->has_v && r->v.set_levels ? (unsigned)r->v.base_level : 0; im[ni].sl = r->has_v && r->v.set_layers ? (unsigned)r->v.min_layer : 0;
++                im[ni].n = rt_view_layers(&r->t, &r->v, r->has_v, (int)im[ni].lv, (int)im[ni].sl); }
++            os_unfair_lock_unlock(&g_rmu);
++            if (!ok || (im[ni].t.d.target != NVN_TEXTURE_TARGET_2D && im[ni].t.d.target != NVN_TEXTURE_TARGET_2D_ARRAY) || bcp_find(&im[ni].t, &pair)) return 0;
++            fresh &= rt_new_target(&im[ni].t, 1) || (!rt_win_shape(im[ni].t.d.width, im[ni].t.d.height) && rt_run_age(&im[ni].t) < FR_RUN); ni++; }
++        if (!fresh || (!nc && !ni)) return 0; }
++    uint64_t f = atomic_load(&g_cur_frame); if (f != g_fr_frame) { g_fr_frame = f; g_fr_frame_n = 0; }
++    if (g_fr_frame_n >= FR_FRAME) return 0;
++    rp_end(); if (g_nlc) lc_land();   // clears that wait for a pass land before the copies are taken
++    int ok = 1;
++    for (int i = 0; ok && i < R.rt.n && i < 8; i++) if (R.rt.color[i]) { uint64_t ser; int lv, sl; rt_sub(&R.rt, i, &ser, &lv, &sl); ok = fr_target(R.rt.color[i], (unsigned)lv, (unsigned)sl, 1, !R.clear_c[i]); }
++    for (int i = 0; ok && i < ni; i++) { tex_t t = im[i].t; t.d.flags |= NVN_TEXTURE_FLAGS_IMAGE; ok = fr_target(&t, im[i].lv, im[i].sl, im[i].n, 1); }
++    if (!ok) { fr_drop(); return 0; }
++    g_fr_frame_n++; g_fr.r = R; g_fr.on = 1; g_fr_mark = 1; PSO_DIRTY(); return 1;
++}
++// The stages of the command's program have come after fr_first had asked: asked again, unless the command has drawn already (a multi-draw's second draw: its targets no longer hold what they held)
++static void fr_late(void) { g_fr_late = 0; if (g_stat_draw == g_fr_draw0) { (void)fr_first(); g_fr_late = 0; } }
++// After it: 1 when it read textures that were not made: they are now, and the command is to be replayed over what its targets held
++static int fr_again(void) {
++    uint64_t t0 = bp_now(), bytes = 0;
++    if (gpu_read_wait(WS_MDI) && g_seen_buf) {
++        os_unfair_lock_lock(&g_rmu);
++        // Every ID marked whose texture is not made, not only those marked for the first time: an ID keeps its mark when the game puts another texture into it, which waits for a walk
++        const uint32_t *w = (const uint32_t *)g_seen_buf.contents; unsigned words = MIN((unsigned)g_ntreg / 32 + 1, (unsigned)POOL_SEEN_WORDS);
++        for (unsigned i = 0; i < words; i++) { uint32_t got = 0; for (unsigned ty = 0; ty < POOL_SEEN_TYPES; ty++) got |= w[ty * POOL_SEEN_WORDS + i];
++            for (uint32_t bits = got & g_seen_done[i]; bits; bits &= bits - 1) { int id_ = (int)i * 32 + __builtin_ctz(bits); if (id_ >= g_ntreg) continue;
++                const treg_t *r = &g_treg[id_];
++                if (r->ok && !r->gone && !r->view && tex_storage_live(&r->t) && !pool_unwritten_target(&r->t) && !tex_already_made(&r->t)) g_seen_todo[i] |= bits & -bits; } }
++        int pw = g_pool_walk; g_pool_walk = 1;
++        for (int i = 0; i < 8; i++) {   // the marks are looked at once a submission (g_seen_sub) and the textures made within POOL_REQ_BYTES a frame (g_walk_req): here until all are
++            g_seen_sub = ~0ull; g_walk_frame = atomic_load(&g_cur_frame); g_walk_req = 0; pool_seen_scan();
++            bytes += g_walk_req; if (g_walk_req < POOL_REQ_BYTES) break; }
++        g_pool_walk = pw;
++        os_unfair_lock_unlock(&g_rmu);
++    }
++    id<MTLTexture> to[FR_TGT];   // looked up again: the pass may have made a target's texture anew for its use (tex_upgrade)
++    for (int i = 0; bytes && i < g_fr.n; i++) { id<MTLTexture> was = g_fr.b[i].was; to[i] = was ? fr_root(&g_fr.b[i].t) : nil;
++        if (was && (!to[i] || to[i].pixelFormat != was.pixelFormat || MAX(to[i].width >> g_fr.b[i].lv, 1ul) != was.width || MAX(to[i].height >> g_fr.b[i].lv, 1ul) != was.height)) bytes = 0; }
++    if (bytes) {
++        for (int i = 0; i < g_fr.n; i++) if (g_fr.b[i].was) for (unsigned l = 0; l < g_fr.b[i].n; l++)
++            enc_b_copy_texture(blit(), g_fr.b[i].was, l, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(g_fr.b[i].was.width, g_fr.b[i].was.height, 1), to[i], g_fr.b[i].sl + l, g_fr.b[i].lv, MTLOriginMake(0, 0, 0));
++        R = g_fr.r; args_dirty_all(); PSO_DIRTY(); g_fr_again++; g_fr_bytes += bytes;
++        PD("M %llu %llu bytes of textures read by a draw into a new target were not made: replayed with them", g_stat_pass, (unsigned long long)bytes);
++    }
++    fr_drop(); g_fr_waits++; g_fr_ns += bp_now() - t0;
++    if (!(g_fr_waits & (g_fr_waits - 1)) || (bytes && g_fr_again <= 4))
++        MLOG("a picture drawn once %s (frame %llu; so far %llu draws waited for, %llu drawn again with %.1f MB of textures, %.1f ms)", bytes ? "read textures not made yet: drawn again with them" : "had the textures it read",
++             (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)g_fr_waits, (unsigned long long)g_fr_again, g_fr_bytes / 1048576.0, g_fr_ns / 1e6);
++    if (!bytes) { fr_done(); return 0; }
++    g_fr.on = 2; g_fr.vis = g_vis_counting; g_vis_counting = 0;
++    return 1;
++}
+ void mtl_exec(const uint8_t *p) {
+     g_tess_nrun = 0;
+     if (!g_state_inited) state_reset();
+@@ -42702,6 +42837,7 @@ void mtl_exec(const uint8_t *p) {
+                 if (!keep) rp_end();
+             }
+         }
++        if (__builtin_expect(g_walk_over && (h.op == OP_DRAW || h.op == OP_DRAW_IDX || h.op == OP_MULTI_DRAW), 0)) { g_fr_draw0 = g_stat_draw; g_fr_late = 0; (void)fr_first(); }
+         switch (h.op) {
+             case OP_END: g_exec_cur = NULL;
+                 return;   // An end-of-pass triggered outside a list (present / CPU readback etc.) must not scan expired command memory: a null start point means store everything
+@@ -42947,6 +43083,7 @@ void mtl_exec(const uint8_t *p) {
+             case OP_SET_TEX_POOL: case OP_SET_SAMP_POOL: state_op(h.op, a); break;
+             default: break;
+         }
++        if (__builtin_expect(g_fr.on, 0)) { if (g_fr.on == 1) { if (fr_again()) continue; } else fr_done(); }
+         p += h.size;
+         if (g_rg_redirect) { p = g_rg_redirect; g_rg_redirect = NULL; }   // a level-grouped run (rg_plan) replays from its copy
+     }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -851,6 +851,9 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_ev = nil; g_ext_ev = nil;
+     g_read_ev = nil; g_read_v = 0;
+     g_mdi_waits = 0; g_mdi_epoch = ~0ull; g_mdi_sub = 0; g_mdi_addr = 0; g_mdi_count = 0; g_mdi_wr = ~0ull;   // the indirect-count multi-draw's last count (mdi_count)
++    for (int i = 0; i < FR_TGT; i++) g_fr.b[i].was = nil;
++    g_fr.on = g_fr.vis = g_fr.n = 0; g_fr_mark = g_fr_late = 0; g_fr_draw0 = 0; g_fr_on = -1; g_fr_frame = ~0ull; g_fr_frame_n = 0; g_fr_waits = g_fr_again = g_fr_bytes = g_fr_ns = 0;   // a picture drawn once (fr_first)
++    memset(g_rt_run, 0, sizeof g_rt_run); atomic_store(&g_win_shape, 0); g_walk_over = 0;   // the runs of draws into a target (rt_new_target), the window's shape, whether the pool walk left textures out
+     for (int i = 0; i < DLSS_KEEP; i++) { g_dlss[i].sc = nil; g_dlss[i] = (dlss_scaler){0}; }
+     g_dlss_use = 0;
+     pthread_mutex_lock(&g_dlss_retire_mu);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1587,6 +1587,15 @@ check_t_pool_seen_replace: t_pool_seen_replace
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_pool_seen_replace
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_pool_seen_replace
+ 
++# A picture drawn once reads its textures whole: made and drawn again, over what its target held (Dragon's Dogma 2's baked skin)
++# (PSS_PEND: its cases of a library still compiling, when the nvn_mtl.m compiled carries the host-level patches, as for t_pso_skip_safe)
++t_first_read: t_first_read.m $(MTL_T_DEP)
++	clang $(CFLAGS) $(shell grep -q 'static int prog_pend_safe' ../nvn/nvn_mtl.m && echo -DPSS_PEND) -fobjc-arc -o $@ t_first_read.m $(MTL_T_SRC) $(FW)
++.PHONY: check_t_first_read
++check_t_first_read: t_first_read
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_first_read
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_first_read
++
+ # A texture the pool walk leaves out for good holds a stand-in of its own smallest levels until its first read (issue #1969)
+ t_pool_standin: $(OBJ_DIR)/t/t_pool_standin.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+diff --git a/dm/gfx/tests/t_first_read.m b/dm/gfx/tests/t_first_read.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_first_read.m
+@@ -0,0 +1,206 @@
++// A picture drawn once reads its textures whole (fr_first / fr_again). Past the pool budget a texture no shader has read is not made, and the draw that reads it first finds the dummy:
++// right one frame later for a scene, never for a picture drawn once (Dragon's Dogma 2 bakes a character's skin into two images when a scene loads: black arms, hands or face for the session).
++// Real replays, over real pixels: a draw into a new colour target and a pass without attachments that stores into an image, both by a pixel shader that reads the texture pool and marks its reads as
++// a translated one does; each adds to what its target held, so a draw taken twice shows. Then a texture put under an ID already read, a target the game draws every frame, the switch, a multi-draw,
++// what a target holds through another texture over its storage, and (PSS_PEND) a program whose library is still compiling when its only draw comes
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, ...) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: "); fprintf(stderr, __VA_ARGS__); fprintf(stderr, " (line %d)\n", __LINE__); } } while (0)
++enum { LEN = 8 << 20, W = 64, TID = 10, IMG = 40, HELD = 0x10, DOTX = 5, DOTY = 3 };
++static uint8_t *g_mem; static pool_t g_pl; static int g_nt; static id<MTLLibrary> g_lib; static id<MTLBuffer> g_fill;
++static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n"
++    "struct Pool { uint n; uint pad; ulong seen; array<texture2d<float>, 1> e; };\n"
++    "struct A { constant Pool *p [[id(0)]]; texture2d<float, access::read_write> im [[id(1)]]; };\n"
++    "static float4 rd(constant Pool *p, uint i) { device uint *w = reinterpret_cast<device uint *>(p->seen) + (i >> 5);\n"
++    "  atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint *>(w), 1u << (i & 31u), memory_order_relaxed);\n"
++    "  return (&p->e[0])[min(i, p->n)].read(uint2(5, 3)); }\n"
++    "vertex float4 v(uint i [[vertex_id]]) { float2 p[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)}; return float4(p[i], 0.5, 1); }\n"
++    "struct B { constant Pool *p [[id(0)]]; };\n"
++    "fragment float4 alone(constant B &a [[buffer(0)]]) { return rd(a.p, 10); }\n"
++    "fragment float4 colour(constant A &a [[buffer(0)]]) { return rd(a.p, 10); }\n"
++    "fragment void store(constant A &a [[buffer(0)]], float4 at [[position]]) { uint2 c = uint2(at.xy); a.im.write(a.im.read(c) + rd(a.p, 10), c); }\n";
++typedef struct { uint8_t p[1024]; size_t n; } chain;
++static void emit(chain *c, unsigned op, const void *a, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; if (c->n + size > sizeof c->p) abort();
++    op_hdr h = {op, (uint32_t)size}; memcpy(c->p + c->n, &h, 8); if (n) memcpy(c->p + c->n + 8, a, n); c->n += size;
++}
++// A 64x64 RGBA8 texture in the pool's memory: every byte v, or (dot) those of the texel the shaders read alone, the rest 0: its stand-in, one texel in four, has not got it there. Only these come in a layout of the game's own (has_layout), as its files' textures do; the others are targets
++static tex_t texture_(int v, uint32_t flags, int dot, int own) {
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .has_layout = dot || own, .serial = nvn_new_serial(), .pool = &g_pl, .off = g_nt * 65536, .mem = g_mem + g_nt * 65536};
++    if (++g_nt * 65536 > LEN) abort();
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = flags, .width = W, .height = W, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); memset(t.mem, v, t.L.size);
++    if (dot) { uint8_t *px = calloc(W * W, 4); memset(px + (DOTY * W + DOTX) * 4, v, 4); if (nvn_swizzle(&t.d, 0, 0, px, W * 4, t.mem)) abort(); free(px); }
++    mtl_tex_init(&t); return t;
++}
++static tex_t texture(int v, uint32_t flags, int dot) { return texture_(v, flags, dot, 0); }
++static prog_t program(NSString *entry, int image) {
++    prog_t pg = {.serial = nvn_new_serial()}; NvProg *pr = [NvProg new];
++    NvShader *vs = [NvShader new]; vs->fn = [g_lib newFunctionWithName:@"v"]; strcpy(vs->key, "first-read-v"); pr->sh[0] = vs;
++    NvShader *fs = [NvShader new]; fs->stage = 1; fs->fn = [g_lib newFunctionWithName:entry]; snprintf(fs->key, sizeof fs->key, "first-read-%s", entry.UTF8String); pr->sh[1] = fs;
++    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
++    fs->rf.bindless = fs->rf.pool = 1; fs->rf.color_known = 1; fs->rf.color_mask = image ? 0 : 1; fs->rf.nb = 1 + image;
++    fs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
++    if (image) fs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_IMG, .aid = 1, .reg = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .rw = 1};
++    serial_put(pg.serial, pr); return pg;
++}
++static int g_times;   // not 0: the triangle is drawn that many times by a multi-draw
++// One command list: the target or the image bound, one triangle over all of it, added to what is there
++static void frame(const prog_t *pg, tex_t *rt, int image) {
++    chain c = {0}; p_set_rt to = {.n = rt ? 1 : 0}; to.color[0] = rt; emit(&c, OP_SET_RT, &to, sizeof to);
++    p_bind_program bind = {.prog = pg, .stages = 3}; emit(&c, OP_BIND_PROGRAM, &bind, sizeof bind);
++    if (g_times) {   // the same triangle g_times times by one command
++        static struct { uint32_t n, pad[3], rec[4][4]; } *ind; if (!ind) ind = (void *)(g_mem + LEN - 4096);
++        ind->n = (uint32_t)g_times; for (int i = 0; i < 4; i++) memcpy(ind->rec[i], (uint32_t[4]){3, 1, 0, 0}, 16);
++        p_multi_draw m = {.ind = (uint64_t)(uintptr_t)ind->rec, .cnt = (uint64_t)(uintptr_t)&ind->n, .stride = 16, .max = 4, .prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = -1}; emit(&c, OP_MULTI_DRAW, &m, sizeof m);
++    } else { p_draw d = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3, .instances = 1}; emit(&c, OP_DRAW, &d, sizeof d); }
++    emit(&c, OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R);
++    S.color.blend_en = 1; S.blend[0] = (blend_st){.src_rgb = NVN_BLEND_FUNC_ONE, .dst_rgb = NVN_BLEND_FUNC_ONE, .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ONE, .eq_rgb = NVN_BLEND_EQUATION_ADD, .eq_a = NVN_BLEND_EQUATION_ADD};
++    if (image) S.img[1][0] = (uint32_t)image;
++    S.has_vp = 1; memcpy(S.vp[0], (float[4]){0, 0, W, W}, sizeof S.vp[0]); R.has_sc = 1; R.sc = (p_scissor){.w = W, .h = W};
++    g_walk_over = 1;   // as the walk of an earlier draw leaves it (g_fill keeps the memory past the budget)
++    mtl_sub_begin(); mtl_exec(c.p); CHECK(!g_fr.on && !g_fr_mark && !g_fr.n, "the draw looked back at is over with its command");
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "submission completes without an error");
++}
++static int value(tex_t *t) {   // the one value every byte of it holds, -1 when they differ
++    id<MTLTexture> mt = tex_mtl_all(t); while (mt.parentTexture) mt = mt.parentTexture;
++    id<MTLBuffer> b = [g_dev newBufferWithLength:W * W * 4 options:MTLResourceStorageModeShared]; if (!mt || !b) return -2;
++    id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++    [bl copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * W * 4];
++    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted]; if (cb.status != MTLCommandBufferStatusCompleted) return -2;
++    const uint8_t *p = b.contents; for (int i = 1; i < W * W * 4; i++) if (p[i] != p[0]) return -1;
++    return p[0];
++}
++static void put(tex_t *t) { mtl_reg_tex(TID, NULL, NULL); if (t) mtl_reg_tex(TID, t, NULL); }   // emptied first: the ID's read mark goes too
++static int made(void) { return g_treg[TID].view != NULL; }
++static void next_frame(int n) { atomic_fetch_add(&g_cur_frame, (uint64_t)n); }
++static void cases(int image) { @autoreleasepool {
++    const char *what = image ? "stored image" : "colour target"; prog_t pg = program(image ? @"store" : @"colour", image);
++    const uint32_t fl = image ? NVN_TEXTURE_FLAGS_IMAGE : 0;
++#define DRAW(t) do { if (image) mtl_reg_image(IMG, &(t), NULL); frame(&pg, image ? NULL : &(t), image ? IMG : 0); } while (0)
++    // The pipelines are built and the pool's table exists: what follows is about the textures only
++    tex_t warm = texture(0, fl, 0), skin0 = texture(0x01, 0, 1); put(&skin0); DRAW(warm); next_frame(1); DRAW(warm);
++    // Off, as before: the first read finds the dummy, and the picture keeps that
++    tex_t skin1 = texture(0x22, 0, 1), off = texture(HELD, fl, 0); put(&skin1); next_frame(100); g_fr_on = 0; uint64_t waits = g_fr_waits;
++    DRAW(off); CHECK(value(&off) == HELD && g_fr_waits == waits, "%s, switched off: the texture is missing (%#x)", what, value(&off));
++    CHECK(!made(), "%s: nothing else has made the texture", what); g_fr_on = 1;
++    // On: made, and drawn again over what the target held
++    tex_t skin2 = texture(0x33, 0, 1), on = texture(HELD, fl, 0); put(&skin2); next_frame(100); uint64_t again = g_fr_again; g_vis_counting = 1;
++    DRAW(on); CHECK(value(&on) == HELD + 0x33, "%s: the picture has the texture, once (%#x, not %#x)", what, value(&on), HELD + 0x33);
++    CHECK(g_fr_again == again + 1 && made(), "%s: drawn again once, with the texture made", what);
++    CHECK(g_vis_counting == 1, "%s: the samples are counted again after it", what); g_vis_counting = 0;
++    // Everything it reads is there: waited for, not drawn again
++    tex_t next = texture(HELD, fl, 0); next_frame(1); again = g_fr_again; waits = g_fr_waits;
++    DRAW(next); CHECK(value(&next) == HELD + 0x33 && g_fr_again == again && g_fr_waits == waits + 1, "%s: a second picture with the same texture is drawn once (%#x)", what, value(&next));
++    // The game puts another texture under the ID a shader has read, and no walk has made it
++    tex_t skin3 = texture(0x44, 0, 1), other = texture(HELD, fl, 0); next_frame(1); mtl_reg_tex(TID, &skin3, NULL);
++    DRAW(other); CHECK(value(&other) == HELD + 0x44, "%s: a texture replaced under a read ID is the one drawn (%#x)", what, value(&other));
++    // A target Metal has made without the usage of one is made anew when its pass opens (tex_upgrade), after what it held was kept: that goes into the new one
++    if (!image) { tex_t skin4 = texture(0x55, 0, 1), anew = texture_(HELD, 0, 0, 1); put(&skin4); next_frame(100); (void)tex_mtl_all(&anew); again = g_fr_again;
++        DRAW(anew); CHECK(value(&anew) == HELD + 0x55 && g_fr_again == again + 1, "a target made anew by its first pass holds the picture once (%#x)", value(&anew));
++        put(&skin3); mtl_tex_release(&skin4); mtl_tex_release(&anew); }
++    // A target drawn every frame is not waited for once its run is old
++    tex_t live = texture(0, fl, 0); for (int i = 0; i < FR_RUN + 2; i++) { next_frame(1); DRAW(live); if (i > (image ? FR_RUN : RT_RUN_NEW)) CHECK(g_fr_waits == waits, "%s: a target drawn every frame is left alone (frame %d)", what, i); waits = g_fr_waits; }
++    // No more than FR_FRAME waits in one frame
++    next_frame(1); waits = g_fr_waits; g_fr_frame = atomic_load(&g_cur_frame); g_fr_frame_n = FR_FRAME;
++    tex_t many = texture(HELD, fl, 0); DRAW(many); CHECK(g_fr_waits == waits, "%s: past the frame's share nothing is waited for", what);
++    put(NULL); if (image) mtl_reg_image(IMG, NULL, NULL);
++    tex_t *all[] = {&warm, &skin0, &skin1, &off, &skin2, &on, &next, &skin3, &other, &live, &many}; for (unsigned i = 0; i < sizeof all / sizeof *all; i++) mtl_tex_release(all[i]);
++#undef DRAW
++} }
++// What a target holds through another texture over its storage, as the draw is to find it: the copy taken before the draw is of that, or the second time starts from something else
++static void clear_to(tex_t *t, int v) {   // every byte v, by the GPU
++    chain c = {0}; p_set_rt to = {.n = 1}; to.color[0] = t; emit(&c, OP_SET_RT, &to, sizeof to); float f = v / 255.0f;
++    p_clear_color k = {.mask = 15, .rgba = {f, f, f, f}}; emit(&c, OP_CLEAR_COLOR, &k, sizeof k); emit(&c, OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(c.p); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the clear completes");
++}
++static void storage(int image) { @autoreleasepool {
++    const char *what = image ? "stored image" : "colour target"; prog_t pg = program(image ? @"store" : @"colour", image); const uint32_t fl = image ? NVN_TEXTURE_FLAGS_IMAGE : 0;
++#define DRAW(t) do { if (image) mtl_reg_image(IMG, &(t), NULL); frame(&pg, image ? NULL : &(t), image ? IMG : 0); } while (0)
++    // An uncompressed texture of another format over the same storage was written last: its bytes are the target's (ua_before_read)
++    tex_t skin = texture(0x33, 0, 1), rgba = texture(HELD, fl, 0), bgra = rgba; bgra.serial = nvn_new_serial(); bgra.d.format = NVN_FORMAT_BGRA8; nvn_tex_layout(&bgra.d, &bgra.L); mtl_tex_init(&bgra);
++    (void)tex_mtl_all(&rgba); mtl_reg_tex(TID + 1, &rgba, NULL); mtl_reg_tex(TID + 2, &bgra, NULL);   // rgba holds HELD, its storage's bytes
++    next_frame(100); clear_to(&bgra, 0x20); put(&skin); next_frame(100); uint64_t again = g_fr_again;
++    DRAW(rgba); CHECK(g_fr_again == again + 1 && value(&rgba) == 0x20 + 0x33, "%s: what another texture over its storage wrote last is under the picture (%#x, not %#x)", what, value(&rgba), 0x20 + 0x33);
++    // One size of a texture that changes size (a compressed heap family) written last at another size: zeros under the picture, not the other size's blocks (fam_san_c, fam_prepare_write)
++    pool_t gp = g_pl; gp.flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE; tex_t skin2 = texture(0x44, 0, 1), big = texture(0, fl | NVN_TEXTURE_FLAGS_COMPRESSIBLE, 0), small;
++    mtl_tex_release(&big); big.serial = nvn_new_serial(); big.pool = &gp; small = big; small.serial = nvn_new_serial(); small.d.width = small.d.height = W / 2; nvn_tex_layout(&small.d, &small.L); mtl_tex_init(&big); mtl_tex_init(&small);
++    (void)tex_mtl_all(&big); clear_to(&big, 0x70); clear_to(&small, 0x90); int family = !fam_is_valid(tex_mtl_all(&big)); CHECK(family, "%s: the two sizes share one compressed heap, the small one written last", what);
++    put(&skin2); next_frame(100); again = g_fr_again;
++    DRAW(big); CHECK(g_fr_again == again + 1 && value(&big) == 0x44, "%s: written last at another size, zeros are under the picture (%#x)", what, value(&big));
++    // The other side of a block-compressed texture: left alone, as the pass copies between the two sides
++    tex_t skin3 = texture(0x55, 0, 1), half = texture(0, fl, 0), bc = half; half.d.format = NVN_FORMAT_RGBA16F; half.d.width = half.d.height = W; bc.serial = nvn_new_serial(); bc.d.format = NVN_FORMAT_RGBA_DXT1; bc.d.width = bc.d.height = 4 * W;
++    nvn_tex_layout(&half.d, &half.L); nvn_tex_layout(&bc.d, &bc.L); mtl_tex_init(&half); mtl_tex_init(&bc); mtl_reg_tex(TID + 3, &half, NULL); mtl_reg_tex(TID + 4, &bc, NULL); tex_t other;
++    CHECK(bcp_find(&half, &other) && other.serial == bc.serial, "%s: a compressed texture's pair", what); put(&skin3); next_frame(100); uint64_t waits = g_fr_waits;
++    DRAW(half); CHECK(g_fr_waits == waits, "%s: a compressed texture's pair is not looked back at", what);
++    // Two draws by one command: looked back at as one, from what the target held before the first (one into an image, whose fragments nothing orders from draw to draw)
++    tex_t skin4 = texture(0x18, 0, 1), two = texture(HELD, fl, 0); put(&skin4); next_frame(100); again = g_fr_again; g_times = image ? 1 : 2; int want = HELD + g_times * 0x18;
++    DRAW(two); CHECK(g_fr_again == again + 1 && value(&two) == want, "%s: a multi-draw is drawn again whole (%#x, not %#x)", what, value(&two), want); g_times = 0;
++    put(NULL); for (int i = 1; i < 5; i++) mtl_reg_tex(TID + i, NULL, NULL); if (image) mtl_reg_image(IMG, NULL, NULL);
++    tex_t *all[] = {&skin, &rgba, &bgra, &skin2, &big, &small, &skin3, &half, &bc, &skin4, &two}; for (unsigned i = 0; i < sizeof all / sizeof *all; i++) mtl_tex_release(all[i]);
++    mtl_drain(); mtl_alias_drop_pool(&gp);
++#undef DRAW
++} }
++#ifdef PSS_PEND
++// The host series: the program's library is Metal source still compiling when its only draw comes (DM_PSO_NOWAIT, a first session on iOS). The draw must not be skipped, so it waits for the library
++// (host/0014), and it is looked back at all the same. A real program and library folder, with the pixel shader's compile held by a gate, as in t_pso_skip_safe
++@interface PendGateDevice : NSObject { @public id<MTLDevice> device; _Atomic int closed; } @end
++@implementation PendGateDevice
++- (id)forwardingTargetForSelector:(SEL)selector { return device; }
++- (id<MTLLibrary>)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error { while (atomic_load(&closed)) usleep(1000); return [device newLibraryWithSource:source options:options error:error]; }
++@end
++static prog_t *pend_prog(NSString *dir, int n) {
++    prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->nstage = 2; p->serial = nvn_new_serial(); NSString *src = [SRC stringByAppendingFormat:@"// case %d\n", n];
++    for (int i = 0; i < 2; i++) {
++        uint8_t *c = calloc(1, 0x100), *code = calloc(1, 256); uint32_t magic = 0x98761234u, ver = 0xc9u, len = 128;
++        memcpy(c, &magic, 4); memcpy(c + 4, &ver, 4); memcpy(c + 0x44, &len, 4); code[0] = (uint8_t)n; code[1] = (uint8_t)i; code[2] = 0x5a; p->sd[i].control = c; p->sd[i].data = (uint64_t)(uintptr_t)code;
++        uint8_t md[8]; if (!prog_key(p, i, md)) abort();
++        NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]], *entry = i ? @"alone" : @"v";
++        NSArray *b = i ? @[@{@"kind": @DMSH_KIND_TEX_POOL, @"arg_id": @0, @"msl_name": @"p", @"msl_type": @"constant Pool*", @"elem": @"texture2d<float>"}] : @[];
++        NSData *json = [NSJSONSerialization dataWithJSONObject:@{@"chain": @DMSH_CHAIN, @"route": @"B", @"entry": entry, @"entry_z": entry, @"bindings": b, @"vertex_inputs": @[]} options:0 error:nil];
++        if (![src writeToFile:[dir stringByAppendingPathComponent:[k stringByAppendingString:@"_b.metal"]] atomically:YES encoding:NSUTF8StringEncoding error:nil]
++            || ![json writeToFile:[dir stringByAppendingPathComponent:[k stringByAppendingString:@"_b.json"]] atomically:YES]) abort();
++        g_shmap[k] = i ? @"pixel" : @"vertex";
++    }
++    return p;
++}
++static void pending(void) { @autoreleasepool {
++    NSString *dir = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"t_first_read-%d", getpid()]]; [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++    g_msl_dir = dir; g_shmap = [NSMutableDictionary dictionary]; PendGateDevice *gate = [PendGateDevice new]; gate->device = g_dev; g_dev = (id<MTLDevice>)gate;
++    for (int c = 0; c < 2; c++) {
++        prog_t *pg = pend_prog(dir, 1 + c); tex_t skin = texture(c ? 0x18 : 0x33, 0, 1), rt = texture(HELD, 0, 0); (void)tex_mtl_all(&rt); put(&skin); next_frame(100);
++        nw_left_ns(); g_nw_spent = 1ull << 62; atomic_store(&gate->closed, 1);   // the frame's budget is spent: a library that is not there is left pending at once
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * 1000000ll), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ atomic_store(&gate->closed, 0); });
++        uint64_t waits = g_pend_waits, again = g_fr_again; int want = HELD + (c ? 3 * 0x18 : 0x33); g_times = c ? 3 : 0; frame(pg, &rt, 0); g_times = 0;
++        CHECK(g_pend_waits == waits + 1, "%s: it waited for its library", c ? "a multi-draw" : "a draw");
++        CHECK(g_fr_again == again + 1 && value(&rt) == want, "%s of a program still compiling: the picture has the texture (%#x, not %#x)", c ? "a multi-draw" : "a draw", value(&rt), want);
++        put(NULL); mtl_drain(); mtl_tex_release(&skin); mtl_tex_release(&rt);
++    }
++    g_dev = gate->device; [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
++} }
++#endif
++int main(void) { @autoreleasepool {
++#ifdef PSS_PEND
++    setenv("DM_PSO_NOWAIT", "1", 1);
++#endif
++    mtl_init(); if (!g_dev) { fprintf(stderr, "no Metal device\n"); return 2; }
++    NSError *e = nil; g_lib = [g_dev newLibraryWithSource:SRC options:nil error:&e]; if (!g_lib) { fprintf(stderr, "%s\n", e.localizedDescription.UTF8String); return 2; }
++    g_mem = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (g_mem == MAP_FAILED) abort();
++    g_pl = (pool_t){.magic = MAGIC('P', 'O', 'O', 'L'), .mem = g_mem, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED}; mtl_pool_add(g_mem, LEN);
++    g_fill = [g_dev newBufferWithLength:pool_budget() options:MTLResourceStorageModePrivate]; CHECK(g_fill && pool_budget_full(), "the memory is past the pool budget");
++    CHECK(fr_enabled(), "on unless DM_NVN_FIRST_READ=0");
++    cases(0); cases(1); storage(0); storage(1);
++#ifdef PSS_PEND
++    pending();
++#endif
++    // The reads of a draw looked back at are marked in every frame, not one in thirty
++    g_fr_mark = 1; CHECK(!pool_mark_off(), "a draw looked back at marks its reads"); g_fr_mark = 0;
++    mtl_pool_del(g_mem); mtl_drain(); munmap(g_mem, LEN);
++    fprintf(stderr, "first_read: %d checks, %d failed\n", checks, failed); return failed ? 1 : 0;
++} }
+diff --git a/dm/gfx/tests/t_session_reset.m b/dm/gfx/tests/t_session_reset.m
+--- a/dm/gfx/tests/t_session_reset.m
++++ b/dm/gfx/tests/t_session_reset.m
+@@ -35,6 +35,13 @@ int main(void) { @autoreleasepool {
+     dm_gfx_teardown(); unsetenv("DM_LOW_MEMORY");
+     EXPECT("game D does not: 32 MiB blocks", 32 << 20, up_block_size()); EXPECT("... 128 MiB batches", 128 << 20, up_batch_bytes()); EXPECT("... eight command allocators", ALLOC_MAX, alloc_cap());
+     EXPECT("... heaps kept", 1, rh_mode());
++    // The runs of passes into a target, the window's shape and the pool walk's answer are the last game's (0891, 0994)
++    tex_t map = {.magic = MAGIC('T', 'E', 'X', 0), .mem = (uint8_t *)0x100000}; map.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
++    for (int i = 0; i < 4; i++) { mtl_set_frame(i); rt_new_target(&map, 1); }
++    EXPECT("game D: a target drawn every frame is not new", 0, rt_new_target(&map, 0)); atomic_store(&g_win_shape, (uint64_t)1024 << 32 | 1024); g_walk_over = 1; g_fr_late = 1;
++    dm_gfx_teardown(); mtl_set_frame(3);
++    EXPECT("game E: the same memory at the same frame number is a new target", 1, rt_new_target(&map, 0)); EXPECT("... of no window's shape yet", 0, (long long)atomic_load(&g_win_shape));
++    EXPECT("... and nothing was left out of the pool", 0, g_walk_over | g_fr_late);
+     [NSFileManager.defaultManager removeItemAtPath:@(tmpl) error:nil];
+     printf("t_session_reset: %d checks, %d failed\n", checks, failed);
+     return failed != 0;

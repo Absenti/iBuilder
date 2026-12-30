@@ -1,0 +1,146 @@
+# 1031-nvn-no-framegen-work-above-30-fps
+#
+# Point G2-22-1, engine part (iBuilderNX night hunt; no upstream diff).
+#
+# Defect. With frame generation on, a game at 40, 60 or 120 fps gets no generated picture, yet the pyramid was built at every present and, with a fixed scale, the frame shown was
+# the reduced snapshot.
+#
+# Change. fg_snap_encode returns before the pyramid above 30 fps and sets g_fg_warm = -1: the first present back at 30 generates nothing. snap_take reduces to the shown size only at
+# 30 fps and below, and follows a change only after 8 presents in a row (fg_rate_held), so a cadence around the limit does not remake the textures. Frame generation off: unchanged.
+#
+# Tests. New t_fg_rate_gate (Makefile): 4 failures of 7 without the change. t_framegen: one assertion follows the waiting present.
+
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+index 6209fb7..4dafa3e 100644
+--- a/dm/gfx/nvn/nvn_fg.inc
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -129,6 +129,12 @@ static void fg_gpu_note(double s, NSUInteger w, NSUInteger h) {
+ }
+ 
+ // ---------- Shown-size snapshot downscaler ----------
++// Above 30 fps no picture is made, so the snapshot is not reduced either. The answer moves only after 8 presents in a row ask for it: snap_take remakes its texture when the size changes
++static int fg_rate_held(double period) {
++    static int on = -1, n; int want = period > 0.025;
++    if (on < 0 || (want != on && ++n >= 8)) { on = want; n = 0; } else if (want == on) n = 0;
++    return on;
++}
+ static int fg_shown_size(NSUInteger cw, NSUInteger ch, NSUInteger *tw, NSUInteger *th) {
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer(); if (!layer || !cw || !ch) return 0;
+     CGSize ds = layer.drawableSize; if (ds.width < 16 || ds.height < 16) return 0;
+@@ -418,8 +424,8 @@ static void fgw_encode(id<MTL4CommandBuffer> cb, int k, int pk, int timed) {
+ static void fg_snap_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+     g_snap[k].gen_ok = 0; g_snap[k].job = 0;
+     if (fg_engine() != FG_ENGINE_GPU && fga_encode(cb, k, pk, period)) return;
+-    int gen_period = period > 0.025;
+-    int timed = gen_period && g_fg_heap != nil;
++    if (!(period > 0.025)) { g_fg_warm = -1; return; }   // no picture to make, no pyramid; the first present back has none before it to start from
++    int timed = g_fg_heap != nil;
+     if (!fgw_pyramid(cb, k, timed)) { g_fg_warm = 0; return; }
+-    if (gen_period) fgw_encode(cb, k, pk, timed); else g_fg_warm = 0;
++    fgw_encode(cb, k, pk, timed);
+ }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 442ef18..30903b2 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -46714,7 +46714,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+     MTLPixelFormat dst_pf = raw.pixelFormat;
+     NSUInteger tw = raw.width, th = raw.height, cr[4];
+     int fgc = fg_on() && !atomic_load_explicit(&g_origin_ll, memory_order_relaxed) && present_crop_rect(raw, crop, cr);
+-    int scaled = fgc && fg_shown_size(cr[2], cr[3], &tw, &th);
++    int scaled = fgc && fg_rate_held(period) && fg_shown_size(cr[2], cr[3], &tw, &th);
+     int sub = fgc && !scaled && (cr[0] || cr[1] || cr[2] != raw.width || cr[3] != raw.height);
+     if (!scaled) { tw = sub ? cr[2] : raw.width; th = sub ? cr[3] : raw.height; }
+     if (whole) *whole = scaled || sub;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index e3800eb..85ba23f 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -669,6 +669,11 @@ check_t_framegen: t_framegen
+ 	MTL_DEBUG_LAYER=1 ./t_framegen size
+ 	MTL_DEBUG_LAYER=1 ./t_framegen jobs
+ 	MTL_DEBUG_LAYER=1 ./t_framegen real
++t_fg_rate_gate: $(OBJ_DIR)/t/t_fg_rate_gate.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_fg_rate_gate
++check_t_fg_rate_gate: t_fg_rate_gate
++	MTL_DEBUG_LAYER=1 ./t_fg_rate_gate
+ # engine-patches-next 0800: frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera): what decides, then real textures and queues ("truth <folder>...": presents of a real game)
+ t_fgcam: t_fgcam.c ../nvn/nvn_fgcam.h
+ 	clang -O1 -Wall -Wextra -o $@ t_fgcam.c -lm
+diff --git a/dm/gfx/tests/t_fg_rate_gate.m b/dm/gfx/tests/t_fg_rate_gate.m
+new file mode 100644
+index 0000000..82a7e1e
+--- /dev/null
++++ b/dm/gfx/tests/t_fg_rate_gate.m
+@@ -0,0 +1,57 @@
++// Frame generation above 30 fps makes no picture, so it must cost nothing and leave the frame as it is: no pyramid, no reduced snapshot (after a few presents, so a cadence
++// around the limit does not remake the textures), one present to wait when 30 fps comes back
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++static CAMetalLayer *g_test_layer;
++void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
++enum { W = 256, H = 128 };
++static int show(double period) {   // one present, waited for; the ring slot it took
++    static uint64_t ser = 91001;
++    static uint32_t px[W * H];
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
++    d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
++    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
++    [mt replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4];
++    tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = ser++};
++    t.d.width = W; t.d.height = H; t.d.depth = t.d.levels = t.d.samples = 1; t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8;
++    serial_put(t.serial, mt); res_add(mt); res_commit();
++    present_enqueue(&t, period, NULL, 0, 0, NULL); mtl_present_flush();
++    int k = (int)((g_snap_next + (uint64_t)g_snap_n - 1) % (uint64_t)g_snap_n);
++    for (int i = 0; i < 2000 && g_snap_ev.signaledValue < g_snap[k].ev; i++) usleep(1000);
++    return k;
++}
++int main(void) { @autoreleasepool {
++    alarm(40); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_FRAMEGEN_SCALE", "0.5", 1);
++    mtl_init();
++    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
++    mtl_present_layer(W, H);
++    int k = 0;
++    for (int i = 0; i < 4; i++) k = show(1 / 60.0);
++    CHECK("60 fps: the snapshot keeps the game's size", g_snap[k].tex.width == W);
++    CHECK("60 fps: no pyramid is built", !g_snap[k].pyr[0] && !g_snap[k].gen_ok);
++    for (int i = 0; i < 12; i++) k = show(1 / 30.0);
++    CHECK("30 fps: the snapshot at the reduced size, frames generated", g_snap[k].tex.width == W / 2 && g_snap[k].gen_ok);
++    int held = 1;
++    for (int i = 0; i < 12; i++) { k = show(i & 1 ? 1 / 30.0 : 1 / 60.0); held &= g_snap[k].tex.width == W / 2; }
++    CHECK("a cadence around the limit keeps one size", held);
++    for (int i = 0; i < 3; i++) k = show(1 / 30.0);
++    k = show(1 / 60.0); k = show(1 / 30.0);
++    CHECK("back at 30 fps: one present waits, the previous one has no pyramid", !g_snap[k].gen_ok);
++    k = show(1 / 30.0);
++    CHECK("then frames are generated again", g_snap[k].gen_ok);
++    for (int i = 0; i < 16; i++) k = show(1 / 60.0);
++    CHECK("60 fps for a while: the game's size again", g_snap[k].tex.width == W);
++    mtl_drain();
++    printf("t_fg_rate_gate: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }
+diff --git a/dm/gfx/tests/t_framegen.m b/dm/gfx/tests/t_framegen.m
+index 0217980..161f2ad 100644
+--- a/dm/gfx/tests/t_framegen.m
++++ b/dm/gfx/tests/t_framegen.m
+@@ -649,7 +649,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     { tex_t t = frame(6); present_enqueue(&t, 1 / 60.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); }
+     CHECK("none for a present of one tick", !g_snap[last_slot()].gen_ok && !g_pq[(g_pq_in - 1) % PQ].gen);
+     for (int i = 7; i < 10; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); mtl_present_flush(); copied(); ok[i - 7] = g_snap[last_slot()].gen_ok; }
+-    CHECK("after one-tick present, generation resumes cleanly", ok[0] && ok[1] && ok[2]);
++    CHECK("after one-tick present, generation resumes cleanly", !ok[0] && ok[1] && ok[2]);   // no pyramid at one tick: the first present back has none before it
+ 
+     pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
+     // A display link takes over its layer's drawables. Keep tick() in control of g_test_layer.

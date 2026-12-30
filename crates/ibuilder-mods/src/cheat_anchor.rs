@@ -151,10 +151,6 @@ pub fn classify_opcode_with_regs(words: &[u32], dirty_regs: u16) -> CheatSiteKin
     }
 }
 
-pub fn classify_opcode(words: &[u32]) -> CheatSiteKind {
-    classify_opcode_with_regs(words, 0)
-}
-
 /// True if a dmnt opcode addresses the `Main` NSO (`mem_type == 0`).
 /// Any such opcode that `classify_opcode_with_regs` did not accept as `MainRelative` carries a
 /// build-specific `Main` offset that cannot be safely relocated across game updates.
@@ -254,6 +250,121 @@ fn update_dirty_regs(words: &[u32], dirty_regs: &mut u16) {
     }
 }
 
+/// A module image and where its `.text` ends
+#[derive(Clone, Copy)]
+struct Text<'a> {
+    img: &'a [u8],
+    end: usize,
+}
+
+impl Text<'_> {
+    fn word(&self, off: usize) -> Option<u32> {
+        (off.checked_add(4)? <= self.end)
+            .then(|| read_u32_le(self.img, off))
+            .flatten()
+    }
+}
+
+/// Instructions whose meaning depends on where they are: B / BL, B.cond, CBZ / CBNZ, TBZ / TBNZ, ADR / ADRP, LDR (literal).
+fn pc_relative(w: u32) -> bool {
+    short_branch_disp(w).is_some()
+        || (w & 0xFC00_0000) == 0x9400_0000
+        || (w & 0x1F00_0000) == 0x1000_0000
+        || ((w & 0x3B00_0000) == 0x1800_0000 && (w & 0xFF00_0000) != 0xDC00_0000)
+}
+
+/// Byte displacement of a jump that does not link (B, B.cond, CBZ / CBNZ, TBZ / TBNZ).
+fn short_branch_disp(w: u32) -> Option<i64> {
+    let signed = |v: u32, bits: u32| i64::from(((v << (32 - bits)) as i32) >> (32 - bits)) * 4;
+    if (w & 0xFC00_0000) == 0x1400_0000 {
+        Some(signed(w, 26))
+    } else if (w & 0xFF00_0010) == 0x5400_0000 || (w & 0x7E00_0000) == 0x3400_0000 {
+        Some(signed(w >> 5, 19))
+    } else if (w & 0x7E00_0000) == 0x3600_0000 {
+        Some(signed(w >> 5, 14))
+    } else {
+        None
+    }
+}
+
+/// Whether a word the cheat writes means the same at the new site: not PC-relative, or a short jump that stays in its function
+/// (no `ret` on the way) and lands on the same instruction in both builds.
+fn keeps_meaning(w: u32, old: Text, old_off: usize, new: Text, new_off: usize) -> bool {
+    if !pc_relative(w) {
+        return true;
+    }
+    let Some(disp) = short_branch_disp(w).filter(|d| d.abs() <= 0x100) else {
+        return false;
+    };
+    let (Some(to_old), Some(to_new)) = (
+        old_off.checked_add_signed(disp as isize),
+        new_off.checked_add_signed(disp as isize),
+    ) else {
+        return false;
+    };
+    let crosses_ret = (old_off.min(to_old)..old_off.max(to_old))
+        .step_by(4)
+        .any(|p| {
+            old.word(p)
+                .is_none_or(|i| i & 0xFFFF_FC1F == 0xD65F_0000 || i | 0x400 == 0xD65F_0FFF)
+        });
+    let masked = |i: u32| mask_a64_insn_live(i, &mut 0).0;
+    !crosses_ret
+        && matches!(
+            (old.word(to_old), new.word(to_new)),
+            (Some(a), Some(b)) if masked(a) == masked(b)
+        )
+}
+
+/// The words of a relocated site with its value adapted to the new build: the old build's original instruction becomes the new
+/// one, and anything else that would keep an old distance makes the site unusable (`None`). Writes outside `.text` are data.
+fn adapt_value(
+    words: &[u32],
+    old: Text,
+    old_off: usize,
+    new: Text,
+    new_off: usize,
+) -> Option<Vec<u32>> {
+    let mut out = words.to_vec();
+    match (old_off < old.end, new_off < new.end) {
+        (false, false) => return Some(out),
+        (true, true) => {}
+        _ => return None,
+    }
+    let compare = words[0] >> 28 == 1;
+    let width = (words[0] >> 24) & 0xF;
+    // (word of the line, byte offset from the site): 8 bytes come high word first
+    let halves: &[(usize, usize)] = if width == 8 {
+        &[(3, 0), (2, 4)]
+    } else {
+        &[(2, 0)]
+    };
+    for &(i, d) in halves {
+        let (o, n) = (old.word(old_off + d)?, new.word(new_off + d)?);
+        let v = words[i];
+        // the bits a 1 or 2 byte opcode covers (sites are 4-byte aligned)
+        let mask = if width >= 4 {
+            u32::MAX
+        } else {
+            (1 << (width * 8)) - 1
+        };
+        if (o & !mask) | (v & mask) == o {
+            out[i] = (v & !mask) | (n & mask);
+            continue;
+        }
+        let written = (n & !mask) | (v & mask);
+        let safe = if compare || width < 4 {
+            written == n || !pc_relative(written)
+        } else {
+            keeps_meaning(written, old, old_off + d, new, new_off + d)
+        };
+        if !safe {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 fn rewrite_main_offset(words: &[u32], new_off: u64) -> String {
     let mut out = String::new();
     let w0 = (words[0] & 0xFFFF_FF00) | (((new_off >> 32) as u32) & 0xFF);
@@ -322,11 +433,6 @@ pub fn mask_a64_insn_live(insn: u32, adrp_live: &mut u32) -> (u32, u32) {
     }
 
     (insn & mask, mask)
-}
-
-pub fn mask_a64_insn(insn: u32, prev_was_adrp: bool) -> (u32, u32) {
-    let mut live = if prev_was_adrp { 0x7FFF_FFFF } else { 0 };
-    mask_a64_insn_live(insn, &mut live)
 }
 
 fn read_u32_le(img: &[u8], off: usize) -> Option<u32> {
@@ -404,28 +510,6 @@ fn matches_at_chunks(chunks: &[[u8; 4]], base_idx: usize, fp: &AnchorFingerprint
         .all(|(i, &(expected, mask))| (word_at(chunks, base_idx + i) & mask) == expected)
 }
 
-pub fn find_anchor_matches(new_image: &[u8], fp: &AnchorFingerprint) -> Vec<usize> {
-    let n = fp.pattern.len();
-    let chunks = new_image.as_chunks::<4>().0;
-    if n == 0 || chunks.len() < n {
-        return Vec::new();
-    }
-    let limit = chunks.len() - n;
-    let pivot = pick_pivot_index(&fp.pattern);
-    let mut matches = Vec::new();
-    for base in 0..=limit {
-        if let Some(piv) = pivot
-            && word_at(chunks, base + piv) != fp.pattern[piv].0
-        {
-            continue;
-        }
-        if matches_at_chunks(chunks, base, fp) {
-            matches.push(base * 4 + fp.target_in_window);
-        }
-    }
-    matches
-}
-
 /// Relocate multiple cheat sections against `old_image` -> `new_image` in a single `O(N)` pass
 /// over `new_image.as_chunks::<4>().0`, without duplicating `new_image` into a `Vec<u32>`.
 pub fn relocate_cheat_sections<S: AsRef<str>>(
@@ -433,6 +517,8 @@ pub fn relocate_cheat_sections<S: AsRef<str>>(
     old_image: &[u8],
     new_image: &[u8],
     new_build_id: &str,
+    // where each image's `.text` ends
+    (old_text_end, new_text_end): (usize, usize),
 ) -> Vec<RelocateReport> {
     struct Pending {
         line_idx: usize,
@@ -574,11 +660,24 @@ pub fn relocate_cheat_sections<S: AsRef<str>>(
             let p = &pendings[p_idx];
             if p.matches.len() == 1 {
                 let new_off = p.matches[0] as u64;
-                st.outcomes[out_idx] = SiteOutcome::Relocated {
-                    old_offset: p.old_offset,
-                    new_offset: new_off,
+                let old = Text {
+                    img: old_image,
+                    end: old_text_end,
                 };
-                st.out_lines[p.line_idx] = rewrite_main_offset(&p.words, new_off);
+                let new = Text {
+                    img: new_image,
+                    end: new_text_end,
+                };
+                // a value that cannot be adapted leaves the site `NotFound`, which sets its section aside
+                if let Some(words) =
+                    adapt_value(&p.words, old, p.old_offset as usize, new, p.matches[0])
+                {
+                    st.outcomes[out_idx] = SiteOutcome::Relocated {
+                        old_offset: p.old_offset,
+                        new_offset: new_off,
+                    };
+                    st.out_lines[p.line_idx] = rewrite_main_offset(&words, new_off);
+                }
             } else if p.matches.len() > 1 {
                 st.outcomes[out_idx] = SiteOutcome::Ambiguous {
                     old_offset: p.old_offset,
@@ -607,7 +706,8 @@ pub fn relocate_cheats(
     new_image: &[u8],
     new_build_id: &str,
 ) -> RelocateReport {
-    relocate_cheat_sections(&[text], old_image, new_image, new_build_id)
+    let ends = (old_image.len(), new_image.len()); // bare `.text` images
+    relocate_cheat_sections(&[text], old_image, new_image, new_build_id, ends)
         .pop()
         .unwrap()
 }

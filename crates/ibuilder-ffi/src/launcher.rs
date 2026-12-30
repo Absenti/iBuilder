@@ -1,21 +1,17 @@
-//! `LauncherBase` for the app: the engine's `dm/games/settings.py` in Rust.
+//! `LauncherBase` for the app: the engine's `dm/games/settings.py` in Rust (`build(gid, patched, control)`), the rows of `settings.tsv` whose condition holds
+//! for THIS game, which the app's settings sheet draws from `Documents/games/<id>/launcher.json`. The platform is fixed to `ios` (never the Mac launcher's
+//! `mac-mic` condition nor `|<mac>` defaults). The pipeline applies its own post-processing on top (`settings::write_launcher_settings`).
 //!
-//! The game's settings sheet in the app (and in an exported game's player) is drawn from `Documents/games/<id>/launcher.json`: the rows of `settings.tsv` whose condition holds for THIS game. The Python chain
-//! got the base document by running the engine's `settings.py`; this is the same function (`build(gid, patched, control)`) over `ibuilder-profile`'s `game.tsv` reader and header macros, with the app's
-//! platform fixed to `ios` (the Mac launcher's `mac-mic` condition and `|<mac>` defaults are never taken). The pipeline's own post-processing (`settings::write_launcher_settings`: the Metal 4 rows, GameApp's
-//! notes, the catalogue digest) is applied on top by the pipeline, as it was applied on top of `settings.py`'s output.
+//! `tests/launcher_oracle.rs` compares it with the real `settings.py`. Every `sys.exit(message)` of the Python is an `Err(message)` here: a bad row stops the
+//! settings, never the chain.
 //!
-//! Verified against the real `settings.py` (python 3.14, the patched engine's copy) on Grizzy and the Lemmings: `tests/launcher_oracle.rs` (the two documents are the same JSON value) -- see `docs/APP-RUST.md`.
-//! Every `sys.exit(message)` of the Python is an `Err(message)` here (a bad row of `settings.tsv` stops the settings, never the chain).
-//!
-//! Follows the next engine's `settings.py` (nxnative 2b67b381 + NX2Apple v1.5.3 + engine-patches-next): the `vi-hdr` / `vi-res` conditions (the game's own imports of
-//! `nn::vi`, read from the rewritten modules), `render_cap` in the render scale's `base`, and a choice left with one option on this platform is drawn (the shipped engine's
-//! copy dropped it; no row of the next catalogue comes to that on iOS).
+//! Follows the next engine's `settings.py`: the `vi-hdr` / `vi-res` conditions (the game's own imports of `nn::vi`, read from the rewritten modules),
+//! `render_cap` in the render scale's `base`, and a choice left with one option on this platform is drawn.
 
 use ibuilder_pipeline::adapters::LauncherBase;
 use ibuilder_pipeline::ctx::View;
 use ibuilder_pipeline::error::{PipelineError, Result};
-use ibuilder_profile::game::{Game, find_dir, header_macros};
+use ibuilder_profile::game::{Game, header_macros};
 use serde_json::{Map, Value, json};
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
@@ -420,11 +416,13 @@ impl Ctx<'_> {
             }));
         }
         if cond == "vi-res" {
-            // main or an NRO imports nn::vi::QueryDisplayBufferMaxResolution, or nn::vi::ListDisplays on a Switch 2 SDK (`spec: Ounce` in sdk / subsdk*)
+            // main or an NRO imports nn::vi::QueryDisplayBufferMaxResolution, or nn::vi::ListDisplays or nn::oe::GetDefaultDisplayResolution on a Switch 2 SDK
+            // (`spec: Ounce` in sdk / subsdk*)
             return Ok(*self.vi_res.get_or_init(|| {
                 let mods = game_modules(self.patched);
                 imports_prefix(&mods, "_ZN2nn2vi31QueryDisplayBufferMaxResolution")
-                    || (imports_prefix(&mods, "_ZN2nn2vi12ListDisplays")
+                    || ((imports_prefix(&mods, "_ZN2nn2vi12ListDisplays")
+                        || imports_prefix(&mods, "_ZN2nn2oe27GetDefaultDisplayResolution"))
                         && sdk_modules(self.patched).iter().any(|p| {
                             std::fs::read(p).is_ok_and(|b| contains_bytes(&b, b"spec: Ounce"))
                         }))
@@ -702,16 +700,11 @@ impl LauncherBase for RustLauncher {
         main_dir: &Path,
         control: &Path,
         gfxapi: &str,
-        derived_root: Option<&Path>,
     ) -> Result<Value> {
         let games = v.bundle.join("dm").join("games");
-        // same precedence as RustProfile::render (`game_table_dir`): derived / OTA profile-packs before bundle
-        let extra: Vec<std::path::PathBuf> = derived_root
-            .map(|d| vec![d.to_path_buf()])
-            .unwrap_or_default();
-        let dir = derived_root
-            .and_then(|d| ibuilder_pipeline::tsv::game_table_dir(d, v.bundle, tid))
-            .unwrap_or_else(|| find_dir(tid, &games, &extra, true));
+        // the table the profile itself was made from (`RustProfile::render`)
+        let dir = ibuilder_pipeline::tsv::game_table_dir(&v.docs.profile_derived(), v.bundle, tid)
+            .unwrap_or_else(|| games.join(tid));
         let g = Game::load_dir(&dir).map_err(|e| PipelineError::failed(e.to_string()))?;
         let tsv_path = games.join("settings.tsv");
         let tsv = std::fs::read_to_string(&tsv_path)
@@ -978,6 +971,25 @@ mod tests {
             envs(&rw.join("main")),
             vec![("DM_DISPLAY_RES".to_string(), 2), ("DM_HDR".to_string(), 2)]
         );
+        // nn::oe::GetDefaultDisplayResolution counts as ListDisplays does: on a Switch 2 SDK only
+        std::fs::write(
+            rw.join("main/main.patched.bin"),
+            nso(
+                &[("_ZN2nn2oe27GetDefaultDisplayResolutionEPiS1_", false)],
+                b"",
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            envs(&rw.join("main")),
+            vec![("DM_DISPLAY_RES".to_string(), 2), ("DM_HDR".to_string(), 2)]
+        );
+        std::fs::write(
+            rw.join("subsdk0/subsdk0.patched.bin"),
+            nso(&[], b"spec: NX"),
+        )
+        .unwrap();
+        assert_eq!(envs(&rw.join("main")), vec![("DM_HDR".to_string(), 2)]);
         let _ = std::fs::remove_dir_all(&d);
     }
 

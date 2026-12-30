@@ -1,21 +1,19 @@
-//! `pack_nup.pack_version`, `pack_dlc`, `exefs`, `control`, `pack` and `gameapp_pipeline.extract_nup`: a NUP's version into the layout an
-//! NSP extraction leaves:
+//! A NUP's version into the layout an NSP extraction leaves:
 //!
 //! ```text
 //! <extract>/ExeFS/              the version's code modules (main, main.npdm, rtld, sdk, subsdk0, ...; names starting with '.' left out)
 //! <extract>/RomFS.img           its RomFS as ONE image (DMROMFS1, `romfs.rs`), written straight from the container
 //! <extract>/control.nacp, icon.jpg   the package's NACP and icon when it carries them
 //! <extract>/romfs_programs/<index>.img   the RomFS of each other program of the application (a Switch 2 Edition of a Switch 1 game)
+//! <extract>/program/<index>/{ExeFS/,RomFS.img}, programs.txt   the programs the profile packs into the app as programs of their own
 //! <aoc>/<index>.img             each DLC's RomFS (index = DLC title ID minus the NACP's AddOnContentBaseId)
 //! ```
 //!
-//! An update's RomFS is packed on its own, never laid over the base (the dumps NUPs are packed from hold the patched RomFS of an
-//! update); an update with no `romfs/` uses the base's. Every file read is checked against its SHA-256. A repeat run keeps code
-//! modules whose content is the same and an image made from the same container tree, or an image whose bytes check against the
-//! container's hashes.
+//! An update's RomFS is packed on its own, never laid over the base (the dumps hold the patched RomFS of an update); an update with no
+//! `romfs/` uses the base's. Every file read is checked against its SHA-256. A repeat run keeps what the same container tree made.
 
 use crate::error::{Error, Result, bail};
-use crate::nup::{BASE, NO_DIR, Nup, Package};
+use crate::nup::{BASE, NO_DIR, Nup, Package, T_ICON, T_NACP, UPDATE};
 use crate::romfs::{self, Entry};
 use crate::scan::{NO_BASE, Scan, program_id, scan};
 use crate::sys;
@@ -28,8 +26,9 @@ use std::time::Instant;
 
 /// `romfs_programs`: beside a version's RomFS.img, `<index>.img` for each other program of the application
 pub const PROGRAMS: &str = "romfs_programs";
-const T_NACP: u16 = 2;
-const T_ICON: u16 = 3;
+/// the folder and the list of the programs packed as programs of their own (`ibuilder_pipeline::assemble`'s `program/<index>/` and `PROGRAMS_TXT`)
+const OWN_PROGRAMS: &str = "program";
+const OWN_PROGRAMS_LIST: &str = "programs.txt";
 const T_LICONS: u16 = 10;
 /// the Python's headroom on top of the RomFS's bytes
 pub const SPACE_MARGIN: u64 = 512 << 20;
@@ -60,9 +59,25 @@ pub struct Options {
     /// free bytes on the volume of a path (default: `statvfs`); the host may know better (the app's own `free_bytes`)
     pub free_bytes: Option<FreeBytesFn>,
     /// DirectArchive: write a DMROMFS2 image whose data region is a hole, plus the `<image>.src`
-    /// sidecar pointing at the container (only when every file is stored raw). `IBUILDER_ROMFS_SOURCE=1`.
+    /// sidecar pointing at the container. `IBUILDER_ROMFS_SOURCE=1`.
     pub romfs_source: bool,
+    /// What the game profiles say of a program ID; without it every other program of the application only lends its RomFS
+    pub program_keys: Option<ProgramKeysFn>,
+    /// Pack the files whose bytes do not start as their names promise, and say which, instead of stopping
+    pub allow_damaged: bool,
 }
+
+/// What a game profile says of a program of an application of several programs
+#[derive(Debug, Clone, Default)]
+pub struct ProgramKeys {
+    /// `program_of`: the program its game starts in
+    pub program_of: Option<u64>,
+    /// `programs`: the programs packed into this one's app, each as a program of its own
+    pub programs: Vec<u64>,
+}
+
+/// The profiles' answer for a program ID (`Options::program_keys`).
+pub type ProgramKeysFn = Arc<dyn Fn(u64) -> ProgramKeys + Send + Sync>;
 
 /// A log-line callback (`Options::say`).
 pub type SayFn = Arc<dyn Fn(&str) + Send + Sync>;
@@ -79,6 +94,8 @@ impl Default for Options {
             say: None,
             free_bytes: None,
             romfs_source: std::env::var_os("IBUILDER_ROMFS_SOURCE").is_some(),
+            program_keys: None,
+            allow_damaged: false,
         }
     }
 }
@@ -440,11 +457,30 @@ pub(crate) fn package_of(sc: &Scan, ver: u32) -> Option<usize> {
     }
 }
 
-/// `control(k, out, fallback)`: the package's control data beside its ExeFS; what it lacks comes from `fallback`
-fn control(n: &Nup, k: &Package, out: &Path, fallback: Option<&Package>) -> Result<()> {
+/// `control(k, out, fallback, base)`: the package's control data beside its ExeFS; what it lacks comes from `fallback`. An update without an icon
+/// takes its base game's (`base`): the app would have none. The NACP stays the package's own.
+fn control(
+    n: &Nup,
+    k: &Package,
+    out: &Path,
+    fallback: Option<&Package>,
+    base: Option<&Package>,
+    opts: &Options,
+) -> Result<()> {
+    let fallback = fallback.filter(|f| f.index != k.index);
     let meta = control_meta(n, k, fallback)?;
+    for p in fallback.into_iter().chain([k]) {
+        for note in n.meta_noted(p)?.1 {
+            opts.say(&note);
+        }
+    }
     let nacp = meta_get(&meta, T_NACP);
-    let icon = choose_icon(&meta);
+    let mut icon = choose_icon(&meta);
+    if icon.is_none()
+        && let Some(b) = base.filter(|b| b.index != k.index)
+    {
+        icon = choose_icon(&n.meta(b)?);
+    }
     for (name, data) in [("control.nacp", nacp), ("icon.jpg", icon)] {
         match data {
             Some(d) => write_whole(&out.join(name), &d)?,
@@ -472,10 +508,17 @@ fn romfs_of(_n: &Nup, k: &Package, base: Option<&Package>) -> Result<u32> {
 }
 
 /// `{program index: RomFS folder}` of the other programs of the application (scan's siblings) at the version package `k` runs: each one's
-/// newest update of no higher version, else its base (an update without romfs/ uses its base's)
+/// newest update of no higher version, else its base (an update without romfs/ uses its base's). A program packed as one of its own (`sc.apart`)
+/// has its RomFS with it.
 fn sibling_romfs(n: &Nup, sc: &Scan, k: &Package) -> Vec<(u32, u32)> {
     let mut out = vec![];
+    if sc.multi_program {
+        return out;
+    }
     for (idx, s) in &sc.siblings {
+        if sc.apart.contains(idx) {
+            continue;
+        }
         let u = s.updates.keys().copied().filter(|v| *v <= k.version).max();
         let d = match u {
             Some(v) if n.packages[s.updates[&v]].romfs != NO_DIR => n.packages[s.updates[&v]].romfs,
@@ -488,10 +531,183 @@ fn sibling_romfs(n: &Nup, sc: &Scan, k: &Package) -> Vec<(u32, u32)> {
     out
 }
 
+/// The programs packed as programs of their own, at the version package `k` runs: `(index, package, RomFS folder)`. Each takes its newest update
+/// of no higher version, else its base, else (standalone updates only) its newest.
+fn own_programs<'a>(n: &'a Nup, sc: &Scan, k: &Package) -> Result<Vec<(u32, &'a Package, u32)>> {
+    let ver = if k.kind == UPDATE { k.version } else { 0 };
+    let mut out = vec![];
+    for idx in &sc.apart {
+        let s = &sc.siblings[idx];
+        let newest = s.updates.values().next_back().copied();
+        let older = s.updates.range(..=ver).next_back().map(|(_, k)| *k);
+        let Some(ki) = older.or(s.base).or(newest) else {
+            continue;
+        };
+        let p = &n.packages[ki];
+        out.push((*idx, p, romfs_of(n, p, s.base.map(|b| &n.packages[b]))?));
+    }
+    Ok(out)
+}
+
+/// The entry at `path` under folder `d`: `(is a folder, index)`
+fn find(n: &Nup, d: u32, path: &str) -> Option<(bool, u32)> {
+    path.split('/').try_fold((true, d), |(is_dir, d), name| {
+        if !is_dir {
+            return None;
+        }
+        n.children(d)
+            .into_iter()
+            .find(|c| c.name == name.as_bytes())
+            .map(|c| (c.is_dir, c.index as u32))
+    })
+}
+
+/// The upgrade split: the whole RomFS becomes program 0's image and the program's own is a stub of a few files.
+struct Split {
+    stub: Vec<Entry>,
+    /// what the stub holds, for the log
+    holds: &'static str,
+    /// the digest prefix of the stub image
+    tag: &'static str,
+    /// the shader split still reads program 0's image (it is not marked `.staged`)
+    keep_base_shaders: bool,
+}
+
+/// `stage_upgrade_split`: a Switch 2 Edition NUP that flattened program 0's RomFS into program 1's while its upgrade add-on stays apart. The
+/// program mounts both (`conorig:`, `aocup:`) only when its own RomFS does not hold the game, so `d`, the whole of it, becomes program 0's image.
+/// Two forms: `.nrr` files alone (Breath of the Wild), or `System/RegionLangMask.txt` alone when the add-on brings tables of its own (Super Mario
+/// Bros. Wonder). None when nothing needs splitting.
+fn upgrade_split(n: &Nup, sc: &Scan, d: u32) -> Option<Split> {
+    let file = |d: u32, path: &str| matches!(find(n, d, path), Some((false, _)));
+    let folder = |d: u32, path: &str| match find(n, d, path) {
+        Some((true, i)) => Some(i),
+        _ => None,
+    };
+    let dlc = || (sc.dlc.values().map(|k| n.packages[*k].romfs)).filter(|romfs| *romfs != NO_DIR);
+    if sc.program_id & 0xFFF == 0 || sc.siblings.contains_key(&0) {
+        return None;
+    }
+    let dir = |name: &[u8], node: u32, a: u64, b: u64| Entry {
+        name: name.to_vec(),
+        node,
+        is_dir: true,
+        a,
+        b,
+    };
+    let leaf = |name: &[u8], node: u32| Entry {
+        name: name.to_vec(),
+        node,
+        is_dir: false,
+        a: 0,
+        b: 0,
+    };
+    if file(d, "System/Version.txt")
+        && !file(d, "System/AoCUpgradeVersion.txt")
+        && !file(d, "Model/TexH.sbyml")
+        && let Some(nrr) = folder(d, ".nrr")
+    {
+        let files: Vec<Entry> = n
+            .children(nrr)
+            .into_iter()
+            .filter(|c| !c.is_dir && c.name.ends_with(b".nrr"))
+            .map(|c| leaf(c.name, c.index as u32))
+            .collect();
+        if files.is_empty() || !dlc().any(|r| file(r, "System/AoCUpgradeVersion.txt")) {
+            return None;
+        }
+        let mut stub = vec![dir(b"", d, 1, 1), dir(b".nrr", nrr, 2, files.len() as u64)];
+        stub.extend(files);
+        return Some(Split {
+            stub,
+            holds: "NRRs",
+            tag: "upgrade stub",
+            keep_base_shaders: false,
+        });
+    }
+    folder(d, "System/AddressTable")?;
+    let system = folder(d, "System")?;
+    let Some((false, mask)) = find(n, d, "System/RegionLangMask.txt") else {
+        return None;
+    };
+    // the second form spells the marker with a small `o`
+    if file(d, "System/AocUpgradeVersion.txt") {
+        return None;
+    }
+    let new_tables = |r: u32| {
+        file(r, "System/AocUpgradeVersion.txt")
+            && ["System/AddressTable", "System/HeapSize"]
+                .iter()
+                .any(|sub| {
+                    folder(r, sub).is_some_and(|t| {
+                        n.children(t).into_iter().any(|c| {
+                            let name = String::from_utf8_lossy(c.name);
+                            !c.is_dir && !file(d, &format!("{sub}/{name}"))
+                        })
+                    })
+                })
+    };
+    if !dlc().any(new_tables) {
+        return None;
+    }
+    Some(Split {
+        stub: vec![
+            dir(b"", d, 1, 1),
+            dir(b"System", system, 2, 1),
+            leaf(b"RegionLangMask.txt", mask),
+        ],
+        holds: "System/RegionLangMask.txt",
+        tag: "upgrade stub v2",
+        keep_base_shaders: true,
+    })
+}
+
+/// `check_formats`: a NUP carries no NCA hashes and its SHA-256 are of the files as they were packed, so a file damaged before that shows only in
+/// its first bytes. Such a file stops the build, by name (the game asks for it again and again), unless `opts.allow_damaged`.
+///
+/// What was found whole is noted in `extract`: a game can hold 100,000 such files, read again at every build otherwise.
+fn check_formats(
+    n: &Nup,
+    folders: &[(Option<u32>, u32)],
+    extract: &Path,
+    opts: &Options,
+) -> Result<()> {
+    let note = extract.join("RomFS.formats");
+    let looked: Vec<String> = folders.iter().map(|(_, d)| image_digest(n, *d)).collect();
+    let looked = looked.join("\n");
+    if std::fs::read_to_string(&note).is_ok_and(|t| t == looked) {
+        return Ok(());
+    }
+    opts.say("looking at the first bytes of the package's .zs files");
+    let mut bad = vec![];
+    for (program, d) in folders {
+        let prefix = program.map_or(String::new(), |i| format!("program {i}: "));
+        bad.extend(
+            romfs::container_mismatches(n, *d, &opts.cancel)?
+                .into_iter()
+                .map(|(path, size, head)| (format!("{prefix}{path}"), size, head)),
+        );
+    }
+    if bad.is_empty() {
+        std::fs::create_dir_all(extract)?;
+        // only a note: without it they are read again
+        let _ = hc_core::util::write_atomic(&note, looked.as_bytes());
+        return Ok(());
+    }
+    let msg = romfs::damaged_message(&n.label, &bad);
+    if !opts.allow_damaged {
+        bail!("{msg}\nUse a good copy of the game");
+    }
+    opts.say(&format!("[RED] {msg}\npacked as they are"));
+    Ok(())
+}
+
 /// the bytes of the images packing version `k` writes: its own RomFS and the other programs'
 pub fn romfs_bytes(n: &Nup, sc: &Scan, k: &Package, base: Option<&Package>) -> Result<u64> {
     let mut t = n.tree_bytes(romfs_of(n, k, base)?);
     for (_, d) in sibling_romfs(n, sc, k) {
+        t += n.tree_bytes(d);
+    }
+    for (_, _, d) in own_programs(n, sc, k)? {
         t += n.tree_bytes(d);
     }
     Ok(t)
@@ -501,39 +717,40 @@ fn stamp_path(dst: &Path) -> PathBuf {
     tmp_beside(dst, ".inputs.json")
 }
 
-/// The mode [`write_image`] picks for `ents`: `Ok(relative container path)` for a DirectArchive image
-/// (`IBUILDER_ROMFS_SOURCE=1`), `Err(None)` when it is not asked for, `Err(Some(why))` when it is
-/// asked for but the data must be packed into the image (the reason goes to the log).
+/// A DirectArchive image to write: its container, relative to Documents, and whether every file is one raw extent of it, which the host
+/// reads itself (`romfs_src`), or some are compressed and the app reads them for it (`romfs_nup`)
+struct Direct {
+    container: PathBuf,
+    raw: bool,
+}
+
+/// The mode [`write_image`] picks for `ents`: `Ok` for a DirectArchive image (`IBUILDER_ROMFS_SOURCE=1`), `Err(None)` when it is not asked
+/// for, `Err(Some(why))` when it is asked for but the data must be packed into the image (the reason goes to the log).
 fn direct_mode(
     n: &Nup,
     ents: &[Entry],
     opts: &Options,
-) -> std::result::Result<PathBuf, Option<String>> {
+) -> std::result::Result<Direct, Option<String>> {
     if !opts.romfs_source {
         return Err(None);
     }
-    // Only possible when every file is one raw extent -- a zstd frame has no offset a guest read
-    // could land in.
-    let all_raw = ents
-        .iter()
-        .filter(|e| !e.is_dir)
-        .all(|e| n.files[e.node as usize].codec == 0);
-    if !all_raw {
-        return Err(Some(
-            "a file is stored compressed in the container; packing the data as before".into(),
-        ));
+    let files = || ents.iter().filter(|e| !e.is_dir).map(|e| e.node);
+    let raw = files().all(|i| n.files[i as usize].codec == 0);
+    if !raw {
+        crate::romfs_nup::check(n, files()).map_err(|e| Some(e.to_string()))?;
     }
     // The sidecar names its container **relative to Documents** (never an absolute
     // `/var/mobile/Containers/...` path).  A container outside that root cannot be named that way.
     crate::romfs_src::documents_root()
         .and_then(|root| crate::romfs_src::relative_to(&root, &n.path))
+        .map(|container| Direct { container, raw })
         .map_err(|e| Some(format!("{e}; packing the data into the image instead")))
 }
 
 /// Whether the image at `dst` is of the mode wanted now: a full image (`DMROMFS1`) when `direct` is
 /// None, else a DirectArchive one (`DMROMFS2`) whose sidecar names the container at `direct`
 /// (relative to Documents) -- a container moved or renamed since leaves a sidecar naming the old path.
-fn mode_matches(dst: &Path, direct: Option<&Path>) -> bool {
+fn mode_matches(dst: &Path, direct: Option<&Direct>) -> bool {
     let mut magic = [0u8; 8];
     let Ok(f) = std::fs::File::open(dst) else {
         return false;
@@ -542,7 +759,7 @@ fn mode_matches(dst: &Path, direct: Option<&Path>) -> bool {
         return false;
     }
     let is_direct = &magic == crate::romfs_src::IMG_MAGIC_SOURCE;
-    let Some(rel) = direct else {
+    let Some(direct) = direct else {
         return !is_direct;
     };
     if !is_direct {
@@ -551,13 +768,16 @@ fn mode_matches(dst: &Path, direct: Option<&Path>) -> bool {
     let Ok(root) = crate::romfs_src::documents_root() else {
         return false;
     };
-    match crate::romfs_src::read_sidecar_within(&root, &crate::romfs_nca::sidecar_path(dst)) {
-        Ok((container, _)) => Path::new(&container) == root.join(rel),
-        Err(_) => false,
-    }
+    let src = crate::romfs_nca::sidecar_path(dst);
+    let container = if direct.raw {
+        crate::romfs_src::read_sidecar_within(&root, &src).map(|(c, _)| PathBuf::from(c))
+    } else {
+        crate::romfs_nup::container_of(&root, &src).map(|(c, _)| c)
+    };
+    container.is_ok_and(|c| c == root.join(&direct.container))
 }
 
-fn reusable(dst: &Path, digest: &str, direct: Option<&Path>) -> bool {
+fn reusable(dst: &Path, digest: &str, direct: Option<&Direct>) -> bool {
     let Ok(text) = std::fs::read_to_string(stamp_path(dst)) else {
         return false;
     };
@@ -772,26 +992,16 @@ fn write_image(
     let (mut head, idx) = romfs::layout(ents, end)?;
     // DirectArchive (IBUILDER_ROMFS_SOURCE=1): the data stays in the container when [`direct_mode`]
     // allows it; else the full pack runs instead (the log says why).
-    let direct = match direct_mode(n, ents, opts) {
-        Ok(_) => true,
-        Err(why) => {
+    let direct = direct_mode(n, ents, opts)
+        .map_err(|why| {
             if let (Some(why), Some(say)) = (why, &opts.say) {
                 say(&format!("DirectArchive: {why}"));
             }
-            false
-        }
-    };
-    if direct {
-        let segs: Vec<crate::romfs_src::Segment> = ents
-            .iter()
-            .filter(|e| !e.is_dir)
-            .map(|e| crate::romfs_src::Segment {
-                img_off: e.a,
-                len: e.b,
-                src_off: n.files[e.node as usize].eoff,
-            })
-            .collect();
-        let total: u64 = segs.iter().map(|s| s.len).sum();
+        })
+        .ok();
+    if let Some(direct) = direct {
+        let files = || ents.iter().filter(|e| !e.is_dir);
+        let total: u64 = files().map(|e| e.b).sum();
         head[..8].copy_from_slice(crate::romfs_src::IMG_MAGIC_SOURCE);
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -802,14 +1012,33 @@ fn write_image(
         // hole the patched host never reads (it translates the offset into the container).
         file.set_len(end + idx.len() as u64)?;
         let src = src_out.to_path_buf();
-        crate::romfs_src::write_sidecar(&src, &n.path, &segs)?;
+        if direct.raw {
+            let segs: Vec<_> = files()
+                .map(|e| crate::romfs_src::Segment {
+                    img_off: e.a,
+                    len: e.b,
+                    src_off: n.files[e.node as usize].eoff,
+                })
+                .collect();
+            crate::romfs_src::write_sidecar(&src, &n.path, &segs)?;
+        } else {
+            let segs: Vec<_> = files()
+                .map(|e| crate::romfs_nup::Segment {
+                    img_off: e.a,
+                    len: e.b,
+                    file: e.node,
+                })
+                .collect();
+            let root = crate::romfs_src::documents_root()?;
+            crate::romfs_nup::write_sidecar(&root, &src, n, &segs)?;
+        }
         file.write_all_at(&idx, end)?;
         file.write_all_at(&head, 0)?;
         file.sync_all().ok();
         if let Some(say) = &opts.say {
             say(&format!(
                 "DirectArchive: image without data ({} files, {:.2} GB stay in {}), sidecar {}",
-                segs.len(),
+                files().count(),
                 total as f64 / 1e9,
                 n.path.display(),
                 src.display()
@@ -886,13 +1115,31 @@ fn write_image(
 /// The RomFS folder `d` of the container to the image `img`. Returns how: `Kept` (the stamp says the container tree and the packer are the
 /// same), `Verified` (the stamp is from another packer, but the image checks against the container's hashes: its stamp is renewed) or `Packed`.
 pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
+    let ents = romfs::entries(n, d);
+    pack_entries(
+        n,
+        ents,
+        &image_digest(n, d),
+        &format!("folder {d}"),
+        img,
+        opts,
+    )
+}
+
+/// [`pack`] of an image of `ents`, `digest` naming them and `what` saying them in the log
+fn pack_entries(
+    n: &Nup,
+    mut ents: Vec<Entry>,
+    digest: &str,
+    what: &str,
+    img: &Path,
+    opts: &Options,
+) -> Result<How> {
     if let Some(parent) = img.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut ents = romfs::entries(n, d);
-    let digest = image_digest(n, d);
     let direct = direct_mode(n, &ents, opts).ok();
-    if reusable(img, &digest, direct.as_deref()) {
+    if reusable(img, digest, direct.as_ref()) {
         return Ok(How::Kept);
     }
     // only a full image can check against the container's hashes; a full one while DirectArchive is wanted is packed again (its data freed)
@@ -900,13 +1147,13 @@ pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
         // a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
         opts.say(&format!("checking {} against {}", img.display(), n.label));
         if let Some(identity) = verify_image(n, &ents, img, opts, "checking the image")? {
-            stamp(img, &digest, identity)?;
+            stamp(img, digest, identity)?;
             opts.say("  kept: the image matches the container");
             return Ok(How::Verified);
         }
     }
     opts.say(&format!(
-        "packing {} folder {d} \u{2192} {}",
+        "packing {} {what} \u{2192} {}",
         n.label,
         img.display()
     ));
@@ -934,7 +1181,7 @@ pub fn pack(n: &Nup, d: u32, img: &Path, opts: &Options) -> Result<How> {
         // a full pack replacing an earlier DirectArchive image leaves no stale `.src` sidecar beside it
         let _ = std::fs::remove_file(crate::romfs_nca::sidecar_path(img));
     }
-    stamp(img, &digest, sys::file_identity(img)?)?;
+    stamp(img, digest, sys::file_identity(img)?)?;
     opts.say(&format!(
         "  {} entries, {:.2} GB",
         crate::nup::thousands(ents.len() as u64),
@@ -980,12 +1227,37 @@ pub fn pack_version(
     let d = romfs_of(n, k, base)?;
     std::fs::create_dir_all(out)?;
     exefs(n, k, &out.join("ExeFS"), opts)?;
-    let how = pack(n, d, &out.join("RomFS.img"), opts)?;
-    let others: Vec<(String, u32, u32)> = sibling_romfs(n, sc, k)
+    let mut others: Vec<(String, u32, u32)> = sibling_romfs(n, sc, k)
         .into_iter()
         .map(|(idx, sd)| (format!("{idx}.img"), sd, idx))
         .collect();
     let progs = out.join(PROGRAMS);
+    // the upgrade split: the whole RomFS is program 0's image, the program's own is the stub
+    let split = upgrade_split(n, sc, d);
+    let how = match &split {
+        Some(s) => {
+            opts.say(&format!(
+                "upgrade pack: the flattened RomFS is program 0's ({PROGRAMS}/0.img), program {} keeps its {}",
+                sc.program_id & 0xFFF,
+                s.holds
+            ));
+            pack(n, d, &progs.join("0.img"), opts)?;
+            if s.keep_base_shaders {
+                let _ = std::fs::remove_file(progs.join("0.img.staged"));
+            } else {
+                // the shader split leaves out an image marked so: program 0's shaders are not this program's
+                write_whole(&progs.join("0.img.staged"), b"upgrade split\n")?;
+            }
+            let digest = format!("{} {}", s.tag, image_digest(n, d));
+            others.push(("0.img".into(), d, 0));
+            let (stub, what) = (s.stub.clone(), s.holds);
+            pack_entries(n, stub, &digest, what, &out.join("RomFS.img"), opts)?
+        }
+        None => {
+            let _ = std::fs::remove_file(progs.join("0.img.staged"));
+            pack(n, d, &out.join("RomFS.img"), opts)?
+        }
+    };
     if progs.is_dir() {
         for e in std::fs::read_dir(&progs)? {
             let e = e?;
@@ -1003,6 +1275,9 @@ pub fn pack_version(
         }
     }
     for (name, sd, idx) in &others {
+        if split.is_some() && *idx == 0 {
+            continue;
+        }
         opts.say(&format!(
             "program {} of the application ({:016X}): its RomFS \u{2192} {PROGRAMS}/{name}",
             name.trim_end_matches(".img"),
@@ -1011,6 +1286,7 @@ pub fn pack_version(
         std::fs::create_dir_all(&progs)?;
         pack(n, *sd, &progs.join(name), opts)?;
     }
+    pack_own_programs(n, sc, k, out, opts)?;
     control(
         n,
         k,
@@ -1020,8 +1296,53 @@ pub fn pack_version(
         } else {
             None
         },
+        base,
+        opts,
     )?;
     Ok(how)
+}
+
+/// The programs of their own, each into `out/program/<index>/`, and their list; what an earlier version or game left there goes.
+fn pack_own_programs(n: &Nup, sc: &Scan, k: &Package, out: &Path, opts: &Options) -> Result<()> {
+    let own = own_programs(n, sc, k)?;
+    let (root, list) = (out.join(OWN_PROGRAMS), out.join(OWN_PROGRAMS_LIST));
+    // the list says the folder is ours to prune
+    if list.is_file() {
+        if own.is_empty() {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::remove_file(&list)?;
+        } else {
+            for e in std::fs::read_dir(&root).into_iter().flatten().flatten() {
+                let name = e.file_name();
+                if !own.iter().any(|(i, ..)| name == i.to_string().as_str()) {
+                    remove_any(&e.path());
+                }
+            }
+        }
+    }
+    if own.is_empty() {
+        return Ok(());
+    }
+    let mut rows = format!("# index\ttitle_id\n0\t{:016X}\n", sc.program_id);
+    for (idx, p, d) in own {
+        let pid = sc.siblings[&idx].program_id;
+        if p.exefs == NO_DIR
+            || n.child(p.exefs, b"main").is_none()
+            || n.child(p.exefs, b"main.npdm").is_none()
+        {
+            bail!("{}: no exefs/main and exefs/main.npdm", p.name);
+        }
+        opts.say(&format!(
+            "program {idx} of the application ({pid:016X}): a program of its own \u{2192} {OWN_PROGRAMS}/{idx}/"
+        ));
+        let dir = root.join(idx.to_string());
+        std::fs::create_dir_all(&dir)?;
+        exefs(n, p, &dir.join("ExeFS"), opts)?;
+        pack(n, d, &dir.join("RomFS.img"), opts)?;
+        rows.push_str(&format!("{idx}\t{pid:016X}\n"));
+    }
+    write_whole(&list, rows.as_bytes())?;
+    Ok(())
 }
 
 /// `pack_version` without the RomFS: the ExeFS and the control data only (what a build needs to look at the code before it unpacks 25 GB)
@@ -1059,40 +1380,24 @@ pub fn pack_exefs_only(
         } else {
             None
         },
+        base,
+        opts,
     )
 }
 
-/// `pack_dlc`: `{DLC title ID: package}` into `aoc/<index>.img` (index = title ID minus the add-on content base ID scan found); images of DLC no
-/// longer in the container go
+/// `pack_dlc`: `{DLC title ID: package}` into `aoc/<index>.img` (index = title ID minus the add-on content base ID scan found). The images of DLC no
+/// longer in the container are the caller's to drop ([`crate::dlc::prune`]): `aoc/` also holds those of the DLC attached from other files
 pub fn pack_dlc(n: &Nup, sc: &Scan, aoc: &Path, opts: &Options) -> Result<()> {
-    let first = sc.aoc_base;
-    let want: Vec<(String, u32)> = sc
-        .dlc
-        .iter()
-        .map(|(tid, k)| (format!("{}.img", tid - first), n.packages[*k].romfs))
-        .collect();
-    if aoc.is_dir() {
-        for e in std::fs::read_dir(aoc)? {
-            let e = e?;
-            let nm = e.file_name().to_string_lossy().into_owned();
-            // an image and the files beside it (its stamp, its DirectArchive `.src` sidecar)
-            if !want
-                .iter()
-                .any(|(w, _)| nm == *w || nm.starts_with(&format!("{w}.")))
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-    for (name, d) in &want {
+    for (tid, k) in &sc.dlc {
         std::fs::create_dir_all(aoc)?;
-        pack(n, *d, &aoc.join(name), opts)?;
+        let img = aoc.join(format!("{}.img", tid - sc.aoc_base));
+        pack(n, n.packages[*k].romfs, &img, opts)?;
     }
     Ok(())
 }
 
 /// the nearest existing ancestor of `p` (a volume to ask about free space)
-fn existing_ancestor(p: &Path) -> PathBuf {
+pub(crate) fn existing_ancestor(p: &Path) -> PathBuf {
     let mut q = p.to_path_buf();
     while !q.exists() {
         if !q.pop() {
@@ -1127,19 +1432,7 @@ pub fn check_space(
     aoc: Option<&Path>,
     opts: &Options,
 ) -> Result<()> {
-    // (where the image goes, its folder)
-    let mut images = vec![(extract.join("RomFS.img"), romfs_of(n, k, base)?)];
-    for (idx, d) in sibling_romfs(n, sc, k) {
-        images.push((extract.join(PROGRAMS).join(format!("{idx}.img")), d));
-    }
-    if let Some(aoc) = aoc {
-        for (tid, ki) in &sc.dlc {
-            let d = n.packages[*ki].romfs;
-            if d != NO_DIR {
-                images.push((aoc.join(format!("{}.img", tid - sc.aoc_base)), d));
-            }
-        }
-    }
+    let images = images_of(n, sc, k, base, extract, aoc)?;
     let Some(have) = opts.free(&existing_ancestor(extract)) else {
         return Ok(());
     };
@@ -1188,6 +1481,59 @@ pub fn check_space(
     )
 }
 
+/// The images a build of `k` writes: where each goes, and its folder of the container.
+fn images_of(
+    n: &Nup,
+    sc: &Scan,
+    k: &Package,
+    base: Option<&Package>,
+    extract: &Path,
+    aoc: Option<&Path>,
+) -> Result<Vec<(PathBuf, u32)>> {
+    let own = romfs_of(n, k, base)?;
+    // with the upgrade split the whole RomFS goes to program 0's image; the stub in its place is a few files, within the margin
+    let main = if upgrade_split(n, sc, own).is_some() {
+        extract.join(PROGRAMS).join("0.img")
+    } else {
+        extract.join("RomFS.img")
+    };
+    let mut images = vec![(main, own)];
+    for (idx, d) in sibling_romfs(n, sc, k) {
+        images.push((extract.join(PROGRAMS).join(format!("{idx}.img")), d));
+    }
+    for (idx, _, d) in own_programs(n, sc, k)? {
+        let dir = extract.join(OWN_PROGRAMS).join(idx.to_string());
+        images.push((dir.join("RomFS.img"), d));
+    }
+    if let Some(aoc) = aoc {
+        for (tid, ki) in &sc.dlc {
+            let d = n.packages[*ki].romfs;
+            if d != NO_DIR {
+                images.push((aoc.join(format!("{}.img", tid - sc.aoc_base)), d));
+            }
+        }
+    }
+    Ok(images)
+}
+
+/// What a build of the container writes for the game's own files, before it starts: the images of the version it takes by itself (the newest), of its other programs and of its
+/// DLC. Next to nothing when they are read in place, the whole data of those that are packed (the container is outside Documents, or stores large files as zstd frames).
+pub fn game_bytes(n: &Nup) -> Result<u64> {
+    let sc = scan(n, None)?;
+    let Some(ki) = package_of(&sc, newest_version(&sc)) else {
+        bail!("{} holds no game to run", n.label)
+    };
+    let (k, base) = (&n.packages[ki], sc.base.map(|b| &n.packages[b]));
+    let opts = Options {
+        romfs_source: true,
+        ..Options::default()
+    };
+    let nowhere = Path::new("");
+    (images_of(n, &sc, k, base, nowhere, Some(nowhere))?.iter()).try_fold(0u64, |sum, (_, d)| {
+        Ok(sum.saturating_add(image_need(n, *d, &opts)?))
+    })
+}
+
 /// What [`extract_application`] did
 #[derive(Debug, Clone)]
 pub struct Extracted {
@@ -1195,10 +1541,13 @@ pub struct Extracted {
     pub title_id: String,
     pub program_id: u64,
     pub application: u64,
+    /// the program IDs of the container's other programs, by index
+    pub siblings: Vec<u64>,
     pub version: u32,
     pub package: String,
     pub has_base: bool,
-    pub dlc: usize,
+    /// the indices of the container's DLC (`aoc/<index>.img`)
+    pub dlc: Vec<u32>,
     pub how: How,
 }
 
@@ -1219,7 +1568,30 @@ pub fn extract_application(
         Some(n) => n,
         None => Nup::open(nup_path)?,
     };
-    let sc = scan(&n, program)?;
+    let mut sc = scan(&n, program)?;
+    if let Some(keys) = &opts.program_keys {
+        // `scan_nup`: a profile's program_of names the program the game starts in: that program of the NUP is packed first
+        if program.is_none()
+            && let Some(first) = keys(sc.program_id).program_of
+            && let Some((&idx, _)) = sc.siblings.iter().find(|(_, s)| s.program_id == first)
+        {
+            sc = scan(&n, Some(idx))?;
+        }
+    }
+    // the programs of a collection, and those its profile packs into the app, are programs of their own (the list is program 0's)
+    if sc.program_id & 0xFFF == 0 {
+        let own = opts
+            .program_keys
+            .as_ref()
+            .map(|keys| keys(sc.program_id).programs)
+            .unwrap_or_default();
+        sc.apart = sc
+            .siblings
+            .iter()
+            .filter(|(i, s)| **i != 0 && (sc.multi_program || own.contains(&s.program_id)))
+            .map(|(i, _)| *i)
+            .collect();
+    }
     let ver = match version {
         Some(v) => {
             if v != 0 && !sc.versions.contains_key(&v) {
@@ -1255,6 +1627,18 @@ pub fn extract_application(
         _ => None,
     };
     check_space(&n, &sc, k, base, extract, aoc_dir.as_deref(), opts)?;
+    let mut folders = vec![(None, romfs_of(&n, k, base)?)];
+    folders.extend(
+        sibling_romfs(&n, &sc, k)
+            .into_iter()
+            .map(|(i, d)| (Some(i), d)),
+    );
+    folders.extend(
+        own_programs(&n, &sc, k)?
+            .into_iter()
+            .map(|(i, _, d)| (Some(i), d)),
+    );
+    check_formats(&n, &folders, extract, opts)?;
     // what an earlier game left that this one may not carry: its control data (its other programs' images are pruned by `pack_version`, which keeps
     // this game's own: `check_space` counted on them being kept, and deleting them here unpacked them again, with the space it had not found)
     for leaf in ["control.nacp", "icon.jpg", "RomFS.img.id"] {
@@ -1275,10 +1659,11 @@ pub fn extract_application(
         title_id: format!("{:016X}", sc.program_id),
         program_id: sc.program_id,
         application: sc.application,
+        siblings: sc.siblings.values().map(|s| s.program_id).collect(),
         version: ver,
         package: k.name.clone(),
         has_base: base.is_some(),
-        dlc: sc.dlc.len(),
+        dlc: sc.dlc.keys().map(|t| (t - sc.aoc_base) as u32).collect(),
         how,
     })
 }

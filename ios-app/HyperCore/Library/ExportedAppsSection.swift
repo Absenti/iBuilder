@@ -56,6 +56,7 @@ struct ExportedAppsSection: View {
         .onAppear { if !ExportedGame.isPlayer { reload() } }
         .onChange(of: scenePhase) { _, p in if p == .active, !ExportedGame.isPlayer { reload() } }
         .onChange(of: shelf.exporting?.id) { _, now in if now == nil, !ExportedGame.isPlayer { reload() } }
+        .onReceive(NotificationCenter.default.publisher(for: Storage.exportsChanged)) { _ in if !ExportedGame.isPlayer { reload() } }
     }
 
     private func reload() {

@@ -1,12 +1,12 @@
-//! Stage 2: the rewrite of each module, with the cache (`rewrite_key`, `rewrite_cache_dir`, `do_rewrite`, `rewrite_is_cached`).
+//! Stage 2: the rewrite of each module, with the cache.
 //!
-//! A module whose `rewrite_key` matches the one cached in `Documents/games/<id>/rewrite-cache/<m>` is taken from there (about 150 s for a large main on the phone with the
-//! CPython rewriter: every repeat of the chain, after a failure or a heap-check-free rebuild, paid it again). The key: the module's bytes, this build of the app (the rewriter and
-//! the engine come with it), the game's profile tables (the heap check edits them) and the digest of the exefs patches of the enabled mods that name the module (`mods.plan`; "" adds
-//! nothing, so a game without mods keeps its cache).
+//! A module whose `rewrite_key` matches the one cached in `Documents/games/<id>/rewrite-cache/<m>` is taken from there. The key: the module's bytes, the
+//! rewriter's version, the game's profile tables (the heap check edits them) and the digest of the exefs patches of the enabled mods that name the module (""
+//! adds nothing, so a game without mods keeps its cache).
 
 use crate::adapters::RewriteRequest;
 use crate::ctx::Ctx;
+use crate::env::Env;
 use crate::error::{PipelineError, Result};
 use crate::memory::{release_memory, rewrite_jobs_now};
 use crate::mods::{finish_rewrite, mods_plan, mods_signature, prepare_cheats};
@@ -39,9 +39,14 @@ fn rewriter_version(ctx: &Ctx) -> Option<(&'static str, &str)> {
 /// The environment variable that turns the rewriter's Apple Silicon Turbo pass on (`ibuilder-cli`'s rewrite adapter reads it; the app sets it from its setting).
 pub const APPLE_SILICON_TURBO_ENV: &str = "IBUILDER_APPLE_SILICON_TURBO";
 
-/// Whether `IBUILDER_APPLE_SILICON_TURBO` turns the Turbo pass on: `1`, `on`, `yes` or `true` (any case), as the rewrite adapter parses it.
+/// Whether `IBUILDER_APPLE_SILICON_TURBO` turns the Turbo pass on: `1`, `on`, `yes` or `true` (any case).
 pub fn apple_silicon_turbo(ctx: &Ctx) -> bool {
-    ctx.env.get(APPLE_SILICON_TURBO_ENV).is_some_and(|v| {
+    turbo_wanted(&*ctx.env)
+}
+
+/// [`apple_silicon_turbo`] of an environment: the one reading of the switch, the rewrite key's and the rewriter's.
+pub fn turbo_wanted(env: &dyn Env) -> bool {
+    crate::env::run_option(env, APPLE_SILICON_TURBO_ENV).is_some_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
             "1" | "on" | "yes" | "true"
@@ -49,14 +54,14 @@ pub fn apple_silicon_turbo(ctx: &Ctx) -> bool {
     })
 }
 
-/// `rewrite_key(cfg, src, mods_digest)`: what a module's rewrite depends on. `Ok(None)` (no caching) without a `framework_id` or an `app_build` (`rewriter_version`).
-/// `mods_digest` is the digest `mods.plan` made for this module ("" for none: the key is then what it was before mods existed). The Turbo pass changes the output, so it is
-/// in the key when on (`turbo=1`); off, the key is what it was before Turbo existed.
+/// What a module's rewrite depends on. `Ok(None)` (no caching) without a `framework_id` or an `app_build` (`rewriter_version`). `mods_digest`: the one
+/// `mods.plan` made for this module ("" for none adds nothing). `turbo=1` is in the key; off, the key is what it was before Turbo existed.
 pub fn rewrite_key(ctx: &Ctx, src: &Path, mods_digest: &str) -> std::io::Result<Option<String>> {
     rewrite_key_with(ctx, src, mods_digest, apple_silicon_turbo(ctx))
 }
 
-fn parse_widescreen_aspect(raw: &str) -> Option<f64> {
+/// `16:9`, `2.37`...: the ratio, or `None` for `"off"` and anything that is not a positive number.
+pub fn parse_widescreen_aspect(raw: &str) -> Option<f64> {
     let s = raw.trim();
     if s.is_empty() || s.eq_ignore_ascii_case("off") {
         return None;
@@ -77,17 +82,9 @@ fn parse_widescreen_aspect(raw: &str) -> Option<f64> {
 /// Resolve the active widescreen aspect target (`IBUILDER_WIDESCREEN_ASPECT` env overrides the game's
 /// `settings.tsv` `widescreen_aspect` row). Returns canonical `format!("{aspect:.6}")`, or `None` when unset, `"off"`, or invalid.
 pub fn widescreen_aspect(ctx: &Ctx) -> Option<String> {
-    let raw = if let Some(raw) = ctx.env.get("IBUILDER_WIDESCREEN_ASPECT") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            trimmed.to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-    if !raw.is_empty() {
+    if let Some(raw) = crate::env::run_option(&*ctx.env, "IBUILDER_WIDESCREEN_ASPECT")
+        && !raw.trim().is_empty()
+    {
         return parse_widescreen_aspect(&raw).map(|a| format!("{a:.6}"));
     }
     let tid = ctx.title_id()?;
@@ -143,6 +140,18 @@ pub fn rewrite_key_with(
     mods_digest: &str,
     turbo: bool,
 ) -> std::io::Result<Option<String>> {
+    key_of(ctx, src, mods_digest, turbo, None)
+}
+
+/// [`rewrite_key_with`] of a module rewritten under `program`'s profile (another program of a collection, `RewriteRequest::title_id`): that title and its tables are in the key
+/// instead of the config's tables. `None`: the config's profile, and the key a game of one program has.
+fn key_of(
+    ctx: &Ctx,
+    src: &Path,
+    mods_digest: &str,
+    turbo: bool,
+    program: Option<&str>,
+) -> std::io::Result<Option<String>> {
     let Some((label, version)) = rewriter_version(ctx) else {
         return Ok(None);
     };
@@ -165,6 +174,11 @@ pub fn rewrite_key_with(
     }
     if turbo {
         h.update(b"turbo=1\0");
+    }
+    if let Some(tid) = program {
+        h.update(b"program=");
+        h.update(tid.as_bytes());
+        h.update(b"\0");
     }
     if let Some(exe_dir) = ctx.cfg.get_nonempty("exe_dir")
         && exefs_is_arm32(Path::new(exe_dir))
@@ -206,7 +220,7 @@ pub fn rewrite_key_with(
         }
         h.update(&buf[..n]);
     }
-    if let Some(tid) = ctx.title_id()
+    if let Some(tid) = program.map(str::to_string).or_else(|| ctx.title_id())
         && let Some(d) = table_dir(ctx, &tid).filter(|d| is_dir(d))
     {
         for name in list_names(&d) {
@@ -369,6 +383,7 @@ pub fn do_rewrite(ctx: &mut Ctx) -> Result<PathBuf> {
                 arm32: is_arm32,
                 exefs_orig,
                 cheat_dir: cheat_dir_buf.as_deref(),
+                title_id: None,
             },
             &ctx.view(),
         ) {
@@ -473,7 +488,9 @@ fn rewrite_sibling_programs(
                 .not_zero("rewrite_cache", "1")
                 .then(|| rewrite_cache_dir(ctx, &format!("p{}-{m}", sib.index)))
                 .flatten();
-            let key = match cache.as_ref().map(|_| rewrite_key(ctx, &src, "")) {
+            let turbo = apple_silicon_turbo(ctx);
+            let own = Some(sib.title_id.as_str());
+            let key = match cache.as_ref().map(|_| key_of(ctx, &src, "", turbo, own)) {
                 Some(Ok(k)) => k,
                 Some(Err(e)) => {
                     ctx.log(&format!("  {label}: rewrite cache unusable ({e})"));
@@ -517,6 +534,7 @@ fn rewrite_sibling_programs(
                     arm32: sib_arm32,
                     exefs_orig: None,
                     cheat_dir: None,
+                    title_id: own,
                 },
                 &ctx.view(),
             )?;
@@ -601,6 +619,24 @@ fn rewrite_nros_from_romfs(
     if stage_primary_extras {
         crate::romfs_defaults::stage_for_ctx(ctx, &files);
         crate::trinity_steps::stage_for_ctx(ctx, out_dir, &files);
+    } else if let (Some(index), Some(tid)) = (sibling_index, title_id) {
+        // another program of a collection has RomFS defaults of its own (`*_defaults.tsv` of its table folder)
+        let dir = crate::romfs_defaults::program_overlay_dir(ctx, index);
+        crate::romfs_defaults::stage_for_title(ctx, tid, &files, &dir);
+    }
+    // `collect_nros(..., dlc_roms)`: an add-on can register NROs and hold them (Breath of the Wild's Switch 2 upgrade: `libPorterDll` is in
+    // `aoc/3.img` alone). Added after the steps above, which read the game's own files only.
+    let mut files = files;
+    if stage_primary_extras && let Some(tid) = title_id {
+        for img in crate::shaderpack::aoc_images(ctx, tid) {
+            match rewriter.romfs_files(&img, &ctx.view()) {
+                Ok(more) => files.extend(more.into_iter().flatten()),
+                Err(e) => ctx.log(&format!(
+                    "stage 2 nro: [RED] {}: {e}: the NROs of this add-on are not looked for",
+                    img.display()
+                )),
+            }
+        }
     }
     let nro_raw = out_dir.join(".nro-raw");
     let mut collected = {
@@ -639,6 +675,12 @@ fn rewrite_nros_from_romfs(
                 "stage 2 nro{tag_prefix}: {} registered NROs not found in RomFS (first {} from {first_nrr})",
                 collected.missing.len(),
                 first_hash
+            ));
+        }
+        if let Some(first) = collected.unreadable.first() {
+            ctx.log(&format!(
+                "stage 2 nro{tag_prefix}: {} part(s) of the game's archive index could not be read (first: {first})",
+                collected.unreadable.len()
             ));
         }
         if !collected.skipped.is_empty() {
@@ -686,9 +728,11 @@ fn rewrite_nros_from_romfs(
         } else {
             None
         };
+        // another program's NROs take that program's rules too
+        let own = sibling_index.and(title_id);
         let mut key = None;
         if cache.is_some() {
-            match rewrite_key(ctx, &src, "") {
+            match key_of(ctx, &src, "", apple_silicon_turbo(ctx), own) {
                 Ok(k) => key = k,
                 Err(e) => ctx.log(&format!("  {label}: rewrite cache unusable ({e})")),
             }
@@ -727,6 +771,7 @@ fn rewrite_nros_from_romfs(
                 arm32: is_arm32,
                 exefs_orig: None,
                 cheat_dir: None,
+                title_id: own,
             },
             &ctx.view(),
         ) {
@@ -832,6 +877,33 @@ mod tests {
             .config(cfg)
             .env(Arc::new(MapEnv::with(env)))
             .build()
+    }
+
+    struct Mem(Vec<u8>);
+    impl crate::adapters::RomfsRead for Mem {
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let s = self.0.get(off as usize..).unwrap_or(&[]);
+            let n = s.len().min(buf.len());
+            buf[..n].copy_from_slice(&s[..n]);
+            Ok(n)
+        }
+    }
+
+    /// A stand-in rewriter's output: the module as it is, with the tables the assembler needs.
+    fn copied(req: &crate::adapters::RewriteRequest<'_>) -> Result<()> {
+        let bytes = fs::read(req.src).unwrap();
+        fs::write(
+            req.out_dir.join(format!("{}.patched.bin", req.module)),
+            bytes,
+        )
+        .unwrap();
+        fs::write(
+            req.out_dir.join(format!("{}.fixups.tsv", req.module)),
+            "# TEXT_END\t0x4000\n",
+        )
+        .unwrap();
+        fs::write(req.out_dir.join(format!("{}.gates.tsv", req.module)), "").unwrap();
+        Ok(())
     }
 
     /// The Turbo pass changes the rewritten module, so toggling it changes the key (a cached non-Turbo rewrite is not served to a Turbo build, nor
@@ -992,37 +1064,15 @@ mod tests {
 
     #[test]
     fn do_rewrite_collects_and_rewrites_nros_and_writes_nro_tsv() {
-        use crate::adapters::{Adapters, RewriteRequest, Rewriter, RomfsFile, RomfsRead};
+        use crate::adapters::{Adapters, RewriteRequest, Rewriter, RomfsFile};
         use crate::ctx::View;
-
-        struct Mem(Vec<u8>);
-        impl RomfsRead for Mem {
-            fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-                let s = self.0.get(off as usize..).unwrap_or(&[]);
-                let n = s.len().min(buf.len());
-                buf[..n].copy_from_slice(&s[..n]);
-                Ok(n)
-            }
-        }
 
         struct StubRewriter {
             files: Vec<RomfsFile>,
         }
         impl Rewriter for StubRewriter {
             fn rewrite(&self, req: &RewriteRequest<'_>, _v: &View<'_>) -> Result<()> {
-                let bytes = fs::read(req.src).unwrap();
-                fs::write(
-                    req.out_dir.join(format!("{}.patched.bin", req.module)),
-                    bytes,
-                )
-                .unwrap();
-                fs::write(
-                    req.out_dir.join(format!("{}.fixups.tsv", req.module)),
-                    "# TEXT_END\t0x4000\n",
-                )
-                .unwrap();
-                fs::write(req.out_dir.join(format!("{}.gates.tsv", req.module)), "").unwrap();
-                Ok(())
+                copied(req)
             }
             fn romfs_files(&self, _romfs: &Path, _v: &View<'_>) -> Result<Option<Vec<RomfsFile>>> {
                 Ok(Some(self.files.clone()))
@@ -1084,21 +1134,80 @@ mod tests {
         assert!(!out.join(".nro-raw").exists());
     }
 
+    /// An add-on can hold a module the game registers (Breath of the Wild's Switch 2 upgrade: `libPorterDll` is in `aoc/3.img` alone).
+    #[test]
+    fn a_registered_nro_that_only_an_add_on_holds_is_rewritten() {
+        use crate::View;
+        use crate::adapters::{Adapters, Rewriter, RomfsFile};
+        use sha2::{Digest, Sha256};
+
+        /// the files of the game's image and of the add-on's, by the image's name
+        struct ByImage(Vec<RomfsFile>, Vec<RomfsFile>);
+        impl Rewriter for ByImage {
+            fn rewrite(&self, req: &RewriteRequest<'_>, _v: &View<'_>) -> Result<()> {
+                copied(req)
+            }
+            fn romfs_files(&self, romfs: &Path, _v: &View<'_>) -> Result<Option<Vec<RomfsFile>>> {
+                Ok(Some(if romfs.ends_with("aoc/3.img") {
+                    self.1.clone()
+                } else {
+                    self.0.clone()
+                }))
+            }
+        }
+
+        let d = TempDir::new("rewrite-dlc-nro");
+        let extract = d.join("extract");
+        write(extract.join("ExeFS/main"), "NSO0-MAIN");
+        write(extract.join("RomFS.img"), "STUB");
+        let profile = d.join("profile.tsv");
+        write(&profile, "title_id\t04007EF00011E001\n");
+
+        let mut nro = vec![0xABu8; 0x200];
+        nro[0x10..0x14].copy_from_slice(b"NRO0");
+        nro[0x18..0x1c].copy_from_slice(&(0x200u32).to_le_bytes());
+        let mut nrr = vec![0u8; 0x350 + 32];
+        nrr[..4].copy_from_slice(b"NRR0");
+        nrr[0x340..0x344].copy_from_slice(&(0x350u32).to_le_bytes());
+        nrr[0x344..0x348].copy_from_slice(&(1u32).to_le_bytes());
+        nrr[0x350..0x370].copy_from_slice(&<[u8; 32]>::from(Sha256::digest(&nro)));
+        let file = |path: &str, b: &[u8]| RomfsFile {
+            path: path.into(),
+            len: b.len() as u64,
+            data: Arc::new(Mem(b.to_vec())),
+        };
+
+        let mut cfg = Config::new();
+        cfg.set("exe_dir", extract.join("ExeFS").to_str().unwrap());
+        cfg.set("extract_out", extract.to_str().unwrap());
+        cfg.set("romfs", extract.join("RomFS.img").to_str().unwrap());
+        cfg.set("modules", "main");
+        cfg.set("rewrite_cache", "0");
+        cfg.set("profile", profile.to_str().unwrap());
+
+        let mut adapters = Adapters::unwired();
+        adapters.rewriter = Arc::new(ByImage(
+            vec![file(".nrr/AllDll.nrr", &nrr)],
+            vec![file("nro/libPorterDll.nro", &nro)],
+        ));
+        let mut ctx = Ctx::builder(d.path())
+            .config(cfg)
+            .adapters(adapters)
+            .build();
+        write(
+            ctx.docs.game_dir("04007EF00011E001").join("aoc/3.img"),
+            "ADD-ON",
+        );
+        let out = do_rewrite(&mut ctx).unwrap();
+        assert_eq!(crate::nro::nro_names(&out), vec!["nro0".to_string()]);
+        assert_eq!(fs::read(out.join("nro0/nro0.patched.bin")).unwrap(), nro);
+    }
+
     #[test]
     fn sibling_program_rewrites_its_romfs_nros() {
         use crate::View;
-        use crate::adapters::{Adapters, Rewriter, RomfsFile, RomfsRead};
+        use crate::adapters::{Adapters, Rewriter, RomfsFile};
         use sha2::{Digest, Sha256};
-
-        struct Mem(Vec<u8>);
-        impl RomfsRead for Mem {
-            fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-                let s = self.0.get(off as usize..).unwrap_or(&[]);
-                let n = s.len().min(buf.len());
-                buf[..n].copy_from_slice(&s[..n]);
-                Ok(n)
-            }
-        }
 
         struct PerRomfsRewriter {
             sib_romfs: PathBuf,
@@ -1106,19 +1215,7 @@ mod tests {
         }
         impl Rewriter for PerRomfsRewriter {
             fn rewrite(&self, req: &RewriteRequest<'_>, _v: &View<'_>) -> Result<()> {
-                let bytes = fs::read(req.src).unwrap();
-                fs::write(
-                    req.out_dir.join(format!("{}.patched.bin", req.module)),
-                    bytes,
-                )
-                .unwrap();
-                fs::write(
-                    req.out_dir.join(format!("{}.fixups.tsv", req.module)),
-                    "# TEXT_END\t0x4000\n",
-                )
-                .unwrap();
-                fs::write(req.out_dir.join(format!("{}.gates.tsv", req.module)), "").unwrap();
-                Ok(())
+                copied(req)
             }
             fn romfs_files(&self, romfs: &Path, _v: &View<'_>) -> Result<Option<Vec<RomfsFile>>> {
                 if romfs == self.sib_romfs {

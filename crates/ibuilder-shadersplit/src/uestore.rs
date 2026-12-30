@@ -19,7 +19,6 @@ use std::collections::HashMap;
 pub const TOC_MAGIC: &[u8; 16] = b"-==--==--==--==-";
 /// EIoChunkType in Unreal Engine 5 (TOC version 4 and later)
 pub const IO_SHADER_LIBRARY: u8 = 8;
-pub const IO_SHADER_CODE: u8 = 9;
 pub const IO_EXPORT_BUNDLE: u8 = 1;
 /// Unreal Engine 4.27's export bundle type (TOC version 3 and before)
 pub const IO_EXPORT_BUNDLE_427: u8 = 2;
@@ -448,11 +447,11 @@ impl Toc {
     }
 }
 
-/// `mount_order(path)`: the base container first, then the numbered patch chunks (`<name>_<n>_P.utoc`, unnumbered `_P` as 0), then by path
-pub fn mount_order(path: &str) -> (u8, u128, String) {
+/// `mount_order(path)`: the base container first, then the numbered patch chunks (`<name>_<n>_P.utoc`, unnumbered `_P` as 0; `patch`: that ending, lower case), then by path
+pub fn mount_order(path: &str, patch: &str) -> (u8, u128, String) {
     let base = path.rsplit('/').next().unwrap_or(path);
     let lower = base.to_ascii_lowercase();
-    if let Some(stem) = lower.strip_suffix("_p.utoc") {
+    if let Some(stem) = lower.strip_suffix(patch) {
         let digits = stem.len() - stem.trim_end_matches(|c: char| c.is_ascii_digit()).len();
         let n = if digits > 0 && stem[..stem.len() - digits].ends_with('_') {
             stem[stem.len() - digits..]
@@ -678,7 +677,7 @@ pub fn io_archive(
         dec,
     )?;
     let what = format!("{}: shader library chunk {i}", toc.path);
-    let mut r = crate::uepak::R::new(&lib, 0, what.clone());
+    let mut r = crate::uepak::R::new(&lib, 0, what);
     if r.u32()? != 1 {
         return val(format!(
             "{}: shader library chunk {i} is not version 1",
@@ -856,11 +855,14 @@ mod tests {
 
     #[test]
     fn mount_orders() {
-        assert_eq!(mount_order("a/Game.utoc").0, 0);
-        assert_eq!(mount_order("a/Game_10_P.utoc").1, 10);
-        assert_eq!(mount_order("a/A_p.utoc"), (1, 0, "a/A_p.utoc".into()));
-        assert_eq!(mount_order("a/A2_P.utoc").1, 0);
-        assert_eq!(mount_order("a/A_1_2_P.utoc").1, 2);
+        assert_eq!(mount_order("a/Game.utoc", "_p.utoc").0, 0);
+        assert_eq!(mount_order("a/Game_10_P.utoc", "_p.utoc").1, 10);
+        assert_eq!(
+            mount_order("a/A_p.utoc", "_p.utoc"),
+            (1, 0, "a/A_p.utoc".into())
+        );
+        assert_eq!(mount_order("a/A2_P.utoc", "_p.utoc").1, 0);
+        assert_eq!(mount_order("a/A_1_2_P.utoc", "_p.utoc").1, 2);
     }
 
     /// One chunk in two blocks, one per codec: the blocks join back into the chunk.

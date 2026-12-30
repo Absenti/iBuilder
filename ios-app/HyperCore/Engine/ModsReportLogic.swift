@@ -8,6 +8,7 @@ import Foundation
 /// - `games/<id>/mods-conflicts.tsv` (written by `ibuilder-mods::chain::plan` at each build): one row per pair of patches of different
 ///   mods writing the same bytes differently, `module \t first mod \t first patch \t second mod \t second patch \t 0xoffset \t bytes`;
 ///   the second is applied last, so its bytes are the ones the game runs.
+/// - `games/<id>/mods-unapplied.tsv` (written by the same plan): `mod \t why`, the enabled mods whose code patches do not reach the game.
 ///
 /// Pure: in the Swift gate.
 enum ModsReportLogic {
@@ -28,6 +29,36 @@ enum ModsReportLogic {
         let other: String
         /// this mod's bytes are the ones kept (it is applied after `other`)
         let wins: Bool
+    }
+
+    struct FileConflict: Equatable {
+        let other: String
+        /// this mod's files are the ones kept (for RomFS/AOC, the first enabled mod wins)
+        let wins: Bool
+        let count: Int
+        let sample: String
+    }
+
+    /// Why a mod's code patches were left out of the last build.
+    enum Unapplied: String {
+        /// none of them names a module of this version of the game
+        case otherBuild = "other-build"
+        /// for another game of a collection, whose code the build does not patch
+        case otherProgram = "other-program"
+    }
+
+    static func deleteDisabled(exportedPlayer: Bool, hasCode: Bool) -> Bool {
+        exportedPlayer && hasCode
+    }
+
+    static func unapplied(tsv: String) -> [String: Unapplied] {
+        var out: [String: Unapplied] = [:]
+        for line in tsv.split(whereSeparator: \.isNewline) {
+            let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard f.count >= 2, !f[0].isEmpty, let why = Unapplied(rawValue: f[1]) else { continue }
+            out[f[0]] = why
+        }
+        return out
     }
 
     static func cheats(tsv: String) -> [String: Cheats] {
@@ -68,6 +99,30 @@ enum ModsReportLogic {
             guard f.count >= 7, !f[1].isEmpty, !f[3].isEmpty else { continue }
             note(f[1], f[3], wins: false)
             note(f[3], f[1], wins: true)
+        }
+        return out
+    }
+
+    /// Parses `ibuilder_mods_file_conflicts` TSV (`winner\tloser\tcount\tsample`): for RomFS/AOC overlays the first enabled mod wins.
+    static func parseFileConflicts(tsv: String) -> [String: [FileConflict]] {
+        var out: [String: [FileConflict]] = [:]
+        func note(_ mod: String, _ other: String, wins: Bool, count: Int, sample: String) {
+            guard mod != other else { return }
+            var list = out[mod, default: []]
+            if let i = list.firstIndex(where: { $0.other == other }) {
+                let prev = list[i]
+                let keptSample = prev.sample.isEmpty ? sample : prev.sample
+                list[i] = FileConflict(other: other, wins: prev.wins && wins, count: prev.count + count, sample: keptSample)
+            } else {
+                list.append(FileConflict(other: other, wins: wins, count: count, sample: sample))
+            }
+            out[mod] = list
+        }
+        for line in tsv.split(whereSeparator: \.isNewline) {
+            let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard f.count >= 4, !f[0].isEmpty, !f[1].isEmpty, let count = Int(f[2]), count > 0 else { continue }
+            note(f[0], f[1], wins: true, count: count, sample: f[3])
+            note(f[1], f[0], wins: false, count: count, sample: f[3])
         }
         return out
     }

@@ -1,22 +1,20 @@
 #!/usr/bin/env bash
-# scripts/build-glslang.sh [ios] [sim] [mac] -- glslang as static libraries for the app: the in-process replacement of `glslangValidator`, which the OpenGL port of
-# crates/ibuilder-glvk (gl_shaders.py) calls. app/c/glslang_cli.cpp (gameapp_glslang) drives glslang's C++ API in these archives, as app/c/spvc_cli.c drives SPIRV-Cross.
+# scripts/build-glslang.sh [ios] [sim] [mac] -- glslang as static libraries for the app, driven by app/c/glslang_cli.cpp (gameapp_glslang): the in-process
+# replacement of `glslangValidator`, which the OpenGL port of crates/ibuilder-glvk calls.
 #
 #   scripts/build-glslang.sh                -> $GLSLANG_OUT/libglslang-ios.a, libglslang-sim.a, libglslang-mac.a, include/, mac/glslang-cli
 #   GLSLANG_OUT=<dir> scripts/build-glslang.sh ios
 #
-# The source: the release GLSLANG_TAG (16.6.0, commit e1b562a8bed273a02f30b59b66a5d499793cede5, the version Homebrew's glslangValidator that wrote the tests' oracle reports,
-# "Glslang Version: 11:16.6.0"), fetched once as GitHub's release tarball into $GLSLANG_OUT/dl, checked against GLSLANG_SHA256 and unpacked into $GLSLANG_OUT/src. Never into the
-# repository. A tarball with another hash is refused (nothing is built from it).
-# The build, per platform (CMake, Release, static): ENABLE_OPT=OFF (no SPIRV-Tools: the port passes no -O), ENABLE_GLSLANG_BINARIES=OFF (no glslangValidator: no process is started
-# on the phone), ENABLE_HLSL=OFF (GLSL only; the HLSL front end changes nothing for a GLSL input), GLSLANG_TESTS=OFF, BUILD_EXTERNAL=OFF, ENABLE_PCH=OFF; iOS device arm64
-# (iphoneos) and simulator arm64 (iphonesimulator) with a minimum of GLSLANG_MIN_IOS (18.0, as SPIRV-Cross's archives), the Mac arm64 for the proof (the CLI below). The
-# libraries glslang, MachineIndependent, GenericCodeGen, OSDependent, SPIRV and glslang-default-resource-limits are merged into one archive per platform.
-# include/ (after a build): the headers of glslang/ and SPIRV/, StandAlone/DirStackFileIncluder.h (glslangValidator's #include resolver, used as is), and the two generated ones the CLI reads:
-# glslang/build_info.h (CMake, the version macros) and glslang/glsl_intrinsic_header.h (gen_extension_headers.py over glslang/ExtensionHeaders, as glslangValidator's build makes it).
-# mac/glslang-cli: app/c/glslang_cli.cpp built for the Mac with -DGAMEAPP_GLSLANG_MAIN (a main() over gameapp_glslang): the proof runs the crate's oracle test with it as GLSLANG.
+# The source: the release GLSLANG_TAG (16.6.0, the version that wrote the tests' oracle), fetched once into $GLSLANG_OUT/dl, checked against GLSLANG_SHA256 and
+# unpacked into $GLSLANG_OUT/src. A tarball with another hash is refused.
+# The build: no optimizer (the port passes no -O), no binaries (no process is started on the phone), no HLSL; a minimum of GLSLANG_MIN_IOS (18.0, as
+# SPIRV-Cross's archives). glslang's libraries are merged into one archive per platform.
+# include/ (after a build): the headers of glslang/ and SPIRV/, StandAlone/DirStackFileIncluder.h, and the two generated ones the CLI reads:
+# glslang/build_info.h and glslang/glsl_intrinsic_header.h.
+# mac/glslang-cli: app/c/glslang_cli.cpp built for the Mac with -DGAMEAPP_GLSLANG_MAIN: the crate's oracle test runs with it as GLSLANG.
 #
-# Idempotent: an archive that is present is kept (delete it to rebuild). Writes only $GLSLANG_OUT (default <repo>/target/glslang). Licences: NOTICE.md, section 3 (glslang).
+# Idempotent: an archive that is present is kept (delete it to rebuild). Writes only $GLSLANG_OUT (default <repo>/target/glslang). Licences: NOTICE.md, section
+# 3.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TAG="${GLSLANG_TAG:-16.6.0}"

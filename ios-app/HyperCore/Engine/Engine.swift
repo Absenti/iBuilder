@@ -60,7 +60,7 @@ enum Engine {
     private static var directKeysStamp: KeysStamp?
     private static var nroDirsSet = false
 
-    struct KeysStamp: Equatable {
+    struct KeysStamp: Hashable {
         let size: Int64
         let mtime: TimeInterval
     }
@@ -138,8 +138,24 @@ enum Engine {
     }
 
     /// Keeps `prod.keys` and `title.keys` out of iCloud / computer backups (« sur cet appareil seulement »).
-    private static func excludeKeysFromBackup() {
-        for name in ["prod.keys", "title.keys"] {
+    private static func excludeKeysFromBackup() { excludeFromBackup(["prod.keys", "title.keys"]) }
+
+    /// The same for what a build makes again: tens of GB, more in a backup than here (it copies the clones of `slots` whole).  The saves and the games' files
+    /// stay in it.  A folder made again loses the mark: set each time the app leaves the screen.
+    static func excludeBuildsFromBackup() {
+        // of `Exports`, the IPAs and the folders of files beside them only: the saves the player exported are there too
+        let exports = ((try? fm.contentsOfDirectory(atPath: IPAExport.exportsDir.path)) ?? []).map { "Exports/" + $0 }.filter {
+            $0.hasSuffix(".ipa") || fm.fileExists(atPath: documents.appendingPathComponent("\($0)/\(ExportCompanionLogic.recordName)").path)
+        }
+        // per-game caches rebuilt by the engine or a build (a recreated folder loses the mark, so reapply on background)
+        let gameCaches = ((try? fm.contentsOfDirectory(atPath: gamesDir.path)) ?? []).flatMap {
+            ["games/\($0)/pso_archive", "games/\($0)/rewrite-cache"]
+        }
+        excludeFromBackup(["extract", "slots", "shaders", "shadercache", "DmGameProbe.framework", "tmp"] + exports + gameCaches)
+    }
+
+    private static func excludeFromBackup(_ names: [String]) {
+        for name in names {
             var u = documents.appendingPathComponent(name)
             guard fm.fileExists(atPath: u.path) else { continue }
             var vals = URLResourceValues()
@@ -366,11 +382,12 @@ enum Engine {
     /// TV must not get the 4K drawable only that scaler fills.
     static func metalFXActive(word: UInt32, gameID: String? = nil) -> Bool {
         if let gid = gameID, !gid.isEmpty {
-            if let up = GameSettingsFile.effective(gid, "upscaler")?.value {
-                return up.hasPrefix("metalfx_") && up != "metalfx_game" && up != "metalfx_temporal"
-            }
+            // framegen perf/ultra forces present MetalFX via DM_FRAMEGEN_SCALE even on upscaler=off or metalfx_game
             if let fg = GameSettingsFile.effective(gid, "framegen")?.value, fg == "perf" || fg == "ultra" {
                 return true
+            }
+            if let up = GameSettingsFile.effective(gid, "upscaler")?.value {
+                return up.hasPrefix("metalfx_") && up != "metalfx_game" && up != "metalfx_temporal"
             }
         }
         guard let toggle = flagsCatalogue.first(where: { $0.name == "HYPER_EXP_METALFX_UPSCALER" }),
@@ -521,6 +538,19 @@ enum Engine {
         return parseNupPrograms(out)
     }
 
+    /// What a build of this `.nup` writes for the game's own files (`ibuilder_nup_game_bytes`); nil: it cannot be read. Off the main thread.
+    nonisolated static func nupGameBytes(path: String) -> Int64? {
+        let n = path.withCString { ibuilder_nup_game_bytes($0) }
+        return n >= 0 ? n : nil
+    }
+
+    /// The bytes of the NCAs of a `.nsp` / `.xci` / `.nsz` / `.xcz`, decompressed (`ibuilder_nca_bytes`: headers only, no keys); nil: it cannot be read.
+    nonisolated static func ncaBytes(path: String) -> BuildScreenLogic.NcaBytes? {
+        var solid: Int64 = 0
+        let all = path.withCString { ibuilder_nca_bytes($0, &solid) }
+        return all >= 0 ? BuildScreenLogic.NcaBytes(all: all, solid: solid) : nil
+    }
+
     /// Per-game `.nup` program index / version selection persisted in `UserDefaults` (R9-H9).
     enum NupSelectionStore {
         private static func progKey(_ id: String) -> String { "nup_program.\(id.uppercased())" }
@@ -584,6 +614,8 @@ enum Engine {
     struct ImportNormalized {
         var made: [String]      // the files written (empty: usable as it is)
         var sources: [String]   // what they replace: every volume, every part, or the split folder
+        var others: String? = nil   // the folder an archive's other files were written to
+        var kept: String? = nil     // why some of them could not be: the sources hold the only copy and stay
     }
 
     enum ImportNormalizeError: Error {
@@ -601,7 +633,8 @@ enum Engine {
     static func importNormalize(path: String, cancel: UnsafeMutablePointer<Int32>? = nil,
                                 progress: @escaping (Double) -> Void) -> Result<ImportNormalized, ImportNormalizeError> {
         let box = ImportProgress(progress)
-        var buf = [CChar](repeating: 0, count: 65_536)
+        // the report has a line for each volume, 900 at most, and one too long undoes the import once it is all unpacked
+        var buf = [CChar](repeating: 0, count: 1 << 20)
         let rc: Int32 = withExtendedLifetime(box) {
             let user = Unmanaged.passUnretained(box).toOpaque()
             return path.withCString { p in
@@ -623,6 +656,8 @@ enum Engine {
         for line in text.split(separator: "\n") {
             if line.hasPrefix("+ ") { out.made.append(String(line.dropFirst(2))) }
             if line.hasPrefix("- ") { out.sources.append(String(line.dropFirst(2))) }
+            if line.hasPrefix("* ") { out.others = String(line.dropFirst(2)) }
+            if line.hasPrefix("! ") { out.kept = String(line.dropFirst(2)) }
         }
         return .success(out)
     }
@@ -641,6 +676,17 @@ enum Engine {
     static func lastError() -> String {
         text { ibuilder_last_error($0, $1) }
     }
+
+    /// The game's title in the app's language, in its `name.txt`, when that name is one the app wrote (`ibuilder_refresh_game_name`).
+    /// `own`: that `control.nacp` is surely this game's.
+    nonisolated static func refreshGameName(dir: URL, nacp: URL, own: Bool) {
+        let rc = ibuilder_refresh_game_name(dir.path, nacp.path, titleLanguages, own ? 1 : 0)
+        if rc < 0 { RunJournal.app("nom du jeu \(dir.lastPathComponent) : non mis à jour (\(rc)) \(lastError())") }
+    }
+
+    /// The languages of the games' titles, the preferred one first: iOS's list, which starts with the language chosen for the app. Not the language the app's texts are in first: it is English
+    /// for a language the app does not have (Traditional Chinese, Polish), and the game's own title would never show.
+    nonisolated static var titleLanguages: String { (Locale.preferredLanguages + Bundle.main.preferredLocalizations).joined(separator: ",") }
 
     /// The player's Quit.  By default the host tears itself down in this process (`ibuilder_quit_game_in_process`: audio, graphics, the guest's threads and its
     /// address space) and the player is back in the app: `onBackInApp` runs on the main actor once that is done.  The old way, the process ends
@@ -668,9 +714,17 @@ enum Engine {
         let docs = documents.path
         let token = UUID()
         inProcessQuit = token
+        let held = QuitAssertion()
         Task { @MainActor in
-            try? await Task.sleep(for: .seconds(GameQuitLogic.inAppLimit))
-            guard inProcessQuit == token else { return }
+            // only the time the app runs counts: suspended by iOS during the teardown (the player left at once), it closed itself on the way back although nothing was stuck
+            var ran = 0.0
+            let clock = ContinuousClock()
+            while ran < Double(GameQuitLogic.inAppLimit) {
+                let from = clock.now
+                try? await Task.sleep(for: .seconds(1))
+                guard inProcessQuit == token else { return }
+                ran += GameQuitLogic.ranSeconds(asked: 1, elapsed: Double((clock.now - from).components.seconds))
+            }
             RunJournal.app("le jeu ne s'est pas arrêté en \(GameQuitLogic.inAppLimit) s dans l'app : l'app se ferme elle-même")
             if RunJournal.running { RunJournal.finish() }
             _exit(0)
@@ -683,6 +737,7 @@ enum Engine {
             // asks the game to leave first, and waits (15 s at most) for the save some games only write then; the host's saves go out again after it
             let rc = docs.withCString { ibuilder_quit_game_in_process($0) }
             await MainActor.run {
+                held.end()
                 guard inProcessQuit == token else { return }
                 inProcessQuit = nil
                 if rc == 0 {

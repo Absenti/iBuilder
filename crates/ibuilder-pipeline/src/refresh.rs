@@ -1,9 +1,6 @@
-//! The record of an upstream refresh of a game's start-time tables (`Documents/profiles-refresh/<title ID>/`, docs/UPSTREAM-PROFILES.md
-//! "Newer tables for a bundled game").
-//!
-//! The refresh itself (the requests, the comparison, the downloads) is `ibuilder_profile::refresh`; this module is the part the two crates share: what
-//! a refreshed folder holds and how `refresh.txt` says where it came from, so `shaderpack::top_up_pack` (which puts a refreshed table beside the
-//! shader map) reads exactly what the profile crate wrote.
+//! The record of an upstream refresh of a game's start-time tables (`Documents/profiles-refresh/<title ID>/`, docs/UPSTREAM-PROFILES.md "Newer tables
+//! for a bundled game"): what a refreshed folder holds and how `refresh.txt` says where it came from. `ibuilder_profile::refresh` writes it,
+//! `shaderpack::top_up_pack` reads it.
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,10 +9,9 @@ use std::path::{Path, PathBuf};
 pub const PROFILES_REFRESH: &str = "profiles-refresh";
 /// The record of one folder.
 pub const RECORD: &str = "refresh.txt";
-/// The tables a refresh may replace, because only the HOST reads them, at a start: the pipeline prewarm seed list (`pso_manifest.tsv.gz` / `pso_manifest.tsv`; its `G` rows
-/// are the exception, see `shaderpack::refresh_pack_tables`), the shaders the Mac playtests asked for (`shader_seen.tsv`) and `bench.tsv`. The
-/// tables that change the shader BUILD (`bf_want`, `dual_want`, `geo_mesh`, `shader_facts_manual`) and `game.tsv` (rendered into the build's inputs)
-/// are never refreshed: a library built from one set must not meet another.
+/// The tables a refresh may replace, because only the HOST reads them, at a start: the pipeline prewarm seed list (its `G` rows are the exception, see
+/// `shaderpack::refresh_pack_tables`), `shader_seen.tsv` and `bench.tsv`. The tables that change the shader BUILD (`bf_want`, `dual_want`, `geo_mesh`,
+/// `shader_facts_manual`) and `game.tsv` are never refreshed: a library built from one set must not meet another.
 pub const REFRESHABLE: [&str; 4] = [
     "pso_manifest.tsv.gz",
     "pso_manifest.tsv",

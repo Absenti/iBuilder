@@ -1,11 +1,7 @@
-//! Positioned, bounded-memory I/O. The Python assembler holds the host, every module piece, a `bytearray` of
-//! the whole image and a final `bytes(out)` copy at once (~4x the 190 MB framework). Here the image is never
-//! materialised: pieces are copied from their source to their final file offset through one reusable chunk
-//! buffer with `pread` / `pwrite`, and the gaps between pieces are holes of a pre-sized file (zeros).
-//!
-//! `pread`/`pwrite` (std's `FileExt`) rather than `mmap`: no `unsafe`, constant memory, and written pages go
-//! to the page cache instead of being dirty pages of this process's address space (which count against an
-//! iOS app's jetsam footprint).
+//! Positioned, bounded-memory I/O: the image is never materialised. Pieces are copied from their source to
+//! their final file offset through one reusable chunk buffer, and the gaps between them are holes of a
+//! pre-sized file. `pread` / `pwrite` rather than `mmap`: written pages go to the page cache instead of
+//! being dirty pages of this process (which count against an iOS app's footprint).
 
 use crate::error::{Error, Result};
 use std::fs::File;

@@ -1,12 +1,10 @@
 #!/bin/bash
-# scripts/framework-id.sh [device|simulator] [--id] -- the FRAMEWORK ID listing of this tree (scripts/lib-hash.sh framework_id_listing), without building anything.
+# scripts/framework-id.sh [device|simulator] [--id] -- the FRAMEWORK ID listing of this tree (scripts/lib-hash.sh framework_id_listing, which has the list and
+# why each input is there), without building anything.
 #
-# A diagnostic: the app's own framework id is the one scripts/bundle-data.sh writes into HyperBuild.plist (host sha256 + shader chain); this listing is the wider definition of the
-# former .NET app build (docs/BUILDING.md, "The framework id"). A built game's stamp is compared with the framework id after an app update: the same id boots the game already built
-# ("Play"), another id rebuilds it. It hashes only what shapes a built framework and its boot (scripts/lib-hash.sh, framework_id_listing, has the list and why each input is there).
-#
-# The inputs are found as the former .NET app build found them: scripts/local.env if present, NXPOCKET_ENGINE (default target/host-work/engine when scripts/build-host.sh left it there, else target/deps/engine),
-# GAMEAPP_HOST (default dist/host/host-prebuilt-loadable-{ios,sim}.dylib). Nothing is written.
+# A diagnostic: the app's own framework id is the narrower one scripts/bundle-data.sh writes into HyperBuild.plist (docs/BUILDING.md, "The framework id").
+# Inputs: scripts/local.env if present, NXPOCKET_ENGINE (default target/host-work/engine, else target/deps/engine), GAMEAPP_HOST (default
+# dist/host/host-prebuilt-loadable-{ios,sim}.dylib). Nothing is written.
 #
 # usage: scripts/framework-id.sh                 the listing (name TAB value), then "framework id <16 hex>"
 #        scripts/framework-id.sh simulator --id  the simulator build's id alone

@@ -1,12 +1,11 @@
 //! The addresses the game's framework holds and does not use, given back to the system before the guest's block is taken.
 //!
-//! The framework is one Mach-O image with a hole in it: the host's `__DATA` is linked at 0x30000000 (`ibuilder_macho::assemble`), so that any game's code and data fit before it, and dyld reserves
-//! the whole range, about 0.8 GB, whatever the game needs of it. On a device with the memory entitlements nobody notices. In LiveContainer the app has about 7 GB of free addresses in all, of which
-//! a game's block takes 4 to 5 and Metal wants the rest: the 0.3 to 0.6 GB the image leaves empty are worth having.
+//! The host's `__DATA` is linked at 0x30000000 (`ibuilder_macho::assemble`), so that any game's code and data fit before it, and dyld reserves the whole range,
+//! about 0.8 GB. In LiveContainer an app has about 7 GB of free addresses, of which a game's block takes 4 to 5 and Metal wants the rest: the 0.3 to 0.6 GB
+//! left empty are worth having.
 //!
-//! Only the space between the segments goes, never a segment, not even one of a collection's other programs, which this process never reads: dyld keeps every segment of a loaded image in its
-//! tables, and answers `dladdr` and `_dyld_find_unwind_sections` from them. A library loaded later at such an address (the shader translator, opened while a game runs) would be taken for
-//! the framework, and its exceptions unwound with the framework's tables (checked on macOS 27, 2026-12-22). No table names the space between two segments.
+//! Only the space between the segments goes, never a segment, not even an unused one: dyld answers `dladdr` and `_dyld_find_unwind_sections` from its tables,
+//! and a library loaded later at such an address would have its exceptions unwound with the framework's tables. No table names the space between two segments.
 
 use std::ffi::c_void;
 

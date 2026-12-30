@@ -1,14 +1,9 @@
 //! Checks of a game's ExeFS BEFORE stage 2 spends time on it, and the hints that turn a rewriter's low-level failure into something a player can act on.
 //!
-//! Why this exists (device log, 2026-11-19): Mario Kart 8 Deluxe from a merged XCI failed at stage 2 with `KeyError: 2`. The package carries the 4.0.0 update beside the
-//! base game; the extractor read the base game (1.0.0), whose `main` is a 32-bit AArch32 program (`main.npdm` Is64BitInstruction = 0). A 32-bit title is built when
-//! its profile declares `arch 32` (AOT-translated via `arm32_xlate`): the engine's own, or the one the profile stage guessed (a warning says it is experimental); a 32-bit program
-//! whose table says neither gets an early, plain refusal instead of a parser error minutes later.
-//!
-//! * `check` looks at `main.npdm` (the process flags) and the modules' NSO headers (build ids against the profile's `build` rows) and returns findings; a `fatal` one stops the chain.
-//! * `rewrite_hint` adds a sentence to a rewriter failure whose text is a known low-level signature (`KeyError: <n>` from the unwind table, a missing MOD0, ...).
-//!
-//! Nothing here changes a byte of any output: a game that passes is rewritten exactly as before.
+//! * `check` looks at `main.npdm` (the process flags) and the modules' NSO headers (build ids against the profile's `build` rows) and returns findings; a
+//!   `fatal` one stops the chain. A 32-bit AArch32 title is built only when its profile declares `arch 32`.
+//! * `rewrite_hint` adds a sentence to a rewriter failure whose text is a known low-level signature (`KeyError: <n>` from the unwind table, a missing MOD0,
+//!   ...).
 
 use std::fs;
 use std::path::Path;
@@ -73,7 +68,7 @@ pub fn profile_is_arm32(game_tsv: &str) -> bool {
 }
 
 /// The first words of a guessed game table (`ibuilder_profile::derive`).
-const PROVISIONAL_HEAD: &str = "# Provisional game profile";
+pub const PROVISIONAL_HEAD: &str = "# Provisional game profile";
 
 /// `check(exe_dir, modules, game_tsv)`: the findings for the ExeFS in `exe_dir` (the game table's text is optional: without it the build ids are not compared).
 pub fn check(exe_dir: &Path, modules: &[String], game_tsv: Option<&str>) -> Vec<Finding> {

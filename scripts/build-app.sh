@@ -1,23 +1,19 @@
 #!/bin/bash
-# scripts/build-app.sh [device|simulator] -- the C shim the SwiftUI app links: libgameappshim_rust.a and its native companions.
+# scripts/build-app.sh [device|simulator] -- the C shim the SwiftUI app links:
+# build/shim/<kind>/{libgameappshim_rust.a,libspvc.a,libglslang.a,OpenSSL.framework,manifest.txt}.
+# scripts/package-ipa.sh runs it when they are missing (SHIM_ONLY is accepted and ignored).
 #
-# scripts/package-ipa.sh runs it (`SHIM_ONLY=1 scripts/build-app.sh <kind>`, SHIM_ONLY is accepted and ignored: this script only builds the shim) when
-# build/shim/<kind>/libgameappshim_rust.a is missing, and links what it leaves:
-#   build/shim/<kind>/{libgameappshim_rust.a,libspvc.a,libglslang.a,OpenSSL.framework,manifest.txt}
+# libgameappshim_rust.a: app/gameapp_shim_rust.c (the C functions ios-app/HyperCore/Support/gameapp_shim.h declares), zsign (+ OpenSSL, zlib, minizip) and its
+# adapter app/c/inapp_shim.cpp, SPIRV-Cross's C wrapper app/c/spvc_cli.c and glslang's C++ wrapper app/c/glslang_cli.cpp.
 #
-# What goes into libgameappshim_rust.a: app/gameapp_shim_rust.c (the C functions ios-app/HyperCore/Support/gameapp_shim.h declares), zsign (+ OpenSSL, zlib, minizip) and its
-# adapter app/c/inapp_shim.cpp, SPIRV-Cross's C wrapper app/c/spvc_cli.c, glslang's C++ wrapper app/c/glslang_cli.cpp (glslangValidator's subset for OpenGL games), the NSZ
-# converter app/c/nsz_decompress.c and a standard zstd decoder (app/c/stdzstd.c). The Rust core (libibuilder_ffi.a) and the shader bridge are built by package-ipa.sh itself.
+# Prerequisites (a Mac): Xcode with the iOS SDK, and `scripts/fetch-deps.sh`. Optional overrides, from the environment or the gitignored scripts/local.env:
+#   DEPS_DIR             root folder holding zsign/, OpenSSL.xcframework/ (default <repo>/target/deps)
+#   ZSIGN_SRC, OPENSSL_XC   individual overrides for zsign checkout, OpenSSL.xcframework
+#   SPVC_DIR             SPIRV-Cross archives and headers (default <repo>/target/spvc; scripts/build-spvc.sh when missing)
+#   GLSLANG_OUT          glslang's archives and headers (default <repo>/target/glslang; scripts/build-glslang.sh when missing)
+# Each is compared with its pin in app/inputs.tsv (size + sha256); a mismatch is a WARNING in the log (PIN_STRICT=1 makes it fatal).
 #
-# Prerequisites (a Mac): Xcode with the iOS SDK, and the third-party inputs fetched by `scripts/fetch-deps.sh` (into target/deps/ and target/spvc/).
-# Optional overrides via the environment or the gitignored scripts/local.env (scripts/local.env.example documents it):
-#   DEPS_DIR             root folder holding zsign/, OpenSSL.xcframework/, zstd/ (default <repo>/target/deps)
-#   ZSIGN_SRC, OPENSSL_XC, ZSTD_SRC   individual overrides for zsign checkout, OpenSSL.xcframework, zstd sources
-#   SPVC_DIR             SPIRV-Cross archives and headers (default <repo>/target/spvc; rebuilt with scripts/build-spvc.sh when missing)
-#   GLSLANG_OUT          glslang's archives and headers (default <repo>/target/glslang: scripts/build-glslang.sh, the pinned release 16.6.0, run here when the kind's archive is missing)
-# Each is compared with its pin in app/inputs.tsv (size + sha256 as measured when the pin was taken); a mismatch is a WARNING in the log (PIN_STRICT=1 makes it fatal).
-#
-# Where it writes: only $APP_WORK (default <repo>/target/app-work), $GLSLANG_OUT and build/shim/<kind>.
+# Writes only $APP_WORK (default <repo>/target/app-work), $GLSLANG_OUT and build/shim/<kind>.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$ROOT/scripts/local.env" ] && . "$ROOT/scripts/local.env"
@@ -28,7 +24,6 @@ case "$APP_WORK" in /*) ;; *) APP_WORK="$PWD/$APP_WORK" ;; esac
 DEPS_DIR="${DEPS_DIR:-$ROOT/target/deps}"
 ZSIGN="${ZSIGN_SRC:-$DEPS_DIR/zsign}"
 OSSL_XC="${OPENSSL_XC:-$DEPS_DIR/OpenSSL.xcframework}"
-ZSTD_SRC="${ZSTD_SRC:-$DEPS_DIR/zstd/lib}"
 SPVC="${SPVC_DIR:-$ROOT/target/spvc}"
 GLSLANG_OUT="${GLSLANG_OUT:-$ROOT/target/glslang}"
 case "$KIND" in
@@ -68,16 +63,15 @@ note_input() {  # name path description
 }
 command -v xcrun >/dev/null && [ -d "$SDK" ] || die "no $SDKNAME SDK (Xcode)"
 for f in "$ROOT/app/gameapp_shim_rust.c" "$ROOT/crates/ibuilder-ffi/include/ibuilder.h" "$SHIM_HEADER"; do [ -f "$f" ] || die "missing $f"; done
-[ -d "$OSSL_FW" ] && [ -d "$ZSIGN/src" ] && [ -f "$ZSTD_SRC/zstd.h" ] || die "a required input is missing (run scripts/fetch-deps.sh first)"
+[ -d "$OSSL_FW" ] && [ -d "$ZSIGN/src" ] || die "a required input is missing (run scripts/fetch-deps.sh first)"
 note_input zsign "$ZSIGN/src" "zsign sources (patched: in-memory asset, dylib entitlements) compiled into the shim"
 note_input "openssl-$KIND" "$OSSL_FW/OpenSSL" "OpenSSL.framework for zsign (embedded in the app)"
-note_input zstd-src "$ZSTD_SRC/decompress" "zstd sources: the standard decoder object (NSZ)"
 SPVC_LIB="$SPVC/$SPVC_LIB_NAME"
 if [ ! -f "$SPVC_LIB" ]; then
   say "  no $SPVC_LIB: building SPIRV-Cross under $SPVC with scripts/build-spvc.sh $GLSLANG_KIND"
   SPVC_OUT="$SPVC" bash "$ROOT/scripts/build-spvc.sh" "$GLSLANG_KIND" > "$WD/spvc-build.log" 2>&1 || die "build-spvc.sh failed (see $WD/spvc-build.log)"
 fi
-note_input "spvc-$KIND" "$SPVC_LIB" "SPIRV-Cross (pin f11ba9f, tools/build_spvc_ios.sh) as a static library: the C wrapper app/c/spvc_cli.c drives its C API in process"
+note_input "spvc-$KIND" "$SPVC_LIB" "SPIRV-Cross (pin 41c2648c, scripts/build-spvc.sh) as a static library: the C wrapper app/c/spvc_cli.c drives its C API in process"
 note_input spvc-include "$SPVC/include" "spirv_cross_c.h and spirv.h of that build"
 GLSLANG_LIB="$GLSLANG_OUT/libglslang-$GLSLANG_KIND.a"
 if [ ! -f "$GLSLANG_LIB" ] || [ ! -f "$GLSLANG_OUT/include/glslang/build_info.h" ]; then
@@ -88,7 +82,7 @@ note_input "glslang-$KIND" "$GLSLANG_LIB" "glslang (release 16.6.0, e1b562a, scr
 note_input glslang-include "$GLSLANG_OUT/include" "glslang's and SPIRV's headers of that build, DirStackFileIncluder.h, the generated build_info.h and glsl_intrinsic_header.h"
 
 # ---------------------------------------------------------------- 1. zsign + the shim + the C helpers -> one archive
-say "1. zsign + libz/minizip + app/gameapp_shim_rust.c + spvc_cli.c + glslang_cli.cpp + nsz/zstd -> libgameappshim-rust-$KIND.a"
+say "1. zsign + libz/minizip + app/gameapp_shim_rust.c + spvc_cli.c + glslang_cli.cpp -> libgameappshim-rust-$KIND.a"
 OBJ="$WD/obj"; rm -rf "$OBJ" "$WD/include"; mkdir -p "$OBJ" "$WD/include"
 ln -s "$OSSL_FW/Headers" "$WD/include/openssl"
 CXXFLAGS=(-target "$TRIPLE" -isysroot "$SDK" -std=c++11 -Oz -DNDEBUG -fPIC -I"$ZSIGN/src" -I"$ZSIGN/src/common" -I"$ZSIGN/src/third-party/zlib" -I"$ZSIGN/src/third-party/minizip" -I"$WD/include")
@@ -112,17 +106,6 @@ xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -DNDEBUG
 # glslang's command line (OpenGL games): C++17 against the headers of the pinned build; libglslang-<kind>.a goes to the app next to the shim (libglslang.a)
 xcrun --sdk "$SDKNAME" clang++ -target "$TRIPLE" -isysroot "$SDK" -std=c++17 -O2 -g0 -DNDEBUG -fPIC -I"$GLSLANG_OUT/include" -I"$GLSLANG_OUT/include/glslang" \
   -c "$ROOT/app/c/glslang_cli.cpp" -o "$OBJ/z_glslang_cli.o" || die "glslang_cli.cpp did not compile"
-# NSZ converter + a STANDARD zstd stream decoder as ONE relocatable object whose only external symbols are gameapp_nsz_to_nsp and gameapp_stdzstd_*: zstd's own symbols become local
-# (`ld -r` with an export list), so the standard decoder is the one the NSZ converter uses and nothing clashes. (The worktree's app linked the ZBIC-variant zstd of libpyext_static.a for NSZ.)
-ZOBJ="$WD/zstd-obj"; rm -rf "$ZOBJ"; mkdir -p "$ZOBJ"
-zo=()
-for f in "$ZSTD_SRC"/common/{debug,entropy_common,error_private,fse_decompress,xxhash,zstd_common}.c "$ZSTD_SRC"/decompress/*.c "$ROOT/app/c/stdzstd.c" "$ROOT/app/c/nsz_decompress.c"; do
-  o="$ZOBJ/$(basename "$f" .c).o"
-  xcrun --sdk "$SDKNAME" clang -target "$TRIPLE" -isysroot "$SDK" -O2 -g0 -DNDEBUG -DZSTD_DISABLE_ASM=1 -DZSTD_MULTITHREAD=0 -DZSTD_LEGACY_SUPPORT=0 -I"$ZSTD_SRC" -I"$ZSTD_SRC/common" -c "$f" -o "$o" || die "$(basename "$f") did not compile"
-  zo+=("$o")
-done
-printf '_gameapp_stdzstd_new\n_gameapp_stdzstd_feed\n_gameapp_stdzstd_free\n_gameapp_nsz_to_nsp\n' > "$ZOBJ/exports"
-xcrun ld -r -arch arm64 -exported_symbols_list "$ZOBJ/exports" "${zo[@]}" -o "$OBJ/c_nsz_stdzstd.o" || die "ld -r of the zstd/nsz object failed"
 LIBSHIM="$WD/libgameappshim-rust-$KIND.a"
 rm -f "$LIBSHIM"; libtool -static -o "$LIBSHIM" "$OBJ"/*.o 2>/dev/null || die "libtool refused $LIBSHIM"
 nm -gU "$LIBSHIM" 2>/dev/null | awk '$2=="T"{print $3}' | sort > "$WD/shim-exports.txt"
@@ -135,7 +118,6 @@ missing=0
 for sym in $MISSING_SYMS; do echo "  MISSING export: ${sym#_}" >&2; missing=1; done
 [ "$missing" = 0 ] || die "the shim does not export every gameapp_* function gameapp_shim.h declares"
 echo "  every gameapp_* function of gameapp_shim.h is exported ($(echo "$IMPORTS" | wc -l | tr -d ' ')): $(echo $IMPORTS)" >&2
-grep -q '^_gameapp_stdzstd_new$' "$WD/shim-exports.txt" && grep -q '^_gameapp_nsz_to_nsp$' "$WD/shim-exports.txt" || die "the zstd/nsz object lost its exports"
 
 # ---------------------------------------------------------------- 2. hand the shim to the app build
 #   build/shim/<kind>/{libgameappshim_rust.a,libspvc.a,libglslang.a,OpenSSL.framework,manifest.txt}

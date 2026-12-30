@@ -1,18 +1,12 @@
 //! Les éditeurs de confiance: qui a le droit de fournir du code natif à cette app.
 //!
-//! Un pack moteur (`IBHOST02`) **porte la clé publique de son éditeur** dans son en-tête, signée avec le manifeste. La
-//! signature prouve que le pack vient bien du détenteur de cette clé; elle ne dit pas que cette clé mérite confiance. Cela, c'est
-//! la décision de l'utilisateur, prise à la première rencontre (comme SSH: « trust on first use »): il voit l'empreinte, donne un nom
-//! à l'éditeur, et la liste des éditeurs de confiance garde la décision. L'app est libre (code ouvert) : n'importe qui peut avoir sa
-//! clé et signer ce qu'il veut; personne n'est imposé.
+//! La signature d'un pack moteur prouve qu'il vient du détenteur de la clé qu'il porte; que cette clé mérite confiance est la décision
+//! de l'utilisateur, prise à la première rencontre (comme SSH). La liste vit **dans le Keychain de l'app** (côté Swift) et est passée
+//! à chaque appel: ce crate ne la persiste pas, et **sans liste (ou avec une liste illisible) personne n'est de confiance**: seul le
+//! moteur intégré reste possible.
 //!
-//! La liste vit **dans le Keychain de l'app** (côté Swift) et est passée à cette bibliothèque à chaque appel: ce crate ne la
-//! persiste pas, ne la lit nulle part, et **sans liste (ou avec une liste illisible) personne n'est de confiance**: l'installation est
-//! refusée et les moteurs déjà installés ne peuvent pas être activés (le moteur intégré, lui, reste toujours possible).
-//!
-//! L'identité d'un éditeur est son **empreinte**: `ed25519:` + le SHA-256 de la clé publique (64 hexadécimaux). L'écran en montre une
-//! forme courte (`ed25519:a1b2c3d4…e5f60718`) dans les listes et la forme entière à la question de confiance, par groupes de 8.
-//! Une entrée peut ne porter que l'empreinte (ajout « à l'avance » par empreinte entière, sans la clé) ou la clé elle-même.
+//! L'identité d'un éditeur est son **empreinte**: `ed25519:` + le SHA-256 de la clé publique (64 hexadécimaux), montrée courte
+//! (`ed25519:a1b2c3d4…e5f60718`) dans les listes et entière à la question de confiance. Une entrée peut ne porter que l'empreinte.
 
 use serde::{Deserialize, Serialize};
 

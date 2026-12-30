@@ -12,7 +12,7 @@ import Foundation
 ///   without it in the slot, a game played from its slot read the control data of the last game built), `profile.tsv`, `gameapp.framework` (the stamp that says the build finished and with which engine).
 /// A slot is whole or it does not exist: it is written beside the final folder and swapped in, and `COMPLETE` is its last file.
 ///
-/// WHEN.  `captureActive()` after every build that succeeded (and a hot re-assembly), before the next build starts, and before a slot replaces the active
+/// WHEN.  `captureAfterBuild()` after every build that succeeded (and a hot re-assembly), `captureBeforeBuild(of:)` before the next build starts, and before a slot replaces the active
 /// game; `activate(titleID:)` before « Jouer » or an export when the game is not the one in Documents.  Both run off the main thread (the callers are
 /// detached tasks), one at a time (`gate`).  A slot is never activated over a build that runs, was killed, or is paused: that build's files are in Documents.
 enum BuildSlots {
@@ -98,14 +98,27 @@ enum BuildSlots {
     /// The game can be played or exported: it is the active one, or its slot is whole.
     nonisolated static func isPlayable(_ titleID: String) -> Bool { isActive(titleID) || hasSlot(titleID) }
 
-    /// The title id of the game whose build is paused on disk in `docs` (stamp missing + matching `<id>.work`), or nil.
+    /// The title id of the game whose build is paused on disk in `docs` (stamp missing + matching `<id>.work`, or a `gameapp.continue` note from stage 2), or nil.
     nonisolated static func pausedOwner(in docs: URL = Engine.documents) -> String? {
         let fm = FileManager.default
         let stamp = docs.appendingPathComponent("gameapp.framework")
         guard !fm.fileExists(atPath: stamp.path),
-              let o = StorageOptimizer.extractionTitle(in: docs),
-              hasWorkFolder(o, in: docs) else { return nil }
-        return o
+              let o = StorageOptimizer.extractionTitle(in: docs) else { return nil }
+        if hasWorkFolder(o, in: docs) { return o }
+        let cont = docs.appendingPathComponent("gameapp.continue")
+        if let text = Engine.readCappedString(at: cont, maxBytes: 65_536),
+           BuildSlotsLogic.continueNoteMatches(noteText: text, configGame: configGame(in: docs)) {
+            return o
+        }
+        return nil
+    }
+
+    /// The file the last chain run was asked to read (`gameapp.config`'s `game=`), nil when it names none (a re-assembly).
+    nonisolated static func configGame(in docs: URL = Engine.documents) -> String? {
+        guard let text = Engine.readCappedString(at: docs.appendingPathComponent("gameapp.config"), maxBytes: 1_048_576),
+              let line = text.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("game=") }) else { return nil }
+        let name = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        return name.isEmpty ? nil : name
     }
 
     /// Why no slot may replace the active files right now, or nil.  Persisted facts only (the files), so it holds after the app was killed too.
@@ -133,17 +146,7 @@ enum BuildSlots {
         }
     }
 
-    /// What the slot occupies (allocated bytes), 0 when there is none.
-    nonisolated static func slotBytes(_ titleID: String) -> Int64 { allocated(slotDir(titleID)) }
-
     // MARK: - Capture
-
-    /// Keeps the game now in Documents as its slot (its id is the profile's).  False, with a line in the journal, when the build in Documents is not whole.
-    @discardableResult
-    nonisolated static func captureActive() -> Bool {
-        gate.lock(); defer { gate.unlock() }
-        return captureLocked()
-    }
 
     /// Before a build of `titleID` rewrites Documents.  False when that would destroy the only playable copy of ANOTHER game: its build is whole,
     /// it could not be kept (a full disk) and no earlier slot of it is there.
@@ -263,12 +266,9 @@ enum BuildSlots {
             }
             // a build that stopped on purpose after its rewrite left its continue note: `extract/ExeFS` stays, but the RomFS and the control data become the
             // other game's here, so continuing would mix the two games.  Without the note that build starts again from the game file.
-            for name in ["gameapp.continue", "gameapp.continue.run"] {
-                let note = docs.appendingPathComponent(name)
-                if fm.fileExists(atPath: note.path) {
-                    try fm.removeItem(at: note)
-                    RunJournal.app("activation de \(tid) : la continuation d'un autre build (\(name)) est retirée, il repartira du début")
-                }
+            for note in ResumeBuild.continueURLs where fm.fileExists(atPath: note.path) {
+                try fm.removeItem(at: note)
+                RunJournal.app("activation de \(tid) : la continuation d'un autre build (\(note.lastPathComponent)) est retirée, il repartira du début")
             }
             // 2. then swapped, the profile last
             swapping = true
@@ -343,7 +343,7 @@ enum BuildSlots {
         let rc = src.path.withCString { s in dst.path.withCString { d in hc_clonefile(s, d) } }
         if rc == 0 { return }
         let reason = String(cString: hc_clonefile_error(rc))
-        guard allocated(src) <= copyLimit else {
+        guard Storage.entrySize(src) <= copyLimit else {
             throw SlotError.tooBigToCopy(String(localized: "\(src.lastPathComponent) : clonage impossible (\(reason)) et trop gros pour être copié"))
         }
         try FileManager.default.copyItem(at: src, to: dst)
@@ -354,22 +354,5 @@ enum BuildSlots {
         var errorDescription: String? {
             switch self { case .tooBigToCopy(let s): s }
         }
-    }
-
-    nonisolated private static func allocated(_ url: URL) -> Int64 {
-        let fm = FileManager.default
-        var dir: ObjCBool = false
-        guard fm.fileExists(atPath: url.path, isDirectory: &dir) else { return 0 }
-        if !dir.boolValue {
-            let v = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            return Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
-        }
-        var total: Int64 = 0
-        let e = fm.enumerator(at: url, includingPropertiesForKeys: [.totalFileAllocatedSizeKey, .fileSizeKey], options: [], errorHandler: nil)
-        while let f = e?.nextObject() as? URL {
-            let v = try? f.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
-            total += Int64(v?.totalFileAllocatedSize ?? v?.fileSize ?? 0)
-        }
-        return total
     }
 }

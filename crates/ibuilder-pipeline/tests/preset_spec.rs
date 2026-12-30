@@ -1,4 +1,4 @@
-//! The settings sheet's "Profile" row (`DM_PRESET`): Standard, or Memory saver (the Apple TV port of Ocarina of Time's memory set: DM_LOW_MEMORY, handheld, dynamic resolution, 30 fps,
+//! The settings sheet's "Profile" row (`DM_PRESET`): Standard, or Memory saver (the Apple TV port of Ocarina of Time's memory set less DM_LOW_MEMORY, handheld, dynamic resolution, 30 fps,
 //! render scale 0.5, no pipeline prebuild). Ocarina of Time starts at Memory saver; every other game at Standard. A row the player set, env.txt or the environment wins over the profile.
 //! Hand-made fixtures only: every machine runs these.
 
@@ -58,7 +58,6 @@ fn ocarina_starts_at_memory_saver_and_other_games_at_standard() {
             ("DM_RENDER_SCALE", "0.5"),
             ("DM_PRESENT_UPSCALE", "metalfx"),
             ("DM_FX_DYNIN", "1"),
-            ("DM_LOW_MEMORY", "1"),
             ("DM_NVN_TEX_MIP_SKIP", "2"),
             ("DM_NVN_MEMLESS", "1"),
             ("DM_NVN_MS_FUSE", "1"),
@@ -89,11 +88,11 @@ fn the_profile_row_comes_first_and_carries_both_sets_of_values() {
     // standard: the catalogue's own defaults; memory: the profile's values; only the rows the sheet has (no DM_PSO_PREBUILD row, no DM_SHOW_FPS)
     assert_eq!(
         p["presets"]["standard"],
-        json!({"DM_DYNAMIC_RESOLUTION": "0", "DM_FPS_TARGET": "60", "DM_LOW_MEMORY": "0", "DM_OPMODE": "1", "DM_RENDER_SCALE": "1.0"})
+        json!({"DM_DYNAMIC_RESOLUTION": "0", "DM_FPS_TARGET": "60", "DM_OPMODE": "1", "DM_RENDER_SCALE": "1.0"})
     );
     assert_eq!(
         p["presets"]["memory"],
-        json!({"DM_DYNAMIC_RESOLUTION": "1", "DM_FPS_TARGET": "30", "DM_LOW_MEMORY": "1", "DM_OPMODE": "0", "DM_RENDER_SCALE": "0.5"})
+        json!({"DM_DYNAMIC_RESOLUTION": "1", "DM_FPS_TARGET": "30", "DM_OPMODE": "0", "DM_RENDER_SCALE": "0.5"})
     );
     // Ocarina's sheet shows what the game will run with
     for (env, v) in [
@@ -101,7 +100,7 @@ fn the_profile_row_comes_first_and_carries_both_sets_of_values() {
         ("DM_DYNAMIC_RESOLUTION", "1"),
         ("DM_RENDER_SCALE", "0.5"),
         ("DM_OPMODE", "0"),
-        ("DM_LOW_MEMORY", "1"),
+        ("DM_LOW_MEMORY", "0"), // the profile leaves it at « Auto »: it slowed the game on an iPhone 15 Pro (settings.rs)
     ] {
         assert_eq!(default_of(&rows, env), v, "{env}");
     }
@@ -142,7 +141,8 @@ fn another_game_keeps_its_defaults_and_offers_the_profile() {
 fn ocarina_with_no_choice_gets_the_whole_memory_set() {
     let fx = game(OOT);
     let set = apply_preset(&fx.ctx);
-    assert_eq!(set.len(), 20, "{set:?}");
+    assert_eq!(set.len(), 19, "{set:?}");
+    assert_eq!(fx.env.get("DM_LOW_MEMORY"), None);
     let mut want: std::collections::BTreeMap<&str, &str> =
         preset_values(PRESET_MEMORY).iter().copied().collect();
     for (k, v) in preset_game_extras(OOT, PRESET_MEMORY) {
@@ -169,7 +169,7 @@ fn a_row_the_player_set_env_txt_and_the_environment_win() {
     assert_eq!(set.get("DM_OPMODE"), None);
     assert_eq!(set.get("DM_RENDER_SCALE"), None);
     assert_eq!(fx.env.get("DM_RENDER_SCALE").as_deref(), Some("0.75"));
-    assert_eq!(fx.env.get("DM_LOW_MEMORY").as_deref(), Some("1"));
+    assert_eq!(fx.env.get("DM_LOW_MEMORY"), None);
     assert_eq!(
         fx.env.get("DM_NVN_LOD_BIAS"),
         None,
@@ -204,7 +204,7 @@ fn another_game_sets_nothing_unless_memory_saver_is_chosen() {
     assert_eq!(fx.env.get("DM_LOW_MEMORY"), None);
     let fx = game(OTHER);
     settings(&fx, OTHER, "DM_PRESET\tmemory\n");
-    assert_eq!(apply_preset(&fx.ctx).len(), 18);
+    assert_eq!(apply_preset(&fx.ctx).len(), 17);
     assert!(
         fx.log
             .any(|l| l.starts_with("game profile: memory (chosen in the game's settings)")),
@@ -301,7 +301,7 @@ fn rows_text(name: &str, tid: &str) -> String {
 fn a_profile_names_the_sheets_rows_it_sets() {
     assert_eq!(
         rows_text(PRESET_MEMORY, OOT),
-        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t2\nmemless\t1\nprewarm\tlow\ncoolboost\tbalanced\ngfx_scale\t1\nlow_memory\t1\n"
+        "fps\t30\nrender_scale\t0.5\nmode\thandheld\nupscaler\tmetalfx_game\nmip_skip\t2\nmemless\t1\nprewarm\tlow\ncoolboost\tbalanced\ngfx_scale\t1\n"
     );
     assert_eq!(
         rows_text(PRESET_PERF_8GB, OOT),

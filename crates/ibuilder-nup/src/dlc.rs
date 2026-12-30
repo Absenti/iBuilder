@@ -1,16 +1,16 @@
-//! DLC (add-on content) for a `.nsp` / `.xci` game: what a container holds, which of it belongs to the game being built, and the images the engine's `aoc` service reads.
+//! DLC (add-on content) for a `.nsp` / `.xci` game: what a container holds, which of it belongs to the game being built, and the images the engine's `aoc`
+//! service reads.
 //!
-//! The engine host (`dm/host/hle_misc.c`, `hle_fs.c`) lists the DLC the player owns from `DM_AOC_DIR`: one **`<index>.img`** per DLC (a RomFS image: DMROMFS1 with its data, or a
-//! DirectArchive DMROMFS2 whose `<index>.img.src` is a `DMSRC002` sidecar, [`crate::romfs_nca`]), the index being the DLC's title id minus the NACP's `AddOnContentBaseId`
-//! (else the application id + 0x1000), in `1..=2000`.  `ListAddOnContent` reports those indices, `MountAddOnContent(name, index)` mounts the image read-only, and an index with no
-//! image answers "target not found" (fs 2-1002), as on a console without that DLC.  This module only makes that folder: `Documents/games/<title id>/aoc/`.
+//! The engine host lists the DLC the player owns from `DM_AOC_DIR`: one **`<index>.img`** per DLC (a full DMROMFS1 image, or a DirectArchive DMROMFS2 whose
+//! `<index>.img.src` is a `DMSRC002` sidecar, [`crate::romfs_nca`]), the index being the DLC's title id minus the NACP's `AddOnContentBaseId` (else the
+//! application id + 0x1000), in `1..=2000`. This module only makes that folder: `Documents/games/<title id>/aoc/`.
 //!
-//! * [`inspect`]: every add-on content of one container (title, application, version, Data NCA, ticket, RomFS), through `hc_vfs::extract::add_on_content`.
-//! * [`plan`]: pairs the containers the player attached with the game by **title id** (an add-on's meta names its application) and refuses by name a file that holds only
-//!   another game's DLC, a DLC whose ticket the file lacks, an index the engine cannot list; the same DLC in two files keeps the higher version.
-//! * [`write`]: one image per chosen DLC: a DirectArchive descriptor when asked (the data stays in the container, a few KiB written), the full image otherwise or when
-//!   the descriptor is refused; each descriptor is mounted again at once and every file read through it; the IVFC master of a small DLC is recomputed.  An image
-//!   whose stamp (`<index>.img.inputs.json`) says the same container, DLC and mode made it, untouched since, is kept as it is.
+//! * [`inspect`]: every add-on content of one container, through `hc_vfs::extract::add_on_content`.
+//! * [`plan`]: pairs the attached containers with the game by **title id** and refuses by name a file that holds only another game's DLC, a DLC whose ticket
+//!   the file lacks, an index the engine cannot list; the same DLC in two files keeps the higher version.
+//! * [`write`]: one image per chosen DLC: a DirectArchive descriptor when asked, the full image otherwise or when the descriptor is refused; each descriptor is
+//!   mounted again at once and every file read through it. An image whose stamp (`<index>.img.inputs.json`) says the same container, DLC and mode made it is
+//!   kept.
 //! * [`prune`]: the images of DLC no longer attached go.
 
 use crate::error::{Error, Result, bail};
@@ -482,6 +482,7 @@ pub fn write(
                     say: None,
                     cancelled: Some(cancelled),
                     title: None,
+                    free_bytes: None,
                 };
                 let r = romfs_nca::write_aoc_image(
                     &c.container,

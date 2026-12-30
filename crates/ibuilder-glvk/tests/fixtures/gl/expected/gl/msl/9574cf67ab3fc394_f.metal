@@ -53,7 +53,7 @@ float4 dm_var_textureOffset(texture2d<float> s, sampler sSmplr, thread const flo
 static inline __attribute__((always_inline))
 float4 dm_var_texelFetchOffset(texture2d<float> s, sampler sSmplr, thread const int2& p, thread const int& l, thread const int2& o)
 {
-    return s.read(uint2((p + o)), l);
+    return s.read(uint2(int2(uint2(p) + uint2(o))), l);
 }
 
 static inline __attribute__((always_inline))
@@ -77,7 +77,7 @@ float4 dm_var_textureProjGradOffset(texture2d<float> s, sampler sSmplr, thread c
 fragment gl_9574cf67ab3fc394_f_out gl_9574cf67ab3fc394_f(gl_9574cf67ab3fc394_f_in in [[stage_in]], constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]])
 {
     gl_9574cf67ab3fc394_f_out out = {};
-    int2 o = (*spvDescriptorSet0.dm_gl_resource_197).step_ * int2(2);
+    int2 o = int2(uint2((*spvDescriptorSet0.dm_gl_resource_197).step_) * uint2(int2(2)));
     float param = in.uv.x;
     int param_1 = o.x;
     float2 param_2 = in.uv.xy;

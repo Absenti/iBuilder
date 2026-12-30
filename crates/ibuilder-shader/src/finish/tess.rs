@@ -594,6 +594,10 @@ re!(
     RE_POSITION,
     r"float4 (\w+) \[\[position(?:, invariant)?\]\];"
 );
+re!(
+    RE_PATCH_VERTICES_IN,
+    r"(uint gl_PatchVerticesIn = )\w+\.gl_in\.size\(\);"
+);
 
 /// what `domain` reports
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -714,10 +718,12 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
     }
     let (mut patch_loads, mut plain): (Vec<(String, String, u32)>, Vec<String>) =
         (Vec::new(), Vec::new());
+    let mut has_cps = false;
     let lines = patch_in.as_ref().map(|p| p.2.clone()).unwrap_or_default();
     for ln in lines {
         if strip(ln) == "patch_control_point<main0_in> gl_in;" {
             plain.push("    dm_cps<main0_in> gl_in;".into());
+            has_cps = true;
             continue;
         }
         let Some(v) =
@@ -781,13 +787,23 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
         "    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;".into(),
         "    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), dm_tinfo[1].z);".into(),
     ];
-    // the patch's loads only where there is a patch input (nxnative 2b67b381)
-    if has_patch {
+    // SPIRV-Cross omits the stage-in struct for procedural domain shaders that read
+    // tessellation coordinates or a primitive ID without consuming patch attributes, and
+    // its gl_in member for those that read no control point (upstream 29bcd404f).
+    if has_cps {
         pro.insert(0, "    uint dm_ncp = dm_tinfo[0].y;".into());
+        pro.push(format!(
+            "    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * {CP_SLOTS}u;"
+        ));
+    }
+    if has_patch {
         pro.extend([
-            format!("    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * {CP_SLOTS}u;"),
             format!("    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * {PATCH_SLOTS}u;"),
             "    main0_patchIn patchIn;".into(),
+        ]);
+    }
+    if has_cps {
+        pro.extend([
             "    patchIn.gl_in.n = dm_ncp;".into(),
             "    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)".into(),
             "    {".into(),
@@ -799,6 +815,8 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
             ));
         }
         pro.push("    }".into());
+    }
+    if has_patch {
         for (mem, ty, slot) in &patch_loads {
             pro.push(format!(
                 "    patchIn.{mem} = {};",
@@ -811,6 +829,12 @@ pub fn domain(src: &str, spv: &[u8], mode: Option<&Mode>) -> Result<(String, Dom
     let body = tail.map_or("", |t| &src[body_start..t]);
     let Some(tail) = tail.filter(|_| body.contains("return out;")) else {
         return Err("tessellation: domain without return".into());
+    };
+    let body: std::borrow::Cow<'_, str> = if !has_cps {
+        // SPIRV-Cross still reads gl_PatchVerticesIn as the size of the gl_in it left out
+        RE_PATCH_VERTICES_IN.replace_all(body, "${1}dm_tinfo[0].y;")
+    } else {
+        std::borrow::Cow::Borrowed(body)
     };
     let head = format!("vertex main0_out main0({})\n{{\n", keep.join(", "));
     // without a patch input the dm_cps helper is not needed, and the tessellation helpers go right before the entry point: `('' if m else TESS_MSL + '\n')`
@@ -916,5 +940,75 @@ mod tests {
         w.extend_from_slice(&((9u32 << 16) | 59).to_le_bytes());
         assert_eq!(spirv_io(&w).unwrap_err(), "tessellation: invalid SPIR-V");
         assert!(spirv_io(&[0u8; 20]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn domain_patch_vertex_count_without_control_point_inputs() {
+        let mut words: Vec<u32> = vec![0x0723_0203, 0x10000, 0, 20, 0];
+        for op in [
+            vec![71, 17, 30, 2],
+            vec![71, 19, 30, 3],
+            vec![71, 19, 15],
+            vec![59, 1, 17, 1],
+            vec![59, 1, 19, 1],
+        ] {
+            words.push(((op.len() as u32) << 16) | op[0]);
+            words.extend_from_slice(&op[1..]);
+        }
+        let spv: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mode = Mode {
+            mode: Some("triangles".into()),
+            spacing: Some("equal".into()),
+            winding: Some("ccw".into()),
+            point_mode: None,
+        };
+        let make = |structs: &str, param: &str, owner: &str, expr: &str| {
+            format!(
+                "#include <metal_stdlib>\nusing namespace metal;\n\nstruct main0_out\n{{\n    float4 gl_Position [[position]];\n}};\n\n{structs}[[ patch(triangle, 0) ]] vertex main0_out main0({param}float3 gl_TessCoord [[position_in_patch]])\n{{\n    main0_out out = {{}};\n    uint gl_PatchVerticesIn = {owner}.gl_in.size();\n    out.gl_Position = float4(gl_TessCoord, float(gl_PatchVerticesIn)) + {expr};\n    return out;\n}}\n"
+            )
+        };
+
+        let (no_in, _) = domain(&make("", "", "_0", "float4(0.0)"), &spv, Some(&mode)).unwrap();
+        assert!(no_in.contains("    uint gl_PatchVerticesIn = dm_tinfo[0].y;\n"));
+        assert!(!no_in.contains(".gl_in"));
+
+        let (patch_in, _) = domain(
+            &make(
+                "struct main0_patchIn\n{\n    float4 m_19 [[attribute(3)]];\n};\n\n",
+                "main0_patchIn patchIn [[stage_in]], ",
+                "patchIn",
+                "patchIn.m_19",
+            ),
+            &spv,
+            Some(&mode),
+        )
+        .unwrap();
+        assert!(patch_in.contains("    uint gl_PatchVerticesIn = dm_tinfo[0].y;\n"));
+        assert!(!patch_in.contains(".gl_in"));
+        assert!(patch_in.contains("    patchIn.m_19 = dm_pp[3u];\n"));
+
+        let (with_cp, _) = domain(
+            &make(
+                "struct main0_in\n{\n    float4 m_17 [[attribute(2)]];\n};\n\nstruct main0_patchIn\n{\n    float4 m_19 [[attribute(3)]];\n    patch_control_point<main0_in> gl_in;\n};\n\n",
+                "main0_patchIn patchIn [[stage_in]], ",
+                "patchIn",
+                "patchIn.gl_in[1].m_17 + patchIn.m_19",
+            ),
+            &spv,
+            Some(&mode),
+        )
+        .unwrap();
+        for line in [
+            "uint dm_ncp = dm_tinfo[0].y;",
+            "patchIn.gl_in.n = dm_ncp;",
+            "patchIn.gl_in.e[dm_i].m_17 = dm_cp[dm_i * 33u + 2u];",
+            "patchIn.m_19 = dm_pp[3u];",
+            "uint gl_PatchVerticesIn = patchIn.gl_in.size();",
+        ] {
+            assert!(
+                with_cp.contains(&format!("    {line}\n")),
+                "missing: {line}"
+            );
+        }
     }
 }

@@ -28,9 +28,9 @@ enum CompatCardLogic {
             return String(localized: "Le jeu a démarré ; partie trop courte pour mesurer (\(secs) s).")
         }
         let minutes = max(1, secs / 60)
-        let fps = String(format: "%.1f", s.avgFps)
+        let fps = String(format: "%.1f", locale: .current, s.avgFps)
         var line = String(localized: "Partie mesurée : \(minutes) min, \(fps) i/s en moyenne, chaleur maximale « \(s.thermalDisplayLabel) », mémoire max \(s.peakMemMB) Mo.")
-        if let gpu = s.avgGpuMs { line += " " + String(localized: "GPU \(String(format: "%.1f", gpu)) ms par image.") }
+        if let gpu = s.avgGpuMs { line += " " + String(localized: "GPU \(String(format: "%.1f", locale: .current, gpu)) ms par image.") }
         return line
     }
 

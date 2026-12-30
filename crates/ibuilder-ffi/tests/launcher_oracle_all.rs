@@ -1,12 +1,11 @@
-//! The Rust `LauncherBase` against the real `dm/games/settings.py` (python 3.14) on EVERY registered game of the engine, in three variants each
-//! (nvn without rewriter fixups, nvn with `DYNAMIC_RESOLUTION` and a `RENDER_SCALE` of 2, vulkan). Written by the conformity audit (docs/CONFORMITY-AUDIT.md, rows L-*): `launcher_oracle.rs`
-//! only compared Grizzy, a derived game, so the conditions that read `DM_GAME_*` macros of a registered game's table had one data point.
+//! The Rust `LauncherBase` against the real `dm/games/settings.py` (python 3.14) on EVERY registered game of the engine, in three variants each (nvn without
+//! rewriter fixups, nvn with `DYNAMIC_RESOLUTION` and a `RENDER_SCALE` of 2, vulkan); `launcher_oracle.rs` only compares Grizzy, a derived game.
 //!
-//! Skipped unless these are named (nothing is read from a fixed place, nothing is written):
+//! Skipped unless these are named (nothing is written):
 //!   LAUNCHER_ORACLE_ALL  a folder of `<id>.<variant>.json` (variants `nvn`, `fx`, `vk`), each the output of `settings.py <id> <flat dir> <missing control.nacp> <out>` with GFXAPI / SETTINGS_PLATFORM=ios
 //!   LAUNCHER_GAMES       the engine's `dm/games` folder (`<id>/game.tsv`, `settings.tsv`)
-//!   LAUNCHER_FIXUPS      a folder holding `plain/` (an empty rewritten-modules folder) and `fx/main.fixups.tsv` (`# DYNAMIC_RESOLUTION<TAB>1` and `# RENDER_SCALE<TAB>0x2`), the two the Python was given
-//! The documents must be the same JSON text, key order included. A game the Python refused (no document) is not compared; the test counts them.
+//!   LAUNCHER_FIXUPS      a folder holding `plain/` (an empty rewritten-modules folder) and `fx/main.fixups.tsv` (`# DYNAMIC_RESOLUTION<TAB>1` and `# RENDER_SCALE<TAB>0x2`)
+//! The documents must be the same JSON text, key order included. A game the Python refused is not compared; the test counts them.
 #![cfg(feature = "real-stages")]
 use ibuilder_ffi::launcher::build;
 use ibuilder_profile::game::Game;

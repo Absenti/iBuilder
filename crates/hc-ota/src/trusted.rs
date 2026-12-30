@@ -1,27 +1,12 @@
 //! Packs de profils (`IBOTA001`) vérifiés contre les **éditeurs de confiance** de l'utilisateur, et le registre des packs installés.
 //!
-//! # Le modèle de confiance
+//! Un pack de profils n'a pas de champ « clé de l'éditeur » (le format est figé): [`verify_trusted`] essaie la clé de chaque éditeur de la liste
+//! du moteur (`host::trust`), et rien d'autre. Un éditeur ajouté par son empreinte seule n'a pas de clé: il est ignoré. Liste vide ou illisible,
+//! ou aucune clé ne correspond: refus (`NoTrustedSigner`), sans rien écrire. La confiance donnée à un éditeur de moteur, la plus forte (du code
+//! natif), couvre donc aussi ses profils; les domaines de signature restent distincts.
 //!
-//! Le moteur hôte (`IBHOST02`) porte la clé de son éditeur et l'app ne l'installe que si l'utilisateur fait confiance à cette clé
-//! (liste gardée dans le Trousseau, `host::trust`). Un pack de profils (`IBOTA001`) n'a pas de champ « clé de l'éditeur » (le format est figé
-//! et aucune clé n'est épinglée dans le binaire).
-//!
-//! Dans l'app, un pack de profils est donc vérifié contre les clés de **la même liste d'éditeurs de confiance** que
-//! le moteur, et contre rien d'autre. Concrètement ([`verify_trusted`]) :
-//!
-//! * la signature est essayée avec la clé de chaque éditeur de confiance qui en a une (un éditeur ajouté par son empreinte seule n'a pas de clé:
-//!   il ne peut pas être reconnu sur un pack qui ne porte pas la sienne, il est ignoré, pas deviné);
-//! * liste vide ou illisible, ou aucune clé ne correspond: refus, **fermé** (`NoTrustedSigner`), sans rien écrire;
-//! * le JSON du manifeste n'est lu qu'après une signature valable (comme `verify_bytes`), puis tout est vérifié (CRC, SHA-256, chemins).
-//!
-//! La même clé peut donc signer un moteur et des profils (les domaines de signature restent distincts: une signature de pack de profils
-//! n'authentifie pas un moteur), et la confiance donnée à un éditeur de moteur, qui est la plus forte (du code natif), couvre aussi ses
-//! profils (des données lues par la chaîne). Retirer l'éditeur de la liste retire les deux.
-//!
-//! # Le registre
-//!
-//! `Documents/profile-packs.json` garde, pour la liste « packs installés », ce que chaque installation a fait: titre, révision, éditeur
-//! (nom et empreinte au moment de l'installation), date, profils. Ce n'est pas un état de confiance: rien ne le relit pour décider.
+//! `Documents/profile-packs.json` garde, pour la liste « packs installés », ce que chaque installation a fait. Ce n'est pas un état de
+//! confiance: rien ne le relit pour décider.
 
 use std::path::Path;
 
@@ -189,7 +174,7 @@ fn write_registry(docs: &Path, packs: &[InstalledPack]) -> Result<()> {
     };
     let json =
         serde_json::to_vec_pretty(&file).map_err(|e| Error::json("registre des packs", e))?;
-    write_atomic(&docs.join(REGISTRY_FILE), &json)
+    Ok(write_atomic(&docs.join(REGISTRY_FILE), &json)?)
 }
 
 /// Ce que l'installation d'un pack authentifié a fait.

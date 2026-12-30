@@ -1,15 +1,16 @@
-//! The file a shader pack travels in: `<id>.shaders.tar`, a tar of `<id>/...` ([`write_pack`]), and how its members are read back ([`entry_size`], [`copy_entry`]).
+//! The file a shader pack travels in: `<id>.shaders.tar`, a tar of `<id>/...` ([`write_pack`]), and how its members are read back ([`entry_size`],
+//! [`copy_entry`]).
 //!
-//! A library image is mostly text and repeated Metal code: zstd at its fastest level brings one of 356 MB (Horizon Chase 2) to 13 % of its size and one of 2.35 GB (Asterix) to 9 %.
-//! A pack written `compress` therefore holds its big files as zstd frames, each in a member of its own type ([`PACKED_ENTRY`], one of the letters POSIX leaves to vendors) under the
-//! file's plain name: the small tables stay plain, so a pack is still judged without unpacking it, and an app older than this format refuses the member's type instead of installing
-//! something it cannot read (it leaves the file where it is).
+//! zstd at its fastest level brings a library image to about a tenth of its size, so a pack written `compress` holds its big files as zstd frames, each in a
+//! member of its own type ([`PACKED_ENTRY`], a letter POSIX leaves to vendors) under the file's plain name. The small tables stay plain, so a pack is judged
+//! without unpacking it; an app older than this format refuses the member's type.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// The tar entry type of a file stored as one zstd frame (its header gives the size of the frame, the frame the size of the file).
 pub const PACKED_ENTRY: u8 = b'Z';
@@ -62,6 +63,22 @@ struct Item {
     path: PathBuf,
     name: PathBuf,
     len: u64,
+    disk_len: u64,
+    mtime: Option<SystemTime>,
+}
+
+/// A file of the pack as it travels, and its size: a library whose text is compressed (`ibuilder_libpack`) goes as the plain one it stands for, which every app reads and which zstd, over
+/// a long window, makes smaller than the LZ4 records
+fn travelling(path: &Path) -> io::Result<(Box<dyn Read>, u64)> {
+    if path.extension().is_some_and(|e| e == "img")
+        && let Some(x) = ibuilder_libpack::expanded(File::open(path)?)?
+    {
+        let len = x.size();
+        return Ok((Box::new(x), len));
+    }
+    let f = File::open(path)?;
+    let len = f.metadata()?.len();
+    Ok((Box::new(f), len))
 }
 
 /// The pack's own files, in name order. Hidden files are left out, and a symbolic link is never followed: the archive holds the pack's files, not what a link points at.
@@ -78,9 +95,12 @@ fn items(base: &Path, cur: &Path, tid: &str, out: &mut Vec<Item>) -> io::Result<
             items(base, &path, tid, out)?;
         } else if ft.is_file() {
             let rel = path.strip_prefix(base).map_err(io::Error::other)?;
+            let meta = fs::metadata(&path)?;
             out.push(Item {
                 name: Path::new(tid).join(rel),
-                len: e.metadata()?.len(),
+                len: travelling(&path)?.1,
+                disk_len: meta.len(),
+                mtime: meta.modified().ok(),
                 path,
             });
         }
@@ -90,7 +110,7 @@ fn items(base: &Path, cur: &Path, tid: &str, out: &mut Vec<Item>) -> io::Result<
 
 /// Exactly `left` bytes of a file, counted, stopping when asked to.
 struct Watched<'a> {
-    file: File,
+    file: Box<dyn Read>,
     left: u64,
     done: &'a mut u64,
     total: u64,
@@ -100,6 +120,19 @@ struct Watched<'a> {
 impl Read for Watched<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.left == 0 {
+            let mut extra = [0u8; 1];
+            let n = loop {
+                match self.file.read(&mut extra) {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    r => break r?,
+                }
+            };
+            if n > 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "le pack a changé pendant sa copie",
+                ));
+            }
             return Ok(0);
         }
         if (self.opts.cancelled)() {
@@ -198,9 +231,15 @@ pub fn write_pack(
             if (opts.cancelled)() {
                 return Err(stopped());
             }
-            let file = File::open(&f.path)?;
-            let meta = file.metadata()?;
+            let meta = fs::metadata(&f.path)?;
+            if meta.len() != f.disk_len || meta.modified().ok() != f.mtime {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "le pack a changé pendant sa copie",
+                ));
+            }
             let mut h = header(&meta);
+            let (file, _) = travelling(&f.path)?;
             h.set_size(f.len);
             let mut src = Watched {
                 file,
@@ -222,6 +261,15 @@ pub fn write_pack(
         bw.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         if (opts.cancelled)() {
             return Err(stopped());
+        }
+        for f in &files {
+            let meta = fs::metadata(&f.path)?;
+            if meta.len() != f.disk_len || meta.modified().ok() != f.mtime {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "le pack a changé pendant sa copie",
+                ));
+            }
         }
         fs::rename(&part, out_tar)
     })();
@@ -321,11 +369,9 @@ pub fn unpacked_size(path: &Path) -> io::Result<u64> {
         if is_file_entry(e.header().entry_type()) {
             sum = sum.saturating_add(entry_size(&mut e)?.0);
         }
-        if trailer.is_some() || is_packed_entry(e.header().entry_type()) {
-            trailer = Some(at + size.next_multiple_of(512));
-        }
+        trailer = Some(at + size.next_multiple_of(512));
     }
-    // a cut between two members leaves a readable archive with files missing: [`write_pack`] always ends one with two empty blocks
+    // a cut between two members leaves a readable archive with files missing: [`write_pack`] always ends one with two empty blocks, packed or plain
     if let Some(end) = trailer {
         check_inside(end, 1024, len)?;
     }
@@ -480,5 +526,95 @@ mod tests {
         let (n, head) = entry_size(&mut e).unwrap();
         let r = copy_entry(&mut e, n, head, &mut io::sink());
         assert_eq!(r.unwrap_err().kind(), io::ErrorKind::InvalidData);
+    }
+
+    /// A plain pack too: cut exactly between two members it still reads, with files missing
+    #[test]
+    fn a_plain_pack_cut_between_two_members_is_refused() {
+        let d = Dir::new("plaincut");
+        let (p, _) = pack(&d.0);
+        let out = d.0.join("o.tar");
+        go(&p, &out, false).unwrap();
+        assert_eq!(unpacked_size(&out).unwrap(), 3_000_000 + 8 + 2);
+        let whole = fs::read(&out).unwrap();
+        // where the first member ends, padded to its block
+        let cut = {
+            let mut ar = tar::Archive::new(File::open(&out).unwrap());
+            let e = ar.entries().unwrap().next().unwrap().unwrap();
+            (e.raw_file_position() + e.header().entry_size().unwrap().next_multiple_of(512))
+                as usize
+        };
+        fs::write(&out, &whole[..cut]).unwrap();
+        assert_eq!(
+            unpacked_size(&out).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    /// A library whose text is compressed travels as the plain one: the same archive, byte for byte, which an app from before the compression installs too
+    #[test]
+    fn a_compressed_library_travels_as_the_plain_one() {
+        let d = Dir::new("lib");
+        let src = "fragment float4 main0() { return 1.0; }\n".repeat(3000);
+        let rec = ibuilder_libpack::stored("a_b.metal", src.as_bytes(), true).unwrap();
+        let make = crate::prepare::tests::make_image;
+        let plain = make(&[("a_b.metal", src.as_bytes()), ("b_b.metallib", b"MTLB")]);
+        let packed = make(&[("a_b.metal", &rec), ("b_b.metallib", b"MTLB")]);
+        assert!(packed.len() * 4 < plain.len());
+        for compress in [false, true] {
+            let mut tars = Vec::new();
+            for img in [&plain, &packed] {
+                let p = d.0.join("lib/pack");
+                fs::create_dir_all(&p).unwrap();
+                fs::write(p.join("b-1.img"), img).unwrap();
+                let when = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+                File::options()
+                    .write(true)
+                    .open(p.join("b-1.img"))
+                    .unwrap()
+                    .set_modified(when)
+                    .unwrap();
+                let out = d.0.join("x.tar");
+                go(&p, &out, compress).unwrap();
+                tars.push(fs::read(&out).unwrap());
+            }
+            assert!(tars[0] == tars[1], "compress {compress}");
+        }
+    }
+
+    #[test]
+    fn write_pack_rejects_a_file_that_grows_during_copy_and_removes_part() {
+        let d = Dir::new("grow");
+        let pack = d.0.join("pack");
+        fs::create_dir_all(&pack).unwrap();
+        let txt = pack.join("pack.txt");
+        fs::write(&txt, "short\n").unwrap();
+        let img = pack.join("b-1.img");
+        fs::write(&img, vec![b'A'; 4096]).unwrap();
+        let out = d.0.join("out.tar");
+        let mutated = std::sync::atomic::AtomicBool::new(false);
+        let progress = |done: u64, _| {
+            if done > 0 && !mutated.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                fs::write(&txt, "much longer content written mid-copy\n").unwrap();
+            }
+        };
+        let opts = WriteOpts {
+            compress: false,
+            cancelled: &|| false,
+            progress: &progress,
+        };
+        let res = write_pack(&pack, "0100000000000000", &out, &opts);
+        assert!(res.is_err(), "mutated pack must fail");
+        assert!(
+            mutated.load(std::sync::atomic::Ordering::SeqCst),
+            "progress callback should have fired"
+        );
+        let mut part = out.as_os_str().to_owned();
+        part.push(".part");
+        assert!(
+            !PathBuf::from(part).exists(),
+            ".part must be removed on error"
+        );
+        assert!(!out.exists(), "final tar must not exist on error");
     }
 }

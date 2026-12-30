@@ -1,0 +1,124 @@
+# Each engine tool (and header) that has a Rust port: the original (in the engine tree), the SHA-256 of the version the port follows, the port (under crates/; a folder ends with /).
+# scripts/check-port-drift.sh compares these with the engine tree. When an original moved: port the change (or see that it needs none), then write its new hash here.
+# A hash records the version looked at; it is not a proof that the port does all the original does.
+# Not listed: dm/games/<id>/patches.py (scripts/check-patch-coverage.sh reads them).
+# Seen, needs no port: npdm.py takes the ACI0 section from the header's offset, the Rust readers from its magic; the same section in a whole file.
+dm/games/game.py	b20fda79171ebf3a9660de698e59e8128fab9c54fe8f25e3e85db7f9d199acda	crates/ibuilder-profile/src/game.rs crates/ibuilder-pipeline/src/tsv.rs crates/ibuilder-pack/src/profile.rs crates/ibuilder-rewrite/src/frame.rs
+dm/games/profile_guess.py	1b0b056115797fa3b5ad61563e68d5d293b51bb5b176ba438581fecad58745eb	crates/ibuilder-profile/src/facts.rs crates/ibuilder-profile/src/guess.rs crates/ibuilder-glvk/src/game.rs
+dm/games/settings.py	ca7b814dc81dd14283ecc483a69fd457846dce2132e3bf56f5d6944cf81240d2	crates/ibuilder-ffi/src/launcher.rs
+dm/gfx/nvn/dmsh_abi.h	4f4dfee742fc6d866638323f3e127df7662e0fb3ebfbea2c07ac460742616465	crates/ibuilder-shader/src/finish/abi.rs
+dm/gfx/tools/c1_guard.py	76a59f3cae935f50a9041a08cd5fa1ecf867f225acc1d44429d9c6951b68b0b4	crates/ibuilder-shader/src/interval.rs crates/ibuilder-shader/src/tables.rs crates/ibuilder-shaderbuild/src/tablerows.rs
+dm/gfx/tools/casc.py	bd82a75db4920fd8ebdae45bf7cf0a8107e8ee42da7857854036c556505145fe	crates/ibuilder-shadersplit/src/casc.rs
+dm/gfx/tools/cb_extent.py	22c7a55a77af45d018fd63be05f914d684ab692453d06b993fcd99463a503566	crates/ibuilder-shader/src/tables.rs crates/ibuilder-shaderbuild/src/tablerows.rs
+dm/gfx/tools/cpk.py	5158038776582640c9f3b5ed188ff87a6e9f00b0b56f81e741e7bbfc5b949e64	crates/ibuilder-shadersplit/src/cpk.rs
+dm/gfx/tools/cra.py	1e88fc23af911119a15f6ab6af1e08b22d03041c136bf0afb4d16d8854025c7b	crates/ibuilder-shadersplit/src/cra.rs
+dm/gfx/tools/d3cpk.py	0492d66377b77d8910a5adf1970dd758ca408cca24bef8634a348451ac6c9d86	crates/ibuilder-shadersplit/src/cpk.rs
+dm/gfx/tools/datnx.py	cb571d9684fdcf93d8fd78132da169ad7efa78feffab66f0c61d8c9e9099912b	crates/ibuilder-shadersplit/src/datnx.rs
+dm/gfx/tools/diesel_bundle.py	6d3f7d136993dfbc70d360d810c7a4e8955e3fc0d1c6b1e12958666db6b590bc	crates/ibuilder-shadersplit/src/diesel.rs
+dm/gfx/tools/dmsh_alpha.py	1b55d90ad86f26cfb2002115c0a871fac5820cc02815e503595aac98c30c33e8	crates/ibuilder-shader/src/finish/unit.rs crates/ibuilder-shader/src/finish/texts.rs
+dm/gfx/tools/dmsh_ampere.py	1594fe3657e734f717bc8ce0e63c1d818ee079d8e2756df4c5ae02fc8a3bdfb9	crates/ibuilder-shader/src/tf.rs crates/ibuilder-shaderbuild/src/jobs.rs
+dm/gfx/tools/dmsh_atomic.py	472367348d71c46490eb69ae30a95a86c372a160b30107d9f50d2bf62bfc5876	crates/ibuilder-shader/src/atomic.rs crates/ibuilder-shader/src/steps.rs
+dm/gfx/tools/dmsh_build.py	75e2df2fb4763f65a948f7c3b8b55c63238159e55037361e5cdcc1a617de7160	crates/ibuilder-shader/src/finish/mod.rs crates/ibuilder-shader/src/post.rs crates/ibuilder-shader/src/vs.rs crates/ibuilder-shader/src/tf.rs crates/ibuilder-shaderbuild/src/build.rs crates/ibuilder-shaderbuild/src/finish.rs crates/ibuilder-shaderbuild/src/jobs.rs crates/ibuilder-shaderbuild/src/pvmesh.rs
+dm/gfx/tools/dmsh_chain.py	c620e54f3485be5b5c5d76827fb05ab3d2f360eea232a5b00a12954becffed3e	crates/ibuilder-shaderbuild/src/game.rs
+dm/gfx/tools/dmsh_entry.py	b195d27d7845b0929a848c8013afcbc17204f8209afee52eacd9514360923606	crates/ibuilder-shader/src/vs.rs
+dm/gfx/tools/dmsh_facts.py	43fb6fc8c654e0f4ce0c989cdbb771cd24fae700c96e461f81f7b5b009a1cae2	crates/ibuilder-shaderbuild/src/game.rs
+dm/gfx/tools/dmsh_fetch.py	abc54f2e75100d60b95f26c19de5e6e39b48fcdeb7a3acf855634f6e0b927aff	crates/ibuilder-shader/src/finish/fetch.rs
+dm/gfx/tools/dmsh_geometry.py	186de3dafdb0e283d03e91be8556094c1371b3d6b43952b4a94aa454b1935ef0	crates/ibuilder-shader/src/finish/geometry.rs
+dm/gfx/tools/dmsh_logic.py	29dc14276c25b045c60a410b016fe1a972ad59e0a7e84c7a5f5ac1b0e3f0c3eb	crates/ibuilder-shader/src/finish/unit.rs crates/ibuilder-shader/src/finish/texts.rs
+dm/gfx/tools/dmsh_mesh.py	a9c886ab0db54971bc6849857b573b163fd993568a619a07d2e2868329371233	crates/ibuilder-shader/src/finish/mesh.rs crates/ibuilder-shaderbuild/src/mesh.rs
+dm/gfx/tools/dmsh_meshstage.py	339c01285b4c49bee9db2249b0d26370867b895c33b8b0f8c01e9bd11c7801f6	crates/ibuilder-shader/src/finish/meshstage.rs
+dm/gfx/tools/dmsh_metalwa.py	c3323db96fa336db57ee4aaaf02ed799620895a7bb4f6772bcecd963623cbd95	crates/ibuilder-shader/src/metalwa.rs
+dm/gfx/tools/dmsh_pull.py	6aa216825aa4e1e032fd0a992b5572a3be26c3f884bf859203240086ae7e3106	crates/ibuilder-shader/src/finish/vin.rs crates/ibuilder-shader/src/finish/texts.rs
+dm/gfx/tools/dmsh_pvm.py	628e82b5d14d94e50d064b4a658f506935d28cf66ef82a4b206cdcb9bd3c09cb	crates/ibuilder-shader/src/finish/pvm.rs crates/ibuilder-shaderbuild/src/pvmesh.rs
+dm/gfx/tools/dmsh_reflect.py	c4150571e88ee773f01235835bc123b3bbe85e60bceff51975ff1327406a1d53	crates/ibuilder-shader/src/finish/reflect.rs crates/ibuilder-shader/src/pool.rs
+dm/gfx/tools/dmsh_rewrite.py	ceb4f0749052f2115ed349cdd8466fdedea2a91319d9dd1e4be85d2051c7c596	crates/ibuilder-shader/src/ampere.rs crates/ibuilder-shader/src/templates.rs crates/ibuilder-shader/src/cs.rs crates/ibuilder-shader/src/blend.rs crates/ibuilder-shader/src/pervertex.rs
+dm/gfx/tools/dmsh_rt.py	fdfab2bc836e214285e0e08aaaeb324d777d3dae3e88e3807245af537d5b0333	crates/ibuilder-shaderbuild/src/rt_build.rs
+dm/gfx/tools/dmsh_rt_build.py	66a936bbcc22dd8caa68cf84859105490876c0856aae00e95a22070e980b8efd	crates/ibuilder-shaderbuild/src/rt_build.rs
+dm/gfx/tools/dmsh_rt_compile.py	4f16e353f04b18aded93e2760a931b39c5d3d2aefc9d790666b27404fbeddd5e	crates/ibuilder-shaderbuild/src/rt_compile.rs
+dm/gfx/tools/dmsh_side.py	267f5a154e1af6cc27abcd74e5c160007fc739e8cd0b85baf4d6ce9cac1956bf	crates/ibuilder-shader/src/finish/unit.rs
+dm/gfx/tools/dmsh_tess.py	4c374d390963cc1e43108adb79b6fbdbf87083a8eb7077b2a292e056380bb4f4	crates/ibuilder-shader/src/finish/tess.rs crates/ibuilder-air/src/tess.rs
+dm/gfx/tools/dmsh_vin.py	2bb7569f73e17505ee99ed7573c7090de4dfb43ddf48eeb6d9cce3633e18be7d	crates/ibuilder-shader/src/finish/vin.rs
+dm/gfx/tools/dmsh_wide.py	8ed441e7c5e0f93969c968438feafde7a29e70a883f0d8d6ba962d80a8c85903	crates/ibuilder-shader/src/wide.rs
+dm/gfx/tools/dmsh_wrap.py	ccb21b18b7b3ca4571a092e866f4e881e43e5327e15a7dbab92abf63da6c7a1a	crates/ibuilder-shader/src/finish/spv.rs
+dm/gfx/tools/drp.py	9dcb604630d597d1761c35172ef78887e74b585352784c01236fe955c64d2044	crates/ibuilder-shadersplit/src/drp.rs
+dm/gfx/tools/easf/chunkzip.py	dd4f62c8dc5c24aa91ed4a7a72316a14d5b7dcac0a69f84962703c6d41ff6dfa	crates/ibuilder-shadersplit/src/easf.rs
+dm/gfx/tools/easf/fxo.py	5fd8063706b1da9b42be6047825143d36bcdec3781c02d1e6cb257aafea158fb	crates/ibuilder-shadersplit/src/easf.rs
+dm/gfx/tools/easf/keyfind.py	2a080e1f20b6e24a97489e9d5375f738923bd6e8771acd7ec408e14f9703e749	crates/ibuilder-shadersplit/src/easf.rs
+dm/gfx/tools/easf/reader.py	72830c0dd55cdf0aa6ac7dae597979b5f4040c7bc4842705659c1bf4f7a2126c	crates/ibuilder-shadersplit/src/easf.rs
+dm/gfx/tools/forge.py	5e0d1185e42a94c047470683792e9ccab3498640bd2b8bc10b71daf3b7f9f34e	crates/ibuilder-shadersplit/src/forge.rs
+dm/gfx/tools/frostbite.py	f770685a3d315b32cdabc49efc4db2cc95110ff5a9fc0ec10ba5dec802856aca	crates/ibuilder-shadersplit/src/frostbite.rs
+dm/gfx/tools/gl_shaders.py	80a21cc949ce349a353d5be6c688ed3cccf60e0e98df4d008da352a109dfd1eb	crates/ibuilder-glvk/src/gl.rs
+dm/gfx/tools/halley_pack.py	aa794a60d8337a4c0358687d0bdc62b8960b35e9f876254702d7652e9f509c39	crates/ibuilder-shadersplit/src/halley_pack.rs
+dm/gfx/tools/idcl.py	5dca73f02253229aa083ee725ab8c603d17b54abe66195d85d1581624e5e2885	crates/ibuilder-shadersplit/src/idcl.rs
+dm/gfx/tools/idtech4_programs.py	c198e06e4dd5d6125736d749c4245b3be43c6150f80db4e657dbebfe3ebe4b9c	crates/ibuilder-glvk/src/idtech4.rs
+dm/gfx/tools/idtech_res.py	1a3cc124cd86bc63a9ec070f2862c16bf9f7016d2c6a14f08195752f8278c845	crates/ibuilder-shadersplit/src/idtech_res.rs
+dm/gfx/tools/iga.py	8a8a37631b3e16fca32875158e9f8ae87b2cb794af22533a32be2f2c8930f7a6	crates/ibuilder-shadersplit/src/iga.rs
+dm/gfx/tools/kit.py	c4897bcd80fc93f0617d56a535834ff5f3a87b4c078e895d8235587427119a19	crates/ibuilder-shadersplit/src/kit.rs
+dm/gfx/tools/kpka.py	b76dccb0d9021e507f9a679f51a0395832f99002f8072770e9ca993398e0e8f7	crates/ibuilder-shadersplit/src/jobs.rs
+dm/gfx/tools/lspk.py	099919bf046ba780efcd54f4c0f2f8c5ccd69a6ef850322ea174e6aebd73228d	crates/ibuilder-shadersplit/src/lspk.rs
+dm/gfx/tools/lzham.py	e8586485f3e563d38c6781bb5bbaac21cee26f119c92f5a8393aee20e9ab80c0	crates/ibuilder-lzham/src/lib.rs
+dm/gfx/tools/mvgl.py	ca3500427348b3ece57a4efd35b8982f2e23623a461f4510b4a6a9e90ef2729f	crates/ibuilder-glvk/src/mvgl.rs crates/ibuilder-shadersplit/src/mvgl.rs
+dm/gfx/tools/parc.py	631618d296e4f794b7c093bf747101ff7d9793eab8d469744692549657bcffe4	crates/ibuilder-shadersplit/src/parc.rs
+dm/gfx/tools/rpf6.py	7001512a9e31b962160040899f1e0926f69ecaa562c30656b8d00ddbfbeae852	crates/ibuilder-shadersplit/src/rpf6.rs
+dm/gfx/tools/rpkg.py	cd1f6480ef2792618d6727f912019d83be35f9d9fce05e68d355cb325d5cbb29	crates/ibuilder-shadersplit/src/rpkg.rs
+dm/gfx/tools/shader_binary.py	fe40d01ab4f89ac9c704b21987dd7f81ede89e488ff0634debc5a04d14937109	crates/ibuilder-shadersplit/src/ctl.rs crates/ibuilder-shadersplit/src/bytes.rs crates/ibuilder-shadersplit/src/archive.rs
+dm/gfx/tools/shader_split.py	dad32d1274ebcdffd459ce31f5ada17cf1235f01394c061f1362cd4d29d90162	crates/ibuilder-shadersplit/src/split.rs crates/ibuilder-shadersplit/src/
+dm/gfx/tools/smash_arc.py	1d4161ed40a8b6a6b021258053324227862910efc6c2d6ee28615667dcf9e8af	crates/ibuilder-shadersplit/src/smash_arc.rs crates/ibuilder-pipeline/src/nro.rs
+dm/gfx/tools/spelunky_assets.py	b48782a116c3e1311afa12cb4697f3dee9ebda275f2ebcb2184d07fc232eb28b	crates/ibuilder-shadersplit/src/spelunky.rs
+dm/gfx/tools/tiger.py	05c07135532a877f35a97b3a4d72a4b0a7d384886dabc500b77429118b43c3ba	crates/ibuilder-shadersplit/src/tiger.rs
+dm/gfx/tools/trinity_steps.py	e0b5576346590981bcc16cc7b7ce0d3d6b68051b6ca1657366f828447fc8e294	crates/ibuilder-pipeline/src/trinity_steps.rs
+dm/gfx/tools/ttdat.py	55a162c95752791fbd096fcd6e4d4a5ccdf5a6a85f100ac1bda97a429d6cbcc9	crates/ibuilder-shadersplit/src/ttdat.rs
+dm/gfx/tools/uepak.py	660ac7599e418e0f288c1c25ad16579bd0235c8a4396aac278bcd35c350ac20c	crates/ibuilder-shadersplit/src/uepak.rs crates/ibuilder-shadersplit/src/uestore.rs
+dm/gfx/tools/unityfs.py	ee6e4e0e40e0523b54f69ea6f707bfc775b07f668e82b0b31e11b047c854ccdf	crates/ibuilder-shadersplit/src/unity.rs crates/ibuilder-shadersplit/src/unity_trees.rs
+dm/gfx/tools/vbf.py	e30dcc15495fb1875dfee17593c5dea1d597b495655a2e37cdfd7964d9f15532	crates/ibuilder-shadersplit/src/vbf.rs
+dm/gfx/tools/vfs3.py	9471b299db8f987d4383ecb8e1e5cb1bd7c93f1b7b5335f17ee2afc05dfff58b	crates/ibuilder-shadersplit/src/vfs3.rs
+dm/gfx/tools/visual_concepts.py	21faf1212207e3e47702dd926c8acb9cb28ca34e9cd523c548c5f5a6c9cd1965	crates/ibuilder-shadersplit/src/vc.rs
+dm/gfx/tools/vk_gro.py	596defcc1273ee8637dc8decfc956c1b3af24666d70a8ac8a1f3b606916052de	crates/ibuilder-glvk/src/vk_gro.rs
+dm/gfx/tools/vk_shaders.py	31a6a438da5ccf517df364a7ef3446d9912bc06a9fd9bd2b9e6007bd51fe098d	crates/ibuilder-glvk/src/vk.rs
+dm/ios/tools/gen_embed.py	867227c4e8a9748f11d979bfb205958e4d5937d209a55941dfa30cc1cf8ada32	crates/ibuilder-macho/src/embed.rs
+dm/ios/tools/gen_manifest.py	e4fc6facb8081e51231767e154da7bf96ecb0b6508cf2f5172b86248d01a7620	crates/ibuilder-pack/src/pack.rs
+dm/tools/aes.py	2690e11d62acca41e59e7439fd318ee4f8bb59872a866b1c970321e68c56029a	crates/ibuilder-shadersplit/src/aes.rs
+dm/tools/arm32_thumb.py	0681f1e50d3abee5125df7b80cb7b9abc2fb923a4cc3857e100d1a02923a885c	crates/ibuilder-rewrite/src/arm32_thumb.rs crates/ibuilder-rewrite/src/arm32.rs
+dm/tools/basil_defaults.py	15a612d635d1858dbf189ffc85726fc7de18ef5f3cc107f4cb58ee18a39c5b63	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/cheat_bake.py	fb580207e522978ba30867adb42913a382075a4213a5f75b7db2b77515183318	crates/ibuilder-rewrite/src/cheat_bake.rs
+dm/tools/engine_patches.py	2369d7ceed644bdfcfd8c0b0f0ac98f2d3e51f20956ec83461c364df4efb5890	crates/ibuilder-rewrite/src/tables.rs crates/ibuilder-rewrite/src/matching_locators.rs crates/ibuilder-rewrite/src/patches.rs crates/ibuilder-rewrite/src/stubs_games/engine.rs crates/ibuilder-rewrite/src/stubs_games/smo.rs
+dm/tools/env_switches.py	84125e1a95cbf43d861f2173862192f621a538039d7fa8b8b31e99dac2ef59f0	crates/ibuilder-pipeline/src/diag.rs
+dm/tools/exefs_patch.py	edc086995dbaef4357444cefa33c241cf2bf7ff382bf95426b18779c1a26a945	crates/ibuilder-rewrite/src/exefs_mod.rs
+dm/tools/feral_defaults.py	99fc6f9f197ba4b7093984b227a3855e045f98e666a1bda713440ba191259443	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/fps_target.py	d1e38e0715bd8bfbe8f49bb9bd74b8ef25ee601721f496723bc6c5f170217910	crates/ibuilder-rewrite/src/detect/fps_target.rs
+dm/tools/gro_defaults.py	11b2ef426ab2e2cc5bc74ad308e5b4ee38d50428101d922685b372ce9029f5e6	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/hovercraft.py	b621fd8b5a79dc6157a5f82dcb114460b3cc3549a4f444031f2cc842820670dd	crates/ibuilder-pipeline/src/nro.rs
+dm/tools/ini_defaults.py	fa77fed568febe46dc70f6a4056fab0cedbb014bc56de2f2263c70f05e129770	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/jit_capture.py	d97aaa1e73fa003436ffb53ce7567629dd324aaaa4f4adb560a8abd0c4f0dad2	crates/ibuilder-pipeline/src/jit.rs
+dm/tools/jump_solver.py	13b575a8c336a47882b6242c635aae71d7c53505d415fc8861e0f3fb3746f11e	crates/ibuilder-rewrite/src/jump_solver.rs crates/ibuilder-rewrite/src/jump_solver_ref.rs crates/ibuilder-rewrite/src/jump_solver/
+dm/tools/kt_defaults.py	1f13304d4284cf48fce1d86d8e01c444519ce624b7524c2fe3d39b1d34ec1f44	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/loader_census.py	1de24790659556b4b7d14fae4ad0347cc02898920fb32db6966e67711501f81f	crates/ibuilder-rewrite/src/fde.rs crates/ibuilder-rewrite/src/detect/ue_malloc.rs
+dm/tools/mod_layout.py	dd9f2038ca1a9194f27d7482dd577ff1ce341c9d77bf24e9d8c8a46d9730d5c5	crates/ibuilder-rewrite/src/layout.rs
+dm/tools/monolith_fps.py	615ce182cdcee1b61af4e1aa9f6d6978c060b2decc2d8c437b86f65ec621235f	crates/ibuilder-rewrite/src/detect/monolith.rs
+dm/tools/monolith_region.py	a9068435703651885570510c6915b1f501f274d33654e81b5ad900980a05da8a	crates/ibuilder-rewrite/src/detect/monolith_region.rs
+dm/tools/nacp.py	c9a204458f1291ee89e224bf9d59cab7b57236507b593e4473f04c435561de55	crates/ibuilder-profile/src/nacp.rs
+dm/tools/npdm.py	1982eb23ee15ada61686ab633ee6537467ed00581ba24d7e900db76e933bff55	crates/ibuilder-profile/src/facts.rs crates/ibuilder-profile/src/derive.rs
+dm/tools/nro_collect.py	6d517b38f4b93e83e150a3d10c3e59b2961716363ef23fe1cbef9d13dc542db9	crates/ibuilder-pipeline/src/nro.rs
+dm/tools/nso.py	3dcd861da56b534bc3a7a14b64b20f5229c602d4fa6aac06809b086fe23b127a	crates/ibuilder-nso/src/lib.rs crates/ibuilder-profile/src/nso.rs
+dm/tools/nso_asm.py	95a921e57b8ef3a6629fd60973d47a0accf8a1630a09a25c019b722ec21b0c3b	crates/ibuilder-a64/src/asm.rs
+dm/tools/nso_code.py	ef1fca7a9d7454fc408d15245beadab86874129efed5e30def4a049dcb84f775	crates/ibuilder-rewrite/src/fde.rs crates/ibuilder-shadersplit/src/spelunky.rs
+dm/tools/nso_match.py	08af4d69535d1121ae8ddebc93d9a00f39e70d4837543e71fac395ab181521db	crates/ibuilder-rewrite/src/matching.rs
+dm/tools/nso_syms.py	48a4c5e8415aae62df48a673026d8dc6feacb8ebde36a8f8f58b0c3093aa7415	crates/ibuilder-profile/src/syms.rs crates/ibuilder-rewrite/src/fde.rs
+dm/tools/patch_nso.py	fb1ebe809b8fea3c28e0a4ad3c35acdb89f332443143eaf0174698f9afec3867	crates/ibuilder-rewrite/src/rewriter.rs crates/ibuilder-rewrite/src/scan.rs crates/ibuilder-rewrite/src/sites.rs crates/ibuilder-rewrite/src/select.rs crates/ibuilder-rewrite/src/spin.rs crates/ibuilder-rewrite/src/windows.rs crates/ibuilder-rewrite/src/stubs.rs crates/ibuilder-rewrite/src/jumps.rs crates/ibuilder-rewrite/src/output.rs crates/ibuilder-rewrite/src/patches.rs
+dm/tools/re_engine_region.py	03964b71a61ab971c23c2c64df42da75da477464f4ea7af1642c596bd7d55e0d	crates/ibuilder-rewrite/src/detect/re_engine_region.rs
+dm/tools/romfs.py	8db89f25455c5a31b752cb68ce42dceac6b740b51f1b7f66bd9492b25d775472	crates/ibuilder-profile/src/romfs.rs crates/ibuilder-shadersplit/src/image.rs
+dm/tools/romfs_image.py	52b7b7a1359729871647d67a9bdbbd3b1759fde669a4990d8073dd221e0f9d2a	crates/ibuilder-nup/src/romfs.rs crates/ibuilder-shader/src/romfs.rs crates/ibuilder-shaderbuild/src/library.rs crates/ibuilder-pack/src/romfs_id.rs
+dm/tools/sdk_patches.py	8a1e11d412ab9561ade5d3f1267fdf32289789ea407f5231c37d7b68933d6adb	crates/ibuilder-rewrite/src/tables.rs crates/ibuilder-rewrite/src/matching_locators.rs crates/ibuilder-rewrite/src/patches.rs
+dm/tools/shader_lib.py	25df65646f5f19c49ee8d93ba9740c9220b01f99f9567354bf017a1c24f53725	crates/ibuilder-shader/src/romfs.rs crates/ibuilder-shaderbuild/src/library.rs
+dm/tools/snowdrop_pools.py	003d6a610b2e9b102d996d9c86e30e0226ef28d46b4b11b4f8332e8622aa41a6	crates/ibuilder-rewrite/src/detect/snowdrop.rs
+dm/tools/ue3_defaults.py	f2f3b6d5c778f51223f06d752571f3405dc8cf30508e35c5abcb706a900c58fc	crates/ibuilder-pipeline/src/romfs_defaults.rs
+dm/tools/ue_cvar.py	c323fdcf5b98e3de724eccd434d653244e575ff58971e46007d0a802334a9458	crates/ibuilder-rewrite/src/detect/ue_cvar.rs
+dm/tools/ue_fixed_rate.py	6c7c1b86b6ceb0a45f38aa91fab39835a562724bbdd68c91441b40533e551465	crates/ibuilder-rewrite/src/detect/ue_fixed_rate.rs
+dm/tools/ue_malloc.py	eebbc62fbaba9c1b3c85e6bcf827aa272f57e0a72f51d1597ece9aa62b543480	crates/ibuilder-rewrite/src/detect/ue_malloc.rs
+dm/tools/ue_region.py	795ad9c78c0579d8266a1ee5e4f63cf33583b8dac43cc7c7474d91e0a4e2caa0	crates/ibuilder-rewrite/src/detect/ue_region.rs
+dm/tools/ue_ring.py	01835663846cff75a6bb287bb7724e842323b79b74c19d818f7dbf7873cea082	crates/ibuilder-rewrite/src/detect/ue_ring.rs
+dm/tools/unity_bucket.py	b8ab0b2a5406b78ae414fc033afa853a2b88e8aadda9340fa74de03fdac0a76c	crates/ibuilder-rewrite/src/detect/unity_bucket.rs
+dm/tools/unity_fps.py	8ea837e88fa24a3a56b3fb3b2ceb12d6ad3eef8071b92e833729baa0db7ec47b	crates/ibuilder-rewrite/src/detect/unity_fps.rs
+scripts/build_ipa_from_nsp.py	b4aaa85196fed46f1230578c132686a14a24531cab1841cc1f6881600eeecafe	crates/ibuilder-pipeline/src/shaders.rs crates/ibuilder-pipeline/src/glcapture.rs crates/ibuilder-pipeline/src/assemble.rs crates/ibuilder-profile/src/derive.rs crates/ibuilder-cli/src/adapters.rs
+scripts/pack_dump.py	6dc0ead4d0553e06a1e49f8caff8630a3fc44c3acee0f5524bab72cd6997e5eb	crates/hc-vfs/src/dump.rs
+scripts/pack_nup.py	02a5a595923e37cfd712c80a14322add428b36b5ad74915fdc1a1d6e3e16a4be	crates/ibuilder-nup/src/nup.rs crates/ibuilder-nup/src/extract.rs

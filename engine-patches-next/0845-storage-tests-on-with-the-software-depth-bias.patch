@@ -1,0 +1,83 @@
+# iBuilderNX (Claude) 2026-12-26: a draw whose storage binding does not fit its Metal buffer takes its pipeline again with the length tests on, also with the software depth bias (shadow passes with a depth clamp). The test read bit 4 of pso_flags, which holds the bias mode since that came: such a draw went on without the tests and read past the buffer.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 073a530..dcf47b1 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -35222,10 +35222,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+         PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
+         again++; draw_(dw, di); again--; return;
+     }
+-    // sb_note turned a shader's length-table tests on: a pipeline fetched without them (pso_flags bit 4 clear) is fetched again (the next fetch sees sb_live)
++    // sb_note turned a shader's length-table tests on: a pipeline fetched without them is fetched again (the next fetch sees sb_live)
+     if (__builtin_expect(g_sb_flip, 0)) {
+         g_sb_flip = 0;
+-        if (!(pso_flags & 16)) {
++        if (!sb_checked) {
+             if (g_mtk.on) {
+                 id<MTLRenderPipelineState> rps = mtk_pso(pr);
+                 if (!rps) { g_mtk.miss = 1; return; }
+diff --git a/dm/gfx/tests/t_draw_cache.m b/dm/gfx/tests/t_draw_cache.m
+index 2525405..c56302b 100644
+--- a/dm/gfx/tests/t_draw_cache.m
++++ b/dm/gfx/tests/t_draw_cache.m
+@@ -639,6 +639,46 @@ static void test_probe_split_depth(void) {
+     atomic_store(&g_cur_frame, saved_frame);
+ }
+ 
++// A bounded storage binding that does not fit its Metal buffer turns its shader's length-table tests on (sb_note), and the draw that met it takes its pipeline again with them. So does a
++// depth-only draw with the software depth bias, whose mode is in the same flags
++static void test_storage_tests_on_with_software_bias(void) {
++    NSError *err = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
++        @"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct Args { device const float *b [[id(0)]]; };\n"
++        "struct VOut { float4 pos [[position]]; float2 zw [[user(locn0)]]; };\n"
++        "vertex VOut vs(uint vid [[vertex_id]], constant Args &a [[buffer(0)]]) {\n"
++        "    float2 p[3] = {float2(-1,-1), float2(3,-1), float2(-1,3)};\n"
++        "    float4 c = float4(p[vid % 3], 0.5 + a.b[0], 1.0); return {c, c.zw};\n"
++        "}\n" options:nil error:&err];
++    CHECK(lib != nil, "compiled the depth-only vertex shader");
++    if (!lib) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return; }
++    tex_t dtex; make_tex(&dtex, 95010, NVN_FORMAT_DEPTH32F);
++    p_draw tri = {.prim = 4, .first = 0, .count = 3, .instances = 1};
++    p_scissor sc = {.x = 0, .y = 0, .w = 4, .h = 4};
++    for (int bias = 0; bias < 2; bias++) {
++        NvShader *vs = [NvShader new]; vs->fn = fn_load(lib, @"vs", &err); snprintf(vs->key, sizeof vs->key, "880000000000003%d_b", bias);
++        vs->ae = [vs->fn newArgumentEncoderWithBufferIndex:0]; vs->arg_len = vs->ae.encodedLength;
++        vs->rf.nb = 1; vs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0, .sbx = 1}; vs->rf.sblen_fits = 1;
++        vs->has_bc = 1; vs->bcfn = vs->fn; vs->bdlib_state = 1;
++        NvProg *pr = [NvProg new]; pr->sh[0] = vs;
++        prog_t prog = {.magic = MAGIC('P','R','O','G'), .serial = 95001 + (uint64_t)bias}; serial_put(prog.serial, pr);
++        mtl_sub_begin(); state_reset();
++        memset(&R, 0, sizeof R); R.rt.depth = &dtex; R.has_rt = 1; g_setrt_n++; R.clear_d = 1; R.cd = 1.0;
++        state_op(OP_SCISSOR, &sc);
++        p_bind_program bp = {.prog = &prog, .stages = 1}; state_op(OP_BIND_PROGRAM, &bp);
++        p_depth_clamp clamp = {.on = bias}; state_op(OP_DEPTH_CLAMP, &clamp);
++        p_poly_offset po = {.factor = 1, .units = 1}; state_op(OP_POLY_OFFSET, &po);
++        p_bind_state st = {.kind = 4}; poly_st poly = {.cull = NVN_FACE_NONE, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL, .offset_en = bias ? NVN_POLYGON_OFFSET_ENABLE_FILL : 0};
++        memcpy(st.bytes, &poly, sizeof poly); state_op(OP_BIND_STATE, &st);
++        draw_(&tri, NULL);   // slot 0 is not bound
++        CHECK((g_draw_cur_pso_flags >> 4 & 3) == bias, "the draw has the software depth bias when it should");
++        CHECK(vs->sb_live && g_draw_cur_pso_flags >> 6 & 1, bias ? "software depth bias: drawn with the length-table tests" : "drawn with the length-table tests");
++        rp_end();
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "depth-only sub completed");
++    }
++}
++
+ int main(void) {
+     @autoreleasepool {
+         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
+@@ -659,11 +699,12 @@ int main(void) {
+             test_cbsize_and_arg_patch(pool);
+             test_pso_dyn_vbuf_border_udc(pool);
+             test_probe_split_depth();
++            test_storage_tests_on_with_software_bias();
+             mtl_drain();
+             mtl_pool_del(pool);
+             munmap(pool, plen);
+         }
+-        if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
++        if (g_pso_user_fd >= 0) { close(g_pso_user_fd); g_pso_user_fd = -1; }
+         if (ufd >= 0) unlink(pso_user_tmp);
+         printf("t_draw_cache: %d checks, %d failed\n", checks, failed);
+         return failed ? 1 : 0;

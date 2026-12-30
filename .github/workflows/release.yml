@@ -139,6 +139,13 @@ jobs:
           [ -d "${bundles[0]}" ] || { echo "::error::no Payload/*.app in the IPA"; exit 1; }
           scripts/check-no-spawn.sh "${bundles[0]}"
 
+      # The lists live in a release of their own (docs/RELEASE-PIPELINE.md): an app listed before them finds none for any game.
+      - name: The seed lists the app asks for are published
+        run: |
+          set -euo pipefail
+          games=("$RUNNER_TEMP"/app/Payload/*.app/dm/games)
+          if [ -f "${games[0]}/pso_lists.tsv" ]; then python3 -I scripts/seed-lists.py online "${games[0]}"; else echo "this app asks for none"; fi
+
   source:
     name: list it in apps.json (pull request)
     needs: verify

@@ -612,7 +612,7 @@ pub fn plan(
         if !cur.is_empty() {
             jobs.push(RpfJob {
                 file: f.clone(),
-                path: path.clone(),
+                path,
                 key,
                 entries: cur,
             });

@@ -14,6 +14,13 @@ pub struct BitReader<const SRC: u8> {
 
 impl<const SRC: u8> ErrorContext for BitReader<SRC> {}
 
+/// The longest offset codes can say more than an offset holds (`i32`): no stream an encoder wrote does, and in a damaged one the sum would wrap, or come back as a
+/// distance of the other sign.
+fn far_distance(d: u64) -> Res<u32> {
+    ensure!(d <= i32::MAX as u64);
+    Ok(d as u32)
+}
+
 pub struct BitReader2<const SRC: u8> {
     pub p: Pointer<SRC>,
     pub p_end: Pointer<SRC>,
@@ -113,7 +120,7 @@ impl<const SRC: u8> BitReader<SRC> {
         let w;
         let m;
         let n;
-        let mut rv;
+        let rv;
         if v < 0xF0 {
             n = (v >> 4) + 4;
             w = (self.bits | 1).rotate_left(n as u32);
@@ -127,9 +134,9 @@ impl<const SRC: u8> BitReader<SRC> {
             self.bitpos += n;
             m = (2 << n) - 1;
             self.bits = w & !m;
-            rv = 8322816 + ((w & m) << 12);
+            let base = 8322816 + u64::from((w & m) << 12);
             self.refill(source).at(self)?;
-            rv += self.bits >> 20;
+            rv = far_distance(base + u64::from(self.bits >> 20))?;
             self.bitpos += 12;
             self.bits <<= 12;
         }
@@ -142,7 +149,7 @@ impl<const SRC: u8> BitReader<SRC> {
         let w;
         let m;
         let n;
-        let mut rv;
+        let rv;
 
         if v < 0xF0 {
             n = (v >> 4) + 4;
@@ -157,9 +164,9 @@ impl<const SRC: u8> BitReader<SRC> {
             self.bitpos += n;
             m = (2 << n) - 1;
             self.bits = w & !m;
-            rv = 8322816 + ((w & m) << 12);
+            let base = 8322816 + u64::from((w & m) << 12);
             self.refill_backwards(source).at(self)?;
-            rv += self.bits >> (32 - 12);
+            rv = far_distance(base + u64::from(self.bits >> (32 - 12)))?;
             self.bitpos += 12;
             self.bits <<= 12;
         }
@@ -228,5 +235,49 @@ impl<const SRC: u8> BitReader<SRC> {
 
     pub fn leading_zeros(&self) -> i32 {
         self.bits.leading_zeros() as _
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::pointer::input;
+
+    /// The two longest offset codes of a damaged stream pass what an offset holds (`i32`): an error, not a sum that overflows or a distance of the other sign.
+    #[test]
+    fn a_distance_past_an_offset_is_refused() {
+        // all bits set: every code is at its largest
+        let data = [0xFFu8; 16];
+        let (mut output, mut scratch, mut tmp) = ([], [], []);
+        let core = Core::new(&data, &mut output, &mut scratch, &mut tmp, 0, 0);
+        let forward = |v| {
+            let mut r = BitReader {
+                bitpos: 24,
+                bits: 0,
+                p: input(0),
+                p_end: input(data.len()),
+            };
+            r.refill(&core).unwrap();
+            r.read_distance(&core, v).map_err(|_| ())
+        };
+        let backwards = |v| {
+            let mut r = BitReader {
+                bitpos: 24,
+                bits: 0,
+                p: input(data.len()),
+                p_end: input(0),
+            };
+            r.refill_backwards(&core).unwrap();
+            r.read_distance_b(&core, v).map_err(|_| ())
+        };
+        for v in [0xFE, 0xFF] {
+            assert_eq!(forward(v), Err(()), "{v:#x}");
+            assert_eq!(backwards(v), Err(()), "{v:#x} backwards");
+        }
+        // the longest that fit are read as before
+        for (v, want) in [(0xEF, 8_388_359), (0xF0, 8_453_887), (0xFD, 1_082_064_639)] {
+            assert_eq!(forward(v), Ok(want), "{v:#x}");
+            assert_eq!(backwards(v), Ok(want), "{v:#x} backwards");
+        }
     }
 }

@@ -9,74 +9,52 @@
 //!                      u64 decompressed size }, u32 compressed size[blocks], then the blocks
 //! ```
 //!
-//! What the stream holds is the NCA from 0x4000 on, **already decrypted**: that is the point of the
-//! format (ciphertext does not compress), and it was checked on South Park's `.nsz` — the section it
-//! calls crypto type 3 (AES-CTR) decrypts to a `RomFS` hash layer, and rebuilding the ciphertext
-//! with the section's key and counter gives back the NCA whose SHA-256 is its file name.  So this
-//! module never applies AES: the section table is *described*, not used to decrypt.  A reader above
-//! it must therefore not decrypt either — [`crate::extract`] asks for `Cipher::None` on these NCAs.
-//!
-//! The sections are the spans that tile the NCA from 0x4000 to its end, which is also how the
-//! stream's expected length is known: `sum(size)`, and it must equal the body's own
-//! `decompressed_size`.  A gap or an overlap would break the linear projection, so both are refused
-//! rather than guessed at.
+//! The stream holds the NCA from 0x4000 on, **already decrypted** (ciphertext does not compress): a reader
+//! above must not decrypt either ([`crate::extract`] asks for `Cipher::None`). The sections tile the NCA
+//! from 0x4000 to its end, and `sum(size)` must equal the body's `decompressed_size`: a gap or an overlap
+//! is refused.
 //!
 //! # `NCZBLOCK`: proven in a PFS0, refused by default in an HFS0
 //!
-//! The solid mode is proven on a real file (South Park, see `crate::extract`'s docs).  The block
-//! mode is proven on a real file too since 2026-11-28: Grizzy and the Lemmings re-packed by
-//! `nsz -C -B` (1 347 blocks of 1 MiB) gives the same ExeFS master hash and the same `RomFS.img`
-//! SHA-256 as the original `.nsp`, and a DirectArchive mount serves its 227 files identically.  An
-//! external review confirmed that the inner `.ncz` stream of a `.nsz -B` and of a `.xcz` is
-//! byte-identical: only the **envelope** differs — a PFS0 for `.nsz`, an XCI whose `secure` HFS0
-//! partition holds the entries for `.xcz`.
+//! The inner stream of a `.nsz -B` and of a `.xcz` is the same: only the **envelope** differs, and
+//! [`gate_block`] asks where the entry sits ([`Envelope`]):
 //!
-//! So what the gate ([`gate_block`]) asks is where the entry sits ([`Envelope`]):
+//! * [`Envelope::Pfs0`] (`.nsz`) and [`Envelope::Standalone`] (a bare `.ncz`): decoded, no opt-in;
+//! * [`Envelope::Hfs0`] (`.xcz`): the envelope walk is only proven on synthetic images, so an `NCZBLOCK`
+//!   body is refused as [`Error::UntestedNczBlockEnvelope`] unless [`Ncz::open_with`] is told otherwise
+//!   ([`crate::extract::Options::allow_untested_ncz_envelope`]) or `HC_VFS_ALLOW_UNTESTED_NCZBLOCK=1` is
+//!   set, which the caller reads ([`env_allows_untested_ncz_envelope`]), never [`gate_block`].
 //!
-//! * [`Envelope::Pfs0`] (`.nsz`) and [`Envelope::Standalone`] (a bare `.ncz`, no envelope at all):
-//!   an `NCZBLOCK` body is decoded, no opt-in.
-//! * [`Envelope::Hfs0`] (`.xcz`): the envelope walk is only proven on synthetic images (see
-//!   `crate::extract`'s `xcz` tests: routing of `*.ncz` entries of the `secure` partition, the
-//!   decoder bounded to the entry's `(offset, size)`, no GameCard signature nor header size/hash
-//!   required), so an `NCZBLOCK` body is refused as [`Error::UntestedNczBlockEnvelope`], naming the
-//!   entry, the container kind and the block geometry, exactly as a `SparseInfo.generation != 0`
-//!   section is refused by [`crate::sparse::gate`].  The decode stays reachable behind an explicit
-//!   opt-in:
-//!   * [`Ncz::open_with`]`(.., Envelope::Hfs0, true)`, which
-//!     [`crate::extract::Options::allow_untested_ncz_envelope`] passes, or
-//!   * the environment variable `HC_VFS_ALLOW_UNTESTED_NCZBLOCK=1` ([`env_allows_untested_ncz_envelope`]),
-//!     read by the caller (`extract`'s options), never by [`gate_block`] itself — so a refusal test
-//!     cannot be flipped by the shell it runs in.
+//! A solid body needs no opt-in in any envelope. The decoder is given exactly the entry's slice `(offset,
+//! size)` of its container: a following entry or trailer is never read. The magics `NCZSECT2` and
+//! `NCZSECT3` are named as known variants this reader does not decode
+//! ([`Error::UnsupportedSectionTable`]).
 //!
-//! A solid body needs no opt-in in any envelope.  The decoder is always given exactly the entry's
-//! slice `(offset, size)` of its container ([`Ncz::open_with`] refuses a slice that runs past the
-//! file, and every table and block offset is checked against `size`): a following entry or a
-//! trailer after the entry is never read.
+//! # Memory and seeks
 //!
-//! The section-table magics `NCZSECT2` and `NCZSECT3` are named as known variants this reader does
-//! not decode ([`Error::UnsupportedSectionTable`]), rather than reported as a generic bad magic.
+//! Reads are positioned: a [`CACHED_BLOCKS`]-entry LRU holds decompressed chunks (the format's own blocks,
+//! or [`SOLID_CHUNK`] slices of a solid stream), and a solid stream is decoded forward from wherever the
+//! last read left it.
 //!
-//! Reads are positioned: a 4.5 GB `.ncz` is never expanded to disk nor held in RAM.  A
-//! [`CACHED_BLOCKS`]-entry LRU holds decompressed chunks — the format's own blocks in `NCZBLOCK`
-//! mode, fixed [`SOLID_CHUNK`] slices of the stream in solid mode — and a solid stream is decoded
-//! forward from wherever the last read left it, restarting only on a backward seek.
+//! A backward seek in a solid stream restarts it from its first byte, which a base + update merge does all
+//! the time (1 to 4 MB/s, hours for one image). So the **first** one turns on a spill ([`Spill`]): every
+//! slice decoded from then on is also written to an unlinked temporary file, which later backward seeks
+//! read. It is only taken when the volume has twice the stream plus [`SPILL_MARGIN`] free; without it the
+//! restarts are kept: slower, never wrong. `HC_VFS_NCZ_SPILL=0` turns it off, `HC_VFS_NCZ_SPILL_DIR` names
+//! its directory.
 //!
-//! A base + update merge reads the base wherever the update's indirect tree points, often
-//! backwards: each of those restarts decoded the stream from its first byte again (measured on a
-//! 7 GB base merged with a 20 GB update: 1 to 4 MB/s, hours for one image).  So the **first**
-//! backward seek turns on a spill ([`Spill`]): the stream restarts once more, and every slice it
-//! decodes from then on is also written to an unlinked temporary file; a later backward seek reads
-//! that file instead of restarting.  The spill is only taken when the volume has twice the stream
-//! plus [`SPILL_MARGIN`] free (the image being written needs room too); without that room, or after
-//! a failed spill write, the old restart is kept: slower, never wrong.
-//! `HC_VFS_NCZ_SPILL=0` turns it off, `HC_VFS_NCZ_SPILL_DIR` names its directory (default: the
-//! system's temporary directory).
+//! A caller about to read one long span once, and to keep it itself (a RomFS written to its image), says
+//! so with [`Ncz::keep_except`]: only the slices **around** that span are then kept.
 
+use crate::sparse::env_flag;
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 /// The stored NCA header: everything before the section table.
 pub const HEADER_LEN: usize = 0x4000;
@@ -96,8 +74,7 @@ const BLOCK_MAGIC: [u8; 8] = *b"NCZBLOCK";
 const BLOCK_HEADER: usize = 24;
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// A block is `2^exponent` bytes.  The format's writers stay in 14..=26; the reader accepts
-/// 12..=28 (the C reference next to this crate, `app/c/nsz_decompress.c`, uses 12) and refuses
-/// anything that would make one block larger than 256 MiB.
+/// 12..=28 and refuses anything that would make one block larger than 256 MiB.
 const MIN_EXP: u8 = 12;
 const MAX_EXP: u8 = 28;
 /// The in-memory block table (16 bytes per block) is refused past this: 16 Mi blocks, 64 GiB of
@@ -211,12 +188,6 @@ impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
     }
-}
-
-/// Whether a value of [`ALLOW_UNTESTED_NCZBLOCK_ENV`] means "yes": anything but empty, `0` or
-/// `false` (the same rule as the sparse opt-in, [`crate::sparse::env_flag`]).
-pub fn env_flag(value: &str) -> bool {
-    crate::sparse::env_flag(value)
 }
 
 /// Whether the environment opts in (`HC_VFS_ALLOW_UNTESTED_NCZBLOCK=1`).  The only place the
@@ -343,6 +314,151 @@ pub struct Ncz {
     len: u64,
     body: Body,
     state: Mutex<State>,
+    /// A block body only: the cache shared with other readers of the same containers, and this
+    /// entry's container among them ([`Ncz::share_blocks`]).
+    shared: OnceLock<(Arc<SharedBlocks>, u32)>,
+}
+
+/// Which block: the container among those of one [`SharedBlocks`], the entry's offset in it, and
+/// the block's index.
+type BlockKey = (u32, u64, u64);
+
+/// The decompressed `NCZBLOCK` blocks that several readers of the same containers share.
+/// [`crate::direct`]'s workers each open the container themselves, and their 256 KiB jobs cut one
+/// 1 MiB block in four: each worker inflated the whole block for its own slice.  Here a block is
+/// inflated once, by whoever asks first; the lock is not held while it inflates, and the others who
+/// want that block wait for it.
+#[derive(Default)]
+pub(crate) struct SharedBlocks {
+    shelf: Mutex<Shelf>,
+    /// How many readers share it: it holds what their private caches held together,
+    /// [`CACHED_BLOCKS`] blocks and [`MAX_CACHE_BYTES`] each.  0: nothing is shared (yet).
+    readers: AtomicUsize,
+    #[cfg(test)]
+    pub(crate) inflated: std::sync::atomic::AtomicU64,
+}
+
+#[derive(Default)]
+struct Shelf {
+    /// The blocks held, and when each was last asked for.
+    blocks: Vec<(BlockKey, Arc<Vec<u8>>, u64)>,
+    /// The blocks being inflated.
+    flights: HashMap<BlockKey, Arc<Flight>>,
+    tick: u64,
+}
+
+/// One block being inflated.  `done` stays `None` until it is over, then holds the block, or
+/// `None` when it failed or was given up.
+#[derive(Default)]
+struct Flight {
+    done: Mutex<Option<Option<Arc<Vec<u8>>>>>,
+    over: Condvar,
+}
+
+/// Ends a flight however its inflate ends (success, error or unwinding), so no waiter stays asleep.
+struct Landing<'a> {
+    cache: &'a SharedBlocks,
+    key: BlockKey,
+    flight: Arc<Flight>,
+    block: Option<Arc<Vec<u8>>>,
+}
+
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        let readers = self.cache.readers.load(Ordering::Relaxed);
+        let mut shelf = locked(&self.cache.shelf);
+        shelf.flights.remove(&self.key);
+        if let Some(block) = &self.block {
+            shelf.put(self.key, block.clone(), readers);
+        }
+        drop(shelf);
+        *locked(&self.flight.done) = Some(self.block.take());
+        self.flight.over.notify_all();
+    }
+}
+
+impl Shelf {
+    /// Keeps `block`, the least recently used ones making room: the bounds of a private cache
+    /// ([`Ncz::chunk`]) times the readers, and one block at most when it is past
+    /// [`MAX_CACHED_BLOCK`].
+    fn put(&mut self, key: BlockKey, block: Arc<Vec<u8>>, readers: usize) {
+        if block.len() > MAX_CACHED_BLOCK {
+            self.blocks.clear();
+        } else {
+            let mut bytes: usize = self.blocks.iter().map(|b| b.1.len()).sum();
+            while !self.blocks.is_empty()
+                && (self.blocks.len() >= readers.saturating_mul(CACHED_BLOCKS)
+                    || bytes.saturating_add(block.len()) > readers.saturating_mul(MAX_CACHE_BYTES))
+            {
+                let oldest = (0..self.blocks.len())
+                    .min_by_key(|&i| self.blocks[i].2)
+                    .unwrap_or(0);
+                bytes = bytes.saturating_sub(self.blocks.swap_remove(oldest).1.len());
+            }
+        }
+        self.tick += 1;
+        self.blocks.push((key, block, self.tick));
+    }
+}
+
+impl SharedBlocks {
+    /// Turns sharing on for `readers` readers.
+    pub(crate) fn set_readers(&self, readers: usize) {
+        self.readers.store(readers, Ordering::Relaxed);
+    }
+
+    /// Lets go of every block held (a memory warning); returns their bytes.  A block being inflated is not touched: its readers get it, and it is kept as any other.
+    pub(crate) fn clear(&self) -> u64 {
+        let held = std::mem::take(&mut locked(&self.shelf).blocks);
+        held.iter().map(|b| b.1.len() as u64).sum()
+    }
+
+    /// The block `key`: held, or being inflated by another reader and waited for, or inflated here
+    /// with `inflate`.  A reader that waited for an inflate that failed tries for itself, and so
+    /// reports its own error.
+    fn block(
+        &self,
+        key: BlockKey,
+        inflate: impl FnOnce() -> Result<Vec<u8>, Error>,
+    ) -> Result<Arc<Vec<u8>>, Error> {
+        let flight = loop {
+            let mut shelf = locked(&self.shelf);
+            shelf.tick += 1;
+            let tick = shelf.tick;
+            if let Some(held) = shelf.blocks.iter_mut().find(|b| b.0 == key) {
+                held.2 = tick;
+                return Ok(held.1.clone());
+            }
+            let Some(other) = shelf.flights.get(&key).cloned() else {
+                let flight = Arc::<Flight>::default();
+                shelf.flights.insert(key, flight.clone());
+                break flight;
+            };
+            drop(shelf);
+            let done = other
+                .over
+                .wait_while(locked(&other.done), |done| done.is_none())
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(Some(block)) = &*done {
+                return Ok(block.clone());
+            }
+        };
+        let mut landing = Landing {
+            cache: self,
+            key,
+            flight,
+            block: None,
+        };
+        #[cfg(test)]
+        self.inflated.fetch_add(1, Ordering::Relaxed);
+        let block = Arc::new(inflate()?);
+        landing.block = Some(block.clone());
+        Ok(block)
+    }
 }
 
 #[derive(Debug)]
@@ -409,22 +525,25 @@ struct State {
 
 /// A solid stream's decoded slices, on disk: slice `i` at `i * SOLID_CHUNK` of an unlinked file
 /// (it disappears with the handle, whatever ends the process).  Written in order, as the decoder
-/// produces them, so `0..upto` is always whole.
+/// produces them, so `0..upto` is always whole, but for the slices of `hole`, which are never
+/// written (the file is sparse there): the caller keeps those itself ([`Ncz::keep_except`]).
 struct Spill {
     file: File,
     upto: u64,
+    hole: Range<u64>,
 }
 
 impl Spill {
-    /// A spill for a `stream`-byte stream, or `None`: turned off, no room, or no file.
-    fn open(stream: u64) -> Option<Spill> {
+    /// A spill of `bytes` decoded bytes (the stream less its `hole`), or `None`: turned off, no
+    /// room, or no file.
+    fn open(bytes: u64, hole: Range<u64>) -> Option<Spill> {
         if std::env::var(SPILL_ENV).is_ok_and(|v| !env_flag(&v)) {
             return None;
         }
         let dir = std::env::var_os(SPILL_DIR_ENV)
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
-        let need = stream.saturating_mul(2).saturating_add(SPILL_MARGIN);
+        let need = bytes.saturating_mul(2).saturating_add(SPILL_MARGIN);
         if free_bytes(&dir).is_none_or(|free| free < need) {
             return None;
         }
@@ -445,7 +564,16 @@ impl Spill {
             let _ = std::fs::remove_file(&path);
             return None;
         }
-        Some(Spill { file, upto: 0 })
+        Some(Spill {
+            file,
+            upto: 0,
+            hole,
+        })
+    }
+
+    /// Whether slice `index` can be read back.
+    fn holds(&self, index: u64) -> bool {
+        index < self.upto && !self.hole.contains(&index)
     }
 }
 
@@ -575,11 +703,12 @@ impl Ncz {
             });
         }
 
-        // The spans must tile the NCA contiguously. Most NCAs start their first section at 0x4000,
-        // but small NCAs (especially DLC `.nsz`/`.xcz`, C2-C-2.36) start at 0xC00 (right after the
-        // 0xC00-byte NCA header). Bytes 0x0000..0x4000 are stored uncompressed at the front of the
-        // `.ncz`, so any section overlap in [0xC00..0x4000) is still encrypted on disk and must be
-        // decrypted here so `read_at` always returns plaintext section bytes across the 0x4000 seam.
+        // The spans must tile the NCA contiguously. Small NCAs (DLC) start their first section at
+        // 0xC00, right after the NCA header. Bytes 0x0000..0x4000 are stored as they were, so a
+        // section part in [0xC00..0x4000) is still encrypted and is decrypted here: `read_at` always
+        // returns plaintext across the 0x4000 seam. `nsz` stores a BKTR section as one table entry
+        // per subsection, each with its own counter and plain AES-CTR. What cannot be undone here is
+        // refused.
         let mut spans = sections.clone();
         spans.sort_by_key(|s| s.offset);
         let start = spans[0].offset;
@@ -612,7 +741,10 @@ impl Ncz {
             }
             let slice_start = s.offset as usize;
             let slice_end = s.offset.saturating_add(s.size).min(HEADER_LEN as u64) as usize;
-            if slice_start < slice_end && s.crypto == Crypto::Ctr {
+            if slice_start >= slice_end || s.crypto == Crypto::None {
+                continue;
+            }
+            if matches!(s.crypto, Crypto::Ctr | Crypto::Bktr) {
                 let upper = u64::from_be_bytes(s.counter[..8].try_into().unwrap());
                 let aligned = (s.offset / 0x10) * 0x10;
                 let skip = (s.offset - aligned) as usize;
@@ -635,6 +767,12 @@ impl Ncz {
                         &mut header[slice_start..slice_end],
                     );
                 }
+            } else {
+                return Err(Error::Inconsistent(format!(
+                    "section 0x{:x} chiffrée en {} sous 0x{HEADER_LEN:x} : l'en-tête ne peut pas être déchiffré",
+                    s.offset,
+                    s.crypto.label()
+                )));
             }
         }
 
@@ -773,6 +911,7 @@ impl Ncz {
                 spill_tried: false,
                 restarts: 0,
             }),
+            shared: OnceLock::new(),
         })
     }
 
@@ -783,11 +922,6 @@ impl Ncz {
 
     pub fn is_empty(&self) -> bool {
         self.len == 0
-    }
-
-    /// The entry's stored length in the container.
-    pub fn stored_len(&self) -> u64 {
-        self.size
     }
 
     pub fn sections(&self) -> &[Section] {
@@ -835,14 +969,73 @@ impl Ncz {
                 let (index, within) = self.chunk_of(stream_at);
                 let len = self.chunk_len(index);
                 let n = ((len - within) as usize).min(buf.len() - done);
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let data = self.chunk(&mut state, index)?;
                 let from = within as usize;
-                buf[done..done + n].copy_from_slice(&data[from..from + n]);
+                let shared = self
+                    .shared
+                    .get()
+                    .filter(|(cache, _)| cache.readers.load(Ordering::Relaxed) > 0);
+                if let Some((cache, container)) = shared {
+                    // what this reader kept on its own before it shared goes: the shared cache
+                    // replaces the private one
+                    locked(&self.state).slots = Vec::new();
+                    let data = cache.block((*container, self.base, index), || {
+                        self.inflate_block(&mut locked(&self.state).inflate, index)
+                    })?;
+                    buf[done..done + n].copy_from_slice(&data[from..from + n]);
+                } else {
+                    let mut state = locked(&self.state);
+                    let data = self.chunk(&mut state, index)?;
+                    buf[done..done + n].copy_from_slice(&data[from..from + n]);
+                }
                 done += n;
             }
         }
         Ok(())
+    }
+
+    /// Serves this entry's blocks from `cache`, shared with the other readers of the same
+    /// containers once [`SharedBlocks::set_readers`] turns it on; `container` tells those
+    /// containers apart.  Nothing for a solid body, whose decoder keeps its own position.
+    pub(crate) fn share_blocks(&self, cache: &Arc<SharedBlocks>, container: u32) {
+        if matches!(self.body, Body::Blocks { .. }) {
+            let _ = self.shared.set((cache.clone(), container));
+        }
+    }
+
+    /// Block `index` of a block body, read and decompressed.
+    fn inflate_block(
+        &self,
+        inflate: &mut Option<zstd::bulk::Decompressor<'static>>,
+        index: u64,
+    ) -> Result<Vec<u8>, Error> {
+        let Body::Blocks {
+            blocks, data_at, ..
+        } = &self.body
+        else {
+            return Err(Error::Inconsistent("corps sans blocs".into()));
+        };
+        let (stored, at) = blocks[index as usize];
+        let want = self.chunk_len(index);
+        let mut src = vec![0u8; stored as usize];
+        self.file.read_exact_at(&mut src, data_at + at)?;
+        if u64::from(stored) == want {
+            // A block that is not smaller than what it must produce was stored as it is.
+            return Ok(src);
+        }
+        let mut out = vec![0u8; want as usize];
+        let inf = match inflate {
+            Some(d) => d,
+            None => inflate.insert(zstd::bulk::Decompressor::new()?),
+        };
+        let got = inf
+            .decompress_to_buffer(&src, &mut out)
+            .map_err(|e| Error::Zstd(e.to_string()))?;
+        if got as u64 != want {
+            return Err(Error::Zstd(format!(
+                "bloc {index}: {got} octets décompressés, {want} attendus"
+            )));
+        }
+        Ok(out)
     }
 
     /// The chunk holding `stream_at`, and the offset inside it.
@@ -889,40 +1082,7 @@ impl Ncz {
             return Ok(&state.slots[i].data);
         }
         let data = match &self.body {
-            Body::Blocks {
-                block_size,
-                blocks,
-                data_at,
-                ..
-            } => {
-                let (stored, at) = blocks[index as usize];
-                let want = if index as usize + 1 == blocks.len() {
-                    self.stream_len() - block_size * index
-                } else {
-                    *block_size
-                };
-                let mut src = vec![0u8; stored as usize];
-                self.file.read_exact_at(&mut src, data_at + at)?;
-                if u64::from(stored) == want {
-                    // A block that is not smaller than what it must produce was stored as it is.
-                    src
-                } else {
-                    let mut out = vec![0u8; want as usize];
-                    let inf = match state.inflate.as_mut() {
-                        Some(d) => d,
-                        None => state.inflate.insert(zstd::bulk::Decompressor::new()?),
-                    };
-                    let got = inf
-                        .decompress_to_buffer(&src, &mut out)
-                        .map_err(|e| Error::Zstd(e.to_string()))?;
-                    if got as u64 != want {
-                        return Err(Error::Zstd(format!(
-                            "bloc {index}: {got} octets décompressés, {want} attendus"
-                        )));
-                    }
-                    out
-                }
-            }
+            Body::Blocks { .. } => self.inflate_block(&mut state.inflate, index)?,
             Body::Solid { at, stream } => {
                 let mut out = vec![0u8; self.chunk_len(index) as usize];
                 self.solid_chunk(state, *at, *stream, index, &mut out)?;
@@ -970,7 +1130,7 @@ impl Ncz {
         out: &mut [u8],
     ) -> Result<(), Error> {
         if let Some(sp) = state.spill.as_ref()
-            && index < sp.upto
+            && sp.holds(index)
         {
             // Already decoded once: read back, no restart.
             sp.file
@@ -979,9 +1139,10 @@ impl Ncz {
             return Ok(());
         }
         if state.stream.is_some() && state.next > index && !state.spill_tried {
-            // The first backward seek: from now on what is decoded is kept.
+            // The first backward seek (or the first one into a hole): from now on what is decoded is
+            // kept, all of it.
             state.spill_tried = true;
-            state.spill = Spill::open(stream);
+            state.spill = Spill::open(stream, 0..0);
             state.stream = None;
         }
         if state.stream.is_none() || state.next > index {
@@ -1061,14 +1222,38 @@ impl Ncz {
         if sp.upto != next {
             return;
         }
-        if sp
-            .file
-            .write_all_at(data, next * SOLID_CHUNK as u64)
-            .is_ok()
+        if sp.hole.contains(&next)
+            || sp
+                .file
+                .write_all_at(data, next * SOLID_CHUNK as u64)
+                .is_ok()
         {
             sp.upto = next + 1;
         } else {
             state.spill = None;
+        }
+    }
+
+    /// Says that the NCA's bytes `span` are about to be read once, front to back, by a caller that
+    /// keeps them itself: every slice of a solid stream **outside** them (and the two at its edges) is
+    /// kept on disk as it is decoded, so what lies before or after can then be read in any order at no
+    /// cost. A read back inside `span` still answers right, by a restart. Nothing for a block body.
+    pub fn keep_except(&self, span: Range<u64>) {
+        let Body::Solid { stream, .. } = self.body else {
+            return;
+        };
+        let slice = |at: u64| at.saturating_sub(HEADER_LEN as u64) / SOLID_CHUNK as u64;
+        let hole = slice(span.start) + 1..slice(span.end.min(self.len));
+        let skipped = hole.end.saturating_sub(hole.start) * SOLID_CHUNK as u64;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.spill.is_some() {
+            return;
+        }
+        state.spill = Spill::open(stream.saturating_sub(skipped), hole);
+        if state.spill.is_some() {
+            // what was decoded before this call was not kept: the decoder starts again (the head of an
+            // image is a few MiB into its stream)
+            state.stream = None;
         }
     }
 
@@ -1079,15 +1264,6 @@ impl Ncz {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .restarts
-    }
-
-    /// Whether a solid stream keeps its decoded slices on disk ([`Spill`]).
-    pub fn spilling(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .spill
-            .is_some()
     }
 }
 
@@ -1189,6 +1365,85 @@ mod tests {
         (p, n)
     }
 
+    /// A reader that waits for another's inflate is woken by its success, and by its failure
+    /// (an error or a panic), after which it inflates for itself; another block is not held up.
+    #[test]
+    fn a_waiter_on_a_shared_block_is_always_woken() {
+        let fail = || Err(Error::Zstd("abimé".into()));
+        for how in ["ok", "error", "panic"] {
+            let cache = Arc::new(SharedBlocks::default());
+            cache.set_readers(2);
+            let key = (0, 0, 7);
+            let (inside, entered) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let first = {
+                let cache = cache.clone();
+                std::thread::spawn(move || {
+                    cache
+                        .block(key, || {
+                            inside.send(()).unwrap();
+                            released.recv().unwrap();
+                            match how {
+                                "ok" => Ok(vec![1u8; 8]),
+                                "error" => fail(),
+                                _ => panic!("an inflate that unwinds"),
+                            }
+                        })
+                        .map(|b| b.to_vec())
+                        .is_ok()
+                })
+            };
+            entered.recv().unwrap();
+            // the lock is not held while a block inflates
+            assert_eq!(
+                *cache.block((0, 0, 8), || Ok(vec![3u8; 8])).unwrap(),
+                [3; 8]
+            );
+            let second = {
+                let cache = cache.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let got = cache.block(key, || Ok(vec![2u8; 8]));
+                    tx.send(got.unwrap().to_vec()).unwrap();
+                });
+                rx
+            };
+            // until the second reader holds the flight too (the map, the first reader and it)
+            while locked(&cache.shelf)
+                .flights
+                .get(&key)
+                .is_some_and(|f| Arc::strong_count(f) < 3)
+            {
+                std::thread::yield_now();
+            }
+            release.send(()).unwrap();
+            let got = second
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .unwrap_or_else(|e| panic!("{how}: the waiter never woke ({e})"));
+            assert_eq!(got, [if how == "ok" { 1 } else { 2 }; 8], "{how}");
+            assert_eq!(first.join().ok(), (how != "panic").then_some(how == "ok"));
+            assert!(locked(&cache.shelf).flights.is_empty(), "{how}");
+        }
+    }
+
+    /// The shared cache holds what the private caches it replaces held together, no more.
+    #[test]
+    fn the_shared_blocks_are_bounded_by_their_readers() {
+        let cache = SharedBlocks::default();
+        cache.set_readers(2);
+        for i in 0..20u64 {
+            cache.block((0, 0, i), || Ok(vec![0u8; 16])).unwrap();
+        }
+        assert_eq!(locked(&cache.shelf).blocks.len(), 2 * CACHED_BLOCKS);
+        // the most recent are the ones kept
+        assert!(locked(&cache.shelf).blocks.iter().all(|b| b.0.2 >= 12));
+        // an oversized block stands alone
+        cache
+            .block((0, 0, 99), || Ok(vec![0u8; MAX_CACHED_BLOCK + 1]))
+            .unwrap();
+        assert_eq!(locked(&cache.shelf).blocks.len(), 1);
+    }
+
     #[test]
     fn a_solid_stream_reads_as_the_nca() {
         let body = payload(3 << 20);
@@ -1241,8 +1496,57 @@ mod tests {
             ncz.read_at(0x4000 + at as u64, &mut buf).unwrap();
             assert_eq!(&buf[..], &body[at..at + 0x800], "read {k} at slice {slice}");
         }
-        assert!(ncz.spilling(), "the temporary directory has room for 6 MiB");
+        assert!(
+            ncz.state.lock().unwrap().spill.is_some(),
+            "the temporary directory has room for 6 MiB"
+        );
         assert_eq!(ncz.solid_restarts(), 2, "the first decode, and one restart");
+        std::fs::remove_file(path).ok();
+    }
+
+    /// A span read once, front to back, is not kept; what lies around it is, and reads back in any
+    /// order without a restart.  A read back inside the span is right too: it costs the restart.
+    #[test]
+    fn the_slices_around_a_span_read_in_order_are_kept() {
+        let body = payload(12 << 20);
+        let mut entry = build(&[(0x4000, body.len() as u64)], &[], true);
+        entry.extend_from_slice(&zstd::bulk::compress(&body, 3).unwrap());
+        let (path, ncz) = open_bytes(&entry);
+        let check = |slice: usize| {
+            let at = (slice << 20) + 0x77;
+            let mut buf = vec![0u8; 0x900];
+            ncz.read_at(0x4000 + at as u64, &mut buf).unwrap();
+            assert_eq!(&buf[..], &body[at..at + 0x900], "slice {slice}");
+        };
+        check(1); // the span's own header, read before the span is announced
+        // slices 1 (its middle) to 8 (its middle): 2..=7 are the caller's
+        ncz.keep_except(0x4000 + (3 << 19)..0x4000 + (17 << 19));
+        for slice in 0..12 {
+            check(slice);
+        }
+        assert_eq!(ncz.solid_restarts(), 2, "the first read, then the one pass");
+        for slice in [0, 11, 1, 9, 8, 10, 0, 1, 9] {
+            check(slice);
+        }
+        assert_eq!(
+            ncz.solid_restarts(),
+            2,
+            "nothing around the span is decoded twice"
+        );
+        {
+            let state = ncz.state.lock().unwrap();
+            let sp = state.spill.as_ref().expect("room for 6 MiB");
+            assert_eq!((0..12).filter(|i| sp.holds(*i)).count(), 6);
+        }
+        check(4);
+        check(9);
+        check(2);
+        check(11);
+        assert_eq!(
+            ncz.solid_restarts(),
+            3,
+            "one restart, then the whole stream is kept"
+        );
         std::fs::remove_file(path).ok();
     }
 
@@ -1361,6 +1665,61 @@ mod tests {
         assert_eq!(&got[prefix_plain.len()..], &tail_plain[..]);
     }
 
+    /// An `.ncz` whose sections, all of crypto type `crypto`, start at 0xC00: `(offset, size, upper counter)` of each, the header
+    /// bytes under 0x4000 sealed with each one's own counter, as the original NCA holds them.
+    fn low_sections(crypto: u64, parts: &[(u64, u64, u64)], plain: &[u8]) -> Vec<u8> {
+        let key = [0xABu8; 16];
+        let mut raw = vec![0u8; HEADER_LEN];
+        raw[0xC00..].copy_from_slice(&plain[..HEADER_LEN - 0xC00]);
+        for &(offset, size, upper) in parts {
+            let end = (offset + size).min(HEADER_LEN as u64) as usize;
+            if (offset as usize) < end {
+                crate::ctr::Ctr::decrypt(&key, upper, offset, &mut raw[offset as usize..end]);
+            }
+        }
+        raw.extend_from_slice(b"NCZSECTN");
+        raw.extend_from_slice(&le64(parts.len() as u64));
+        for &(offset, size, upper) in parts {
+            raw.extend_from_slice(&le64(offset));
+            raw.extend_from_slice(&le64(size));
+            raw.extend_from_slice(&le64(crypto));
+            raw.extend_from_slice(&le64(0));
+            raw.extend_from_slice(&key);
+            raw.extend_from_slice(&upper.to_be_bytes());
+            raw.extend_from_slice(&[0; 8]);
+        }
+        raw.extend_from_slice(&zstd::bulk::compress(&plain[HEADER_LEN - 0xC00..], 1).unwrap());
+        raw
+    }
+
+    #[test]
+    fn bktr_subsections_under_0x4000_are_decrypted_like_ctr_ones() {
+        let plain = payload(HEADER_LEN - 0xC00 + 0x2000);
+        let total = plain.len() as u64;
+        // two subsections under 0x4000, each with its own counter, the second running past the seam
+        let parts = [(0xC00, 0x1400, 7), (0x2000, total - 0x1400, 8)];
+        let (p, ncz) = open_bytes(&low_sections(4, &parts, &plain));
+        let _ = std::fs::remove_file(&p);
+        let mut got = vec![0u8; plain.len()];
+        ncz.read_at(0xC00, &mut got).unwrap();
+        assert!(got == plain);
+    }
+
+    #[test]
+    fn a_header_section_that_cannot_be_decrypted_is_refused() {
+        let plain = payload(HEADER_LEN - 0xC00 + 0x2000);
+        let parts = [(0xC00, plain.len() as u64, 7)];
+        for crypto in [2u64, 0, 9] {
+            let e = open_bytes_try(&low_sections(crypto, &parts, &plain)).unwrap_err();
+            assert!(
+                matches!(&e, Error::Inconsistent(m) if m.contains("0x4000")),
+                "crypto {crypto}: {e}"
+            );
+        }
+        // a plain section there is read as it is stored
+        open_bytes_try(&low_sections(1, &parts, &plain)).unwrap();
+    }
+
     fn open_bytes_try(bytes: &[u8]) -> Result<(), Error> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -1477,7 +1836,6 @@ mod tests {
             true,
         )
         .unwrap();
-        assert_eq!(ncz.stored_len(), entry.len() as u64);
         let mut all = vec![0u8; body.len()];
         ncz.read_at(0x4000, &mut all).unwrap();
         assert_eq!(all, body);
@@ -1539,12 +1897,6 @@ mod tests {
             );
             assert!(err.to_string().contains(magic), "{err}");
         }
-    }
-
-    #[test]
-    fn the_env_flag_reads_like_the_sparse_one() {
-        assert!(env_flag("1") && env_flag("yes") && env_flag(" true "));
-        assert!(!env_flag("") && !env_flag("0") && !env_flag("FALSE"));
     }
 
     /// A hand-built NCZBLOCK header, so a single wrong number can be isolated.

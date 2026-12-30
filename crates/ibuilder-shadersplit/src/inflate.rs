@@ -18,10 +18,10 @@ pub enum Wrap {
     Raw,
 }
 
-/// The most ONE decode of an archive member may produce when its caller asks for no limit (review r2, 4.1). The size a container announces is the file's word (a `u32`: up to 4 GiB) and a
-/// truthful decompression bomb costs about TWICE its size in memory (measured: 1.25 GiB out of a 1.3 MB zlib stream or a 41 KB zstd frame -> 2.1-2.2 GB RSS; the phone is killed at ~3.3 GiB).
-/// No real shader cache, archive member or library comes near 1 GiB. Past it a decode is an error that names this number, not a process killed for memory. Under it nothing changes:
-/// `max_out == None` and `max_out == Some(MAX_DECODED + 1)` give the same bytes. (The engine's Python has no cap; only a file that would need more than 1 GiB behaves differently.)
+/// The most ONE decode of an archive member may produce when its caller asks for no limit. The size a container announces is the file's word (up to 4 GiB) and
+/// a truthful decompression bomb costs about TWICE its size in memory (the phone is killed at ~3.3 GiB); no real shader cache, archive member or library comes
+/// near 1 GiB. Past it a decode is an error that names this number. Under it nothing changes: `max_out == None` and `max_out == Some(MAX_DECODED + 1)` give the
+/// same bytes. (The engine's Python has no cap.)
 pub const MAX_DECODED: usize = 1 << 30;
 
 /// The error of a decode that passed [`MAX_DECODED`] (or the `cap` a test passes)
@@ -128,7 +128,10 @@ pub fn run_as_zlib(data: &[u8], wrap: Wrap, max_out: Option<usize>) -> Result<In
     match run(data, wrap, max_out) {
         Ok(r) if r.eof => Ok(r),
         // a stream that did not end (cut, or stopped at `max_out`): zlib may have found an error the fast decoder did not reach
-        Ok(_) => zlib_model(data, wrap, max_out),
+        Ok(r) => {
+            drop(r); // before the second decoding: never two copies
+            zlib_model(data, wrap, max_out)
+        }
         Err(e) if e.starts_with("Error -3") => zlib_model(data, wrap, max_out),
         Err(e) => Err(e),
     }

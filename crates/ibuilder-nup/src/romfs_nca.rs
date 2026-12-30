@@ -1,22 +1,14 @@
-//! DirectArchive for `.nsp` / `.xci` (and a block-mode `.nsz`): a **DMROMFS2** image whose data stays
-//! in the container, plus a **`DMSRC002`** sidecar that says how to read it back.
+//! DirectArchive for `.nsp` / `.xci` (and a block-mode `.nsz`): a **DMROMFS2** image whose data stays in the container,
+//! plus a **`DMSRC002`** sidecar that says how to read it back.
 //!
-//! [`crate::romfs_src`] (`DMSRC001`) maps each file of a `.nup` to a raw extent of the container, so
-//! the host serves a guest read with one `pread`.  An NCA's RomFS has no such extent: it is AES-CTR,
-//! often LZ4-stored, may be sparse, and an update superposes it on its base.  So a `DMSRC002`
-//! segment maps an image range to an offset in the **logical RomFS stream** (what `RomFS.img`
-//! would hold: decrypted, decompressed, merged) of the programme of a container, and the host reads
-//! it through the app's file-system seam (`contracts/hyper_abi.h`, `hyper_fs_ops_t`), which
-//! [`Mount`] implements with `hc_vfs::direct`.  The engine never sees a key.
+//! An NCA's RomFS has no raw extent as a `.nup`'s files do ([`crate::romfs_src`]): it is AES-CTR, often LZ4-stored, may be
+//! sparse, and an update superposes it on its base. So a segment maps an image range to an offset in the **logical RomFS
+//! stream** (what `RomFS.img` would hold), which the host reads through the app's file-system seam
+//! (`contracts/hyper_abi.h`, `hyper_fs_ops_t`): [`Mount`], over `hc_vfs::direct`. The engine never sees a key.
 //!
-//! # The image
-//!
-//! The DMROMFS1 layout the host already reads (`crate::romfs`): header, data region, index.  Its
-//! data region is a **hole** (a sparse file: only the header and the index are written) and each
-//! file's image offset is `32 + its offset in the logical RomFS`, so one segment covers the whole
-//! image: `image [32, 32 + len) -> logical [0, len)`.  The index is built from the RomFS's own
-//! directory and file tables (empty directories included), children sorted by name bytes and
-//! numbered breadth-first, as the host requires.
+//! The image has the DMROMFS1 layout (`crate::romfs`), its data region a **hole**, and each file's image offset is `32 +
+//! its offset in the logical RomFS`: one segment covers it all, `image [32, 32 + len) -> logical [0, len)`. The index comes
+//! from the RomFS's own tables, children sorted by name bytes and numbered breadth-first, as the host requires.
 //!
 //! # The sidecar (`<image>.src`, little-endian)
 //!
@@ -33,15 +25,10 @@
 //!        bit 3 add-on content (DLC): the title id is the DLC's own, the programme NCA string names its Data NCA, no update
 //! ```
 //!
-//! **Paths are relative to Documents**, never absolute: the same rule and the same root as
-//! `DMSRC001` ([`crate::romfs_src::documents_root`]: `IBUILDER_DOCS_ROOT`, else `$HOME/Documents`).
-//! A container outside the root is refused when the descriptor is written, an absolute or climbing
-//! path when it is read.  A mount re-checks the identity the sidecar records (title, NCA names,
-//! flags, length) and the SHA-256 of the RomFS tables before serving a byte, so a container
-//! replaced by another version is refused instead of being read through the wrong index.
-//!
-//! **No key is stored.**  The sidecar holds paths, names, lengths and a hash of public tables;
-//! `prod.keys` stays with the app and is handed to the mount at open.
+//! **Paths are relative to Documents**, never absolute ([`crate::romfs_src::documents_root`]). A mount re-checks the
+//! identity the sidecar records (title, NCA names, flags, length) and the SHA-256 of the RomFS tables before serving a
+//! byte, so a container replaced by another version is refused. **No key is stored**: `prod.keys` is handed to the mount at
+//! open.
 
 use crate::error::{Error, Result, bail};
 use crate::romfs::{ENT_SIZE, Entry, HEAD_SIZE, layout};
@@ -627,17 +614,6 @@ pub fn write_aoc_descriptor(
     write_descriptor_for(root, container, Target::Aoc(title_id), keys, image, opts)
 }
 
-/// [`write_aoc_descriptor`] against [`documents_root`].
-pub fn write_aoc_descriptor_in_documents(
-    container: &Path,
-    title_id: u64,
-    keys: &Keys,
-    image: &Path,
-    opts: &DescriptorOptions<'_>,
-) -> Result<DescriptorReport> {
-    write_aoc_descriptor(&documents_root()?, container, title_id, keys, image, opts)
-}
-
 fn write_descriptor_for(
     root: &Path,
     container: &Path,
@@ -766,7 +742,7 @@ fn write_descriptor_for(
     let meta = std::fs::metadata(image)?;
     let report = DescriptorReport {
         image: image.to_path_buf(),
-        sidecar: src.clone(),
+        sidecar: src,
         identity: Identity { source, len },
         files,
         dirs,
@@ -806,6 +782,9 @@ pub fn write_descriptor_in_documents(
 
 // ---- the full image (no DirectArchive) ----------------------------------------------------------------------------
 
+/// A free-space probe (`ImageOptions::free_bytes`).
+pub type FreeProbe<'a> = &'a dyn Fn(&Path) -> Option<u64>;
+
 #[derive(Clone, Copy, Default)]
 pub struct ImageOptions<'a> {
     /// decoding threads (and as many copiers); 0: the machine's cores, at most 8
@@ -818,6 +797,8 @@ pub struct ImageOptions<'a> {
     pub cancelled: Option<&'a dyn Fn() -> bool>,
     /// the programme's title in a container of several applications (`hc_vfs::extract::Options::title`); `None`: what `extract` reads by default
     pub title: Option<u64>,
+    /// free bytes on the volume of a path, as `extract::Options::free_bytes` (default: `statvfs`)
+    pub free_bytes: Option<FreeProbe<'a>>,
 }
 
 #[derive(Debug, Clone)]
@@ -835,15 +816,10 @@ pub struct ImageReport {
 const COPY_CHUNK: usize = 1 << 20;
 
 /// Writes `image` as a **full DMROMFS1 image** of the programme of `container` (merged with `update` when given, the same path for
-/// a SuperXCI): what the engine's `nx_extract --romfs-image` produced for the C# app, the layout every reader of the chain and the
-/// host read.  Its index is [`write_descriptor`]'s, byte for byte except the magic (both are [`DmLayout`]): every file at
-/// `32 + its offset in the logical RomFS`, so a full image and a descriptor of the same container list the same files at the same
-/// offsets, and the data region is the logical RomFS stream itself (`hc_vfs::extract`'s `RomFS.img`, the Nintendo RomFS, shifted by
-/// the 32-byte header; its own header and tables sit between the files, unlisted).
-///
-/// The stream is read through `hc_vfs::direct` (several decoding threads, the AES and LZ4 work spread over them) and copied in
-/// 1 MiB chunks to their offsets: the image is never held in memory.  Written to `<image>.part`, renamed when complete; the
-/// container may live anywhere (no sidecar names it).
+/// a SuperXCI). Its index is [`write_descriptor`]'s except the magic (both are [`DmLayout`]), and the data region is the logical
+/// RomFS stream itself, shifted by the 32-byte header (its own header and tables sit between the files, unlisted). Copied in 1 MiB
+/// chunks by several decoding threads, written to `<image>.part` and renamed; the container may live anywhere (no sidecar names
+/// it).
 pub fn write_image(
     container: &Path,
     update: Option<&Path>,
@@ -870,6 +846,150 @@ pub fn write_image_with_progress(
         title: opts.title,
     };
     write_image_of(spec, keys, image, opts, progress)
+}
+
+/// The extraction's free-space check, before a byte of the image is written: its length and the margin. The old image stays until the new one
+/// replaces it, so it is not counted as free; a `.part` a killed run left is dropped first (it is written over anyway).
+fn check_room(image: &Path, part: &Path, len: u64, opts: &ImageOptions<'_>) -> Result<()> {
+    let _ = std::fs::remove_file(part);
+    let at = crate::extract::existing_ancestor(image);
+    let free = match opts.free_bytes {
+        Some(f) => f(&at),
+        None => crate::sys::free_bytes(&at),
+    };
+    let need = len.saturating_add(crate::extract::SPACE_MARGIN);
+    match free {
+        Some(have) if have < need => bail!(
+            "not enough space for {}: about {:.1} GB needed, {:.1} GB free",
+            image.display(),
+            need as f64 / (1u64 << 30) as f64,
+            have as f64 / (1u64 << 30) as f64
+        ),
+        _ => Ok(()),
+    }
+}
+
+/// [`write_image`] for a programme whose NCA is one zstd stream (a `.nsz` made without blocks), from its container already open and with no update. Such a
+/// stream only reads forward and a RomFS has its tables at its end, so the data goes first, in the stream's order and straight to its place in the image; the
+/// tables are then read back from that file. `c` keeps the rest of the stream as it goes by ([`LogicalRomFs::begin_in_order`]), for the ExeFS extracted next.
+///
+/// `Ok(None)`, with nothing written: not such a programme, or one that does not open (the extraction that follows says why).
+pub fn write_image_in_order(
+    c: &Opened,
+    keys: &Keys,
+    image: &Path,
+    opts: &ImageOptions<'_>,
+) -> Result<Option<ImageReport>> {
+    use std::sync::mpsc;
+    let cancelled = || opts.cancelled.is_some_and(|f| f());
+    if cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let quiet = Options {
+        allow_untested_ncz_envelope: opts.allow_untested_ncz_envelope,
+        title: opts.title,
+        ..Options::default()
+    };
+    let Ok(stream) = hx::logical_romfs(c, keys, &quiet) else {
+        return Ok(None);
+    };
+    if !stream.begin_in_order() {
+        return Ok(None);
+    }
+    let len = stream.len();
+    let identity = Identity {
+        source: stream.source().clone(),
+        len,
+    };
+    let data_end = (HEAD_SIZE as u64)
+        .checked_add(len)
+        .ok_or_else(|| Error::Msg(format!("RomFS: image length {len} overflows u64")))?;
+    let mut part = image.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
+    check_room(image, &part, data_end, opts)?;
+    if let Some(dir) = image.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part)?;
+    let r = (|| -> Result<DmLayout> {
+        // This thread decodes, the other one writes: two chunks at most wait between them.
+        std::thread::scope(|s| -> Result<()> {
+            let (full, chunks) = mpsc::sync_channel::<(u64, Vec<u8>)>(1);
+            let (done, spare) = mpsc::channel::<Vec<u8>>();
+            let file = &file;
+            let writer = s.spawn(move || -> std::io::Result<()> {
+                for (at, buf) in chunks {
+                    file.write_all_at(&buf, at)?;
+                    let _ = done.send(buf); // the reader may be over: its buffers go with it
+                }
+                Ok(())
+            });
+            let read = || -> Result<()> {
+                let mut at = HEAD_SIZE as u64;
+                while at < data_end {
+                    if cancelled() {
+                        return Err(Error::Cancelled);
+                    }
+                    // up to the next multiple of a chunk in the file, so every write but the first is aligned
+                    let end = (at / COPY_CHUNK as u64 + 1) * COPY_CHUNK as u64;
+                    let mut buf = spare.try_recv().unwrap_or_default();
+                    buf.resize((end.min(data_end) - at) as usize, 0);
+                    let rel = at - HEAD_SIZE as u64;
+                    stream
+                        .read_at(rel, &mut buf)
+                        .map_err(|e| Error::Msg(format!("RomFS at {rel:#x}: {e}")))?;
+                    let n = buf.len() as u64;
+                    if full.send((at, buf)).is_err() {
+                        break; // the writer stopped on an error, returned below
+                    }
+                    at += n;
+                }
+                Ok(())
+            };
+            let read = read();
+            drop(full);
+            writer
+                .join()
+                .map_err(|_| Error::Msg("RomFS: the writing thread died".into()))??;
+            read
+        })?;
+        let l = dm_layout(
+            &|off, buf| {
+                file.read_exact_at(buf, HEAD_SIZE as u64 + off)
+                    .map_err(|e| e.to_string())
+            },
+            len,
+        )?;
+        file.write_all_at(&l.idx, l.end)?;
+        file.write_all_at(&l.head, 0)?;
+        file.sync_all()?;
+        Ok(l)
+    })();
+    drop(file);
+    let l = match r.and_then(|l| {
+        std::fs::rename(&part, image)?;
+        Ok(l)
+    }) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    Ok(Some(ImageReport {
+        image: image.to_path_buf(),
+        identity,
+        files: l.files,
+        dirs: l.dirs,
+        image_len: l.end + l.idx.len() as u64,
+        threads: 1,
+    }))
 }
 
 /// Writes an empty valid DMROMFS1 image (root directory only, 0 files) atomically via `<image>.part`.
@@ -996,12 +1116,13 @@ fn write_image_of(
         end,
         ..
     } = dm_layout(&fill, len)?;
-    if let Some(dir) = image.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let mut part = image.as_os_str().to_owned();
     part.push(".part");
     let part = PathBuf::from(part);
+    check_room(image, &part, end + idx.len() as u64, opts)?;
+    if let Some(dir) = image.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let file = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -1370,12 +1491,7 @@ pub fn write_manifest(image: &Path, mount: &Mount, out: &Path, threads: usize) -
     }
     let mut text = String::new();
     for ((path, _, size), head) in files.iter().zip(heads) {
-        let hex: String = head
-            .into_inner()
-            .unwrap()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+        let hex = ibuilder_shadersplit::bytes::hex(&head.into_inner().unwrap());
         text.push_str(&format!("{path}\t{size}\t{hex}\n"));
     }
     let mut part = out.as_os_str().to_owned();
@@ -1759,6 +1875,195 @@ mod tests {
         let sc = read_sidecar(&r.sidecar).unwrap();
         assert_eq!(sc.flags & FLAG_MERGED, FLAG_MERGED);
         assert_eq!(sc.update.as_deref(), Some("update.nca"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Bytes no compressor shortens to nothing, different everywhere: a misplaced chunk shows.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 32) as u8 & 0x3F
+            })
+            .collect()
+    }
+
+    /// A programme of one zstd stream: its image is written by a single forward decode, the ExeFS behind it is then read (table, data, table again) without another one, and every
+    /// byte is what the two separate readers write.
+    #[test]
+    fn a_solid_nsz_is_written_in_the_order_of_its_stream() {
+        let root = tmp("in-order");
+        let main = noise(7, 6 << 20);
+        let rom = g::romfs(
+            &[
+                ("a/big.bin", noise(11, (5 << 20) + 123)),
+                ("a/empty", Vec::new()),
+                ("z.bin", noise(13, 3 << 20)),
+            ],
+            &["void"],
+        );
+        let last = g::program_nca_for_ncz_exefs_last(&main, &rom);
+        let first = g::program_nca_for_ncz(g::exefs(&main), &rom);
+        for (tag, nca) in [("exefs-last", last), ("exefs-first", first)] {
+            let nsz = root.join(format!("games/{tag}.nsz"));
+            std::fs::write(&nsz, g::pfs0(&[("prog.ncz", g::ncz(&nca, None))])).unwrap();
+            let keys = Arc::new(g::keys());
+            let mut opts = Options::default().without_romfs();
+            opts.verify_exefs = tag == "exefs-last";
+            // the oracle: two readers, each with its own container
+            let old = root.join(format!("{tag}-old"));
+            hx::extract_to_with(&nsz, &keys, &old, &opts).unwrap();
+            let o = ImageOptions::default();
+            let want = write_image(&nsz, None, keys.clone(), &old.join("RomFS.img"), &o).unwrap();
+
+            let c = Opened::open(&nsz, &keys, &opts).unwrap();
+            let new = root.join(format!("{tag}-new"));
+            let img = new.join("RomFS.img");
+            let got = write_image_in_order(&c, &keys, &img, &o)
+                .unwrap()
+                .expect("a solid programme");
+            assert_eq!(
+                (got.files, got.dirs, got.image_len, &got.identity),
+                (want.files, want.dirs, want.image_len, &want.identity)
+            );
+            hx::extract_opened_with(&c, &keys, &new, &opts).unwrap();
+            assert_eq!(
+                c.solid_restarts(),
+                2,
+                "{tag}: the image's header, then one pass"
+            );
+            for f in ["RomFS.img", "ExeFS/main", "ExeFS/main.npdm"] {
+                assert_eq!(
+                    sha(&std::fs::read(new.join(f)).unwrap()),
+                    sha(&std::fs::read(old.join(f)).unwrap()),
+                    "{tag}/{f}"
+                );
+            }
+            assert!(!new.join("RomFS.img.part").exists());
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Anything else is left to [`write_image`], untouched: random reads are free, or the image is not a run of the stream.
+    #[test]
+    fn only_a_solid_programme_is_written_in_the_order_of_its_stream() {
+        let root = tmp("in-order-not");
+        let (files, empty) = g::sample_files();
+        let rom = g::romfs(&files, &empty);
+        let nca = g::program_nca_for_ncz(g::exefs(b"MAIN"), &rom);
+        let cases = [
+            (
+                "plain.nsp",
+                "prog.nca",
+                g::program_nca(g::exefs(b"MAIN"), &rom),
+            ),
+            ("blocks.nsz", "prog.ncz", g::ncz(&nca, Some(14))),
+            (
+                "lz4.nsp",
+                "prog.nca",
+                g::compressed_program_nca(g::exefs(b"MAIN"), &rom, 0x4000),
+            ),
+        ];
+        for (name, entry, bytes) in cases {
+            let path = root.join("games").join(name);
+            std::fs::write(&path, g::pfs0(&[(entry, bytes)])).unwrap();
+            let c = Opened::open(&path, &g::keys(), &Options::default()).unwrap();
+            let img = root.join("out/RomFS.img");
+            let r = write_image_in_order(&c, &g::keys(), &img, &ImageOptions::default()).unwrap();
+            assert!(r.is_none() && !root.join("out").exists(), "{name}");
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Stopped half way or cut short, it leaves neither the image nor its `.part`, and an image already there stays as it was.
+    #[test]
+    fn an_image_cancelled_or_damaged_in_order_leaves_nothing() {
+        let root = tmp("in-order-stop");
+        let rom = g::romfs(&[("big.bin", noise(3, 9 << 20))], &[]);
+        let nca = g::program_nca_for_ncz_exefs_last(b"MAIN", &rom);
+        let ncz = g::ncz(&nca, None);
+        let nsz = root.join("games/solid.nsz");
+        std::fs::write(&nsz, g::pfs0(&[("prog.ncz", ncz.clone())])).unwrap();
+        let img = root.join("extract/RomFS.img");
+        std::fs::create_dir_all(root.join("extract")).unwrap();
+        std::fs::write(&img, b"earlier").unwrap();
+        let open = |p: &Path| Opened::open(p, &g::keys(), &Options::default()).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 4
+        };
+        let o = ImageOptions {
+            cancelled: Some(&cancelled),
+            ..Default::default()
+        };
+        let r = write_image_in_order(&open(&nsz), &g::keys(), &img, &o);
+        assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+        assert!(asked.get() > 4);
+
+        // the middle of the stream overwritten, over several zstd blocks: the frame no longer decodes
+        let mut bad = ncz;
+        let mid = bad.len() / 2;
+        bad[mid..mid + (1 << 20)].fill(0xFF);
+        let damaged = root.join("games/damaged.nsz");
+        std::fs::write(&damaged, g::pfs0(&[("prog.ncz", bad)])).unwrap();
+        let r = write_image_in_order(&open(&damaged), &g::keys(), &img, &ImageOptions::default());
+        assert!(
+            matches!(&r, Err(Error::Msg(m)) if m.contains("RomFS at")),
+            "{r:?}"
+        );
+        assert!(!root.join("extract/RomFS.img.part").exists());
+        assert_eq!(std::fs::read(&img).unwrap(), b"earlier");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_image_with_no_room_for_it_is_refused_before_anything_is_written() {
+        let root = tmp("no-room");
+        let rom = g::romfs(&[("big.bin", noise(3, 1 << 20))], &[]);
+        let solid = g::ncz(&g::program_nca_for_ncz_exefs_last(b"MAIN", &rom), None);
+        let nsz = root.join("games/solid.nsz");
+        std::fs::write(&nsz, g::pfs0(&[("prog.ncz", solid)])).unwrap();
+        let nsp = root.join("games/plain.nsp");
+        let plain = g::program_nca(g::exefs(b"MAIN"), &rom);
+        std::fs::write(&nsp, g::pfs0(&[("prog.nca", plain)])).unwrap();
+        let img = root.join("extract/RomFS.img");
+        let part = root.join("extract/RomFS.img.part");
+        let full = |_: &Path| Some(10u64 << 20);
+        let o = ImageOptions {
+            free_bytes: Some(&full),
+            ..Default::default()
+        };
+        let open = || Opened::open(&nsz, &g::keys(), &Options::default()).unwrap();
+        let refused = |r: Result<bool>| {
+            assert!(
+                matches!(&r, Err(Error::Msg(m)) if m.starts_with("not enough space for ")),
+                "{r:?}"
+            );
+        };
+        refused(write_image_in_order(&open(), &g::keys(), &img, &o).map(|r| r.is_some()));
+        refused(write_image(&nsp, None, Arc::new(g::keys()), &img, &o).map(|_| true));
+        assert!(!root.join("extract").exists(), "nothing was written");
+        // an image already there stays as it was
+        std::fs::create_dir_all(root.join("extract")).unwrap();
+        std::fs::write(&img, b"earlier").unwrap();
+        refused(write_image_in_order(&open(), &g::keys(), &img, &o).map(|r| r.is_some()));
+        refused(write_image(&nsp, None, Arc::new(g::keys()), &img, &o).map(|_| true));
+        assert_eq!(std::fs::read(&img).unwrap(), b"earlier");
+        assert!(!part.exists());
+        // with room, both are written
+        let room = |_: &Path| Some(u64::MAX);
+        let o = ImageOptions {
+            free_bytes: Some(&room),
+            ..Default::default()
+        };
+        write_image_in_order(&open(), &g::keys(), &img, &o)
+            .unwrap()
+            .expect("a solid programme");
+        write_image(&nsp, None, Arc::new(g::keys()), &img, &o).unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 

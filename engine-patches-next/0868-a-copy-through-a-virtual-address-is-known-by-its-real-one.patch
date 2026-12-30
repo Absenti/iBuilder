@@ -1,0 +1,148 @@
+# iBuilderNX (Claude) 2026-12-26: upstream seedds/nxnative 46ca2c91d: a buffer copy made through a virtual memory pool is also queued as a write of its physical bytes, exact instead of whole pages; small textures, uniforms and index ranges over them read memory before the copy had run and kept the old content.
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+index 880a11f..2dc9376 100644
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -6015,8 +6015,10 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
+     }
+     pthread_mutex_unlock(&g_vp_mu); return miss;
+ }
+-// Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look)
++// Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look).
++// run_buffer_range gets the bytes of [a, a+n) alone, not the rest of its first and last page
+ static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp);
++static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg);
+ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
+     int r = 0;
+     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
+@@ -6026,9 +6028,11 @@ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64
+         if (gen != ~0ull && e->gen > gen) { r = 1; break; }
+         if (!e->phys) continue;
+         if (e->shadow) { if (fn == run_written && e->wst > arg) { r = 1; break; } continue; }   // shadow copy: its own stamp, not under physical dirty protection
+-        if (rs && e->phys == re) { re += 0x1000; continue; }
++        uint64_t b = 0, k = 0x1000;
++        if (fn == run_buffer_range) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
++        if (rs && e->phys + b == re) { re += k - b; continue; }
+         if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
+-        rs = e->phys; re = rs + 0x1000;
++        rs = e->phys + b; re = e->phys + k;
+     }
+     if (!r && rs) r = fn(rs, (uint64_t)(re - rs), arg);
+     return r;
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index ed01d39..0a31a5e 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4063,8 +4063,7 @@ static int sbw_hits_exact(uint64_t lo, uint64_t hi) {
+ static void pend_reset(void) { g_nhw_sub = 0; g_npend =g_pend_over = g_nupd = g_npnode = g_nsbw = g_nsbw_w = g_sbw_over = 0; g_pend_lv = 0; if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
+ static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
+ static void trst_note_write(uint64_t dst, uint64_t n, int advance);
+-static int pend_add(uint64_t dst, uint64_t n, int kind) {
+-    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
++static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone: pend_backing runs under the sparse pools' lock, which trst_note_write can take
+     if (g_pend_over) return -1;
+     uint64_t last = dst + (n ? n : 1) - 1; int lv = 0;
+     while (lv < PEND_LV && (last >> pend_shift(lv)) - (dst >> pend_shift(lv)) >= PEND_SPAN) lv++;
+@@ -4077,6 +4076,16 @@ static int pend_add(uint64_t dst, uint64_t n, int kind) {
+     g_pend_lv |= 1u << lv;
+     g_pend_lo[e] = dst; g_pend_hi[e] = dst + n; g_pend_kind[e] = (uint8_t)kind; g_pend_upd[e] = 0; return g_npend++;
+ }
++static int pend_add(uint64_t dst, uint64_t n, int kind) {
++    vc_gpu_write(dst, n); drw_note(dst, n ? n : 1); trst_note_write(dst, n, 0);
++    return pend_put(dst, n, kind);
++}
++// The copy or fill queued last also writes the physical range [lo, lo + n). A write through a virtual mapping is queued under its virtual address, which a lookup by the ordinary address
++// of the same bytes (pkg_edges_clean) does not meet: queue the range under that address too, as a copy (a deferred copy's bytes sit in the update ring for its own address only)
++static void pend_backing(uint64_t lo, uint64_t n) {
++    int e = g_npend - 1;
++    if (e >= 0 && !(g_pend_lo[e] <= lo && lo + n <= g_pend_hi[e])) { vc_gpu_write(lo, n); pend_put(lo, n, MAX(g_pend_kind[e], 2)); }
++}
+ // Whether a lookup of [a, last] walks chains: it touches at most PEND_SPAN granules of every size in use (the finest decides). A wider one scans every entry instead
+ static int pend_chains(uint64_t a, uint64_t last) { if (!g_pend_lv) return 1; unsigned s = pend_shift(__builtin_ctz(g_pend_lv)); return (last >> s) - (a >> s) < PEND_SPAN; }
+ // The newest queued write overlapping [a, a+n): its index, -1 for none, -2 when it cannot be told (overflow)
+@@ -4853,6 +4862,7 @@ static void post_buffer_copy(uint64_t dst, uint64_t n) {
+ static void b2b_note(uint64_t dst, uint64_t n) {
+     if (!n) return;
+     uint64_t hi = dst + n;
++    pend_backing(dst, n);
+     if (g_b2b_pending_gen != g_cbgen) {
+         g_b2b_pending_gen = g_cbgen;
+         g_b2b_pending_lo = UINT64_MAX;
+diff --git a/dm/gfx/tests/t_sparse_copy.m b/dm/gfx/tests/t_sparse_copy.m
+index a5fedc4..7ff7e71 100644
+--- a/dm/gfx/tests/t_sparse_copy.m
++++ b/dm/gfx/tests/t_sparse_copy.m
+@@ -273,6 +273,65 @@ static void adjacent_pools(pool_t *virt) {
+     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa);
+     free(pair);
+ }
++// One copy over four 4 KB textures of one host page, whose uploads are compared by their edge bytes (pkg_edges_clean). The GPU is held until all four are looked up, so memory still has
++// the old bytes: a lookup that does not find the copy under the texture's own address finds them as uploaded and keeps the old picture
++static void shared_page(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cmem) {
++    const uint64_t vo = 0x700000, po = 0x140000, n = 0x4000;
++    CHECK(map(virt, phys, vo, po, n), "one host page of small textures mapped");
++    int uniforms = 0;
++    for (int k = 0; k < 8; k++) {
++        int by_virt = k & 1, later = k & 2, tex_virt = k & 4;
++        const uint32_t old = 0xff102030 + (uint32_t)k, copied = 0xff405060 + (uint32_t)k;   // colours of each round's own: its textures can take over the last round's uploads
++        dm_guest_write_prepare(pmem + po, n);
++        for (uint64_t i = 0; i < n; i += 4) { *(uint32_t *)(pmem + po + i) = old; *(uint32_t *)(cmem + 0x40000 + i) = copied; }
++        tex_t t[4]; id<MTLTexture> mt[4]; int before = 0, first = 0, after = 0;
++        for (int i = 0; i < 4; i++) {
++            t[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .has_layout = 1, .pool = tex_virt ? virt : phys, .off = (int64_t)((tex_virt ? vo : po) + (uint64_t)i * 0x1000)};
++            t[i].mem = (tex_virt ? virt->mem : pmem) + t[i].off;
++            t[i].d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 32, .height = 32, .depth = 1, .levels = 1, .samples = 1};
++            nvn_tex_layout(&t[i].d, &t[i].L); mtl_tex_cpu_written(&t[i]);
++            before |= host_not(&t[i], 0, 32, old);
++        }
++        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
++        rec_drain(); [g_q4 waitForEvent:gate value:1];
++        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
++            .a = {(uintptr_t)(cmem + 0x40000), by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po), n}, .end = {OP_END, sizeof(op_hdr)}};
++        mtl_exec((const uint8_t *)&ops);
++        if (later) { mtl_sub_commit(); mtl_sub_begin(); }
++        for (int i = 0; i < 4; i++) mt[i] = tex_mtl_all(&t[i]);
++        uint64_t gpu; const uint8_t *cpu; uniforms += ubp_get((uintptr_t)(pmem + po), (uintptr_t)(pmem + po) + 256, &gpu, &cpu);
++        gate.signaledValue = 1;
++        next_sub();
++        for (int i = 0; i < 4; i++) { first |= texture_not(mt[i], 0, 32, copied); after |= host_not(&t[i], 0, 32, copied); }
++        char label[200]; snprintf(label, sizeof label, "four %s textures in one host page show a copy through the %s address, looked up in %s submission", tex_virt ? "virtual" : "ordinary",
++                                  by_virt ? "virtual" : "ordinary", later ? "the next" : "its");
++        CHECK(!before && !first && !after, label);
++        for (int i = 0; i < 4; i++) mtl_tex_release(&t[i]);
++    }
++    CHECK(!uniforms, "no uniform copy is made from memory a copy through either address has yet to write");
++    // A copy of 64 bytes, through either address: the rest of its 4 KB page is not written, and an index range kept for those bytes is not trusted again
++    for (int by_virt = 0; by_virt < 2; by_virt++) {
++        const uint64_t at = (uint64_t)by_virt * 0x1000 + 0x100;
++        uint16_t *ix = (uint16_t *)(pmem + po + at), *from = (uint16_t *)(cmem + 0x40000);
++        dm_guest_write_prepare(ix, 64);
++        for (int i = 0; i < 32; i++) { ix[i] = (uint16_t)i; from[i] = (uint16_t)(100 + i); }
++        p_draw_idx di = {.itype = 1, .count = 32, .instances = 1, .ibuf = (uintptr_t)ix};
++        uint32_t mn = 0, mx = 0; int kept = ix_range(&di, &mn, &mx) && mx == 31;
++        id<MTLSharedEvent> gate = [g_dev newSharedEvent]; if (!gate) abort();
++        rec_drain(); [g_q4 waitForEvent:gate value:1];
++        struct { op_hdr c; uint64_t a[3]; op_hdr end; } ops = {.c = {OP_COPY_B2B, sizeof(op_hdr) + 24},
++            .a = {(uintptr_t)from, (by_virt ? (uintptr_t)(virt->mem + vo) : (uintptr_t)(pmem + po)) + at, 64}, .end = {OP_END, sizeof(op_hdr)}};
++        mtl_exec((const uint8_t *)&ops);
++        uint64_t gpu; const uint8_t *cpu; int beside = ubp_get((uintptr_t)ix + 0x700, (uintptr_t)ix + 0x800, &gpu, &cpu);
++        mtl_sub_commit(); mtl_sub_begin();
++        int held = ix_range(&di, &mn, &mx);
++        gate.signaledValue = 1;
++        next_sub();
++        CHECK(ix[0] == 100 && beside, by_virt ? "a uniform beside a short copy through the virtual address is copied" : "a uniform beside a short copy through the ordinary address is copied");
++        CHECK(kept && !held && (!ix_range(&di, &mn, &mx) || mn == 100), by_virt ? "a kept index range ends with a copy through the virtual address" : "a kept index range ends with a copy through the ordinary address");
++    }
++    CHECK(map(virt, NULL, vo, 0, n), "the page of small textures unmapped");
++}
+ void crash_install(void);
+ int main(void) { @autoreleasepool {
+     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
+@@ -413,6 +472,7 @@ int main(void) { @autoreleasepool {
+     g_nvn_deswz_gpu = gpu;
+     buffer_alias(&virt, &phys, pmem, cmem);
+     adjacent_pools(&virt);
++    shared_page(&virt, &phys, pmem, cmem);
+     sparse_pattern(&virt, &phys, pmem);
+     initial_sparse_image(&gphys, gmem);
+     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);

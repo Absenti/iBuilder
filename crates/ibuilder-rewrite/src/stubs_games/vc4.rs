@@ -1,10 +1,11 @@
 //! Valkyria Chronicles 4 (01005C600AC68000): `MATCH_FRAME_STEP` of `dm/games/01005C600AC68000/patches.py`.
 
 use crate::Res;
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_of, ldr64_of};
 use crate::stubs::{Found, RulePort, StubCtx};
 use crate::stubs_games::GamePort;
 use ibuilder_a64::asm::{self, b, bl, ldrx};
+use ibuilder_a64::bits::sx;
 
 pub static PORT: GamePort = GamePort {
     profile: "01005C600AC68000",
@@ -33,45 +34,18 @@ fn bl_target(img: &[u8], pc: i64) -> Option<i64> {
     if (w & 0xfc000000) != 0x94000000 {
         return None;
     }
-    let mut imm = (w & 0x3ffffff) as i64;
-    if imm & (1 << 25) != 0 {
-        imm -= 1 << 26;
-    }
-    Some(pc + imm * 4)
-}
-
-fn signed21(w: u32) -> i64 {
-    let v = ((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) as i64;
-    if v & (1 << 20) != 0 { v - (1 << 21) } else { v }
+    Some(pc + sx(w & 0x3ffffff, 26) * 4)
 }
 
 fn adrp_ldr64_got(img: &[u8], pc_adrp: i64, pc_ldr: i64) -> Option<i64> {
-    let w0 = rd_u32(img, pc_adrp)?;
-    let w1 = rd_u32(img, pc_ldr)?;
-    if (w0 & 0x9f000000) != 0x90000000 || (w1 & 0xffc00000) != 0xf9400000 {
-        return None;
-    }
-    let rd = w0 & 31;
-    if ((w1 >> 5) & 31) != rd {
-        return None;
-    }
-    Some((pc_adrp & !0xfff) + (signed21(w0) << 12) + (((w1 >> 10) & 0xfff) as i64) * 8)
+    let (rd, page) = adrp_of(rd_u32(img, pc_adrp)?, pc_adrp)?;
+    let (_, rn, lo) = ldr64_of(rd_u32(img, pc_ldr)?)?;
+    (rn == rd).then_some(page + lo)
 }
 
 fn locate_fenrir_frame_step(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;
     let te = (module.text_end.max(0) as usize).min(img.len());
-    let mut starts: Vec<i64> = module.function_list.iter().map(|&(s, _)| s).collect();
-    starts.sort_unstable();
-
-    let fn_of = |addr: i64| -> Option<i64> {
-        let i = starts.partition_point(|&s| s <= addr);
-        if i == 0 {
-            return None;
-        }
-        let s = starts[i - 1];
-        (addr < module.functions[&s]).then_some(s)
-    };
 
     // 1. `interval storage`: unique `str w19, [x8, #0x34]; str s0, [x8, #0x38]` inside a small leaf-setter.
     let pat_store: [u8; 8] = [0x13, 0x35, 0x00, 0xb9, 0x00, 0x39, 0x00, 0xbd];
@@ -94,7 +68,7 @@ fn locate_fenrir_frame_step(module: &mut Image) -> Result<(i64, Found), MatchErr
             st_hits.len()
         )));
     }
-    let Some(write_interval) = fn_of(st_hits[0]) else {
+    let Some((write_interval, _)) = module.fn_of(st_hits[0]) else {
         return Err(MatchError(
             "Fenrir interval storage structure mismatch".into(),
         ));
@@ -188,12 +162,11 @@ fn locate_fenrir_frame_step(module: &mut Image) -> Result<(i64, Found), MatchErr
             frm_hits.len()
         )));
     }
-    let Some(frame_fn) = fn_of(frm_hits[0]) else {
+    let Some((frame_fn, end)) = module.fn_of(frm_hits[0]) else {
         return Err(MatchError(
             "Fenrir frame loop outside unwind function".into(),
         ));
     };
-    let end = module.functions[&frame_fn];
     if rd_u32(img, end - 4) != Some(0xd65f03c0) {
         return Err(MatchError("Fenrir frame loop epilogue ret missing".into()));
     }

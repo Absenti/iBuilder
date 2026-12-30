@@ -126,18 +126,11 @@ enum ExportedGame {
     /// The player's own writable cache profile folder name (`classic_v1` / `bindless_v1`): where the library is, whatever the export carried.
     static var cacheProfile: String { Engine.cacheDir(word: titleId.map { Engine.flags(titleId: $0) } ?? 0) }
 
-    /// The translation chain this app's host was built with (`HyperBuild.plist`): a library of another chain is refused by the host.
-    private static var shaderChain: String {
-        guard let url = Bundle.main.url(forResource: "HyperBuild", withExtension: "plist"),
-              let d = NSDictionary(contentsOf: url) as? [String: String] else { return "" }
-        return d["shader_chain"] ?? ""
-    }
-
     /// `ibuilder_shader_pack_state`: looks only. Anything the core cannot answer reads as `missing`.
     static func shaderLibrary() -> ShaderLibrary {
         guard let tid = titleId else { return .missing }
         var buf = [CChar](repeating: 0, count: 64)
-        let rc = ibuilder_shader_pack_state(Engine.documents.path, tid, cacheProfile, shaderChain, &buf, 64)
+        let rc = ibuilder_shader_pack_state(Engine.documents.path, tid, cacheProfile, FrameworkCheck.appShaderChain, &buf, 64)
         guard rc == 0 else { return .missing }
         switch String(cString: buf) {
         case "ready": return .ready
@@ -168,7 +161,7 @@ enum ExportedGame {
     nonisolated static func installShaderPack() -> String? {
         guard let tid = titleId else { return String(localized: "Cet export est incomplet : il n'annonce aucun jeu.") }
         var buf = [CChar](repeating: 0, count: 512)
-        let rc = ibuilder_shader_pack_install(Engine.documents.path, tid, cacheProfile, shaderChain, &buf, 512)
+        let rc = ibuilder_shader_pack_install(Engine.documents.path, tid, cacheProfile, FrameworkCheck.appShaderChain, &buf, 512)
         if rc == 0 { return nil }
         let why = String(cString: buf)
         RunJournal.app("export : installation du pack de shaders refusée (\(rc)) \(why)")
@@ -177,6 +170,174 @@ enum ExportedGame {
 
     /// Where the waiting pack goes in Documents (the name the boot and `shaderLibrary` look for).
     static var packTarURL: URL? { titleId.map { Engine.documents.appendingPathComponent("\($0.uppercased()).shaders.tar") } }
+
+    // MARK: The game's own files (an export that references them)
+
+    /// The files (relative to Documents) the player places for an export that does not carry the game's data.
+    static var containers: [String] { ExportPlanInfo.containerNames(manifest?["containers"] ?? "") }
+
+    /// Whether the file in place as the container `rel` is not the one this export was made with, and the metas read from it. nil: it is, or
+    /// nothing can tell yet (no `prod.keys`; a .nup needs none). Slow (headers, metas and, with every file there, the image's tables): off the main thread.
+    nonisolated private static func containerRefusal(_ rel: String) -> (refusal: ExportContainerLogic.Refusal, metas: [PackageMeta]?)? {
+        guard let tid = titleId, let title = UInt64(tid, radix: 16) else { return nil }
+        let docs = Engine.documents, path = docs.appendingPathComponent(rel).path
+        let base = [docs.appendingPathComponent("extract/RomFS.img")] + GameSourceFiles.programImages(in: docs.appendingPathComponent("extract"))
+        let addOns = GameSourceFiles.addOnImages(tid)
+        // a .nup: the game it is of, then whether every image that reads it was written for that very file
+        if rel.lowercased().hasSuffix(".nup") {
+            guard let head = Engine.readNupHead(path: path) else { return (.unreadable, nil) }
+            guard head.titleId == 0 || head.titleId == title
+                    || Engine.readNupPrograms(path: path)?.contains(where: { UInt64($0.programId, radix: 16) == title }) == true else { return (.otherGame, nil) }
+            let sources = (base + addOns).filter(GameSourceFiles.readsItsFile).map { $0.appendingPathExtension("src") }
+            let fits = sources.filter { GameSourceFiles.containers(of: $0).contains(rel) }
+                .allSatisfy { src in docs.path.withCString { d in src.path.withCString { ibuilder_nup_fits(d, $0) } } == 0 }
+            return fits ? nil : (.notThisBuild(partner: nil), nil)
+        }
+        guard Engine.loadDirectKeys(reason: "export") else { return nil }
+        var needs: Set<PackageMeta.Kind> = [], opens: Bool? = true, partner: String?, readers = 0
+        for (index, image) in (base + addOns).enumerated() where GameSourceFiles.readsItsFile(image) {
+            let src = image.appendingPathExtension("src")
+            let files = GameSourceFiles.containers(of: src)
+            guard let place = files.firstIndex(of: rel) else { continue }
+            readers += 1
+            if index == 0 {
+                needs.insert(place == 0 ? .application : .patch)
+            } else if addOns.contains(image) {
+                needs.insert(.addOn)
+            }
+            if !files.allSatisfy({ FileManager.default.fileExists(atPath: docs.appendingPathComponent($0).path) }) {
+                if opens == true { opens = nil }
+            } else if opens != false, !mounts(src) {
+                opens = false
+                partner = files.first { $0 != rel }
+            }
+        }
+        if readers == 0 { opens = nil }
+        let metas = Engine.readContentMetas(path: path)
+        guard let refusal = ExportContainerLogic.refusal(metas: metas, title: title, needs: needs, opens: opens, partner: partner) else { return nil }
+        return (refusal, metas)
+    }
+
+    /// Opens a DirectArchive image as the game will (`romfs_open`, the first entry of the core's `hyper_fs_ops_t`, closed by its fourth): the
+    /// title, programme, update, length and tables the descriptor records are compared with what its files hold.
+    nonisolated private static func mounts(_ src: URL) -> Bool {
+        typealias Open = @convention(c) (UnsafePointer<CChar>?, UnsafePointer<CChar>?, UnsafeMutablePointer<UInt64>?) -> Int32
+        typealias Close = @convention(c) (Int32) -> Void
+        guard let table = ibuilder_hyper_fs_ops(),
+              let openImage = table.load(as: Open?.self),
+              let closeImage = table.load(fromByteOffset: 3 * MemoryLayout<UnsafeRawPointer>.stride, as: Close?.self) else { return true }
+        var size: UInt64 = 0
+        let handle = src.path.withCString { openImage(nil, $0, &size) }
+        guard handle > 0 else { return false }
+        closeImage(handle)
+        return true
+    }
+
+    nonisolated private static func containerText(_ refusal: ExportContainerLogic.Refusal, name: String) -> String {
+        switch refusal {
+        case .unreadable:
+            return String(localized: "« \(name) » n'est pas un fichier de jeu lisible.")
+        case .otherGame:
+            return String(localized: "« \(name) » vient d'un autre jeu : choisis le fichier avec lequel ce jeu a été construit.")
+        case .wrongKind:
+            return String(localized: "« \(name) » n'est pas le fichier attendu ici : le jeu, sa mise à jour et ses DLC ont chacun le leur.")
+        case .notThisBuild(nil):
+            if name.lowercased().hasSuffix(".nup") {
+                return String(localized: "« \(name) » n'est pas le fichier avec lequel ce jeu a été construit (autre version ?).")
+            }
+            return String(localized: "« \(name) » n'est pas le fichier avec lequel ce jeu a été construit (autre version ?), ou prod.keys est trop ancien pour le lire.")
+        case .notThisBuild(let partner?):
+            let other = (partner as NSString).lastPathComponent
+            return String(localized: "« \(name) » ne s'accorde pas avec « \(other) » : remplace celui des deux qui n'est pas de la bonne version, ou importe un prod.keys plus récent.")
+        }
+    }
+
+    /// The folder an import of a container is done in, beside it: the copy, `was/` (the file it replaces) and `checking` (the new one is going to
+    /// its place and is not accepted yet).
+    private static let importPrefix = ".dlc-import-"
+
+    /// Copies `src` to the place of the container `rel` and checks it there: the images name their files by path, so it has to be in its place to be
+    /// opened. The file already there is set aside and comes back when the new one is refused. Throws the reason. Off the main thread.
+    nonisolated static func importContainer(_ src: URL, as rel: String, progress: @escaping (Int64, Int64) -> Void) throws {
+        let fm = FileManager.default
+        let dest = Engine.documents.appendingPathComponent(rel)
+        let name = src.lastPathComponent, file = dest.lastPathComponent
+        func refused(_ r: ExportContainerLogic.Refusal) -> NSError {
+            NSError(domain: "ExportImport", code: 4, userInfo: [NSLocalizedDescriptionKey: containerText(r, name: name)])
+        }
+        // the file already in its place: checked where it is, and left there
+        if src.resolvingSymlinksInPath().standardizedFileURL.path == dest.resolvingSymlinksInPath().standardizedFileURL.path {
+            if let bad = containerRefusal(rel) { throw refused(bad.refusal) }
+            return
+        }
+        let work = dest.deletingLastPathComponent().appendingPathComponent("\(importPrefix)\(UUID().uuidString)", isDirectory: true)
+        let staged = work.appendingPathComponent(file), previous = work.appendingPathComponent("was/\(file)"), checking = work.appendingPathComponent("checking")
+        defer {
+            // a file set aside that could not go back stays there, for `undoInterruptedImports`
+            if fm.fileExists(atPath: dest.path) || !fm.fileExists(atPath: previous.path) { try? fm.removeItem(at: work) }
+        }
+        try fm.createDirectory(at: previous.deletingLastPathComponent(), withIntermediateDirectories: true)
+        _ = try GameImport.place(src: src, dest: staged, expected: 0, cancel: CancelFlag(), progress: progress)
+        let had = fm.fileExists(atPath: dest.path)
+        try Data("\(had ? "+" : "-")\(file)".utf8).write(to: checking)
+        if had { try fm.moveItem(at: dest, to: previous) }
+        do {
+            try fm.moveItem(at: staged, to: dest)
+        } catch {
+            if had { try? fm.moveItem(at: previous, to: dest) }
+            throw error
+        }
+        if let bad = containerRefusal(rel) {
+            try? fm.removeItem(at: dest)
+            if had { try? fm.moveItem(at: previous, to: dest) }
+            throw refused(bad.refusal)
+        }
+        try? fm.removeItem(at: checking)
+    }
+
+    /// What an import left when the app was closed during it: a file not accepted yet goes, the one it replaced comes back. Not while one runs.
+    static func undoInterruptedImports() {
+        let fm = FileManager.default
+        for rel in containers {
+            let dest = Engine.documents.appendingPathComponent(rel)
+            let dir = dest.deletingLastPathComponent(), file = dest.lastPathComponent
+            for name in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] where name.hasPrefix(importPrefix) {
+                let work = dir.appendingPathComponent(name, isDirectory: true)
+                let previous = work.appendingPathComponent("was/\(file)")
+                let mark = try? String(contentsOf: work.appendingPathComponent("checking"), encoding: .utf8)
+                let aside = fm.fileExists(atPath: previous.path)
+                // the new file reached its place (it left the work folder) and was never accepted
+                if !fm.fileExists(atPath: work.appendingPathComponent(file).path), mark == "-\(file)" || (mark == "+\(file)" && aside) {
+                    try? fm.removeItem(at: dest)
+                }
+                if aside, !fm.fileExists(atPath: dest.path) { try? fm.moveItem(at: previous, to: dest) }
+                // another container's folder is left for its turn; a copy cut before anything moved belongs to none
+                let others = (try? fm.contentsOfDirectory(atPath: work.appendingPathComponent("was").path)) ?? []
+                if mark.map({ $0.dropFirst() == file[...] }) ?? others.allSatisfy({ $0 == file }) { try? fm.removeItem(at: work) }
+            }
+        }
+    }
+
+    /// `prod.keys` just arrived: the files taken without it are checked now. What to say (a wrong file is deleted), nil when all fit. Off the main
+    /// thread.
+    nonisolated static func recheckContainers() -> String? {
+        let fm = FileManager.default
+        var said: [String] = [], named: Set<String> = []
+        // twice: a file that is plainly not this game's goes first, so that it is not what the others fail to open with
+        for plainOnly in [true, false] {
+            for rel in containers where !rel.lowercased().hasSuffix(".nup") && !named.contains(rel) {
+                let url = Engine.documents.appendingPathComponent(rel)
+                guard fm.fileExists(atPath: url.path), let bad = containerRefusal(rel) else { continue }
+                if plainOnly, bad.refusal != .otherGame, bad.refusal != .wrongKind { continue }
+                // already said from the other file's side
+                if case .notThisBuild(let partner?) = bad.refusal, named.contains(partner) { continue }
+                if ExportContainerLogic.deletesAccepted(bad.refusal, metas: bad.metas) { try? fm.removeItem(at: url) }
+                named.insert(rel)
+                said.append(containerText(bad.refusal, name: url.lastPathComponent))
+            }
+        }
+        return said.isEmpty ? nil : said.joined(separator: "\n")
+    }
 
     /// The game's executable inside the bundle.
     static var frameworkURL: URL {
@@ -194,15 +355,28 @@ enum ExportedGame {
         func say(_ s: String) { said.append(s); RunJournal.app("export : \(s)") }
 
         // One marker per export (its timestamp): a newer export of the same game replaces the heavy files, the same one touches nothing.
+        // Restoring an iCloud backup drops excluded folders, so missing `extract/flat` or a bundled shader pack also forces a reinstall.
         let exported = m["exported"] ?? "?"
         let marker = docs.appendingPathComponent(".exported-game-\(tid)")
         let done = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fresh = done != exported
+        let flatPresent = fm.fileExists(atPath: docs.appendingPathComponent("extract/flat").path)
+        let bundledPackMissing: Bool = {
+            guard m["shaders"] != "absent", let rel = m["shader_pack"], !rel.contains("..") else { return false }
+            return !fm.fileExists(atPath: docs.appendingPathComponent(rel).path)
+        }()
+        let fresh = done != exported || !flatPresent || bundledPackMissing
 
         // 0. the app's « Shaders OpenGL gardés d'une session à l'autre », when it was on at the export and the player has not chosen yet
         if m["gl_capture"] == "on", AppSettings.string(glCaptureKey) == nil {
             AppSettings.set(glCaptureKey, bool: true)
             say("shaders OpenGL gardés d'une session à l'autre : activé comme dans iBuilderNX")
+        }
+        // 0b. « Préparation des pipelines » (`pipeline_prepare_mode`), when exported with a choice and the player has not chosen yet
+        if let prep = m["pipeline_prepare"],
+           PipelinePrebuildLogic.PrepareMode(rawValue: prep) != nil,
+           AppSettings.string(PipelinePrebuildLogic.prepareModeKey) == nil {
+            AppSettings.set(PipelinePrebuildLogic.prepareModeKey, string: prep)
+            say("préparation des pipelines : \(prep) comme dans iBuilderNX")
         }
 
         // 1. the small files: the build's are replaced by a new export, the player's stay (`ExportInstallLogic.owner`). A copy that fails leaves the marker unwritten: done again
@@ -249,7 +423,11 @@ enum ExportedGame {
                 }
             }
         }
-        guard fresh else { return said }
+        guard fresh else {
+            Engine.excludeBuildsFromBackup()
+            return said
+        }
+        ExportInstallLogic.forgetPreparation(gameDir: docs.appendingPathComponent("games/\(tid)"))
 
         // Reconstruct any sparse DirectArchive AOC images from `.sparse` pieces stored under `aoc-sparse/`
         if let aocSpec = m["aoc_sparse"], !aocSpec.isEmpty {
@@ -340,20 +518,46 @@ enum ExportedGame {
         default:
             say("aucun fichier de jeu dans cet export")
         }
+        // the game files the export of before asked for and this one dropped (an update replaced, a DLC removed, the data now in the IPA): once this one is whole
+        let named = ExportInstallLogic.namedContainers(listed: containers, romfs: m["romfs"], sparse: m["aoc_sparse"])
+        for rel in ExportInstallLogic.settleContainers(titleId: tid, installed: ok, named: named, read: filesRead(tid), docs: docs) {
+            say("\(rel) : ancien fichier du jeu supprimé, cet export ne le lit plus")
+        }
         if ok {
             try? exported.write(to: marker, atomically: true, encoding: .utf8)
         }
+        Engine.excludeBuildsFromBackup()
         return said
     }
 
-    /// The shaders this app translated in play, beside those a new export brings: its list gets the export's rows. Translated by another compiler, they go instead: their bytes
+    /// The game files the descriptions in place read (`<image>.src`: the game's, another program's, a DLC's), whatever the manifest lists: an earlier version
+    /// left out the file the other program of a Switch 2 Edition reads when its game's RomFS did not go by reference. nil when one of them cannot be read.
+    private static func filesRead(_ tid: String) -> [String]? {
+        let docs = Engine.documents
+        let others = ["extract/romfs_programs", "extract/program", "games/\(tid)/aoc"].flatMap { filesUnder($0, in: docs) }.filter { $0.hasSuffix(".img.src") }
+        var read: [String] = []
+        for rel in ["extract/RomFS.img.src"] + others where fm.fileExists(atPath: docs.appendingPathComponent(rel).path) {
+            let names = GameSourceFiles.containers(of: docs.appendingPathComponent(rel))
+            if names.isEmpty { return nil }
+            read += names
+        }
+        return read
+    }
+
+    /// The shaders this app translated in play, beside those a new export brings: its list gets the export's rows, and so do the lists of the shaders Metal refused. Translated by another compiler, they go instead: their bytes
     /// (`raw/`) stay, and the next start translates them again. Before the files are copied: the list is the player's once it is there (`ExportInstallLogic.owner`).
     private static func mergeLearned(_ tid: String, from small: URL) -> Bool {
         let fm = FileManager.default, rel = "games/\(tid)/learned_shaders"
         let brought = small.appendingPathComponent(rel), here = Engine.documents.appendingPathComponent(rel)
         func text(_ dir: URL, _ name: String) -> String? { try? String(contentsOf: dir.appendingPathComponent(name), encoding: .utf8) }
         var ok = true
-        for chain in (try? fm.contentsOfDirectory(atPath: brought.path)) ?? [] where chain.hasPrefix("b-") {
+        let names = (try? fm.contentsOfDirectory(atPath: brought.path)) ?? []
+        for list in names where ExportInstallLogic.isRefusedList(list) {
+            guard let theirs = text(brought, list), let own = text(here, list) else { continue }
+            let all = ExportInstallLogic.mergeRefusedList(player: own, export: theirs)
+            if all != own, (try? all.write(to: here.appendingPathComponent(list), atomically: true, encoding: .utf8)) == nil { ok = false }
+        }
+        for chain in names where chain.hasPrefix("b-") {
             let from = brought.appendingPathComponent(chain), to = here.appendingPathComponent(chain)
             guard fm.fileExists(atPath: to.path) else { continue }
             guard ["air_emit.txt", "air_emit_fp.txt"].allSatisfy({ text(from, $0) == text(to, $0) }) else {
@@ -494,14 +698,8 @@ enum ExportedGame {
                 && pwriteAll(base.advanced(by: 32), count: data.count - 32, offset: off_t(indexOff))
         }
         close(fd)
-        if ok {
-            try? fm.removeItem(at: image)
-            do {
-                try fm.moveItem(at: part, to: image)
-            } catch {
-                ok = false
-            }
-        }
+        // one step over the old image (same folder, so the same volume): removed first, a failed move or a kill in between left none
+        if ok { ok = rename(part.path, image.path) == 0 }
         if !ok { try? fm.removeItem(at: part) }
         say(ok ? "index du jeu recréé (\(data.count - 32) octets d'index, image de \(total) octets, trou compris)" : "RomFS.img : écriture impossible (errno \(errno))")
         return ok

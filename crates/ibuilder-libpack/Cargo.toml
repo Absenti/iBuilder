@@ -1,0 +1,12 @@
+[package]
+name = "ibuilder-libpack"
+description = "Compressed files inside a shader library image (LZ4 records), written by the build and read by the engine"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+lz4_flex = { workspace = true }

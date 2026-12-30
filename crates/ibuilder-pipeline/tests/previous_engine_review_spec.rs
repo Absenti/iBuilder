@@ -54,15 +54,11 @@ impl BootHost for MarkerCapturingBoot {
     }
 }
 
-/// BUG 1b (stale `gameapp.config` on active game after app/OTA update):
-/// `ChainRunner.bootNow()` does not rewrite `app_build`/`framework_id`/`shader_chain`
-/// in `gameapp.config` (only `StoredPaths.refreshConfig()` rebases container UUIDs).
-/// When the active game was built by B1/F1, `gameapp.config` still says
-/// `app_build=B1`, `framework_id=F1`. Even if `hyper_abi` is incompatible (99 != 1)
-/// AND an OTA host is now active in `Documents/engine/active`, `boot_only` compares
-/// `stamp` against stale `gameapp.config`, concludes `framework_matches == true`,
-/// bypasses `previous_engine_of` completely, boots the incompatible framework, AND
-/// writes the active OTA host SHA into `boot.marker` instead of `host=previous`!
+/// A stale `gameapp.config` on the active game after an app/OTA update: `ChainRunner.bootNow()`
+/// does not rewrite `app_build` / `framework_id` / `shader_chain`, so the config still names the
+/// build that made the game. `boot_only` must not conclude from it that the framework matches: it
+/// would bypass `previous_engine_of`, boot a framework whose `hyper_abi` is incompatible, and write
+/// the active OTA host into `boot.marker` instead of `host=previous`.
 #[test]
 fn bug1b_stale_gameapp_config_bypasses_previous_engine_abi_guard_and_ota_marker() {
     let mut fx = Fx::new();
@@ -147,13 +143,9 @@ fn bug2_gl_vulkan_layer_game_stamped_after_16f4fa1_is_refused() {
     );
 }
 
-/// BUG 4 (DESTRUCTIVE — `install_shader_packs` during previous-engine `boot_only`):
-/// If a waiting `Documents/<TID>.shaders.tar` exists (e.g. a Mac/NAS pack for the NEW
-/// shader chain imported before rebuilding), tapping Play on the previous-engine game
-/// runs `previous_engine_of` FIRST (approving `OLD`), then `ensure_shaders_for_boot`
-/// calls `install_shader_packs(ctx)` which atomically REPLACES the whole pack folder,
-/// permanently DELETING `b-<OLD>.img`! Because `shader_build=0` then returns `Ok(None)`,
-/// `boot_only` still boots the old engine against `b-<NEW>.img` (black screen + data loss).
+/// A waiting `Documents/<TID>.shaders.tar` for the NEW shader chain, when a previous-engine game is
+/// played: `install_shader_packs` would REPLACE the whole pack folder and delete `b-<OLD>.img`, the
+/// only library the old engine reads (a black screen, and the library lost).
 #[test]
 fn bug4_waiting_shader_tar_destroys_previous_engine_library_during_boot_only() {
     let mut fx = Fx::new();
@@ -220,13 +212,12 @@ fn bug4_waiting_shader_tar_destroys_previous_engine_library_during_boot_only() {
     );
 }
 
-/// BUG 5 (`MARKER_HOST` state leak from `boot_only` into `boot_after_build`):
-/// `boot_only` sets `MARKER_HOST = Some("previous")` inside `use_previous_engine`
-/// and never clears it after returning. `boot_after_build` never calls
-/// `set_marker_host(None)`, so a subsequent in-process `boot_after_build` writes
-/// `host=previous` into `Documents/engine/boot.marker` instead of the active OTA host!
+/// BUG 5 (`MARKER_HOST` state leak from a previous-engine `boot_only` into a subsequent boot):
+/// `boot_only` sets `MARKER_HOST = Some("previous")` inside `use_previous_engine`.
+/// Both `boot_after_build` and a fresh `boot_only` on the active OTA host must clear it so
+/// `Documents/engine/boot.marker` records the active OTA host rather than `host=previous`.
 #[test]
-fn bug5_boot_after_build_inherits_stale_previous_marker_host() {
+fn bug5_fresh_boot_does_not_inherit_stale_previous_marker_host() {
     let mut fx = Fx::new();
     fx.profile(&format!("title_id\t{TID}\n"));
     let fw = fx.p("DmGameProbe.framework/DmGameProbe");
@@ -262,18 +253,28 @@ fn bug5_boot_after_build_inherits_stale_previous_marker_host() {
     }));
     assert_eq!(boot_only(&mut fx.ctx), 0);
 
-    // Step 2: a fresh build now calls boot_after_build (boot_after_build=1) on the active OTA host.
-    fx.set_cfg("boot_after_build", "1");
+    // Step 2: a fresh build finishes (`boot_after_build`) and the next `boot_only` boots on the active OTA host.
+    boot_after_build(&mut fx.ctx);
+    fx.set_cfg("shader_chain", NEW);
+    fx.ctx
+        .cfg
+        .remove(ibuilder_pipeline::previous_engine::PREVIOUS_ENGINE_CFG);
+    let fresh_stamp = format!(
+        "app_build=B2\nframework_id=F2\nshader_chain={NEW}\nhyper_abi={HYPER_ABI_VERSION}\n"
+    );
+    write(fx.p("gameapp.framework"), &fresh_stamp);
+    write(pack.join(format!("b-{NEW}.img")), "NEW_LIB");
+    write(fx.p("gameapp.boot-only"), "boot\n");
     fx.ctx.adapters.boot = Some(Arc::new(MarkerCapturingBoot {
         saw_old_lib: AtomicBool::new(false),
         old_lib_path: pack.join(format!("b-{OLD}.img")),
         write_marker: true,
     }));
-    boot_after_build(&mut fx.ctx, &fw, &flat);
+    assert_eq!(boot_only(&mut fx.ctx), 0);
 
     let marker = fs::read_to_string(fx.p("engine/boot.marker")).unwrap();
     assert!(
         marker.starts_with(&format!("host={active_ota_sha}\n")),
-        "boot_after_build wrote wrong host in boot.marker (leaked MARKER_HOST=Some(\"previous\")): {marker:?}"
+        "boot_only wrote wrong host in boot.marker (leaked MARKER_HOST=Some(\"previous\")): {marker:?}"
     );
 }

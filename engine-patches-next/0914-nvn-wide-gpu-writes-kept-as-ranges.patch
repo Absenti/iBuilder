@@ -1,0 +1,762 @@
+# 0914-nvn-wide-gpu-writes-kept-as-ranges
+#
+# Upstream: seedds/nxnative 31a9f7e49 (MIT)
+# (nvn/hazard: keep any number of wide GPU writes as ranges, PR #4397)
+#
+# Wide GPU writes were kept in fixed lists: 256 per submission (g_sbw_w*), 32
+# running in our tree (g_gww), 512 for the submit-time copies (g_ubwp_wide). One
+# range more than a list held made every guest address count as written until the
+# submission had run: unchanged textures were uploaded again, and since 0912
+# nvn_shadow_sync() waited for the GPU. Raw global memory stores (gml_take) note
+# every learned range, up to 4,096, in each submission that has such stores.
+#
+# Changes:
+# - The three lists become growable sorted disjoint range sets (gwi_set) that keep
+#   each byte's newest fence, with max_fence and envelope fast rejects.
+# - gml_take() puts its learned ranges in whole, small ones too.
+# - g_gww mutations take a leaf os_unfair_lock (g_gww_lk) that dm_gfx_addr_note()
+#   only tries, so a realloc at that moment cannot fault the crash report.
+#
+# Deviations from upstream:
+# - 92e8db3f7 (PR #4364: GW_PAGES 4096 -> 64, spans coalesced in gw_commit) comes
+#   before 31a9f7e49 upstream, is not in this lot, and is not taken: GW_PAGES stays
+#   4096, so copies and fills of 256 KB to 16 MB still go in by page, as before.
+#   Taken from it because 31a9f7e49 needs them: gww_prune() / ubwp_wide_prune() at
+#   each commit (what keeps the growable sets bounded) and the address wrap guard
+#   in sbw_record_range() (gwi_put needs lo < hi).
+# - Without coalescing, gw_commit() asks sbw_whole() per page or copy to skip what
+#   a wide range of the same submission already holds. The page of a write across
+#   the end of a wide range that lies inside it is skipped too (t_sbw: 2 pages, 3
+#   upstream).
+# - Not taken: 5a83688's gwi_covers() early out (speed only), upstream docs.
+# - Teardown: the three sets and g_gwi_tmp are freed and zeroed
+#   (nvn_teardown.inc); g_nsbw_w was not reset there before.
+#
+# Threads: every reader runs on the replay thread (nvn_shadow_sync from
+# mtl_sub_begin; mtl_gpu_write_pending_range and mtl_gpu_write_wait_tex go by
+# fence elsewhere), except dm_gfx_addr_note.
+#
+# Later upstream commits checked (git log 31a9f7e49.. on these files): only
+# 5a83688 touches the range sets, for speed. No later fix.
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1):
+# - BEFORE: t_pkg_edges_oom 66 checks, 3 failed (upstream's 300 wide writes).
+# - AFTER: t_pkg_edges_oom 66/66, t_sbw 143/143 (also ASan + UBSan, 0 report),
+#   t_draw_cache 113/113, t_ub_snap 37, 37, 24, 22 with 0 failed, t_ubp_running
+#   33/33, t_pend_index 14/14, t_readback 343 + 344, t_addr_known 29/29,
+#   t_sparse_shadow 138/138, t_args_gen 75/75, t_pool_notes 215/215.
+# - t_ub_snap 5c marked GW_PAGES pages, which is not wide, so it never reached
+#   g_ubwp_wide: GW_PAGES + 1 now, as upstream.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4099,11 +4099,70 @@ static int pend_room(int nodes) {
+ // Kept by 4 KB page (Breath of the Wild's particle dispatches bind about ten storage buffers each, hundreds a frame): a set of pages tagged with the submission (g_pend_gen) and with what
+ // wrote them. A counter report does not count against this submission's shadows: the host writes reports on the CPU when the whole submission has completed, so no draw of it reads one
+ // (Fire Emblem Engage writes its query reports into the page of a uniform block); for later submissions it counts by its own 16 bytes while this one runs (hw_note, hw_live).
+-// A GPU write over more than SBW_WPAGES pages is kept as an interval instead (overlapping ones merge): a storage buffer bound with size 0 counts as the rest of its Metal buffer (sbw_len)
+-enum { SBW_INIT = 16384, SBW_WPAGES = 64, SBW_WN = 256 };   // g_sbwp grows on demand from 16,384 slots (large Switch 2 scenes such as Donkey Kong Bananza's 3D overview map touch >16,384 unique pages per submission)
++// A GPU write over more than SBW_WPAGES pages is kept as an interval instead (g_sbw_w): a storage buffer bound with size 0 counts as the rest of its Metal buffer (sbw_len)
++// Ranges of guest memory the GPU writes, kept whole: sorted and disjoint, each with the newest fence that writes it, so a lookup is a binary search and then only the ranges it touches.
++// One set for the submission being encoded (g_sbw_w), two for the submissions still running (g_gww, g_ubwp_wide). Each was a fixed list that every lookup scanned, and one range more than
++// it held made every address count as written (g_sbw_over, g_gw_all, g_ubwp_all) for as long as such submissions ran: the submit thread then waited for the GPU and uploaded unchanged
++// textures again (issue #4382). Replay thread only
++typedef struct { uint64_t lo, hi, fence; } gwi_ent;
++typedef struct { gwi_ent *v; int n, cap; uint64_t max_fence; } gwi_set;
++static gwi_ent *g_gwi_tmp; static int g_gwi_tcap;   // the rebuilt part of a set (gwi_put)
++#ifndef GWI_T_READ
++#define GWI_T_READ()   // t_sbw counts the ranges a lookup reads
++#endif
++static inline void gwi_clear(gwi_set *w) { w->n = 0; w->max_fence = 0; }
++static int gwi_room(gwi_ent **v, int *cap, size_t need) {
++    if (need <= (size_t)*cap) return 1;
++    if (need > INT_MAX / 2) return 0;
++    size_t c = *cap ? (size_t)*cap : 512; while (c < need) c *= 2;
++    gwi_ent *p = realloc(*v, c * sizeof *p); if (!p) return 0;
++    *v = p; *cap = (int)c; return 1;
++}
++static inline int gwi_first(const gwi_set *w, uint64_t lo) {   // the first range that ends past lo; w->n when none does
++    int a = 0, b = w->n;
++    while (a < b) { int m = a + (b - a) / 2; GWI_T_READ(); if (w->v[m].hi <= lo) a = m + 1; else b = m; }
++    return a;
++}
++static inline int gwi_live(const gwi_set *w, uint64_t lo, uint64_t hi, uint64_t done) {   // a write of [lo, hi) with a fence past done
++    if (!w->n || w->max_fence <= done || hi <= w->v[0].lo || lo >= w->v[w->n - 1].hi) return 0;
++    for (int i = gwi_first(w, lo); i < w->n && w->v[i].lo < hi; i++) { GWI_T_READ(); if (w->v[i].fence > done) return 1; }
++    return 0;
++}
++static uint64_t gwi_fence(const gwi_set *w, uint64_t lo, uint64_t hi, uint64_t since) {   // the newest fence past since that writes any of [lo, hi); 0: none
++    if (!w->n || w->max_fence <= since || hi <= w->v[0].lo || lo >= w->v[w->n - 1].hi) return 0;
++    uint64_t f = 0;
++    for (int i = gwi_first(w, lo); i < w->n && w->v[i].lo < hi; i++) { GWI_T_READ(); if (w->v[i].fence > since && w->v[i].fence > f) f = w->v[i].fence; }
++    return f;
++}
++// Adds n ranges written at fence, sorted and disjoint, their ends lo[i * step] and hi[i * step]. Where they meet older ones each byte keeps the newer fence, which gives every lookup above the
++// answer that keeping both would; ranges of one fence that touch become one. Only the part of the set they touch is rebuilt, in one pass, so a sorted list goes in at the cost of its
++// length. Every range that comes out starts where one that went in starts or ends: at most two for each of those. 0 when memory runs out, with the set as it was
++static int gwi_put(gwi_set *w, const uint64_t *lo, const uint64_t *hi, size_t step, int n, uint64_t fence) {
++    if (n <= 0) return 1;
++    uint64_t end = hi[(size_t)(n - 1) * step];
++    int a = gwi_first(w, lo[0]), b = gwi_first(w, end), k = 0;
++    if (a) a--;   // the range before may end where the first new one starts
++    if (b < w->n && w->v[b].lo <= end) b++;
++    size_t most = 2 * ((size_t)(b - a) + (size_t)n);
++    if (!gwi_room(&g_gwi_tmp, &g_gwi_tcap, most) || !gwi_room(&w->v, &w->cap, (size_t)(w->n - (b - a)) + most)) return 0;
++    gwi_ent *t = g_gwi_tmp; uint64_t at = 0;
++    for (int i = a, j = 0; i < b || j < n;) {   // from one end of a range to the next
++        const gwi_ent *o = i < b ? &w->v[i] : NULL; uint64_t nlo = j < n ? lo[(size_t)j * step] : UINT64_MAX, nhi = j < n ? hi[(size_t)j * step] : UINT64_MAX;
++        uint64_t olo = o ? MAX(o->lo, at) : UINT64_MAX; nlo = MAX(nlo, at); at = MIN(olo, nlo);
++        int in_o = o && olo == at, in_n = j < n && nlo == at;
++        uint64_t to = MIN(in_o ? o->hi : olo, in_n ? nhi : nlo), f = MAX(in_o ? o->fence : 0, in_n ? fence : 0);
++        if (k && t[k - 1].hi == at && t[k - 1].fence == f) t[k - 1].hi = to; else t[k++] = (gwi_ent){at, to, f};
++        i += in_o && o->hi == to; j += in_n && nhi == to; at = to;
++    }
++    if (k != b - a && b < w->n) memmove(&w->v[a + k], &w->v[b], (size_t)(w->n - b) * sizeof *w->v);
++    memcpy(&w->v[a], t, (size_t)k * sizeof *t); w->n += k - (b - a);
++    if (fence > w->max_fence) w->max_fence = fence;
++    return 1;
++}
++enum { SBW_INIT = 16384, SBW_WPAGES = 64 };   // g_sbwp grows on demand from 16,384 slots (large Switch 2 scenes such as Donkey Kong Bananza's 3D overview map touch >16,384 unique pages per submission)
+ typedef struct { uint64_t page; uint32_t gen; uint8_t src, lo, hi; } sbw_ent;   // lo, hi: inclusive 16-byte granules [lo*16, (hi+1)*16) written by SBW_GPU in this submission (sbw_hits_exact)
+-static sbw_ent *g_sbwp; static uint32_t *g_sbw_list; static uint32_t g_sbw_cap, g_sbw_shift, g_nsbw; static int g_sbw_over;   // src: SBW_* bits; pages in the set this submission; over: a write could not be kept (out of memory, size not known, wide list full)
+-static uint64_t g_sbw_wlo[SBW_WN], g_sbw_whi[SBW_WN]; static int g_nsbw_w;   // the wide writes of this submission
++static sbw_ent *g_sbwp; static uint32_t *g_sbw_list; static uint32_t g_sbw_cap, g_sbw_shift, g_nsbw; static int g_sbw_over;   // src: SBW_* bits; pages in the set this submission; over: a write could not be kept (out of memory, or its size or its end is not known)
++static gwi_set g_sbw_w;   // the wide writes of this submission and the learned ranges of its raw global memory stores (gml_take), all at fence 1
+ static int sbw_grow(void) {
+     if (g_sbw_cap >= (1u << 24)) return 0;
+     uint32_t ncap = g_sbw_cap ? g_sbw_cap * 2 : SBW_INIT;
+@@ -4140,11 +4199,11 @@ static int sbw_grow(void) {
+ static void sbw_record_range(uint64_t lo, uint64_t n, int src) {
+     if (!n) { if (src == SBW_GPU) g_sbw_over = 1; return; }
+     if (src == SBW_GPU && g_sbw_over) return;   // already overflowed: gw_commit raises g_gw_all and all readers check g_sbw_over first
++    if (n > UINT64_MAX - lo) { if (src == SBW_GPU) g_sbw_over = 1; return; }
+     uint64_t hi = lo + n;
+     if (src == SBW_GPU && ((hi - 1) >> 12) - (lo >> 12) >= SBW_WPAGES) {   // a report is 16 bytes, never wide
+-        for (int i = 0; i < g_nsbw_w; i++) if (lo <= g_sbw_whi[i] && g_sbw_wlo[i] <= hi) { g_sbw_wlo[i] = MIN(lo, g_sbw_wlo[i]); g_sbw_whi[i] = MAX(hi, g_sbw_whi[i]); return; }
+-        if (g_nsbw_w == SBW_WN) { g_sbw_over = 1; return; }
+-        g_sbw_wlo[g_nsbw_w] = lo; g_sbw_whi[g_nsbw_w++] = hi; return;
++        if (!gwi_put(&g_sbw_w, &lo, &hi, 1, 1, 1)) g_sbw_over = 1;
++        return;
+     }
+     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+         int k = sbw_slot(pg, 1); if (k < 0) { g_sbw_over = 1; return; }
+@@ -4167,7 +4226,7 @@ static void sbw_note_inner(uint64_t lo, uint64_t n, int src, int shadow) {
+ }
+ static void sbw_note(uint64_t lo, uint64_t n, int src) { sbw_note_inner(lo, n, src, 1); }
+ static int sbw_hits(uint64_t lo, uint64_t hi) {
+-    for (int i = 0; i < g_nsbw_w; i++) if (lo < g_sbw_whi[i] && g_sbw_wlo[i] < hi) return 1;
++    if (gwi_live(&g_sbw_w, lo, hi, 0)) return 1;
+     if (!g_nsbw) return 0;
+     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) { int k = sbw_slot(pg, 0); if (k >= 0 && (g_sbwp[k].src & SBW_GPU)) return 1; }
+     return 0;
+@@ -4175,7 +4234,7 @@ static int sbw_hits(uint64_t lo, uint64_t hi) {
+ // Sub-page variant of sbw_hits (16-byte granules) for ranges that may share a 4 KB page with GPU-written storage (sbq_find).
+ static int sbw_hits_exact(uint64_t lo, uint64_t hi) {
+     if (hi <= lo) return 0;
+-    for (int i = 0; i < g_nsbw_w; i++) if (lo < g_sbw_whi[i] && g_sbw_wlo[i] < hi) return 1;
++    if (gwi_live(&g_sbw_w, lo, hi, 0)) return 1;
+     if (!g_nsbw) return 0;
+     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+     for (uint64_t pg = p0; pg <= p1; pg++) {
+@@ -4197,7 +4256,7 @@ static int sbw_hits_exact(uint64_t lo, uint64_t hi) {
+ static uint64_t sbw_len(uint64_t size, void *mb, uint64_t mo) { if (size) return size; uint64_t len = ((__bridge id<MTLBuffer>)mb).length; return len > mo ? len - mo : 0; }
+ static inline unsigned pend_bucket(uint64_t g, int lv) { return (unsigned)(((g * PEND_LV + (unsigned)lv) * 0x9E3779B97F4A7C15ull) >> (64 - PEND_HB_BITS)); }   // granule g of size lv
+ static void gml_sub_reset(void);
+-static void pend_reset(void) { g_nhw_sub = 0; g_npend =g_pend_over = g_nupd = g_npnode = g_nsbw = g_nsbw_w = g_sbw_over = 0; g_pend_lv = 0; gml_sub_reset(); if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
++static void pend_reset(void) { g_nhw_sub = 0; g_npend =g_pend_over = g_nupd = g_npnode = g_nsbw = g_sbw_over = 0; gwi_clear(&g_sbw_w); g_pend_lv = 0; gml_sub_reset(); if (!++g_pend_gen) { memset(g_pend_hgen, 0, sizeof g_pend_hgen); if (g_sbwp) memset(g_sbwp, 0, (size_t)g_sbw_cap * sizeof *g_sbwp); g_pend_gen = 1; } }
+ static void vc_gpu_write(uint64_t dst, uint64_t n);   // kept index ranges under the written range are not trusted again (ix_range)
+ static void trst_note_write(uint64_t dst, uint64_t n, int advance);
+ static int pend_put(uint64_t dst, uint64_t n, int kind) {   // the entry alone: pend_backing runs under the sparse pools' lock, which trst_note_write can take
+@@ -5307,15 +5366,27 @@ static void ubd_read(uint64_t lo, size_t n, void *out) {
+ static uint64_t g_ubp_why[6];   // why ubp_get refused: 0 too large or off, 1 other GPU writes in this submission (sbw), 2 GPU writes of an earlier submission still running, 3 a copy, fill or feedback write queued, 4 unreadable or too many writes, 5 a report of an earlier submission still to land (hw_live)
+ static inline unsigned gw_slot_b(uint64_t pg, unsigned bits) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> (64 - bits)) & ((1u << bits) - 1); }
+ static inline unsigned gw_slot(uint64_t pg) { return gw_slot_b(pg, GW_BITS); }
+-// Writes of GW_PAGES pages or more, kept whole. They used to count as a write anywhere (g_gw_all): one storage binding over 16 MB in each submission (Splatoon Raiders) refused every uniform shadow of the next one, and the
+-// pass ended for each. The same range comes back every submission, so few are live at a time; only when none of the slots is free does it still count as a write anywhere
+-enum { GWW_N = 32 };
+-static struct { uint64_t lo, hi, fence; } g_gww[GWW_N];
+-static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
+-    int free_slot = -1;
+-    for (int i = 0; i < GWW_N; i++) { if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; } if (free_slot < 0 && g_gww[i].fence <= done) free_slot = i; }
+-    if (free_slot >= 0) { gw_note_evict(g_gww[free_slot].fence); g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
+-    else if (fence > g_gw_all) g_gw_all = fence;
++// Writes of running submissions of GW_PAGES pages or more, and all that g_sbw_w holds, kept whole as exact byte intervals. They used to count as a write anywhere (g_gw_all): one storage
++// binding over 16 MB in each submission (Splatoon Raiders) refused every uniform shadow of the next one, and the pass ended for each. Each commit drops the finished ones (fence <= done),
++// so the set stays within twice the ranges the submissions still running wrote.
++static gwi_set g_gww;
++static os_unfair_lock g_gww_lk = OS_UNFAIR_LOCK_INIT;   // leaf lock protecting g_gww mutations/realloc against dm_gfx_addr_note (trylock); replay thread is sole writer and hot-path reader
++static int gww_put_ranges(const uint64_t *lo, const uint64_t *hi, size_t step, int n, uint64_t fence) {
++    os_unfair_lock_lock(&g_gww_lk);
++    int ok = gwi_put(&g_gww, lo, hi, step, n, fence);
++    os_unfair_lock_unlock(&g_gww_lk);
++    return ok;
++}
++static void gww_prune(uint64_t done) {
++    if (!g_gww.n) return;
++    os_unfair_lock_lock(&g_gww_lk);
++    int k = 0; uint64_t mf = 0;
++    for (int i = 0; i < g_gww.n; i++) {
++        if (g_gww.v[i].fence > done) { g_gww.v[k++] = g_gww.v[i]; if (g_gww.v[i].fence > mf) mf = g_gww.v[i].fence; }
++        else gw_note_evict(g_gww.v[i].fence);
++    }
++    g_gww.n = k; g_gww.max_fence = mf;
++    os_unfair_lock_unlock(&g_gww_lk);
+ }
+ static int g_memo_mode = -1;
+ int mtl_memo_mode(void) {
+@@ -5342,7 +5413,7 @@ int mtl_ub_snap_mode(void) {
+ }
+ int nvn_host_readable(uint64_t a, uint64_t n);
+ int nvn_sparse_alias(uint64_t lo, uint64_t hi); uint64_t nvn_sparse_set_gen(void);
+-enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096, UBWP_WIDE = 512 };
++enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096 };
+ typedef struct ubq_slab {
+     struct ubq_slab *pool_next;
+     uint8_t *cpu;
+@@ -6092,10 +6163,10 @@ static uint64_t sbq_trim(uint64_t idle, unsigned *n_out) {
+     return freed;
+ }
+ 
+-// For submit-time uniform copies (ub_snap), B2T copies (b2tq), and compute storage copies (sbq): newest fence that wrote each 4 KB page (wide ranges whole), evicted once past ubwp_watermark() so memory stays bounded and
+-// g_ubwp_wide never permanently poisons. Fed from gw_put_in, gw_commit and um_put (replay thread only).
++// For submit-time uniform copies (ub_snap), B2T copies (b2tq), and compute storage copies (sbq): newest fence that wrote each 4 KB page (wide ranges whole, as in g_gww), evicted once past ubwp_watermark() so memory stays bounded.
++// Fed from gw_put_in, gw_commit and um_put (replay thread only).
+ static struct { uint64_t page, fence, mask; uint16_t lo, hi; } *g_ubwp; static uint64_t g_ubwp_cap, g_ubwp_n, g_ubwp_all;
+-static struct { uint64_t lo, hi, fence; } g_ubwp_wide[UBWP_WIDE]; static int g_ubwp_nwide;
++static gwi_set g_ubwp_wide;
+ static inline uint64_t ubwp_slot(uint64_t pg, uint64_t cap) { return ((pg * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1); }
+ static inline uint64_t ubwp_mask64(unsigned lo, unsigned hi) {   // the 64-byte chunks of a page a write touches
+     unsigned b0 = lo >> 6, b1 = (hi - 1) >> 6;
+@@ -6123,18 +6194,21 @@ static void ubwp_page_range(uint64_t pg, uint64_t fence, unsigned lo, unsigned h
+     if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
+ }
+ static void ubwp_page(uint64_t pg, uint64_t fence) { ubwp_page_range(pg, fence, 0, 4096); }
++static void ubwp_wide_prune(void) {
++    if (!g_ubwp_wide.n) return;
++    uint64_t wm = ubwp_watermark(); int k = 0; uint64_t mf = 0;
++    for (int i = 0; i < g_ubwp_wide.n; i++) if (g_ubwp_wide.v[i].fence > wm) {
++        g_ubwp_wide.v[k++] = g_ubwp_wide.v[i];
++        if (g_ubwp_wide.v[i].fence > mf) mf = g_ubwp_wide.v[i].fence;
++    }
++    g_ubwp_wide.n = k; g_ubwp_wide.max_fence = mf;
++}
++static int ubwp_on(void) { return mtl_ub_snap_mode() >= 2 || mtl_b2t_snap_on() || mtl_sb_snap_on(); }
+ static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
+-    if (hi <= lo || (mtl_ub_snap_mode() < 2 && !mtl_b2t_snap_on() && !mtl_sb_snap_on())) return;
++    if (hi <= lo || !ubwp_on()) return;
+     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+     if (p1 - p0 >= GW_PAGES) {
+-        for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].lo == lo && g_ubwp_wide[i].hi == hi) { if (fence > g_ubwp_wide[i].fence) g_ubwp_wide[i].fence = fence; return; }
+-        if (g_ubwp_nwide == UBWP_WIDE) {
+-            uint64_t wm = ubwp_watermark(); int k = 0;
+-            for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > wm) g_ubwp_wide[k++] = g_ubwp_wide[i];
+-            g_ubwp_nwide = k;
+-        }
+-        if (g_ubwp_nwide < UBWP_WIDE) { g_ubwp_wide[g_ubwp_nwide].lo = lo; g_ubwp_wide[g_ubwp_nwide].hi = hi; g_ubwp_wide[g_ubwp_nwide++].fence = fence; }
+-        else if (fence > g_ubwp_all) g_ubwp_all = fence;
++        if (!gwi_put(&g_ubwp_wide, &lo, &hi, 1, 1, fence) && fence > g_ubwp_all) g_ubwp_all = fence;
+         return;
+     }
+     for (uint64_t pg = p0; pg <= p1; pg++)
+@@ -6142,7 +6216,7 @@ static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
+ }
+ static int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
+     if (g_gw_all > done || g_ubwp_all > done) return 1;
+-    for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > done && lo < g_ubwp_wide[i].hi && g_ubwp_wide[i].lo < hi) return 1;
++    if (gwi_live(&g_ubwp_wide, lo, hi, done)) return 1;
+     if (!g_ubwp_n || hi <= lo) return 0;
+     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+         uint64_t s = ubwp_slot(pg, g_ubwp_cap);
+@@ -6156,7 +6230,7 @@ static int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
+ // Sub-page variant of ubwp_since (byte range within each 4 KB page) for storage buffers sharing a page with GPU writes (sbq_find).
+ static int ubwp_since_exact(uint64_t lo, uint64_t hi, uint64_t done) {
+     if (g_gw_all > done || g_ubwp_all > done) return 1;
+-    for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > done && lo < g_ubwp_wide[i].hi && g_ubwp_wide[i].lo < hi) return 1;
++    if (gwi_live(&g_ubwp_wide, lo, hi, done)) return 1;
+     if (!g_ubwp_n || hi <= lo) return 0;
+     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+     for (uint64_t pg = p0; pg <= p1; pg++) {
+@@ -6178,7 +6252,7 @@ static void gw_put_in(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64
+ }
+ static void gw_put_pages(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
+     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+-    if (p1 - p0 >= GW_PAGES) { gww_put(lo, hi, fence, done); return; }
++    if (p1 - p0 >= GW_PAGES) { if (!gww_put_ranges(&lo, &hi, 1, 1, fence) && fence > g_gw_all) g_gw_all = fence; return; }
+     for (uint64_t pg = p0; pg <= p1; pg++) {
+         gw_set *s = &t[gw_slot_b(pg, bits)]; int free_i = -1, hit = 0;
+         for (int w = 0; w < GW_WAYS; w++) {
+@@ -6191,6 +6265,8 @@ static void gw_put_pages(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uin
+     }
+ }
+ static void gw_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) { gw_put_in(g_gwx, GW_BITS, lo, hi, fence, done); }
++// Whether a wide write of this submission holds all of [lo, hi): it goes into the running writes whole, with the same fence (gw_commit)
++static int sbw_whole(uint64_t lo, uint64_t hi) { int c = gwi_first(&g_sbw_w, lo); return c < g_sbw_w.n && g_sbw_w.v[c].lo <= lo && g_sbw_w.v[c].hi >= hi; }
+ static int gw_set_live(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64_t done) {
+     if (hi <= lo) return 0;
+     for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+@@ -6203,7 +6279,7 @@ static int gw_set_live(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi,
+ static int gw_live_in(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi) {
+     uint64_t done = g_done;   // read without the lock as elsewhere: a stale value only refuses more
+     if (g_gw_all > done) return 1;
+-    for (int i = 0; i < GWW_N; i++) if (g_gww[i].fence > done && lo < g_gww[i].hi && g_gww[i].lo < hi) return 1;
++    if (gwi_live(&g_gww, lo, hi, done)) return 1;
+     return gw_set_live(t, bits, lo, hi, done);
+ }
+ // The records the host writes into guest memory when a submission completes (post_run): counter reports and samples-passed results, 16 bytes each. Until then memory holds what was there
+@@ -6268,19 +6344,26 @@ static void um_put(uint64_t lo, uint64_t hi, const uint8_t *src, uint64_t fence,
+ // The submission's GPU writes go into the page tables with its fence (mtl_sub_commit)
+ static void gw_commit(uint64_t fence) {
+     uint64_t done = g_done;
++    gww_prune(done);
++    ubwp_wide_prune();
+     if ((g_pend_over || g_sbw_over) && fence > g_gw_all) g_gw_all = fence;
+     for (int e = 0; e < g_npend; e++) {
+         if (g_pend_kind[e] == 1 && g_pend_upd[e]) { const upd_ent *u = &g_upd[g_pend_upd[e] - 1]; um_put(g_pend_lo[e], g_pend_hi[e], (const uint8_t *)u->buf.contents + u->off + (g_pend_lo[e] - u->lo), fence, done); }
+-        else gw_put_in(g_gwx, GW_BITS, g_pend_lo[e], g_pend_hi[e], fence, done); }
++        else if (!sbw_whole(g_pend_lo[e], g_pend_hi[e])) gw_put_in(g_gwx, GW_BITS, g_pend_lo[e], g_pend_hi[e], fence, done); }
+     for (uint32_t i = 0; i < g_nsbw; i++) {
+         unsigned h = g_sbw_list[i];
+         if (g_sbwp[h].src & SBW_GPU) {
+             uint64_t pa = g_sbwp[h].page << 12;
++            if (sbw_whole(pa + 16u * g_sbwp[h].lo, pa + 16u * g_sbwp[h].hi + 16)) continue;
+             ubwp_mark(pa + 16u * g_sbwp[h].lo, pa + 16u * g_sbwp[h].hi + 16, fence);
+             gw_put_pages(g_gwx, GW_BITS, pa, pa + 4096, fence, done);
+         }
+     }   // reports: below
+-    for (int i = 0; i < g_nsbw_w; i++) gw_put(g_sbw_wlo[i], g_sbw_whi[i], fence, done);
++    if (g_sbw_w.n) {   // all at once, whatever their size: sorted and disjoint, as gwi_put takes them
++        const gwi_ent *v = g_sbw_w.v; const size_t step = sizeof *v / sizeof v->lo;
++        if (!gww_put_ranges(&v->lo, &v->hi, step, g_sbw_w.n, fence) && fence > g_gw_all) g_gw_all = fence;
++        if (ubwp_on() && !gwi_put(&g_ubwp_wide, &v->lo, &v->hi, step, g_sbw_w.n, fence) && fence > g_ubwp_all) g_ubwp_all = fence;
++    }
+     int ring = g_nhw_sub <= HW_N && (!g_nhw_sub || g_hwr[(g_nhwr + (uint64_t)g_nhw_sub - 1) % HW_N].fence <= done);   // the slots they take have finished (the farthest is the newest of them)
+     if (!ring) g_hw_overflow_fence = fence;
+     for (int i = 0; i < g_nhw_sub; i++) { uint64_t a = g_hw_sub[i];
+@@ -6303,9 +6386,8 @@ static uint64_t gw_fence_since(uint64_t lo, uint64_t hi, uint64_t since) {
+     uint64_t f = 0;
+     if (g_gw_evict_fence > since) f = g_gw_evict_fence;
+     if (g_gw_all > since && g_gw_all > f) f = g_gw_all;
+-    for (int i = 0; i < GWW_N; i++)
+-        if (g_gww[i].fence > since && g_gww[i].fence > f && lo < g_gww[i].hi && g_gww[i].lo < hi) f = g_gww[i].fence;
+-    uint64_t sf = gw_set_fence(g_gwx, GW_BITS, lo, hi, since);
++    uint64_t wf = gwi_fence(&g_gww, lo, hi, since), sf = gw_set_fence(g_gwx, GW_BITS, lo, hi, since);
++    if (wf > f) f = wf;
+     if (sf > f) f = sf;
+     if (g_um) {
+         for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+@@ -6337,7 +6419,7 @@ static int gw_live_exact(uint64_t lo, uint64_t hi) {
+     uint64_t done = g_done;
+     if (hw_live(lo, hi) || um_hits(lo, hi, done)) return 1;
+     if (!gw_live_in(g_gwx, GW_BITS, lo, hi)) return 0;
+-    if (mtl_ub_snap_mode() >= 2 || mtl_b2t_snap_on() || mtl_sb_snap_on()) return ubwp_since_exact(lo, hi, done);
++    if (ubwp_on()) return ubwp_since_exact(lo, hi, done);
+     return 1;
+ }
+ // The remembered bytes of submissions still running at `done` (snapshotted before copying memory) over a synchronous copy of memory (d holds [lo, hi)).
+@@ -9156,7 +9238,7 @@ static int tex_cpu_wait(const tex_t *t) {
+     uint64_t lo = (uint64_t)(uintptr_t)t->mem, hi = lo + t->L.size;
+     // The existing write sets cover copies, updates and shader stores. Sparse mappings can alias another guest address, so a CPU upload cannot prove disjointness there.
+     int pending = drw_valid() ? drw_hits(lo, t->L.size) || (nvn_sparse_gen() && g_ndrw) :
+-        pend_hits(lo, t->L.size) || g_sbw_over || sbw_hits(lo, hi) || gw_live(lo, hi) || (nvn_sparse_gen() && (g_npend || g_nsbw || g_nsbw_w || g_fence > g_done));
++        pend_hits(lo, t->L.size) || g_sbw_over || sbw_hits(lo, hi) || gw_live(lo, hi) || (nvn_sparse_gen() && (g_npend || g_nsbw || g_sbw_w.n || g_fence > g_done));
+     if (g_cb && (pending || b2b_texture_dep(t))) {
+         if (!gpu_read_wait(WS_UPALLOC)) MDIE("CPU texture upload: the GPU did not finish its storage writes within 10 s");
+         return 1;
+@@ -29550,7 +29632,7 @@ static uint64_t gml_take(id<MTLBuffer> map) {
+         if (g_vk_n) vk_gpu_write_ranges(g_gml_snap_lo, g_gml_snap_hi, n);
+         if (mtl_ub_snap_mode()) ubd_dirty_ranges(g_gml_snap_lo, g_gml_snap_hi, n);
+         if (!g_sbw_over && (g_gml_sbw_pgen != g_pend_gen || g_gml_sbw_key != key)) {
+-            for (int i = 0; i < n && !g_sbw_over; i++) sbw_record_range(g_gml_snap_lo[i], g_gml_snap_hi[i] - g_gml_snap_lo[i], SBW_GPU);
++            if (!gwi_put(&g_sbw_w, g_gml_snap_lo, g_gml_snap_hi, 1, n, 1)) g_sbw_over = 1;   // whole, the small ones too: they come sorted, and by page a few thousand would take up to 64 entries each in every table
+             g_gml_sbw_pgen = g_pend_gen; g_gml_sbw_key = key;
+         }
+         uint64_t shgen = nvn_shadow_gen();
+@@ -41608,8 +41690,8 @@ void dm_gfx_texlist(int target) {
+              t->d.width, t->d.height, t->d.depth, t->d.format, t->d.levels, t->d.flags, (void *)t->mem, (unsigned long long)t->L.size, t->L.tileH, t->L.tileD); }
+     os_unfair_lock_unlock(&g_rmu);
+ }
+-// For the crash dump (crash.c): what is known of an address. Read without the locks (the process is going), so a table being changed at that moment may print nonsense, never fault
+-// on a freed table: g_pools and g_treg are only reallocated, and both are read through their current pointer and count
++// For the crash dump (crash.c): what is known of an address. Read without the locks (the process is going), so a table being changed at that moment may print nonsense.
++// g_pools and g_treg are read through their current pointer and count; g_gww under os_unfair_lock_trylock(&g_gww_lk) (like nvn_vpool_note), so a realloc at that moment cannot fault
+ void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
+     size_t k = 0; note[0] = 0;
+     #define NOTE(...) do { if (k < n) { int w = snprintf(note + k, n - k, __VA_ARGS__); if (w > 0) k += (size_t)w; } } while (0)
+@@ -41624,7 +41706,12 @@ void dm_gfx_addr_note(uint64_t a, char *note, size_t n) {
+     if (g_um) { const um_ent *m = &g_um[um_slot(pg)]; if (m->page == pg && m->fence > wf) wf = m->fence; }
+     if (s->over_fence > wf) { wf = s->over_fence; shared = 1; }
+     if (wf) NOTE(" GPU write recorded on the page%s: fence %llu (completed %llu, last %llu)", shared ? " (shared set)" : "", (unsigned long long)wf, (unsigned long long)done, (unsigned long long)mtl_last_fence());
+-    for (int i = 0; i < GWW_N; i++) if (g_gww[i].fence && a >= g_gww[i].lo && a < g_gww[i].hi) NOTE(" in a large GPU write %#llx..%#llx: fence %llu", (unsigned long long)g_gww[i].lo, (unsigned long long)g_gww[i].hi, (unsigned long long)g_gww[i].fence);
++    if (os_unfair_lock_trylock(&g_gww_lk)) {
++        int i = gwi_first(&g_gww, a);
++        if (i < g_gww.n && a >= g_gww.v[i].lo && a < g_gww.v[i].hi)
++            NOTE(" in a large GPU write %#llx..%#llx: fence %llu", (unsigned long long)g_gww.v[i].lo, (unsigned long long)g_gww.v[i].hi, (unsigned long long)g_gww.v[i].fence);
++        os_unfair_lock_unlock(&g_gww_lk);
++    } else NOTE(" (large GPU writes busy)");
+     id<MTLBuffer> gm = g_gmem_buf;   // the raw global memory table (gmem_map): what a raw load or store of the address reaches
+     if (gm) { const uint64_t *t = (const uint64_t *)gm.contents; int hit = 0;
+         for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES && t[(size_t)k * (DMSH_GMEM_MAP_ENTRY / 8)] != ~0ull; k++) { const uint64_t *e = t + (size_t)k * (DMSH_GMEM_MAP_ENTRY / 8); if (a >= e[0] && a < e[1]) { hit = k; break; } }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -411,6 +411,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     free(g_sbwp); g_sbwp = NULL;
+     free(g_sbw_list); g_sbw_list = NULL;
+     g_sbw_cap = g_sbw_shift = g_nsbw = 0; g_sbw_over = 0;
++    free(g_sbw_w.v); g_sbw_w = (gwi_set){0};
+     free(g_hw_sub); g_hw_sub = NULL; g_nhw_sub = g_hw_cap = 0; g_hw_sub_lo = g_hw_sub_hi = 0;
+     free(g_pend_lo); free(g_pend_hi); free(g_pend_kind); free(g_pend_upd); free(g_upd);
+     g_pend_lo = NULL; g_pend_hi = NULL; g_pend_kind = NULL; g_pend_upd = NULL; g_upd = NULL;
+@@ -422,7 +423,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     memset(g_pend_hgen, 0, sizeof g_pend_hgen);
+     g_pend_gen = 1;
+     free(g_ubwp); g_ubwp = NULL; g_ubwp_cap = g_ubwp_n = g_ubwp_all = 0;
+-    memset(g_ubwp_wide, 0, sizeof g_ubwp_wide); g_ubwp_nwide = 0;
++    free(g_ubwp_wide.v); g_ubwp_wide = (gwi_set){0};
+     free(g_um); g_um = NULL;
+     rc_forget();
+     g_rc_change_gen = 1;
+@@ -430,7 +431,8 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     seg_clk_put(g_sclk); g_sclk = NULL;
+     memset(g_gwx, 0, sizeof g_gwx);
+     memset(g_gwr, 0, sizeof g_gwr);
+-    memset(g_gww, 0, sizeof g_gww);
++    os_unfair_lock_lock(&g_gww_lk); free(g_gww.v); g_gww = (gwi_set){0}; os_unfair_lock_unlock(&g_gww_lk);
++    free(g_gwi_tmp); g_gwi_tmp = NULL; g_gwi_tcap = 0;
+     g_gw_all = 0;
+     g_gw_evict_fence = 0;
+     memset(g_mdx, 0, sizeof g_mdx); g_mdx_n = 0; g_mdx_tag = 1; g_mdx_ep = ~0ull; g_mdx_sub = 0;
+diff --git a/dm/gfx/tests/t_draw_cache.m b/dm/gfx/tests/t_draw_cache.m
+--- a/dm/gfx/tests/t_draw_cache.m
++++ b/dm/gfx/tests/t_draw_cache.m
+@@ -153,7 +153,7 @@ static void test_cbsize_and_arg_patch(uint8_t *pool) {
+     args_dirty_all();
+     CHECK(encode_args((id<MTLCommandEncoder>)ce2, gsh, 2, 0), "geo shader full encode");
+     // Simulate a new submission clearing sbw state; a subsequent g_args_geo_only patch MUST still note the writable SSBO.
+-    g_pend_gen++; g_nsbw = 0; g_nsbw_w = 0; g_sbw_over = 0;
++    g_pend_gen++; g_nsbw = 0; gwi_clear(&g_sbw_w); g_sbw_over = 0;
+     CHECK(!sbw_hits((uint64_t)(uintptr_t)out, (uint64_t)(uintptr_t)out + 64), "sbw cleared before geo patch");
+     uint64_t patch_g0 = g_stat_args_patch;
+     g_geo_bind[3] = g_cur_arena->gpu + 256;
+diff --git a/dm/gfx/tests/t_pkg_edges_oom.m b/dm/gfx/tests/t_pkg_edges_oom.m
+--- a/dm/gfx/tests/t_pkg_edges_oom.m
++++ b/dm/gfx/tests/t_pkg_edges_oom.m
+@@ -161,6 +161,52 @@ int main(void) { @autoreleasepool {
+             spk = nil;
+         }
+ 
++        // 1c. More than 256 GPU writes of 256 KB or more elsewhere, in the submission and then running (Cyberpunk 2077's learned raw global memory ranges, issue #4382):
++        //     a write beside the texture still uploads nothing, and one of them over the texture still does.
++        {
++            tex_t sm;
++            memset(&sm, 0, sizeof sm);
++            sm.serial = 1916925;
++            sm.mem = pool + 512;
++            sm.L.size = 512;
++            sm.d.width = 4; sm.d.height = 4; sm.d.depth = 1; sm.d.levels = 1; sm.d.format = 0x87;
++            NvPkg *spk = [NvPkg new];
++            spk->span = nvn_dirty_span(sm.mem, sm.L.size);
++            spk->stamp = nvn_dirty_now();
++            nvn_dirty_protect(sm.mem, sm.L.size);
++            pkg_edges_take(spk, &sm);
++            uint64_t base = (uint64_t)(uintptr_t)pool, far = 0xa000000000ull, step = 0x100000, wide = 0x80000, f = atomic_load(&g_done) + 5;
++            pend_reset();
++            for (int i = 0; i < 300; i++) sbw_note(far + (uint64_t)i * step, wide, SBW_GPU);
++            pool[0] ^= 0x33;
++            EXPECT("300 wide writes elsewhere in the submission: a write beside the texture is clean", 1, pkg_edges_clean(spk, &sm));
++            gw_commit(f); atomic_store(&g_fence, f); pend_reset();
++            pool[2048] ^= 0x33;
++            EXPECT("300 running wide writes elsewhere: a write beside the texture is clean", 1, pkg_edges_clean(spk, &sm));
++            EXPECT("no fence to wait for at the texture", 0, mtl_gpu_write_fence_since(base + 512, 512, f - 5));
++            EXPECT("a running one's own fence", f, mtl_gpu_write_fence_since(far + 299 * step, 16, f - 5));
++            // One of 301 ends 64 bytes into the texture
++            for (int i = 0; i < 300; i++) sbw_note(far + (uint64_t)i * step, wide, SBW_GPU);
++            sbw_note(base + 576 - wide, wide, SBW_GPU);
++            pool[0] ^= 0x33;
++            EXPECT("one of 301 in the submission covers the texture: not clean", 0, pkg_edges_clean(spk, &sm));
++            gw_commit(f + 1); atomic_store(&g_fence, f + 1); pend_reset();
++            EXPECT("one of 301 running covers the texture: not clean", 0, pkg_edges_clean(spk, &sm));
++            EXPECT("the fence to wait for is that write's", f + 1, mtl_gpu_write_fence_since(base + 512, 512, f - 5));
++            atomic_store(&g_done, f + 1);
++            EXPECT("once it has run, the texture's bytes are compared again: clean", 1, pkg_edges_clean(spk, &sm));
++            pool[520] ^= 0x33;
++            EXPECT("a write into the texture is not clean", 0, pkg_edges_clean(spk, &sm));
++            sbw_note(far, 0, SBW_GPU);
++            pool[520] ^= 0x33;
++            EXPECT("a write of no known size in the submission: not clean", 0, pkg_edges_clean(spk, &sm));
++            gw_commit(f + 2); atomic_store(&g_fence, f + 2); pend_reset();
++            EXPECT("a running write of no known size: not clean", 0, pkg_edges_clean(spk, &sm));
++            atomic_store(&g_done, f + 2);
++            EXPECT("once it has run: clean", 1, pkg_edges_clean(spk, &sm));
++            spk = nil;
++        }
++
+         // 2. Exact #3240 crash shape: edge0 succeeds, edge1 malloc returns NULL.
+         pk->stamp = nvn_dirty_now();
+         nvn_dirty_protect(t.mem, t.L.size);
+diff --git a/dm/gfx/tests/t_sbw.m b/dm/gfx/tests/t_sbw.m
+--- a/dm/gfx/tests/t_sbw.m
++++ b/dm/gfx/tests/t_sbw.m
+@@ -1,6 +1,13 @@
+ // Other GPU writes of a submission (sbw_note / sbw_hits): a storage buffer bound with size 0 counts as the rest of its Metal buffer, kept as an interval,
+ // so a uniform block in another buffer can still be read from memory (GitHub issue #534: Breath of the Wild's shrines)
++#include <stdatomic.h>
++#include <stdlib.h>
++static int g_no_realloc; static _Atomic uint64_t g_reads;   // the growable sets get no memory; the ranges a lookup of the sets kept whole read (GWI_T_READ)
++static void *t_realloc(void *p, size_t n) { return g_no_realloc ? NULL : realloc(p, n); }
++#define realloc t_realloc
++#define GWI_T_READ() atomic_fetch_add_explicit(&g_reads, 1, memory_order_relaxed)
+ #include "../nvn/nvn_mtl.m"
++#undef realloc
+ void *front_metal_layer(void) { return NULL; }
+ module_t *module_of(const void *p) { (void)p; return NULL; }
+ module_t *g_mod; int g_nmod;
+@@ -8,6 +15,13 @@ void svc_thread_dump(void) {}
+ uint64_t now_ns(void) { return bp_now(); }
+ static int checks, failed;
+ #define CHECK(label,c) do {checks++;if(!(c)){failed++;fprintf(stderr,"FAIL: %s\n",label);}}while(0)
++static void whole_clear(void){pend_reset();gwi_clear(&g_gww);gwi_clear(&g_ubwp_wide);g_gw_all=g_ubwp_all=0;memset(g_gwx,0,sizeof g_gwx);}
++static _Atomic int g_note_stop;
++static uint64_t g_note_base;
++static void *note_reader_thread(void *arg){(void)arg;char note[512];for(uint64_t i=0;!atomic_load_explicit(&g_note_stop,memory_order_acquire);i++){dm_gfx_addr_note(g_note_base+(i%1500)*0x100000ull+0x1000,note,sizeof note);}return NULL;}
++// A set kept whole is in order, its ranges apart, and two that touch differ in their fence
++static int whole_ok(const gwi_set *w){for(int i=0;i<w->n;i++){if(w->v[i].lo>=w->v[i].hi)return 0;if(i&&(w->v[i].lo<w->v[i-1].hi||(w->v[i].lo==w->v[i-1].hi&&w->v[i].fence==w->v[i-1].fence)))return 0;}return 1;}
++static uint32_t rnd(void){static uint32_t x=0x2545f491;x^=x<<13;x^=x>>17;x^=x<<5;return x;}
+ int main(void){@autoreleasepool{
+     id<MTLDevice> dev=MTLCreateSystemDefaultDevice();
+     id<MTLBuffer> pool=[dev newBufferWithLength:0xa04000 options:MTLResourceStorageModeShared];   // BotW's particle pool: 10 MB at 0x70c5d50000
+@@ -18,7 +32,7 @@ int main(void){@autoreleasepool{
+     pend_reset();
+     for(int s=0;s<3;s++){uint64_t o=0x40d80+0x400*s;sbw_note(base+o,sbw_len(0,mb,o),SBW_GPU);}   // the three outputs of cs_effect var3 (9f8116baffddaf81)
+     CHECK("size-0 bindings do not stop the tracking",!g_sbw_over);
+-    CHECK("nested wide writes merge into one interval",g_nsbw_w==1);
++    CHECK("nested wide writes merge into one interval",g_sbw_w.n==1);
+     CHECK("the uniform block in another buffer is not hit",!sbw_hits(ub,ub+0x100));
+     CHECK("the particle outputs are hit",sbw_hits(base+0x41000,base+0x41010));
+     CHECK("the rest of their buffer is hit",sbw_hits(base+0xa03ff0,base+0xa04000));
+@@ -28,11 +42,7 @@ int main(void){@autoreleasepool{
+     sbw_note(ub,0,SBW_GPU);
+     CHECK("a write of no known size stops the tracking",g_sbw_over);
+     pend_reset();
+-    CHECK("a new submission starts empty",!g_sbw_over&&!g_nsbw_w&&!sbw_hits(base+0x41000,base+0x41010));
+-    for(int i=0;i<SBW_WN;i++)sbw_note(base+(uint64_t)i*0x100000,0x80000,SBW_GPU);
+-    CHECK("disjoint wide writes each take an interval",!g_sbw_over&&g_nsbw_w==SBW_WN);
+-    sbw_note(base+(uint64_t)SBW_WN*0x100000,0x80000,SBW_GPU);
+-    CHECK("one more than the list holds stops the tracking",g_sbw_over);
++    CHECK("a new submission starts empty",!g_sbw_over&&!g_sbw_w.n&&!sbw_hits(base+0x41000,base+0x41010));
+     pend_reset();sbw_note(base+0x40d80,sbw_len(0,mb,0x40d80),SBW_GPU);
+     uint64_t done=g_done;gw_commit(done+1000);
+     CHECK("a running submission's wide write is seen by the next",gw_live(base+0x41000,base+0x41010));
+@@ -53,10 +63,12 @@ int main(void){@autoreleasepool{
+     CHECK("a running 32 MB write is seen inside",gw_live(wide+0x1000000,wide+0x1000010));
+     CHECK("and not outside",!gw_live(wide+big,wide+big+16)&&!gw_live(ub,ub+0x100));
+     CHECK("and is not a write anywhere",g_gw_all<=done);
+-    pend_reset();for(int i=0;i<GWW_N*2;i++){sbw_note(wide,big,SBW_GPU);gw_commit(done+1002+i);pend_reset();}
+-    CHECK("the same range every submission stays one write",g_gw_all<=done&&!gw_live(ub,ub+0x100));
+-    for(int i=0;i<GWW_N;i++){sbw_note(wide+(uint64_t)(i+1)*0x10000000,big,SBW_GPU);gw_commit(done+2000);pend_reset();}
+-    CHECK("more live wide writes than the list holds count as a write anywhere",gw_live(ub,ub+0x100));
++    pend_reset();int held=g_gww.n;for(int i=0;i<512;i++){sbw_note(wide,big,SBW_GPU);gw_commit(done+1002+i);pend_reset();}
++    CHECK("the same range every submission stays one write",g_gww.n==held&&g_gw_all<=done&&!gw_live(ub,ub+0x100));
++    for(int i=0;i<300;i++){sbw_note(wide+(uint64_t)(i+1)*0x10000000,big,SBW_GPU);gw_commit(done+2000);pend_reset();}
++    CHECK("300 more, one a submission, are still not a write anywhere",g_gww.n==held+300&&g_gw_all<=done&&!gw_live(ub,ub+0x100)&&gw_live(wide+300ull*0x10000000,wide+300ull*0x10000000+16));
++    sbw_note(ub,0,SBW_GPU);gw_commit(done+2001);pend_reset();
++    CHECK("a running write of no known size is a write anywhere",gw_live(ub,ub+0x100));
+     // Conditional rendering: however many query reports come first, a timestamp report is remembered, and a condition on a query stays unknown
+     {static uint64_t rec[2]={1,0},q[4];uint64_t x=~0ull;
+     for(uint64_t i=0;i<9000;i++)rc_note(0x7100000000ull+i*16,2);
+@@ -140,14 +152,18 @@ int main(void){@autoreleasepool{
+     pend_reset();
+     // Overflowed SBW_GPU early-out skips wide-list / page-table work while still notifying rc_gpu_write and ubd_dirty.
+     {static uint64_t rec[2]={1,0}; uint64_t x=0;
+-    for(int i=0;i<=SBW_WN;i++) sbw_note(base+(uint64_t)i*0x100000,0x80000,SBW_GPU);
+-    CHECK("overflowed wide list set g_sbw_over at SBW_WN",g_sbw_over&&g_nsbw_w==SBW_WN);
++    sbw_note(base,0x80000,SBW_GPU); sbw_note(base+0x100000,0,SBW_GPU);
++    CHECK("a write of no known size set g_sbw_over",g_sbw_over&&g_sbw_w.n==1);
++    sbw_note(base+0x200000,0x80000,SBW_GPU);
++    pend_reset(); sbw_note(UINT64_MAX-0x100,0x200,SBW_GPU);
++    CHECK("a write past the end of the address space sets g_sbw_over",g_sbw_over&&g_nsbw==0&&g_sbw_w.n==0);
++    pend_reset(); sbw_note(base,0x80000,SBW_GPU); sbw_note(base+0x100000,0,SBW_GPU);
+     rc_note((uint64_t)rec,2);
+     S.ubo[1][2]=(p_bind_buf){.addr=ub,.size=256};
+     uint64_t ug0=g_ubo_sgen[1][2];
+     sbw_note((uint64_t)rec,64,SBW_GPU);
+     sbw_note(ub,256,SBW_GPU);
+-    CHECK("SBW_GPU after g_sbw_over skips page/wide insertion but still invalidates UBO and rc",g_nsbw_w==SBW_WN&&g_nsbw==0&&g_ubo_sgen[1][2]>ug0&&!rc_value((uint64_t)rec,&x));
++    CHECK("SBW_GPU after g_sbw_over skips page/wide insertion but still invalidates UBO and rc",g_sbw_w.n==1&&g_nsbw==0&&g_ubo_sgen[1][2]>ug0&&!rc_value((uint64_t)rec,&x));
+     S.ubo[1][2]=(p_bind_buf){0}; rc_forget();}
+     // Sorted disjoint range helpers (rc_gpu_write_ranges / ubd_dirty_ranges): hit boundaries, skip gaps, and catch cross-page 8-byte reports.
+     {const uint64_t los[3]={0x7500000000ull,0x7500200000ull,0x7500400000ull};
+@@ -172,5 +188,150 @@ int main(void){@autoreleasepool{
+     CHECK("rc_gpu_write_ranges invalidates cross-page overlapping report and leaves non-overlapping ones",!rc_value(los[1]-3,&x)&&rc_value(los[1]-16,&x)&&rc_value(his[1],&x));
+     rc_forget();}
+     pend_reset();
++    // Ranges kept whole, at any count: one more than 256 in a submission, or in the running ones, used to make every address count as written (issue #4382: Cyberpunk 2077's learned ranges)
++    {static const int counts[]={257,1000,4096};
++    const uint64_t at=0xa000000000ull,step=0x100000,len=0x80000,h=len/2; char name[160];
++    uint64_t was_done=g_done,was_fence=g_fence,was_evict=g_gw_evict_fence; g_gw_evict_fence=0;
++    #define NOTED(what,c) do{snprintf(name,sizeof name,"%d wide writes: %s",N,what);CHECK(name,c);}while(0)
++    for(unsigned c=0;c<sizeof counts/sizeof *counts;c++){const int N=counts[c]; const uint64_t d=g_done+100000,f1=d+1,f2=d+2,f3=d+3;
++        g_done=d;whole_clear();
++        for(int i=0;i<N;i++)sbw_note(at+i*step,len,SBW_GPU);
++        NOTED("the submission still tracks its writes",!g_sbw_over);
++        NOTED("each is a range of its own",g_sbw_w.n==N&&whole_ok(&g_sbw_w));
++        int in=1,out=1;
++        for(int i=0;i<N;i++){uint64_t lo=at+i*step,hi=lo+len;
++            in&=sbw_hits(lo,lo+1)&&sbw_hits(hi-1,hi)&&sbw_hits_exact(lo,lo+1)&&sbw_hits_exact(hi-1,hi)&&sbw_hits(lo-1,lo+1)&&sbw_hits(lo+h,lo+h+16);
++            out&=!sbw_hits(lo-1,lo)&&!sbw_hits(hi,hi+1)&&!sbw_hits_exact(lo-1,lo)&&!sbw_hits_exact(hi,hi+1)&&!sbw_hits(hi,lo+step);}
++        NOTED("hit at both ends and inside",in);
++        NOTED("missed in every gap",out);
++        NOTED("one lookup over all of them hits",sbw_hits(at-0x1000,at+N*step));
++        // The same writes once their submission runs
++        gw_commit(f1);g_fence=f1;pend_reset();in=out=1;
++        NOTED("their submission running is no write anywhere",g_gw_all==0&&g_ubwp_all==0&&g_gww.n==N&&g_ubwp_wide.n==N);
++        for(int i=0;i<N;i++){uint64_t lo=at+i*step,hi=lo+len;
++            in&=gw_live(lo,lo+1)&&gw_live(hi-1,hi)&&gw_live_exact(lo+h,lo+h+16)&&ubwp_since(hi-1,hi,d)&&ubwp_since_exact(lo,lo+1,d)&&gw_fence_since(lo-1,lo+1,d)==f1&&!ubwp_since(lo,hi,f1);
++            out&=!gw_live(hi,lo+step)&&!gw_live_exact(hi,lo+step)&&!ubwp_since(hi,lo+step,d)&&!ubwp_since_exact(hi,lo+step,d)&&!gw_fence_since(hi,lo+step,d);}
++        NOTED("running, hit in each with their own fence",in);
++        NOTED("running, missed in every gap",out);
++        // Two more submissions while it runs: the second writes from the middle of each range into the gap, the third the whole of every other step
++        for(int i=0;i<N;i++)sbw_note(at+i*step+h,len,SBW_GPU);
++        NOTED("a second submission tracks its own",!g_sbw_over&&g_sbw_w.n==N&&!sbw_hits(at,at+h)&&sbw_hits(at+len,at+len+1));
++        gw_commit(f2);pend_reset();
++        for(int i=1;i<N;i+=2)sbw_note(at+i*step,step-0x1000,SBW_GPU);
++        gw_commit(f3);g_fence=f3;pend_reset();
++        NOTED("three running submissions are no write anywhere",g_gw_all==0&&g_ubwp_all==0&&whole_ok(&g_gww)&&whole_ok(&g_ubwp_wide)&&g_gww.n<=5*N);
++        int own=1,mid=1,late=1;
++        for(int i=0;i<N;i++){uint64_t lo=at+i*step;
++            if(i&1){own&=gw_fence_since(lo,lo+1,d)==f3&&gw_fence_since(lo+len,lo+len+1,d)==f3&&!gw_fence_since(lo+step-0x1000,lo+step,d);continue;}
++            own&=gw_fence_since(lo,lo+h,d)==f1&&gw_fence_since(lo+h,lo+h+1,d)==f2&&gw_fence_since(lo,lo+h+1,d)==f2&&gw_fence_since(lo+h+len-1,lo+h+len,d)==f2&&!gw_fence_since(lo+h+len,lo+step,d);}
++        NOTED("each range answers with its own newest fence",own);
++        g_done=f1;for(int i=0;i<N;i++){uint64_t lo=at+i*step;mid&=gw_live(lo,lo+h)==(i&1)&&gw_live(lo+h,lo+h+1)&&ubwp_since(lo,lo+h,f1)==(i&1)&&ubwp_since(lo,lo+h,d);}
++        NOTED("the first one done, only what the later ones wrote is live",mid);
++        g_done=f2;for(int i=0;i<N;i++){uint64_t lo=at+i*step;late&=gw_live(lo,lo+step)==(i&1);}
++        NOTED("the second one done, only the third's is",late);
++        g_done=f3;NOTED("all done, nothing is live",!gw_live(at-0x1000,at+N*step)&&!gw_live_exact(at-0x1000,at+N*step)&&!gw_fence_since(at-0x1000,at+N*step,f3)&&!ubwp_since(at-0x1000,at+N*step,f3));
++        gw_commit(f3+1);NOTED("and the next commit drops them",g_gww.n==0&&g_ubwp_wide.n==0);
++        // In any order, touching, overlapping, again
++        pend_reset();for(int i=0;i<N;i++)sbw_note(at+(uint64_t)((i*7919ull)%(unsigned)N)*step,len,SBW_GPU);
++        int same=g_sbw_w.n==N;for(int i=0;same&&i<N;i++)same=g_sbw_w.v[i].lo==at+i*step&&g_sbw_w.v[i].hi==at+i*step+len;
++        NOTED("out of order they make the same ranges",same&&!g_sbw_over);
++        for(int i=0;i<N;i++)sbw_note(at+i*step+0x10000,len-0x20000,SBW_GPU);
++        NOTED("noted again in part they stay the same ranges",g_sbw_w.n==N&&whole_ok(&g_sbw_w));
++        for(int i=0;i<N;i+=2)sbw_note(at+i*step+len,step-len,SBW_GPU);
++        NOTED("a write from the end of one to the start of the next joins the two",g_sbw_w.n==(N+1)/2&&whole_ok(&g_sbw_w)&&sbw_hits(at+len,at+len+1)&&!sbw_hits(at+step+len,at+2*step));
++        sbw_note(at+h,(N-1)*step,SBW_GPU);
++        NOTED("a write over all of them leaves one",g_sbw_w.n==1&&!g_sbw_over&&g_sbw_w.v[0].lo==at&&!sbw_hits(at-1,at));
++        sbw_note(ub,0,SBW_GPU);NOTED("a write of no known size still stops the tracking",g_sbw_over);
++        gw_commit(f3+2);NOTED("and is a write anywhere while it runs",g_gw_all==f3+2&&gw_live(ub,ub+16)&&ubwp_since(ub,ub+16,f3));
++        g_done=f3+2;NOTED("until it is done",!gw_live(ub,ub+16));pend_reset();
++        // The cost of a lookup is the depth of a binary search and the ranges it meets: counted, not timed
++        whole_clear();for(int i=0;i<N;i++)sbw_note(at+i*step,len,SBW_GPU);
++        gw_commit(f3+3);uint64_t most=0,none=0;int deep=1;while((1<<deep)<=N)deep++;
++        for(int i=0;i<N;i++){uint64_t lo=at+i*step;
++            atomic_store(&g_reads,0);sbw_hits_exact(lo+h,lo+h+16);uint64_t r=atomic_load(&g_reads);none+=!r;most=MAX(most,r);
++            atomic_store(&g_reads,0);sbw_hits_exact(lo+len,lo+step);r=atomic_load(&g_reads);most=MAX(most,r);
++            atomic_store(&g_reads,0);gw_live_in(g_gwx,GW_BITS,lo+len,lo+step);r=atomic_load(&g_reads);if(i<N-1)none+=!r;most=MAX(most,r);
++            atomic_store(&g_reads,0);ubwp_since_exact(lo+h,lo+h+16,f3+2);r=atomic_load(&g_reads);most=MAX(most,r);}
++        NOTED("a lookup reads no more of them than a binary search does, and the one it meets",!none&&most<=(uint64_t)deep+1);
++        atomic_store(&g_reads,0);int env_lo=gw_live_in(g_gwx,GW_BITS,at-0x1000,at),env_hi=gw_live_in(g_gwx,GW_BITS,at+(uint64_t)(N-1)*step+len,at+(uint64_t)N*step);
++        NOTED("envelope rejects outside ranges without binary search",!env_lo&&!env_hi&&atomic_load(&g_reads)==0);
++        g_done=f3+3;atomic_store(&g_reads,0);int retired=gw_live_in(g_gwx,GW_BITS,at+h,at+h+16);
++        NOTED("max_fence rejects completed ranges without binary search",!retired&&atomic_load(&g_reads)==0);
++        pend_reset();}
++    // Learned ranges of raw global memory stores (gml_take), 4,096 of 64 KB and 512 KB: kept whole whatever their size, and none by page
++    {const uint64_t d=g_done+100000;g_done=d;whole_clear();extern id<MTLDevice> g_dev;if(!g_dev)g_dev=dev;
++    pthread_mutex_lock(&g_gml_mu);g_gml_n=GML_MAX;g_gml_over=0;g_gml_stable=GML_STABLE;g_gml_gen++;
++    for(int i=0;i<GML_MAX;i++){g_gml_lo[i]=at+i*step;g_gml_hi[i]=g_gml_lo[i]+(i%3?0x10000:len);g_gml_last_sub[i]=0;}
++    pthread_mutex_unlock(&g_gml_mu);
++    sbw_note(at+5*step+0x20000,len,SBW_GPU);
++    if(!g_gml_free)g_gml_free=[NSMutableArray array];[g_gml_free addObject:[dev newBufferWithLength:GML_BYTES options:MTLResourceStorageModeShared]];
++    (void)gml_take(pool);
++    int in=1,out=1;for(int i=0;i<GML_MAX;i++){uint64_t lo=g_gml_lo[i],hi=g_gml_hi[i];in&=sbw_hits(lo,lo+1)&&sbw_hits(hi-1,hi);out&=!sbw_hits(lo-0x1000,lo)&&(i==5||!sbw_hits(hi,lo+step-0x1000));}
++    CHECK("4,096 learned ranges keep the submission's tracking",!g_sbw_over&&g_sbw_w.n==GML_MAX+1&&g_nsbw==0&&whole_ok(&g_sbw_w));
++    CHECK("they hit where they lie and nowhere else",in&&out&&sbw_hits(at+5*step+0x20000,at+5*step+0x20010));
++    gw_commit(d+1);
++    CHECK("their submission running is no write anywhere",g_gw_all==0&&g_ubwp_all==0&&gw_live(at+4095*step,at+4095*step+16)&&gw_live(at+4094*step,at+4094*step+16)&&!gw_live(at+4094*step+0x10000,at+4095*step));
++    pthread_mutex_lock(&g_gml_mu);g_gml_n=g_gml_stable=0;g_gml_gen++;pthread_mutex_unlock(&g_gml_mu);g_gml_on=0;g_commit_blocks=nil;pend_reset();}
++    // Small writes inside a range kept whole: the range answers for them, so they take no page of the running tables; the page past its end that one across it reaches, and one beside it, do
++    {const uint64_t d=g_done+100000,end=at+len;g_done=d;whole_clear();
++    sbw_note(at,len,SBW_GPU);for(int i=0;i<40;i++)sbw_note(at+0x1000+(uint64_t)i*0x2000,16,SBW_GPU);
++    sbw_note(end-16,32,SBW_GPU);sbw_note(end+0x40000,16,SBW_GPU);gw_commit(d+1);g_fence=d+1;
++    int pages=0;for(int i=0;i<GW_SETS;i++)for(int w=0;w<GW_WAYS;w++)pages+=g_gwx[i].fence[w]==d+1;
++    CHECK("small writes inside a wide one take no page of their own",g_gww.n==1&&pages==2);
++    CHECK("and are found by its fence",gw_fence_since(at+0x3000,at+0x3010,d)==d+1&&gw_live(at+0x3000,at+0x3010)&&ubwp_since_exact(at+0x3000,at+0x3010,d));
++    CHECK("a write across its end and one beside it are found by page",gw_live(end,end+16)&&ubwp_since_exact(end,end+16,d)&&!ubwp_since_exact(end+0x100,end+0x200,d)&&gw_live(end+0x40000,end+0x40010)&&!gw_live(end+0x20000,end+0x20010));
++    pend_reset();}
++    // Random submissions against a plain model: the newest fence of each cell (one cell: 80 pages)
++    {enum{CELLS=2048};static uint64_t cell[CELLS],sub[CELLS];const uint64_t csz=0x50000,m=0xb000000000ull;uint64_t f=g_done+100000;int bad=0,bad_sub=0,peak=0;
++    g_done=f;whole_clear();memset(cell,0,sizeof cell);
++    for(int r=0;r<400;r++){memset(sub,0,sizeof sub);f++;int nw=1+(int)(rnd()%600);
++        for(int k=0;k<nw;k++){int a=(int)(rnd()%CELLS),n=1+(int)(rnd()%(rnd()%16?2:40));if(a+n>CELLS)n=CELLS-a;sbw_note(m+a*csz,n*csz,SBW_GPU);for(int i=a;i<a+n;i++)sub[i]=1;}
++        for(int q=0;q<200;q++){int a=(int)(rnd()%CELLS),n=1+(int)(rnd()%8);if(a+n>CELLS)n=CELLS-a;int want=0;for(int i=a;i<a+n;i++)want|=sub[i]!=0;bad_sub+=(g_sbw_over||sbw_hits_exact(m+a*csz,m+(a+n)*csz))!=want;}
++        uint64_t fc=r%17==16&&f-3>g_done?f-3:f;   // now and then a fence older than ones already held
++        gw_commit(fc);g_fence=f;pend_reset();for(int i=0;i<CELLS;i++)if(sub[i]&&fc>cell[i])cell[i]=fc;
++        if(rnd()%3==0)g_done=MAX(g_done,f-rnd()%6);
++        for(int q=0;q<200;q++){int a=(int)(rnd()%CELLS),n=1+(int)(rnd()%8);if(a+n>CELLS)n=CELLS-a;uint64_t want=0;for(int i=a;i<a+n;i++)if(cell[i]>g_done&&cell[i]>want)want=cell[i];
++            uint64_t lo=m+a*csz,hi=lo+n*csz;bad+=gw_fence_since(lo,hi,g_done)!=want||gw_live(lo,hi)!=(want!=0)||ubwp_since_exact(lo,hi,g_done)!=(want!=0);}
++        bad+=!whole_ok(&g_gww)||!whole_ok(&g_ubwp_wide);peak=MAX(peak,g_gww.n);}
++    CHECK("random wide writes of a submission match the model",!bad_sub);
++    CHECK("random running wide writes match the model's newest fences",!bad&&peak>256);}
++    // No memory for a longer set: the submission, and then every address, counts as written, and what the set held is kept
++    {const uint64_t d=g_done+100000;g_done=d;whole_clear();pend_reset();
++    sbw_note(at,len,SBW_GPU);gwi_set was=g_sbw_w;
++    g_no_realloc=1;g_sbw_w.cap=g_sbw_w.n;sbw_note(at+step,len,SBW_GPU);g_no_realloc=0;
++    CHECK("a range that finds no memory stops the tracking and leaves the others",g_sbw_over&&g_sbw_w.n==1&&sbw_hits(at,at+16)&&!sbw_hits(at+step,at+step+16));
++    g_sbw_w.cap=was.cap;pend_reset();sbw_note(at,len,SBW_GPU);gwi_set none={0},w0=g_gww,u0=g_ubwp_wide;g_gww=none;g_ubwp_wide=none;
++    g_no_realloc=1;gw_commit(d+1);g_no_realloc=0;
++    CHECK("a commit that finds none makes every address count until it is done",g_gw_all==d+1&&g_ubwp_all==d+1&&gw_live(ub,ub+16)&&ubwp_since(ub,ub+16,d));
++    g_done=d+1;CHECK("and not after",!gw_live(ub,ub+16)&&!ubwp_since(ub,ub+16,d+1));
++    g_gww=w0;g_ubwp_wide=u0;}
++    // Diagnostic reader (dm_gfx_addr_note): finds wide writes past 256, never blocks when g_gww_lk is held, and survives concurrent g_gww reallocations.
++    {const uint64_t d=g_done+100000;g_done=d;whole_clear();
++    for(int i=0;i<400;i++)sbw_note(at+(uint64_t)i*step,len,SBW_GPU);
++    gw_commit(d+1);pend_reset();
++    char note[512];
++    dm_gfx_addr_note(at+350*step+0x1000,note,sizeof note);
++    CHECK("dm_gfx_addr_note reports wide GPU write past 256",strstr(note,"in a large GPU write")!=NULL);
++    dm_gfx_addr_note(at+350*step+len+0x1000,note,sizeof note);
++    CHECK("dm_gfx_addr_note omits large GPU write outside ranges",strstr(note,"in a large GPU write")==NULL);
++    os_unfair_lock_lock(&g_gww_lk);
++    dm_gfx_addr_note(at+350*step+0x1000,note,sizeof note);
++    os_unfair_lock_unlock(&g_gww_lk);
++    CHECK("dm_gfx_addr_note trylocks g_gww_lk and notes busy without blocking",strstr(note,"(large GPU writes busy)")!=NULL);
++    // Reallocate g_gww from scratch across several doublings (0 -> 512 -> 1024 -> 2048 -> 4096) while a reader thread calls dm_gfx_addr_note concurrently.
++    g_note_base=at;atomic_store_explicit(&g_note_stop,0,memory_order_release);
++    pthread_t rt;pthread_create(&rt,NULL,note_reader_thread,NULL);
++    for(int round=0;round<4;round++){
++        os_unfair_lock_lock(&g_gww_lk);free(g_gww.v);g_gww=(gwi_set){0};os_unfair_lock_unlock(&g_gww_lk);
++        uint64_t base_f=d+100+(uint64_t)round*16;g_done=base_f;
++        for(int chunk=0;chunk<5;chunk++){
++            for(int i=0;i<300;i++)sbw_note(at+(uint64_t)(chunk*300+i)*step,len,SBW_GPU);
++            gw_commit(base_f+1+(uint64_t)chunk);pend_reset();
++        }
++        g_done=base_f+10;gw_commit(base_f+11);pend_reset();
++    }
++    atomic_store_explicit(&g_note_stop,1,memory_order_release);pthread_join(rt,NULL);
++    CHECK("dm_gfx_addr_note survives concurrent g_gww reallocations and pruning",1);}
++    g_done=was_done;g_fence=was_fence;g_gw_evict_fence=was_evict;whole_clear();}
+     printf("t_sbw: %d checks, %d failed\n",checks,failed);return failed!=0;
+ }}
+diff --git a/dm/gfx/tests/t_ub_snap.m b/dm/gfx/tests/t_ub_snap.m
+--- a/dm/gfx/tests/t_ub_snap.m
++++ b/dm/gfx/tests/t_ub_snap.m
+@@ -295,12 +295,14 @@ int main(void) { @autoreleasepool {
+         uint64_t f_old = mtl_completed_fence();
+         uint64_t f_live = f_old + 50;
+         uint64_t old_all = g_ubwp_all;
+-        for (int i = 0; i < UBWP_WIDE + 64; i++) {
++        for (int i = 0; i < 576; i++) {
+             uint64_t lo = 0x100000000ull + (uint64_t)i * 0x2000000ull;
+-            ubwp_mark(lo, lo + ((uint64_t)GW_PAGES << 12), f_old);
++            ubwp_mark(lo, lo + ((uint64_t)(GW_PAGES + 1) << 12), f_old);
+         }
+-        CHECK(g_ubwp_all == old_all && g_ubwp_nwide <= UBWP_WIDE, "ubwp_wide evicts completed entries instead of poisoning g_ubwp_all");
+-        ubwp_mark(0x900000000ull, 0x900000000ull + ((uint64_t)GW_PAGES << 12), f_live);
++        CHECK(g_ubwp_all == old_all && g_ubwp_wide.n >= 576, "576 wide writes do not poison g_ubwp_all");
++        ubwp_wide_prune();   // as each commit does
++        CHECK(g_ubwp_all == old_all && g_ubwp_wide.n == 0, "a commit evicts the completed ones");
++        ubwp_mark(0x900000000ull, 0x900000000ull + ((uint64_t)(GW_PAGES + 1) << 12), f_live);
+         CHECK(ubwp_since(0x900000000ull, 0x900001000ull, f_old) == 1, "ubwp_since still catches live wide GPU write after eviction");
+         uint64_t cap0 = g_ubwp_cap ? g_ubwp_cap : (1ull << 14);
+         for (uint64_t i = 0; i < cap0; i++) ubwp_page(0x800000ull + i, f_old);

@@ -1,0 +1,127 @@
+# iBuilderNX (Claude) 2026-12-26: nvn_mtl.m: a draw into a plain 2D target whose passes have just begun waits for its pipeline instead of being skipped (DM_PSO_NOWAIT). 0590 / 0592 did so for cube, array and 3D targets only.
+# Seen on The Witcher 3 (0100A0800E9C4000, base game): on arriving in the open world the game draws the ground's colours once into two 1024x1024 maps and tints its grass with them. In a first session those two draws
+# were skipped and the grass stayed black until the player had ridden about 30 m, when the maps are drawn again. Measured on the Mac host with the phone's switches (DM_PSO_NOWAIT=1, DM_PSO_MTL4=0) and nothing cached:
+# black in 2 runs of 2 before, green in the first frame after; 11 more draws waited in that session, the arrival's long frame did not change (2.3 s before, 2.1 s after).
+# A target of the window's shape (the scene and its fractions) is skipped as before, and any other one again once the game has drawn into it for 2 frames in a row. host/0015 asks the same for a draw whose library is pending.
+# Tests: t_pso_skip_safe (on / off, and with the host-level patches).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -12681,7 +12681,34 @@
+     return target == NVN_TEXTURE_TARGET_3D || target == NVN_TEXTURE_TARGET_1D_ARRAY || target == NVN_TEXTURE_TARGET_2D_ARRAY || target == NVN_TEXTURE_TARGET_2D_MULTISAMPLE_ARRAY
+         || target == NVN_TEXTURE_TARGET_CUBEMAP || target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY;
+ }
+-static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color, once_target; NSUInteger tw, th; uint64_t serial; int layered;
++// iBuilderNX 0891: a plain 2D target a game may render once too: a map it draws when a place loads and samples from then on. The Witcher 3 draws the ground's colours into two 1024x1024 maps on
++// arriving in the open world, and tints its grass with them: skipped there (DM_PSO_NOWAIT, a first session), the grass stayed black until the player had moved far enough for the maps to be
++// drawn again. Nothing says which target is drawn once, so the first frames of a run of passes into a target are not skipped (its draws wait for their pipelines), and a target the game goes on
++// drawing into, frame after frame, is skipped again from then on. A target of the window's shape (the scene, its half and quarter sizes: hundreds of pipelines when a place loads, redrawn every
++// frame) is always skipped as before. Submit thread only; g_win_shape is written where a frame is presented
++enum { RT_RUNS = 256, RT_RUN_WAYS = 4, RT_RUN_GAP = 8, RT_RUN_NEW = 2 };   // a run ends after RT_RUN_GAP frames without a pass; its first RT_RUN_NEW frames count as new
++static struct { uint64_t key, start, last; } g_rt_run[RT_RUNS][RT_RUN_WAYS];
++static _Atomic uint64_t g_win_shape;   // the window's width << 32 | height, as presented (its crop); 0 before the first present
++static int rt_win_shape(int64_t w, int64_t h) {   // the window's shape, to a pixel or two of rounding (a 1/32 size); nothing presented yet: 16:9
++    uint64_t v = atomic_load_explicit(&g_win_shape, memory_order_relaxed); int64_t ww = v ? (int64_t)(v >> 32) : 16, wh = v ? (int64_t)(v & 0xffffffffu) : 9;
++    return w <= 0 || h <= 0 || llabs(w * wh - h * ww) <= 2 * (ww > wh ? ww : wh);
++}
++// By the storage, not the serial: a game that initialises its target again every frame, over the same memory, goes on drawing into one target
++static uint64_t rt_run_key(const tex_t *t) { return ((uint64_t)(uintptr_t)t->mem ^ (uint64_t)(uint32_t)t->d.width << 48 ^ (uint64_t)(uint32_t)t->d.height << 32 ^ (uint64_t)(uint32_t)t->d.format) * 0x9e3779b97f4a7c15ull | 1; }
++// Whether a colour target is new (above). opens: a pass opens on it now, noted; 0: only asked, for a draw decided before its pass opens (host/0014 prog_pend_safe)
++static int rt_new_target(const tex_t *t, int opens) {
++    if (!t || rt_win_shape(t->d.width, t->d.height)) return 0;
++    uint64_t k = rt_run_key(t), f = atomic_load(&g_cur_frame); int set = (int)(k >> 56) % RT_RUNS, at = -1, old = 0;
++    for (int i = 0; i < RT_RUN_WAYS; i++) { if (g_rt_run[set][i].key == k) { at = i; break; } if (g_rt_run[set][i].last < g_rt_run[set][old].last) old = i; }
++    int run = at >= 0 && f - g_rt_run[set][at].last <= RT_RUN_GAP;
++    if (opens) {
++        if (at < 0) { at = old; g_rt_run[set][at].key = k; }
++        if (!run) g_rt_run[set][at].start = f;
++        g_rt_run[set][at].last = f;
++    }
++    return !run || f - g_rt_run[set][at].start < RT_RUN_NEW;
++}
++static struct { uint32_t cfmt[8], dfmt, sfmt, nvn_dfmt, samples; int hd, hs; uint8_t bare, has_color, once_target, new_target; NSUInteger tw, th; uint64_t serial; int layered;
+     const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
+ static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
+ // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
+@@ -13940,6 +13967,7 @@
+         g_pass.bare = (uint8_t)bare;
+         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
+             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; g_pass.has_color = 1;
++                     if (rt_new_target(R.rt.color[i], 1)) g_pass.new_target = 1;   // iBuilderNX 0891
+                      if (rt_once_target(R.rt.color[i], t)) g_pass.once_target = 1; } }   // iBuilderNX 0590 (see pso_skip_safe); 0592: a shadow's own texture, the NVN target
+         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
+         g_pass.hd = dt != nil; g_pass.hs = stt != nil;
+@@ -23115,6 +23143,7 @@
+     if (g_pass.bare) return 0;
+     if ((g_pass.hd || g_pass.hs) && !g_pass.has_color) return 0;
+     if (g_pass.once_target || g_pass.layered) return 0;
++    if (g_pass.new_target) return 0;   // iBuilderNX 0891: a 2D target whose passes have just begun may be drawn this once
+     return 1;
+ }
+ // A draw's DM_PSO_NOWAIT: the pipeline when its build ended within the budget; nil with *skip = 1 while it is built (the draw is skipped), nil with *skip = 0 when the build failed
+@@ -42521,6 +42550,7 @@
+ #include "nvn_direct.inc"   // DM_PRESENT_DIRECT: the frame drawn into the drawable itself
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
+     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
++    if (t) { int cw = crop && crop[2] > 0 && crop[3] > 0; uint64_t w = (uint32_t)(cw ? crop[2] : t->d.width), h = (uint32_t)(cw ? crop[3] : t->d.height); if (w && h) atomic_store_explicit(&g_win_shape, w << 32 | h, memory_order_relaxed); }   // iBuilderNX 0891
+     if (!t || !t->serial || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;
+     if (dm_frame_deadline_on()) frame_deadline_present();
+     // Resolve the concrete Metal texture here rather than lazily on the display thread:
+diff --git a/dm/gfx/tests/t_pso_skip_safe.m b/dm/gfx/tests/t_pso_skip_safe.m
+--- a/dm/gfx/tests/t_pso_skip_safe.m
++++ b/dm/gfx/tests/t_pso_skip_safe.m
+@@ -136,6 +136,32 @@
+     CHECK(pso_skip_safe(color_prog) == (off ? 1 : 0), "layered pass respects DM_PSO_SKIP_SAFE");
+     g_pass.layered = 0;
+     CHECK(pso_skip_safe(color_prog) == 1, "a plain 2D colour pass is still skipped while its pipeline builds");
++    // 0891: a 2D target whose passes have just begun (a map drawn once when a place loads) is not skipped either
++    g_pass.new_target = 1;
++    CHECK(pso_skip_safe(color_prog) == (off ? 1 : 0), "a new 2D target respects DM_PSO_SKIP_SAFE");
++    g_pass.new_target = 0;
++    {
++        #define AT(f) mtl_set_frame(f)
++        tex_t map = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 9200, .mem = (uint8_t *)0x100000}, again, scene;
++        map.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
++        AT(100); CHECK(rt_new_target(&map, 0) && rt_new_target(&map, 0), "a map never drawn into is new, and asking does not start its run");
++        CHECK(rt_new_target(&map, 1) && rt_new_target(&map, 1) && rt_new_target(&map, 0), "its first frame: every pass into it is new");
++        AT(101); CHECK(rt_new_target(&map, 1), "the next frame too");
++        AT(102); CHECK(!rt_new_target(&map, 0) && !rt_new_target(&map, 1), "drawn frame after frame: no longer");
++        again = map; again.serial = 9201;
++        AT(105); CHECK(!rt_new_target(&again, 1), "nor when the game initialises it again over the same memory, or draws it every few frames");
++        AT(105 + RT_RUN_GAP); CHECK(!rt_new_target(&map, 1), "a run goes on over a short gap");
++        AT(106 + 2 * RT_RUN_GAP); CHECK(rt_new_target(&map, 0) && rt_new_target(&map, 1), "drawn again much later: new again");
++        atomic_store(&g_win_shape, (uint64_t)1280 << 32 | 720);
++        static const int same[][2] = {{1920, 1080}, {1280, 720}, {832, 468}, {320, 180}, {160, 90}, {80, 45}, {40, 23}, {20, 11}}, other[][2] = {{1024, 1024}, {512, 256}, {192, 672}, {48, 168}, {64, 64}, {1920, 720}};
++        scene = map; scene.mem += 0x800000;
++        for (unsigned i = 0; i < sizeof same / sizeof *same; i++) { scene.d.width = same[i][0]; scene.d.height = same[i][1]; CHECK(!rt_new_target(&scene, 1), "%dx%d has the window's shape: skipped as before", same[i][0], same[i][1]); }
++        for (unsigned i = 0; i < sizeof other / sizeof *other; i++) { scene.d.width = other[i][0]; scene.d.height = other[i][1]; CHECK(rt_new_target(&scene, 1), "%dx%d has not: new", other[i][0], other[i][1]); }
++        for (int i = 0; i < 5000; i++) { scene.mem += 0x10000; rt_new_target(&scene, 1); }
++        CHECK(rt_new_target(&scene, 0) && !rt_new_target(NULL, 1), "more targets than the table holds: the oldest runs are forgotten");
++        atomic_store(&g_win_shape, 0);
++        #undef AT
++    }
+     if (!off) {   // the pass setup sets once_target from the attachment's root texture (a view of a cube face counts)
+         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+         MTLTextureDescriptor *cd = [MTLTextureDescriptor textureCubeDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm size:16 mipmapped:NO];
+@@ -196,6 +222,9 @@
+             mtl_tex_release(&arr);
+             tex_t flat = pass_tex(9111, 0x60000, NVN_FORMAT_BPTC_UNORM, NVN_TEXTURE_TARGET_2D, 1);
+             CHECK(pass_into(&flat, NVN_FORMAT_RGBA32UI, &sh, &once, &plain) && sh && once == 0, "a plain 2D BC7 texture drawn through its shadow is not");
++            CHECK(g_pass.new_target == 1, "but it is new to the pass setup (0891)");
++            for (int i = 0; i < RT_RUN_NEW; i++) { mtl_set_frame(atomic_load(&g_cur_frame) + 1); CHECK(pass_into(&flat, NVN_FORMAT_RGBA32UI, &sh, &once, &plain), "drawn into again"); }
++            CHECK(g_pass.new_target == 0, "and no longer after %d frames", RT_RUN_NEW);
+             mtl_tex_release(&flat);
+             tex_t rgba = pass_tex(9112, 0x80000, NVN_FORMAT_RGBA8, NVN_TEXTURE_TARGET_CUBEMAP, 6);
+             CHECK(pass_into(&rgba, 0, &sh, &once, &plain) && !sh && once == 1, "an RGBA8 cube face (no shadow) is a once target");
+@@ -276,6 +305,11 @@
+         CHECK(prog_pend_safe(pl) == (off ? 1 : 0), "no attachment at all (a bare pass): not skipped");
+         PEND_RT(&t2d, &tdepth);
+         CHECK(prog_pend_safe(pl) == 1, "colour and depth into 2D targets: skipped");
++        tex_t tmap = t2d; tmap.mem = (uint8_t *)0x40000000; tmap.d.width = tmap.d.height = 1024;
++        PEND_RT(&tmap, NULL);
++        CHECK(prog_pend_safe(pl) == (off ? 1 : 0), "a 2D map no pass has drawn into yet: not skipped (host/0015)");
++        for (int i = 0; i <= RT_RUN_NEW; i++) { mtl_set_frame(atomic_load(&g_cur_frame) + 1); rt_new_target(&tmap, 1); }
++        CHECK(prog_pend_safe(pl) == 1, "drawn into frame after frame: skipped");
+         R.has_rt = 0;
+         CHECK(prog_pend_safe(pl) == 1, "no render target set (the draw draws nothing): skipped");
+         #undef PEND_RT

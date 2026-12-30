@@ -1,0 +1,66 @@
+# iBuilderNX (Gemini) 2026-12-26: nvn_ctl_lens returns an NVN2 control section's own +0x30 length (when 0x48..=0x4000 and 4-byte aligned), falling back to NVN2_KEY_CTL (0x48) when +0x30 is 0, so live translation and SHDUMP keep fields past 0x48 (+0x56 stage byte, +0x58 compute/tess, +0x5b early-Z, +0xa9 compute c0, +0xc4 TF) while keys_hash still hashes only the first 0x48 bytes with +0x30 zeroed.
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -1359,12 +1359,18 @@
+ // The control section's bytes in the key and the code area's length. NVN: +0x704 is the code area's length; +0x20 holds the section's own length: sections of at least
+ // 0x880 bytes (all of Mario's, Engage's, Dread's and 13 Sentinels') use the first 0x880; SDK 10's 3D World has 0x850-byte ones followed by other data, so only their own
+ // length is used (shader_split.py ctl_len). NVN2 (Switch 2, version 0xc9 at +4): the code area's length at +0x44; the key takes the first 0x48 bytes (through the shader's
+-// own hash at +0x20 and the code lengths), +0x30 hashed as zero: Donkey Kong Bananza's BNSH files hold the section's length there (0xd8, 0xd0 in effects), agl's BAHS 0, also in memory
++// own hash at +0x20 and the code lengths), +0x30 hashed as zero: Donkey Kong Bananza's BNSH files hold the section's length there (0xd8, 0xd0 in effects), agl's BAHS 0, also in memory.
++// nvn_ctl_lens returns the full +0x30 control length (when valid and <= 0x4000) so live translation and SHDUMP preserve fields past +0x48 (+0x56 stage, +0x58 compute/tess, +0x5b early-Z, +0xa9 compute c0, +0xc4 TF), falling back to NVN2_KEY_CTL when +0x30 is 0
+ #define NVN2_KEY_CTL 0x48
+ static int nvn2_ctl(const uint8_t *c) { uint32_t magic, ver; memcpy(&magic, c, 4); memcpy(&ver, c + 4, 4); return magic == 0x98761234u && ver == 0xc9; }
+ void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode) {
+     const uint8_t *c = control; uint32_t own;
+-    if (nvn2_ctl(c)) { memcpy(ncode, c + 0x44, 4); *nctl = NVN2_KEY_CTL; return; }
++    if (nvn2_ctl(c)) {
++        memcpy(ncode, c + 0x44, 4);
++        memcpy(&own, c + 0x30, 4);
++        *nctl = own >= NVN2_KEY_CTL && own <= 0x4000 && !(own & 3) ? own : NVN2_KEY_CTL;
++        return;
++    }
+     memcpy(ncode, c + 0x704, 4);
+     memcpy(&own, c + 0x20, 4);
+     *nctl = own >= 0x760 && own < 0x880 ? own : 0x880;
+diff --git a/dm/gfx/tests/t_prog_bind_identity.m b/dm/gfx/tests/t_prog_bind_identity.m
+--- a/dm/gfx/tests/t_prog_bind_identity.m
++++ b/dm/gfx/tests/t_prog_bind_identity.m
+@@ -248,7 +248,36 @@
+     for (int i = 0; i < 8; i++) snprintf(hx + 2 * i, 3, "%02x", uk[i]);
+     shmap[@(hx)] = @"vertex"; uint8_t *c3 = alloc_pages(page); memcpy(c3, kept, nk); NVNshaderData s3 = {.data = (uint64_t)(uintptr_t)cd, .control = c3};
+     h_nvnProgramSetShaders((NVNprogram *)u1, 1, &s3); CHECK(u1->sd[0].control == c3, "a shader the library has: no copy");
+-    g_learns = 0; g_nbig--;
++    // NVN2 control sections that carry their own length at +0x30 keep the full section (stage byte +0x56, early-Z +0x5b, compute/TF tables) while hashing only the first 0x48 bytes with +0x30 zeroed
++    uint8_t *c4 = alloc_pages(page), *cd2 = alloc_pages(page); memset(cd2, 0x7e, page);
++    memcpy(c4, &magic, 4); memcpy(c4 + 0x04, &ver, 4); memcpy(c4 + 0x44, &code_len, 4);
++    c4[0x56] = 5; c4[0x5b] = 1; c4[0xd7] = 0x5a;
++    g_big[g_nbig++] = (big_pool){.lo = (uint64_t)(uintptr_t)cd2, .hi = (uint64_t)(uintptr_t)cd2 + page};
++    NVNshaderData s4 = {.data = (uint64_t)(uintptr_t)cd2, .control = c4};
++    uint8_t kz[8] = {0}, kf[8] = {0};
++    nvn_shader_key(&s4, kz);
++    uint32_t own = 0xd8u; memcpy(c4 + 0x30, &own, 4);
++    nvn_shader_key(&s4, kf);
++    CHECK(!memcmp(kz, kf, 8), "NVN2 shader key ignores +0x30 own length");
++    prog_t *u3 = alloc_pages(page); h_nvnProgramInitialize((NVNprogram *)u3, NULL);
++    h_nvnProgramSetShaders((NVNprogram *)u3, 1, &s4);
++    const uint8_t *kept2 = (const uint8_t *)u3->sd[0].control;
++    CHECK(kept2 != c4, "unlisted NVN2 shader with +0x30 length is copied");
++    memset(c4, 0xff, page); unmap_pages(c4, page);
++    uint32_t nk2 = 0, nc2 = 0; nvn_ctl_lens(kept2, &nk2, &nc2);
++    CHECK(nk2 == own && nc2 == code_len && kept2[0x56] == 5 && kept2[0x5b] == 1 && kept2[0xd7] == 0x5a,
++          "NVN2 copy keeps full +0x30 control section past 0x48 bytes");
++    uint8_t bad_ctl[0x50] = {0}; memcpy(bad_ctl, &magic, 4); memcpy(bad_ctl + 0x04, &ver, 4); memcpy(bad_ctl + 0x44, &code_len, 4);
++    uint32_t bad_lens[4] = {0u, 0x20u, 0x4004u, 0xd9u};
++    int bad_ok = 1;
++    for (int bi = 0; bi < 4; bi++) {
++        memcpy(bad_ctl + 0x30, &bad_lens[bi], 4);
++        uint32_t bn = 0, bc = 0; nvn_ctl_lens(bad_ctl, &bn, &bc);
++        if (bn != 0x48u || bc != code_len) bad_ok = 0;
++    }
++    CHECK(bad_ok, "out-of-range or unaligned NVN2 +0x30 falls back to 0x48 bytes");
++    unmap_pages(u3, page); unmap_pages(cd2, page);
++    g_learns = 0; g_nbig -= 2;
+ 
+     // 5. Multi-threaded stress on own_prog_record lock-free cache and slab allocation
+     enum { NTHR = 4, NCONC = 600 };

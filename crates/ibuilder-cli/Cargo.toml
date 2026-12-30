@@ -15,6 +15,12 @@ path = "src/lib.rs"
 name = "ibuilder"
 path = "src/bin/ibuilder.rs"
 
+# writes, tries and signs format readers (docs/OTA-READERS.md)
+[[bin]]
+name = "ibuilder-reader"
+path = "src/bin/ibuilder-reader.rs"
+required-features = ["shadersplit"]
+
 # Each stage worker is wired through a feature; a feature is on only because its crate exists and builds (they are other agents' crates: path dependencies, read-only).
 # With a feature off the stage fails with a message that names it (adapters::Unwired).
 [features]
@@ -36,7 +42,7 @@ mods = ["dep:ibuilder-mods"]
 #   shader-host-tools  `adapters::shaders::process_tools`: the engine's native tools as child processes (Mac only, never in the app: off by default)
 shaders = ["dep:ibuilder-shaderbuild"]
 shader-finish = ["shaders", "ibuilder-shaderbuild/f2-finish"]
-shadersplit = ["shaders", "dep:ibuilder-shadersplit"]
+shadersplit = ["shaders", "dep:ibuilder-shadersplit", "dep:hc-ota", "dep:ibuilder-readers"]
 shader-host-tools = ["shaders", "ibuilder-shaderbuild/host-tools", "ibuilder-glvk?/host-tools"]
 #   glvk            games without NVN shaders that draw through the host's GL / Vulkan layer (ibuilder-glvk: the vk_shaders.py / gl_shaders.py ports)
 glvk = ["shaders", "dep:ibuilder-glvk", "dep:ibuilder-air"]
@@ -61,6 +67,9 @@ hc-vfs = { path = "../hc-vfs", optional = true }
 hc-keys = { path = "../hc-keys", optional = true }
 ibuilder-shaderbuild = { path = "../ibuilder-shaderbuild", optional = true }
 ibuilder-shadersplit = { path = "../ibuilder-shadersplit", optional = true }
+# the signed packs of format readers installed over the air
+hc-ota = { path = "../hc-ota", optional = true }
+ibuilder-readers = { path = "../ibuilder-readers", optional = true }
 ibuilder-glvk = { path = "../ibuilder-glvk", optional = true }
 # the Vulkan layer's AIR libraries (ibuilder_glvk::air): the same compiler stage 3 links through ibuilder-shaderbuild
 ibuilder-air = { path = "../ibuilder-air", optional = true }

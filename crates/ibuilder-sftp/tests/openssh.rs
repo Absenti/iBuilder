@@ -11,9 +11,13 @@
 //!   IBUILDER_SFTP_TEST_FP=$(ssh-keygen -lf $S/hostkey.pub | awk '{print $2}') cargo test --release -p ibuilder-sftp --test openssh -- --ignored --nocapture
 //! ```
 
-use ibuilder_sftp::{Auth, Connection, Error, Login, download, host_key, list, test, upload};
+use ibuilder_sftp::{
+    Auth, Connection, Error, Login, download, host_key, list, part_name, test, upload,
+};
 use std::fs;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+const INSTALL: &str = "test-install";
 
 #[test]
 #[ignore = "needs a throwaway sshd: see the header of this file"]
@@ -220,24 +224,26 @@ fn uploads_and_reads_against_a_real_sshd() {
     // a new file into folders that do not exist; the part is gone; progress ends at the total
     let mut last = (0, 0);
     assert_eq!(
-        upload(&login, &local, &remote, &never, &mut |d, t| last = (d, t)).unwrap(),
+        upload(&login, &local, &remote, INSTALL, &never, &mut |d, t| last =
+            (d, t))
+        .unwrap(),
         big.len() as u64
     );
     assert_eq!(last, (big.len() as u64, big.len() as u64));
     assert!(fs::read(&remote).unwrap() == big);
-    assert!(!std::path::Path::new(&format!("{remote}.part")).exists());
+    assert!(!std::path::Path::new(&part_name(&remote, INSTALL)).exists());
 
     // the same name again with other bytes: replaced at once (posix-rename), never a window with no file
     let other: Vec<u8> = big.iter().map(|b| b.wrapping_add(1)).collect();
     fs::write(&local, &other).unwrap();
-    upload(&login, &local, &remote, &never, &mut |_, _| {}).unwrap();
+    upload(&login, &local, &remote, INSTALL, &never, &mut |_, _| {}).unwrap();
     assert!(fs::read(&remote).unwrap() == other);
 
     // a part left by a cut connection is continued
     let _ = fs::remove_file(&remote);
-    fs::write(format!("{remote}.part"), &other[..5_000_001]).unwrap();
+    fs::write(part_name(&remote, INSTALL), &other[..5_000_001]).unwrap();
     let mut first = None;
-    upload(&login, &local, &remote, &never, &mut |d, _| {
+    upload(&login, &local, &remote, INSTALL, &never, &mut |d, _| {
         first.get_or_insert(d);
     })
     .unwrap();
@@ -249,6 +255,7 @@ fn uploads_and_reads_against_a_real_sshd() {
         &login,
         &local,
         &remote,
+        INSTALL,
         &AtomicBool::new(true),
         &mut |_, _| {},
     );
@@ -266,6 +273,7 @@ fn uploads_and_reads_against_a_real_sshd() {
         &login,
         &local,
         &format!("{}/Game.ipa", ro.display()),
+        INSTALL,
         &never,
         &mut |_, _| {},
     )
@@ -274,6 +282,7 @@ fn uploads_and_reads_against_a_real_sshd() {
         &login,
         &local,
         &format!("{}/sub/Game.ipa", ro.display()),
+        INSTALL,
         &never,
         &mut |_, _| {},
     )

@@ -1,23 +1,24 @@
 # RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): nvn_mtl.m: our prog_fill/prog_hold/prog_publish/prog_again + pending-aware prog_get_ref kept; the complete-program path follows upstream (cs_ro_publish no longer gated by mtl_sb_snap_on)
+# RE-BASED 2026-12-27 (iBuilderNX, Claude) on engine-patches-next 0900 to 0949.
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -14144,11 +14144,12 @@ @implementation NvBfFn @end
+@@ -15687,11 +15687,12 @@ @implementation NvBfFn @end
  #include "nvn_feedback.h"
  @class NvRayProgram;
  enum { PROG_ST_MESH = 1u << 6, PROG_ST_UNKNOWN = 1u << 7 };   // NvProg.stages: bits 0..5 = sh[0..5] (loaded or not), PROG_ST_MESH = NVN2 mesh in slot 4, PROG_ST_UNKNOWN = any stage unresolved
--@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
-+@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags;
-+    uint8_t pend, comb; NvShader *psh[6]; const prog_t *csrc[5]; uint64_t cser[5], pend_gen; } @end   // paches/0007, a library compiled in the background (prog_get): pend, the stages still to come (bits: the program's stage index; a combined program's (comb) stage), psh what came so far, sh empty until all have; csrc / cser, a combined program's source programs   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
+-@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, pre_tex; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags; } @end   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pre_tex: prog_pre_tex; pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
++@interface NvProg : NSObject { @public NvShader *sh[6]; char gs_miss[17]; NvProg *tess_raster; NvProg *geo_raster, *geo_lean_raster; NvRayProgram *raytracing; int8_t c_sw, c_iw, c_img; uint8_t stages, cs_ro_pub, pre_tex; void *pso_c_ps; uint64_t pso_c_stgen, pso_c_pass; uint8_t pso_c_flags;
++    uint8_t pend, comb; NvShader *psh[6]; const prog_t *csrc[5]; uint64_t cser[5], pend_gen; } @end   // paches/0007, a library compiled in the background (prog_get): pend, the stages still to come (bits: the program's stage index; a combined program's (comb) stage), psh what came so far, sh empty until all have; csrc / cser, a combined program's source programs   // c_sw / c_iw / c_img: prog_swrites, udc_note_draw's image write, image_prepare's written image slots; + 1 once known (the shaders are fixed once made); pre_tex: prog_pre_tex; pso_c_*: per-program last pipeline cache (valid while g_pso_st_sgen, g_pass.serial and packed pso_flags match)   // geo_raster: GS output reader paired with this program's fragment stage; geo_lean_raster: its own vertex and fragment stages (a lean passthrough kernel)
  static void ad_draw(NvProg *pr);
  @implementation NvProg @end
  // Warm-up entry: built in the background, waiting to be taken by the submit thread. vs / fs are strong references (in pso they are only raw pointers, and the background dictionary is released when the task ends)
--@interface WarmItem : NSObject { @public int kind, pull, off; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
-+@interface WarmItem : NSObject { @public int kind, pull, off, record; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
+-@interface WarmItem : NSObject { @public int kind, pull, off, archived; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
++@interface WarmItem : NSObject { @public int kind, pull, off, archived, record; NSString *key, *vs_key, *fs_key, *ts_key; NvShader *shader, *vs, *fs, *ts; pso_key pso; id<MTLFunction> fsfn; id object; } @end
  @implementation WarmItem @end
  static NSMutableDictionary<NSString *, NvShader *> *g_shcache;
  
-@@ -14499,7 +14500,117 @@ static int lib_copy_mode(void) {
+@@ -16179,7 +16180,119 @@ static int lib_copy_mode(void) {
      }
      return lib;
  }
@@ -66,7 +67,9 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 +        o.preserveInvariance = YES;
 +        if ([text rangeOfString:@"vertex_value<"].location != NSNotFound) { if (@available(iOS 26.0, macOS 26.0, *)) o.languageVersion = MTLLanguageVersion4_0; }
 +        uint64_t t0 = now_ns();
++        ser_beside_enter();
 +        lib = [g_dev newLibraryWithSource:text options:o error:&e];
++        ser_beside_leave();
 +        uint64_t dt = now_ns() - t0; g_src_ns += dt;
 +        if (!lib && err_compiler_died(e)) {
 +            pthread_mutex_lock(&g_src_lib_mu); if (!g_src_died) g_src_died = [NSCountedSet set]; [g_src_died addObject:digest]; died = (int)[g_src_died countForObject:digest]; pthread_mutex_unlock(&g_src_lib_mu);
@@ -135,7 +138,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
      if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
          int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
-@@ -14880,6 +14991,7 @@ static int cs_fn_lazy(NvShader *cs) {
+@@ -16570,6 +16681,7 @@ static int cs_fn_lazy(NvShader *cs) {
      if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
      NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
      id<MTLLibrary> lib = lib_from_file(lp, &e);
@@ -143,7 +146,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
      if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
      if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
-@@ -15021,9 +15133,11 @@ static int progpf_first(NSString *pc) {
+@@ -16713,9 +16825,11 @@ static int progpf_first(NSString *pc) {
          return o;
      }
      uint64_t bt = bp_now(); o = shader_load_z(pc, stage, 0, zero, gen);
@@ -156,7 +159,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      g_bp_lib_n++; g_bp_lib_ns += bp_now() - bt;
      return o;
  }
-@@ -15114,18 +15228,10 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
+@@ -16806,18 +16920,10 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
      }
      mtl_cs_sb_learn(serial, ind_rw ? 0 : (ro & ~wr), wr);
  }
@@ -178,7 +181,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
          // Key = sha256(first 0x880 bytes of the control section + code area): many of Mario's shaders share a control section but differ in code (dm/gfx/tools/shader_split.py). It was computed at SetShaders (hle_nvn.c): by now the game may have freed the control section
          uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
          NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
-@@ -15146,13 +15252,55 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
+@@ -16838,13 +16944,55 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
          int st = stage_of(stage);
          if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
          o->stages |= prog_stage_bit(stage);
@@ -201,7 +204,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 +static void prog_publish(NvProg *o) {
 +    for (int st = 0; st < 6; st++) if (o->psh[st]) { o->sh[st] = o->psh[st]; o->psh[st] = nil; }
 +    prog_fold_gs(o);
-+    o->c_sw = o->c_iw = o->c_img = 0; g_pso_dirty = 1; args_dirty_all(); atomic_fetch_add(&g_prog_ser_gen, 1);   // prog_stage_mask kept the stages it had while it was pending
++    o->c_sw = o->c_iw = o->c_img = 0; o->pre_tex = 0; g_pso_dirty = 1; args_dirty_all(); atomic_fetch_add(&g_prog_ser_gen, 1);   // prog_stage_mask kept the stages it had while it was pending
 +}
 +// Asks again for the stages of pending program o (p's; a combined program's from its source programs) when a compile finished since, or the frame's budget has room to wait
 +static void prog_again(prog_t *p, NvProg *o) {
@@ -236,7 +239,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      if (p->serial) { prog_serial_put(p->serial, o); return (__bridge void *)o; }   // the serial table holds it
      return (void *)CFAutorelease(CFBridgingRetain(o));   // a program with no serial: alive until the caller's pool drains, as a returned object was
  }
-@@ -17910,9 +18058,12 @@ static inline __attribute__((always_inline)) void udc_note_draw(__unsafe_unretai
+@@ -19945,9 +20093,12 @@ static __attribute__((noinline, cold)) int cmp_check(int e) {   // DM_NVN_MEMO=2
      // if nothing changed (stale argument blocks, PR #2249). It can when the bound combination is the next to be replaced: more than NCMP combinations, a hit on the oldest, then a miss
      if (&cp[i] == S.prog) i = next++ % NCMP;
      if (cp[i].serial) prog_serial_del(cp[i].serial);
@@ -252,7 +255,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      memset(&cp[i], 0, sizeof cp[i]); cp[i].magic = MAGIC('P', 'R', 'O', 'G'); cp[i].serial = nvn_new_serial(); prog_serial_put(cp[i].serial, o);
      { static int once; if (!once++) MLOG("per-stage program binding: first combined program (vertex %s fragment %s)", o->sh[0] ? o->sh[0]->key : "-", o->sh[1] ? o->sh[1]->key : "-"); }
      return &cp[i];
-@@ -22252,7 +22403,12 @@ static int pre_later_take(PreLater *l, int wait) {
+@@ -24473,7 +24624,12 @@ static int pre_later_take(PreLater *l, int wait) {
  // Whether the library has the file: in its folder, in its image (msl_image_file), or in the DM_ROMFS shader trailer
  static int msl_own(NSString *path) { romfs_img *m; return !access(path.fileSystemRepresentation, F_OK) || msl_image_file(path, &m) != NULL || msl_trailer_has_path(path); }
  // ... or among the shaders learned in play (msl_learned), which lib_from_file reads after it
@@ -266,7 +269,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
  // 1 (and the file noted) when the library lacks <key><suffix>
  static int pre_lib_absent(NSString *key, NSString *suffix) {
      NSString *name = [key stringByAppendingString:suffix];
-@@ -29190,6 +29346,18 @@ static void shader_prefetch_rest(void) {
+@@ -32150,6 +32306,18 @@ static void shader_prefetch_rest(void) {
      }
      NSUInteger n = keys.count; if (n < 2) return;   // one alone loads as fast where its draw needs it
      uint64_t t0 = bp_now(); int hy = hybrid_on();
@@ -285,7 +288,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
      NSMutableArray *res = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [res addObject:NSNull.null];
      dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool {
          NvShader *o = shader_load_z(keys[i], stages[i].intValue, 0, depths[i].intValue, gen);
-@@ -34159,7 +34327,15 @@ static uint8_t bias_clamp_mode_for(NvProg *pr, int has_color, int has_depth, int
+@@ -37647,7 +37815,15 @@ static uint8_t bias_clamp_mode_for(NvProg *pr, int has_color, int has_depth, int
  static uint64_t g_draw_cur_ps_pass, g_draw_mp_pass, g_draw_mp_gen;
  static __unsafe_unretained id<MTLDepthStencilState> g_draw_cur_ds;
  static uint64_t g_draw_cur_ds_pass;

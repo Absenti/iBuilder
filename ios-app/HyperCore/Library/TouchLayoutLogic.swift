@@ -211,6 +211,14 @@ enum TouchLayoutLogic {
     /// The small button at the top that opens the app's own bar (`PlayerView`).
     static let barButton = CGSize(width: 44, height: 24)
 
+    /// Whether `PlayerView` shows its own fallback trigger button: needed whenever the touch pad is up (so the
+    /// screen-wide tap gesture is disabled) and the engine's own gear button is hidden (`DM_MENU_BUTTON=off`),
+    /// on both the phone screen and an external display / TV. Not over the TV cover that already shows the game's
+    /// own menu button (`tvMenuUp`, a hardware controller plays): one button, never two and never none.
+    static func showsFallbackMenuTrigger(padUp: Bool, tvMenuUp: Bool, menuButtonEnv: String?) -> Bool {
+        padUp && !tvMenuUp && menuButtonEnv == "off"
+    }
+
     /// Where that button goes from the top centre. The engine's menu button is there with − and + beside it, and the app's covered it: sideways it goes
     /// past the +, at the largest size the controls can have. Held upright the engine's controls are in the lower half and the middle is free; but with
     /// the picture on a TV they take the whole phone (`dm_layout_pad_only`), with no room beside the +: it goes under the menu button.

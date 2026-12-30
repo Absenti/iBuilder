@@ -7,7 +7,7 @@
 
 use crate::ctx::Ctx;
 use crate::tsv::game_table_dir;
-use crate::util::{is_file, read_text, write_atomic};
+use crate::util::{read_text, write_atomic};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -51,7 +51,7 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("memless", "1") => hit("DM_NVN_MEMLESS", "1"),
         ("memless", "0") => hit("DM_NVN_MEMLESS", "0"),
         ("framegen", "off" | "0") => hit("DM_FRAMEGEN", "0"),
-        ("framegen", "on" | "1" | "perf" | "ultra" | "eco") => hit("DM_FRAMEGEN", "1"),
+        ("framegen", "on" | "1" | "perf" | "ultra" | "eco" | "camera") => hit("DM_FRAMEGEN", "1"),
         ("pso_nowait", "1") => hit("DM_PSO_NOWAIT", "1"),
         ("pso_nowait", "0") => hit("DM_PSO_NOWAIT", "0"),
         // `qos_map` is its own independent Advanced Setting (`DM_QOS_MAP=1/0` + `DM_QOS_EDGES=44,56`).
@@ -64,6 +64,9 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("prewarm", "user") => hit("DM_PSO_PREPARE_TAIL", "user"),
         ("skip_retired", "1") => hit("DM_NVN_POOL_SKIP_RETIRED", "1"),
         ("skip_retired", "0") => hit("DM_NVN_POOL_SKIP_RETIRED", "0"),
+        // The game draws into the screen's image itself, without the present pass (engine 0770). Off by default: its pace on an iPhone is not measured
+        ("present_direct", "1") => hit("DM_PRESENT_DIRECT", "1"),
+        ("present_direct", "0") => hit("DM_PRESENT_DIRECT", "0"),
         ("skip_shadows", "1") => hit("DM_NVN_SKIP_SHADOWS", "1"),
         ("skip_shadows", "0") => hit("DM_NVN_SKIP_SHADOWS", "0"),
         ("skip_shadows", "rate2") => hit("DM_NVN_SHADOW_RATE", "2"),
@@ -105,6 +108,12 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("ue_lod_bias", b @ ("0" | "1" | "2")) => hit("DM_UE_LOD_BIAS", b),
         ("low_memory", "1") => hit("DM_LOW_MEMORY", "1"),
         ("low_memory", "0") => hit("DM_LOW_MEMORY", "0"),
+        // the game's own memory in files on the storage (hle_svc.c): unset, the engine does it when the game's pool and its margin do not fit the room iOS leaves (`memfit`)
+        ("guest_file", "1") => hit("DM_GUEST_FILE", "1"),
+        ("guest_file", "0") => hit("DM_GUEST_FILE", "0"),
+        // uploaded textures nothing used for 30 s are freed every 10 s (nvn_mtl.m pkg_sweep): unset, on a device whose Metal working set is under 6 GB
+        ("tex_evict", "1") => hit("DM_NVN_TEX_EVICT_IDLE", "1"),
+        ("tex_evict", "0") => hit("DM_NVN_TEX_EVICT_IDLE", "0"),
         ("thermal_cap", "1") => hit("DM_THERMAL_CAP", "1"),
         ("thermal_cap", "0") => hit("DM_THERMAL_CAP", "0"),
         // the heat gearbox (engine-patches-next/0711): a hot device, the game's own handheld picture before the 30 fps cap; the in-game menu changes it live (dm_heat_gears_set)
@@ -179,7 +188,7 @@ pub fn game_setting(key: &str, value: &str) -> Option<(&'static str, String)> {
         ("sw2_controllers", m @ ("0" | "1")) => hit("DM_SW2", m),
         ("metal_hud", m @ ("0" | "1")) => hit("DM_METAL_HUD", m),
         ("virtual_nmouse", m @ ("0" | "1")) => hit("DM_VIRTUAL_NMOUSE", m),
-        ("no_bc_astc", m @ ("all" | "bc1" | "0")) => hit("DM_NO_BC_ASTC", m),
+        ("no_bc_astc", m @ ("all" | "bc123" | "bc1" | "0")) => hit("DM_NO_BC_ASTC", m),
         // no `pad_layout_portrait` any more: nxnative 12809b7's DmGamepad.m has one touch layout (+ Tap, the in-game menu's) and reads no DM_PAD_LAYOUT_PORTRAIT
         // the Switch 2 controllers' GL / GR back buttons (nxnative 12809b7: DM_PAD_MAP's source-only names, unassigned by default; DmGamepad.m reads it at the start)
         ("pad_back", "zlzr") => hit("DM_PAD_MAP", "GL=ZL,GR=ZR"),
@@ -308,6 +317,8 @@ pub fn game_setting_extras(key: &str, value: &str) -> &'static [EnvPair] {
         ("framegen", "on" | "1") => &[("DM_PRESENT_SNAP", "1")],
         // The motion between two frames is found off the GPU (engine 0700): by the video encoder, else by the Neural Engine. A device with neither gets « on »'s pictures from the GPU
         ("framegen", "eco") => &[("DM_FRAMEGEN_ENGINE", "auto"), ("DM_PRESENT_SNAP", "1")],
+        // The same search, and the game's own camera and depth where they are found (engine 0800)
+        ("framegen", "camera") => &[("DM_FRAMEGEN_ENGINE", "camera"), ("DM_PRESENT_SNAP", "1")],
         ("framegen", "perf") => &[
             ("DM_FRAMEGEN_SCALE", "0.65"),
             ("DM_PRESENT_SNAP", "1"),
@@ -453,6 +464,7 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         "skip_bloom" => &["DM_NVN_SKIP_BLOOM"],
         "skip_cubemap" => &["DM_NVN_SKIP_CUBEMAP"],
         "skip_retired" => &["DM_NVN_POOL_SKIP_RETIRED"],
+        "present_direct" => &["DM_PRESENT_DIRECT"],
         "nvn_barrier" => &["DM_NVN_BARRIER"],
         "pass_split" => &["DM_NVN_PASS_SPLIT"],
         "gfx_scale" => &["DM_GFX_SCALE"],
@@ -475,6 +487,8 @@ pub fn setting_owned_envs(key: &str) -> &'static [&'static str] {
         ],
         "ue_lod_bias" => &["DM_UE_LOD_BIAS"],
         "low_memory" => &["DM_LOW_MEMORY"],
+        "guest_file" => &["DM_GUEST_FILE"],
+        "tex_evict" => &["DM_NVN_TEX_EVICT_IDLE"],
         "thermal_cap" => &["DM_THERMAL_CAP"],
         "heat_gears" => &["DM_HEAT_GEARS"],
         "present_sharp" => &["DM_PRESENT_SHARP"],
@@ -535,25 +549,25 @@ fn owned_by_value(key: &str, value: &str, env: &str) -> bool {
 }
 
 /// Every `settings.tsv` row (key, values) the app's sheet writes and this module understands: [`settable_switches`] runs them through [`game_setting`] and [`game_setting_extras`].
-/// Add a row here with every new arm of those two functions.
+/// Add a row here with every new arm of those two functions. [`preset_rows`] names a profile's rows in this order, and of two values that do the same thing it names the first.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 90] = [
-    ("mode", &["handheld", "docked"]),
+pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 93] = [
     ("fps", &["30", "40", "60", "120"]),
+    ("render_scale", &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"]),
+    ("mode", &["handheld", "docked"]),
     ("picture", &["fill", "fit", "stretch"]),
     ("show_fps", &["1", "0"]),
     ("upscaler", &["off", "metalfx_quality", "metalfx_balanced", "metalfx_performance", "metalfx_auto", "metalfx_game", "metalfx_temporal"]),
-    ("render_scale", &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33", "1.25", "1.5", "2.0"]),
-    ("mip_skip", &["off", "0", "512", "1", "256", "2", "3"]),
+    ("mip_skip", &["0", "1", "2", "3", "off", "512", "256"]),
     ("lod_bias", &["0", "0.5", "1.0", "1.5", "2.0"]),
     ("memless", &["1", "0"]),
-    ("framegen", &["off", "0", "on", "1", "perf", "ultra", "eco"]),
+    ("prewarm", &["off", "user", "low", "fast"]),
+    ("framegen", &["off", "0", "on", "1", "perf", "ultra", "eco", "camera"]),
     ("pso_nowait", &["1", "0"]),
     ("coolboost", &["off", "0", "balanced", "1", "max", "qos"]),
     ("qos_map", &["1", "0"]),
     ("live_shaders", &["pause", "skip", "off"]),
-    ("prewarm", &["off", "user", "low", "fast"]),
     ("pso_head", &["auto", "5", "8"]),
     ("pso_mtl4", &["bases", "full", "off"]),
     ("skip_shadows", &["0", "rate2", "rate3", "1"]),
@@ -565,6 +579,7 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 90] = [
     ("skip_cubemap", &["0", "1"]),
     ("DM_LIVE_SHADERS", &["pause", "skip", "off"]),
     ("skip_retired", &["1", "0"]),
+    ("present_direct", &["1", "0"]),
     ("nvn_barrier", &["full", "game"]),
     ("pass_split", &["256", "0"]),
     ("gfx_scale", &["0", "1", "2"]),
@@ -578,6 +593,8 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 90] = [
     ("ue_view_distance", &["0.4", "0.6", "0.8", "1.0"]),
     ("ue_lod_bias", &["0", "1", "2"]),
     ("low_memory", &["1", "0"]),
+    ("guest_file", &["1", "0"]),
+    ("tex_evict", &["1", "0"]),
     ("thermal_cap", &["1", "0"]),
     ("heat_gears", &["1", "0"]),
     ("present_sharp", &["0", "0.25", "0.5", "0.75", "1.0"]),
@@ -609,7 +626,7 @@ pub const GAME_SETTING_CHOICES: [(&str, &[&str]); 90] = [
     ("sw2_controllers", &["0", "1"]),
     ("metal_hud", &["0", "1"]),
     ("virtual_nmouse", &["1", "0"]),
-    ("no_bc_astc", &["all", "bc1", "0"]),
+    ("no_bc_astc", &["all", "bc123", "bc1", "0"]),
     ("pad_back", &["zlzr", "lr", "l3r3"]),
     ("present_aa", &["0", "1"]),
     ("present_color", &["off", "neutral", "vivid", "cinema"]),
@@ -782,7 +799,7 @@ pub const DYNAMIC_RESOLUTION_GAMES: [&str; 3] =
 /// `DM_PSO_TAIL_THREADS=1`, `DM_PSO_SEEN_FIRST=1`). It was switched off (`DM_PSO_PREPARE_TAIL=0`) until the device log of 2026-11-30: with the tail skipped the engine compiled its Metal libraries one by one at the draw, 0.1 to 1.1 s each,
 /// and the submit thread stayed blocked (no frame after Ocarina's intro movie); iBuilder's own preparation fills the system's Metal cache beforehand, and the tail finishes what it left.
 /// `DM_LOW_MEMORY` was in the first version and was taken out after the device log of 2026-11-20 evening (Ocarina, iPhone 15 Pro): its two command allocators kept the submit thread waiting
-/// 40-325 ms a frame for 11 ms of work, GPU event waits of 5 s appeared (none in the session without it), and the GPU memory still rose from 2.8 to 5.2 GB in play. Its row stays in the sheet.
+/// 40-325 ms a frame for 11 ms of work, GPU event waits of 5 s appeared (none in the session without it), and the GPU memory still rose from 2.8 to 5.2 GB in play. It had come back in this table with 0.2.0 and is out again: its row of the sheet is the player's, « Auto » leaves it off.
 /// No profile (nor CoolBoost) sets `DM_UE_TEXTURE_POOL`: the engine only ever raises the game's pool (hle_uecvar.c), so 512 gave DRAGON QUEST VII, which asks for 200, 312 MB more to hold.
 /// Each row stays editable: a row the player set wins.
 pub const PRESET_ENV: &str = "DM_PRESET";
@@ -904,14 +921,13 @@ pub fn preset_game_extras(tid: &str, name: &str) -> Vec<(&'static str, &'static 
 /// (switch, value) of the `memory` profile. `DM_PSO_PREBUILD` (no row in GameApp's sheet: `LAUNCHER_DROP_UNLESS_PULLING`) and `DM_PSO_PREPARE_TAIL` (no row at all) are set by the boot from the profile alone.
 // table rows are kept one per line as written
 #[rustfmt::skip]
-pub const PRESET_MEMORY_VALUES: [(&str, &str); 18] = [
+pub const PRESET_MEMORY_VALUES: [(&str, &str); 17] = [
     ("DM_OPMODE", "0"),
     ("DM_DYNAMIC_RESOLUTION", "1"),
     ("DM_FPS_TARGET", "30"),
     ("DM_RENDER_SCALE", "0.5"),
     ("DM_PRESENT_UPSCALE", "metalfx"),
     ("DM_FX_DYNIN", "1"),
-    ("DM_LOW_MEMORY", "1"),
     ("DM_NVN_TEX_MIP_SKIP", "2"),
     ("DM_NVN_MEMLESS", "1"),
     ("DM_NVN_MS_FUSE", "1"),
@@ -968,297 +984,33 @@ fn preset_values_for(tid: &str, name: &str) -> Vec<(&'static str, &'static str)>
 }
 
 /// The sheet's rows a profile sets, `(row, value)` in the game sheet's own vocabulary (the keys and values `settings.tsv` takes and [`game_setting`] understands), for this game: the inverse of
-/// what [`apply_game_settings`] does with those rows. It reads the profile's switches ([`preset_values`] plus the game's [`preset_game_extras`]) and names the row each one is the effect of:
-/// `fps`, `render_scale`, `mode`, `upscaler` (the closest `metalfx_*`, by the render scale; `metalfx_game` when the profile also replaces the game's own upscaler), `mip_skip` (a number of
-/// levels), `memless`, `prewarm` (`off`, `low` or `fast`, by the tail's switches), `framegen` (`off`, `on`, `perf`, `ultra`, `eco`), `pso_nowait`, `coolboost` (`off`, `balanced`, `max`). A switch that
-/// has no row in that list (`DM_PSO_PREBUILD`, `DM_DYNAMIC_RESOLUTION`...) is not listed; `standard` and any unknown profile give none. Every pair returned is a row and a value of [`GAME_SETTING_CHOICES`].
+/// what [`apply_game_settings`] does with those rows. For each row of [`GAME_SETTING_CHOICES`], the value whose switches ([`game_setting`] and [`game_setting_extras`]) the profile
+/// ([`preset_values`] plus the game's [`preset_game_extras`]) all sets, and the one with the most switches when several are (`framegen`: `perf`, not `on`). A switch that has no row
+/// (`DM_PSO_PREBUILD`, `DM_DYNAMIC_RESOLUTION`...) is not listed; `standard` and any unknown profile give none.
 pub fn preset_rows(name: &str, tid: &str) -> Vec<(&'static str, String)> {
-    let env: BTreeMap<&str, &str> = preset_values_for(tid, name).into_iter().collect();
-    if env.is_empty() {
-        return Vec::new();
-    }
-    let closest = |choices: &[&'static str], v: &str| -> Option<&'static str> {
-        let x: f64 = v.trim().parse().ok()?;
-        choices
+    let profile = preset_values_for(tid, name);
+    // how many switches the value sets, 0 when the profile lacks one of them
+    let fit = |row: &str, value: &str| {
+        let own = game_setting(row, value);
+        let extras = game_setting_extras(row, value);
+        let mut switches = own
             .iter()
-            .copied()
-            .filter_map(|c| c.parse::<f64>().ok().map(|n| (c, (n - x).abs())))
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(c, _)| c)
-    };
-    let scale: Option<&'static str> = env.get("DM_RENDER_SCALE").and_then(|v| {
-        closest(
-            &["1.0", "0.75", "0.67", "0.65", "0.59", "0.5", "0.4", "0.33"],
-            v,
-        )
-    });
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
-    if let Some(v) = env
-        .get("DM_FPS_TARGET")
-        .and_then(|v| closest(&["30", "40", "60"], v))
-    {
-        rows.push(("fps", v.to_string()));
-    }
-    if let Some(s) = scale {
-        rows.push(("render_scale", s.to_string()));
-    }
-    match env.get("DM_OPMODE").copied() {
-        Some("0") => rows.push(("mode", "handheld".into())),
-        Some("1") => rows.push(("mode", "docked".into())),
-        _ => {}
-    }
-    if env.get("DM_UPSCALER") == Some(&"metalfx") {
-        rows.push(("upscaler", "metalfx_game".into()));
-    } else {
-        match env.get("DM_PRESENT_UPSCALE").copied() {
-            Some("metalfx") => {
-                let v = match scale {
-                    Some("0.75" | "0.67" | "1.0") => "metalfx_quality",
-                    Some("0.5" | "0.4" | "0.33") => "metalfx_performance",
-                    None if env.get("DM_DYNAMIC_RESOLUTION").copied() == Some("1") => {
-                        "metalfx_auto"
-                    }
-                    _ => "metalfx_balanced",
-                };
-                rows.push(("upscaler", v.to_string()));
-            }
-            Some("off") => rows.push(("upscaler", "off".into())),
-            _ => {}
-        }
-    }
-    if let Some(n) = env
-        .get("DM_NVN_TEX_MIP_SKIP")
-        .and_then(|v| v.trim().parse::<u32>().ok())
-    {
-        rows.push(("mip_skip", n.min(3).to_string()));
-    }
-    if let Some(b @ ("0" | "0.5" | "1.0" | "1.5" | "2.0")) = env.get("DM_NVN_LOD_BIAS").copied() {
-        rows.push(("lod_bias", b.into()));
-    }
-    match env.get("DM_NVN_MEMLESS").copied() {
-        Some("1") => rows.push(("memless", "1".into())),
-        Some("0") => rows.push(("memless", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_PSO_PREPARE_TAIL").copied() {
-        Some("0") => rows.push(("prewarm", "off".into())),
-        Some("user") => rows.push(("prewarm", "user".into())),
-        Some("1") => {
-            let (q, n) = (
-                env.get("DM_PSO_TAIL_QOS").copied(),
-                env.get("DM_PSO_TAIL_THREADS").copied(),
-            );
-            for level in ["low", "fast"] {
-                let ex = game_setting_extras("prewarm", level);
-                let has = |k: &str| ex.iter().find(|(e, _)| *e == k).map(|(_, v)| *v);
-                if q == has("DM_PSO_TAIL_QOS") && n == has("DM_PSO_TAIL_THREADS") {
-                    rows.push(("prewarm", level.into()));
-                    break;
-                }
-            }
-        }
-        _ => {}
-    }
-    match env.get("DM_FRAMEGEN").copied() {
-        Some("0") => rows.push(("framegen", "off".into())),
-        Some("1") => {
-            let v = match env.get("DM_FRAMEGEN_SCALE").copied() {
-                Some("0.5") => "ultra",
-                Some("0.65") => "perf",
-                _ if env.get("DM_FRAMEGEN_ENGINE").copied() == Some("auto") => "eco",
-                _ => "on",
-            };
-            rows.push(("framegen", v.into()));
-        }
-        _ => {}
-    }
-    match env.get("DM_PSO_NOWAIT").copied() {
-        Some("1") => rows.push(("pso_nowait", "1".into())),
-        Some("0") => rows.push(("pso_nowait", "0".into())),
-        _ => {}
-    }
-    // `qos_map` (`DM_QOS_MAP`) and `coolboost` (`DM_SPIN_POLL`) are independent settings rows.
-    match env.get("DM_QOS_MAP").copied() {
-        Some("1") => rows.push(("qos_map", "1".into())),
-        Some("0") => rows.push(("qos_map", "0".into())),
-        _ => {}
-    }
-    if let Some(spin) = env.get("DM_SPIN_POLL").copied() {
-        let v = if spin == "200" || env.get("DM_TOUCH_HAPTICS") == Some(&"0") {
-            "max"
+            .map(|(e, v)| (*e, v.as_str()))
+            .chain(extras.iter().copied());
+        if switches.all(|s| profile.contains(&s)) {
+            own.iter().len() + extras.len()
         } else {
-            "balanced"
-        };
-        rows.push(("coolboost", v.into()));
-    }
-    match env.get("DM_NVN_POOL_SKIP_RETIRED").copied() {
-        Some("1") => rows.push(("skip_retired", "1".into())),
-        Some("0") => rows.push(("skip_retired", "0".into())),
-        _ => {}
-    }
-    if env.get("DM_NVN_SKIP_SHADOWS").copied() == Some("1") {
-        rows.push(("skip_shadows", "1".into()));
-    } else if let Some(r @ ("2" | "3")) = env.get("DM_NVN_SHADOW_RATE").copied() {
-        rows.push(("skip_shadows", format!("rate{r}")));
-    } else if env.get("DM_NVN_SKIP_SHADOWS").copied() == Some("0") {
-        rows.push(("skip_shadows", "0".into()));
-    }
-    match env.get("DM_NVN_NO_TRILINEAR").copied() {
-        Some("1") => rows.push(("no_trilinear", "1".into())),
-        Some("0") => rows.push(("no_trilinear", "0".into())),
-        _ => {}
-    }
-    if let Some(v @ ("1" | "2")) = env.get("DM_NVN_ANISO_CAP").copied() {
-        rows.push(("aniso_cap", v.into()));
-    }
-    match env.get("DM_NVN_SKIP_TESS").copied() {
-        Some("1") => rows.push(("skip_tess", "1".into())),
-        Some("0") => rows.push(("skip_tess", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_NVN_SKIP_GEO").copied() {
-        Some("1") => rows.push(("skip_geo", "1".into())),
-        Some("0") => rows.push(("skip_geo", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_NVN_SKIP_BLOOM").copied() {
-        Some("1") => rows.push(("skip_bloom", "1".into())),
-        Some("0") => rows.push(("skip_bloom", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_NVN_SKIP_CUBEMAP").copied() {
-        Some("1") => rows.push(("skip_cubemap", "1".into())),
-        Some("0") => rows.push(("skip_cubemap", "0".into())),
-        _ => {}
-    }
-    if let Some(v @ ("full" | "game")) = env.get("DM_NVN_BARRIER").copied() {
-        rows.push(("nvn_barrier", v.into()));
-    }
-    if let Some(v @ ("256" | "0")) = env.get("DM_NVN_PASS_SPLIT").copied() {
-        rows.push(("pass_split", v.into()));
-    }
-    if let Some(v @ ("0" | "1" | "2")) = env.get("DM_GFX_SCALE").copied() {
-        rows.push(("gfx_scale", v.into()));
-    }
-    match env.get("DM_FPS_HOLD").copied() {
-        Some("1" | "on") => rows.push(("fps_hold", "1".into())),
-        Some("0" | "off") => rows.push(("fps_hold", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_FPS_PAYBACK").copied() {
-        Some("off" | "0") => rows.push(("fps_payback", "off".into())),
-        Some("on" | "1") => rows.push(("fps_payback", "on".into())),
-        _ => {}
-    }
-    match env.get("DM_PRESENT_SNAP").copied() {
-        Some("0") => rows.push(("present_snap", "0".into())),
-        Some("1") => rows.push(("present_snap", "1".into())),
-        _ => {}
-    }
-    if let Some(v @ ("5" | "8")) = env.get("DM_PSO_PREPARE_PERCENT").copied() {
-        rows.push(("pso_head", v.into()));
-    }
-    match env.get("DM_PSO_MTL4").copied() {
-        Some("0") => rows.push(("pso_mtl4", "off".into())),
-        Some("1") => {
-            let v = if env.get("DM_PSO_HYBRID") == Some(&"0") {
-                "bases"
-            } else {
-                "full"
-            };
-            rows.push(("pso_mtl4", v.into()));
+            0
         }
-        _ => {}
-    }
-    match env.get("DM_PRESENT_DRAIN").copied() {
-        Some("0") => rows.push(("low_latency", "off".into())),
-        Some("1") => {
-            let v = if env.get("DM_PRESENT_LATENCY") == Some(&"1") {
-                "min"
-            } else {
-                "on"
-            };
-            rows.push(("low_latency", v.into()));
-        }
-        _ => {}
-    }
-    if let Some(a @ ("4" | "8" | "16")) = env.get("DM_NVN_ANISO").copied() {
-        rows.push(("aniso", a.into()));
-    }
-    match env.get("DM_NVN_PREFETCH").copied() {
-        Some("1") => rows.push(("shader_prefetch", "1".into())),
-        Some("0") => rows.push(("shader_prefetch", "0".into())),
-        _ => {}
-    }
-    if let Some(p @ ("0" | "512" | "768" | "1024")) = env.get("DM_UE_TEXTURE_POOL").copied() {
-        rows.push(("ue_tex_pool", p.into()));
-    }
-    if let Some(v @ ("0.4" | "0.6" | "0.8" | "1.0")) = env.get("DM_UE_VIEW_DISTANCE").copied() {
-        rows.push(("ue_view_distance", v.into()));
-    }
-    if let Some(b @ ("0" | "1" | "2")) = env.get("DM_UE_LOD_BIAS").copied() {
-        rows.push(("ue_lod_bias", b.into()));
-    }
-    match env.get("DM_LOW_MEMORY").copied() {
-        Some("1") => rows.push(("low_memory", "1".into())),
-        Some("0") => rows.push(("low_memory", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_THERMAL_CAP").copied() {
-        Some("1") => rows.push(("thermal_cap", "1".into())),
-        Some("0") => rows.push(("thermal_cap", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_HEAT_GEARS").copied() {
-        Some("1") => rows.push(("heat_gears", "1".into())),
-        Some("0") => rows.push(("heat_gears", "0".into())),
-        _ => {}
-    }
-    if let Some(s @ ("0" | "0.25" | "0.5" | "0.75" | "1.0")) = env.get("DM_PRESENT_SHARP").copied()
-    {
-        rows.push(("present_sharp", s.into()));
-    }
-    if let Some(m @ ("0" | "16" | "33" | "50" | "100")) = env.get("DM_PSO_NOWAIT_MS").copied() {
-        rows.push(("pso_nowait_ms", m.into()));
-    }
-    if let Some(m @ ("0" | "3000" | "6000" | "12000" | "20000" | "30000")) =
-        env.get("DM_PSO_WARM_MAX").copied()
-    {
-        rows.push(("pso_warm_max", m.into()));
-    }
-    match env.get("DM_PHONE_HAPTICS").copied() {
-        Some("1") => rows.push(("phone_haptics", "1".into())),
-        Some("0") => rows.push(("phone_haptics", "0".into())),
-        _ => {}
-    }
-    match env.get("DM_NETWORK").copied() {
-        Some("lan") => rows.push(("lan_play", "1".into())),
-        Some("off") => rows.push(("lan_play", "0".into())),
-        _ => {}
-    }
-    if let Some(r @ ("0" | "1" | "2" | "4")) = env.get("DM_NVN_RES_TRICKLE_MB").copied() {
-        rows.push(("res_trickle", r.into()));
-    }
-    match env.get("DM_PICTURE_FIT").copied() {
-        Some("1") => rows.push(("picture", "fit".into())),
-        Some("0") => rows.push(("picture", "fill".into())),
-        _ => {}
-    }
-    match env.get("DM_SHOW_FPS").copied() {
-        Some("1") => rows.push(("show_fps", "1".into())),
-        Some("0") => rows.push(("show_fps", "0".into())),
-        _ => {}
-    }
-    if let Some(v @ ("pause" | "skip" | "off")) = env.get("DM_LIVE_SHADERS").copied() {
-        rows.push(("live_shaders", v.into()));
-    }
-    // only what the sheet takes (a row can be all extras, like `prewarm low`, which `game_setting` has no arm for)
-    rows.retain(|(k, v)| {
-        GAME_SETTING_CHOICES
-            .iter()
-            .any(|(row, values)| row == k && values.contains(&v.as_str()))
-    });
-    rows
+    };
+    GAME_SETTING_CHOICES
+        .iter()
+        .filter_map(|(row, values)| {
+            // `max_by_key` keeps the last of equals
+            let best = values.iter().rev().max_by_key(|v| fit(row, v))?;
+            (fit(row, best) > 0).then(|| (*row, best.to_string()))
+        })
+        .collect()
 }
 
 /// The "Profile" row of a game's launcher.json, built from the rows the sheet already has: its `presets` map gives, for each profile, the value of each row it covers (`standard`: the
@@ -1301,7 +1053,7 @@ pub fn add_preset_row(rows: &mut Vec<Value>, tid: &str) {
         "env": PRESET_ENV, "kind": "choice", "section": "Game", "label": "Profile", "default": default, "level": "basic",
         "options": [[PRESET_STANDARD, "Standard"], [PRESET_MEMORY, "Memory saver"]],
         "presets": {PRESET_STANDARD: standard, PRESET_MEMORY: memory},
-        "note": format!("Sets several rows at once; each can still be changed below. Memory saver: handheld mode, dynamic resolution, 30 fps, 3D at half size, no pipeline prebuild before the first frame and a light shader pass in the background while you play. Less memory and a cooler phone, at the cost of a blurrier 3D image and less fluid motion. Applies the next time the game starts. ({})", covered.join(", ")),
+        "note": format!("Sets several rows at once; each can still be changed below. Memory saver: handheld mode, dynamic resolution, 30 fps, 3D at half size and no shader-pair prebuild before the first frame. Less memory and a cooler phone, at the cost of a blurrier 3D image and less fluid motion. Applies the next time the game starts. ({})", covered.join(", ")),
     }));
 }
 
@@ -1392,100 +1144,36 @@ fn launcher_json_path(ctx: &Ctx, tid: &str) -> std::path::PathBuf {
     ctx.docs.game_dir(tid).join("launcher.json")
 }
 
-/// `launcher_envs`: the switches the game's launcher.json offers, or an empty set.
-pub fn launcher_envs(ctx: &Ctx, tid: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let Ok(text) = read_text(&launcher_json_path(ctx, tid)) else {
-        return out;
+/// Whether the game's launcher.json (its `settings` rows) offers this switch with this value: a `choice` takes the values it lists, a `toggle` its two words, a `range` a number within its
+/// bounds. Any other value (a mode the game stopped offering after a rebuild, a hand-edited or imported settings.tsv) must not reach the engine, which then keeps its own default, as the
+/// settings sheet shows.
+fn launcher_takes(rows: &[Value], switch: &str, value: &str) -> bool {
+    let of_switch = |r: &&Value| r.get("env").and_then(|e| e.as_str()) == Some(switch);
+    let Some(row) = rows.iter().rfind(of_switch) else {
+        return false;
     };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return out;
-    };
-    if let Some(rows) = doc.get("settings").and_then(|s| s.as_array()) {
-        for r in rows {
-            if let Some(env) = r.get("env").and_then(|e| e.as_str())
-                && env.starts_with("DM_")
-            {
-                out.insert(env.to_string());
-            }
+    let text = |k: &str| row.get(k).and_then(|v| v.as_str());
+    let number = |k: &str| row.get(k).and_then(|v| v.as_f64());
+    switch.starts_with("DM_")
+        && match text("kind") {
+            Some("toggle") => match (text("on"), text("off")) {
+                (Some(on), Some(off)) if on != off => value == on || value == off,
+                _ => true,
+            },
+            Some("choice") => match row.get("options").and_then(|o| o.as_array()) {
+                Some(options) if !options.is_empty() => options
+                    .iter()
+                    .any(|o| o.get(0).unwrap_or(o).as_str() == Some(value)),
+                _ => true,
+            },
+            Some("range") => match (number("min"), number("max")) {
+                (Some(lo), Some(hi)) => value
+                    .parse::<f64>()
+                    .is_ok_and(|x| x.is_finite() && x >= lo && x <= hi),
+                _ => true,
+            },
+            _ => true,
         }
-    }
-    out
-}
-
-/// The values each `choice` row of the game's launcher.json lists, by switch: a value the row does not list (a mode the game stopped offering after a
-/// rebuild, a hand-edited or imported settings.tsv) must not reach the engine, which then keeps its own default, as the settings sheet shows.
-fn launcher_choices(ctx: &Ctx, tid: &str) -> BTreeMap<String, BTreeSet<String>> {
-    let mut out = BTreeMap::new();
-    let Ok(text) = read_text(&launcher_json_path(ctx, tid)) else {
-        return out;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return out;
-    };
-    for r in doc
-        .get("settings")
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-    {
-        let Some(env) = r.get("env").and_then(|e| e.as_str()) else {
-            continue;
-        };
-        // a toggle takes its two words (`on` / `off`), nothing else
-        if r.get("kind").and_then(|k| k.as_str()) == Some("toggle") {
-            let words: BTreeSet<String> = ["on", "off"]
-                .iter()
-                .filter_map(|k| r.get(*k).and_then(|v| v.as_str()).map(str::to_string))
-                .collect();
-            if words.len() == 2 {
-                out.insert(env.to_string(), words);
-            }
-            continue;
-        }
-        let Some(opts) = r.get("options").and_then(|o| o.as_array()) else {
-            continue;
-        };
-        if r.get("kind").and_then(|k| k.as_str()) != Some("choice") || opts.is_empty() {
-            continue;
-        }
-        let values = opts
-            .iter()
-            .filter_map(|o| o.get(0).unwrap_or(o).as_str().map(str::to_string))
-            .collect();
-        out.insert(env.to_string(), values);
-    }
-    out
-}
-
-/// The bounds of each `range` row of the game's launcher.json, by switch: a value that is not a number within them (a hand-edited or imported
-/// settings.tsv) does not reach the engine, which keeps its default.
-fn launcher_ranges(ctx: &Ctx, tid: &str) -> BTreeMap<String, (f64, f64)> {
-    let mut out = BTreeMap::new();
-    let Ok(text) = read_text(&launcher_json_path(ctx, tid)) else {
-        return out;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return out;
-    };
-    for r in doc
-        .get("settings")
-        .and_then(|s| s.as_array())
-        .into_iter()
-        .flatten()
-    {
-        if r.get("kind").and_then(|k| k.as_str()) != Some("range") {
-            continue;
-        }
-        if let (Some(env), Some(lo), Some(hi)) = (
-            r.get("env").and_then(|e| e.as_str()),
-            r.get("min").and_then(|v| v.as_f64()),
-            r.get("max").and_then(|v| v.as_f64()),
-        ) {
-            out.insert(env.to_string(), (lo, hi));
-        }
-    }
-    out
 }
 
 /// `launcher_catalogue`: a digest of what a launcher.json is made from: the bundled settings catalogue (`dm/games/settings.tsv`, which an engine patch can
@@ -1589,6 +1277,17 @@ pub fn sync_launcher_pso_nowait(ctx: &Ctx, tid: &str) -> bool {
 
 // ---- before the boot --------------------------------------------------------------------------------------------------------------
 
+/// The value a game's `settings.tsv` has for a row of the sheet; `None` when there is none, or « Auto »
+pub fn game_row(docs: &crate::layout::Docs, tid: &str, row: &str) -> Option<String> {
+    let text = read_text(&docs.game_dir(tid).join("settings.tsv")).ok()?;
+    fold_gear_rows(&text)
+        .into_iter()
+        .rev()
+        .find(|(k, _)| k == row)
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty() && v != "auto")
+}
+
 /// The gear of the running game (`front_pad.m`, `setting_keep`) keeps its choice by the ENGINE's name at the end of settings.tsv (`DM_OPMODE`, `DM_SHOW_FPS`, `DM_PRESENT_DRAIN` with
 /// `DM_PRESENT_LATCH`), the settings sheet by its own row (`mode`, `show_fps`, `low_latency`). Both can be there: the gear's row is the newer one (the sheet folds it when it writes,
 /// `foldGearRows` in Swift does the same), so it takes the place of the sheet's.
@@ -1669,25 +1368,21 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
     let Ok(text) = read_text(&path) else {
         return out;
     };
-    let offered = launcher_envs(ctx, &tid);
-    let choices = launcher_choices(ctx, &tid);
-    let ranges = launcher_ranges(ctx, &tid);
+    let launcher = read_text(&launcher_json_path(ctx, &tid))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .unwrap_or_default();
+    let offered = launcher.get("settings").and_then(|s| s.as_array());
+    let offered = offered.map(Vec::as_slice).unwrap_or_default();
+    let present_upscale_preset = ctx.env.get("DM_PRESENT_UPSCALE").is_some();
     let mut extra_pairs: Vec<(&'static str, &'static str)> = Vec::new();
     for (key, value) in &fold_gear_rows(&text) {
         let (key, value) = (key.as_str(), value.as_str());
         let mut hit = game_setting(key, value).map(|(e, v)| (e.to_string(), v));
         if hit.is_none()
-            && offered.contains(&key.to_uppercase())
             && !value.is_empty()
             && !value.contains('\n')
-            && choices
-                .get(&key.to_uppercase())
-                .is_none_or(|listed| listed.contains(value))
-            && ranges.get(&key.to_uppercase()).is_none_or(|(lo, hi)| {
-                value
-                    .parse::<f64>()
-                    .is_ok_and(|x| x.is_finite() && x >= *lo && x <= *hi)
-            })
+            && launcher_takes(offered, &key.to_uppercase(), value)
         {
             hit = Some((key.to_uppercase(), value.to_string())); // a row of the game's own launcher.json, by its switch's name
         }
@@ -1733,6 +1428,16 @@ pub fn apply_game_settings(ctx: &Ctx) -> BTreeMap<String, String> {
                 out.insert(e2.to_string(), v2.to_string());
             }
         }
+    }
+    // framegen perf/ultra implies DM_PRESENT_UPSCALE=metalfx regardless of settings.tsv key order (nvn_mtl.m turns it on whenever DM_FRAMEGEN_SCALE < 1)
+    if !present_upscale_preset
+        && out
+            .get("DM_FRAMEGEN_SCALE")
+            .and_then(|v| v.parse::<f32>().ok())
+            .is_some_and(|s| s > 0.0 && s < 1.0)
+    {
+        ctx.env.set("DM_PRESENT_UPSCALE", "metalfx");
+        out.insert("DM_PRESENT_UPSCALE".to_string(), "metalfx".to_string());
     }
     if !out.is_empty() {
         ctx.log.line(&format!(
@@ -1953,31 +1658,11 @@ pub fn write_launcher_settings(ctx: &Ctx, main_dir: &Path) -> Option<std::path::
         fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
         let control = Path::new(ctx.cfg.get_or("extract_out", "")).join("control.nacp");
         let gfx = game_gfxapi(&main_dir.join("main.patched.bin"));
-        let derived = ctx.docs.derived_dir(&tid);
-        // the folder holding <tid>/game.tsv when the bundle has none: this app's derived table, else the upstream profile cache (docs/UPSTREAM-PROFILES.md)
-        let derived_root = if is_file(&derived.join("game.tsv")) {
-            Some(ctx.docs.profile_derived())
-        } else if is_file(&ctx.docs.profiles_cache().join(&tid).join("game.tsv")) {
-            Some(ctx.docs.profiles_cache())
-        } else {
-            None
-        };
         let mut doc = launcher
-            .base_document(
-                &ctx.view(),
-                &tid,
-                main_dir,
-                &control,
-                gfx,
-                derived_root.as_deref(),
-            )
+            .base_document(&ctx.view(), &tid, main_dir, &control, gfx)
             .map_err(|e| e.to_string())?;
-        let table = game_table_dir(&ctx.docs.profile_derived(), &ctx.bundle, &tid)
-            .or_else(|| {
-                let cached = ctx.docs.profiles_cache().join(&tid);
-                is_file(&cached.join("game.tsv")).then_some(cached)
-            })
-            .unwrap_or_default();
+        let table =
+            game_table_dir(&ctx.docs.profile_derived(), &ctx.bundle, &tid).unwrap_or_default();
         let obj = doc
             .as_object_mut()
             .ok_or("the settings document is not an object")?;
@@ -2265,6 +1950,26 @@ mod generic_settings_tests {
         );
         assert_eq!(e.get("DM_FRAMEGEN_ENGINE").as_deref(), Some("auto"));
         assert!(e.get("DM_FRAMEGEN_SCALE").is_none());
+    }
+
+    /// Lot R (engine 0800): « 2× Caméra » is « 2× Éco » with the game's own camera: the same rows, another engine.
+    #[test]
+    fn frame_generation_camera_is_eco_with_the_games_camera() {
+        use crate::env::Env;
+        const TID: &str = "0100ABCD12340000";
+        let (e, eco) = (
+            boot_env(TID, "framegen\tcamera\n"),
+            boot_env(TID, "framegen\teco\n"),
+        );
+        assert_eq!(e.get("DM_FRAMEGEN_ENGINE").as_deref(), Some("camera"));
+        for k in [
+            "DM_FRAMEGEN",
+            "DM_PRESENT_SNAP",
+            "DM_FRAMEGEN_SCALE",
+            "DM_PRESENT_UPSCALE",
+        ] {
+            assert_eq!(e.get(k), eco.get(k), "{k}");
+        }
     }
 
     /// C-3.14: a profile does not make Mario Kart 8 Deluxe skip draws (its race is then black); the player's own row still can.
@@ -2680,6 +2385,20 @@ mod generic_settings_tests {
     }
 
     #[test]
+    fn present_direct_reaches_the_engine_and_is_off_unless_chosen() {
+        assert_eq!(
+            game_setting("present_direct", "1"),
+            Some(("DM_PRESENT_DIRECT", "1".into()))
+        );
+        assert_eq!(
+            game_setting("present_direct", "0"),
+            Some(("DM_PRESENT_DIRECT", "0".into()))
+        );
+        assert_eq!(game_setting("present_direct", "auto"), None);
+        assert_eq!(setting_owned_envs("present_direct"), &["DM_PRESENT_DIRECT"]);
+    }
+
+    #[test]
     fn pso_mtl4_and_fps_hold_are_wired_correctly() {
         assert_eq!(
             game_setting("fps_hold", "0"),
@@ -2993,6 +2712,15 @@ mod generic_settings_tests {
             game_setting("low_memory", "0"),
             Some(("DM_LOW_MEMORY", "0".into()))
         );
+        for (row, env) in [
+            ("guest_file", "DM_GUEST_FILE"),
+            ("tex_evict", "DM_NVN_TEX_EVICT_IDLE"),
+        ] {
+            assert_eq!(game_setting(row, "auto"), None, "{row}");
+            for v in ["1", "0"] {
+                assert_eq!(game_setting(row, v), Some((env, v.into())), "{row}");
+            }
+        }
 
         assert_eq!(game_setting("pso_warm_max", "auto"), None);
         assert_eq!(
@@ -3410,5 +3138,29 @@ mod generic_settings_tests {
             std::fs::read_to_string(&p).unwrap(),
             "mode\tdocked\nnote\t\u{fffd}\n"
         );
+    }
+
+    #[test]
+    fn framegen_perf_or_ultra_forces_metalfx_regardless_of_key_order() {
+        use crate::env::Env;
+        const TID: &str = "0100ABCD12340000";
+        for (fg, scale) in [("perf", "0.65"), ("ultra", "0.5")] {
+            for up in ["off", "metalfx_game", "metalfx_temporal"] {
+                let a = boot_env(TID, &format!("framegen\t{fg}\nupscaler\t{up}\n"));
+                let b = boot_env(TID, &format!("upscaler\t{up}\nframegen\t{fg}\n"));
+                for (order, e) in [("fg-first", &a), ("up-first", &b)] {
+                    assert_eq!(
+                        e.get("DM_FRAMEGEN_SCALE").as_deref(),
+                        Some(scale),
+                        "{fg}+{up} {order}"
+                    );
+                    assert_eq!(
+                        e.get("DM_PRESENT_UPSCALE").as_deref(),
+                        Some("metalfx"),
+                        "{fg}+{up} {order}"
+                    );
+                }
+            }
+        }
     }
 }

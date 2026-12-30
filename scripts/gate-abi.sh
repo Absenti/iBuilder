@@ -1,18 +1,10 @@
 #!/usr/bin/env bash
-# gate-abi.sh [<root>] -- blueprint §3.1: contracts/hyper_abi.h and crates/hc-flags/src/lib.rs must
-# agree on the ten bits of HyperExperimentalFlags, name for name and shift for shift.
+# gate-abi.sh [<root>] -- contracts/hyper_abi.h and crates/hc-flags/src/lib.rs must agree on the bits of
+# HyperExperimentalFlags, name for name and shift for shift.
 #
-#   scripts/gate-abi.sh            # checks the repository this script lives in
-#   scripts/gate-abi.sh <root>     # checks another checkout
-#
-# The comparison itself already exists as a Rust integration test (crates/hc-flags/tests/header_sync.rs,
-# which `include_str!`s the header, so the test cannot read a stale copy). This script is the gate
-# around it, and it fails when any of these is false:
-#   * both sides still exist: contracts/hyper_abi.h, crates/hc-flags/src/lib.rs;
-#   * the integration test is still there and still declares its two cases -- deleting the test would
-#     otherwise turn a red gate into "0 tests, success";
-#   * `cargo test -p hc-flags` is green (exit 0) AND both named cases really ran and passed, which is
-#     stronger than trusting the exit code on a filtered or empty run.
+# The comparison is a Rust integration test (crates/hc-flags/tests/header_sync.rs). This gate fails when
+# either side or the test is gone, when the test no longer declares its two cases (or a red gate would
+# become "0 tests, success"), or when `cargo test -p hc-flags` is not green with both cases run.
 #
 # Exit status: 0 parity holds, 1 parity broken or the gate could not run its cases, 2 missing tool or
 # missing checkout. Read-only; the cargo output is kept under $TMPDIR and shown again on failure.

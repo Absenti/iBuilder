@@ -1,0 +1,1160 @@
+# 0962-nvn-indirect-record-copies-exact-ranges-and-draw-index
+#
+# Upstream: seedds/nxnative b9fda1c60 with d9850eefc (needed with it), a53289ad5 and the
+# mdx / nvn_pv_mesh.inc part of c341bf3aa (MIT license). It replaces the range draw_multi
+# computed itself since 0930.
+#
+# - The GPU copies of indirect records (mdx_run) are found by record, count, words AND draw
+#   index: two multi-draws can reach one record at different indices, and only one of them may
+#   be past the count. A stride of zero is masked on the GPU too, instead of waiting.
+# - A uniform update ends the copies only when it writes one of the records or counts copied
+#   (exact ranges of memory, through sparse mappings), not anything between them.
+# - The scan ahead stops at a draw whose record an update it went past writes: the copy would
+#   hold the old bytes.
+# - A waiting clear, a CPU-readable target or a deferred update over a record is written before
+#   the copy reads it.
+# - The LDTRAM mesh draw looks its index buffer up again at its encode when the pools changed.
+#
+# Deviations from upstream:
+# - A sparse remap keeps the copies: their ranges are looked up again.
+# - No stop of the scan at barriers or counter reports (upstream added it in a53289ad5 and took
+#   it out in 89395cc30, our 0905).
+# - The updates gone past are joined into 256 ranges at most, not 64 distinct ones.
+# - The index buffer of an indirect draw is checked against deferred updates for LDTRAM mesh
+#   draws only (upstream: every indirect draw, more pass splits).
+# - Not ported: mdx_mask_range and its OP_MULTI_DRAW prescan (1970550), so the
+#   run_large_prescan part of t_mdx_prescan is left out.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1, M1 Pro):
+# - t_sparse_seg: BEFORE 259 checks, 10 failed; AFTER 259/0 (encode thread 1 / 0).
+# - t_mdx_prescan: BEFORE 10 cases failed; AFTER none. t_large_mdi: BEFORE rc 1, AFTER rc 0.
+# - t_pv_draw 71/0 in 3 modes, 69/0 with DM_NVN_PV_MESH=0; t_pv_mesh 98/0.
+# - As on 02a03c7, before and after: t_draw_cache 6 failed, t_scan_cache 2, t_ms_fuse 1.
+
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -959,9 +959,9 @@ static void mesh_tasks_draw(const p_draw *dw) {
+     } else if (dw->ind) { void *mb; uint64_t mo;
+         uint64_t mkey = is3d ? dw->ind + 1 : dw->ind;
+         uint64_t site = is3d && g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0;
+-        if (!mdx_find(dw->ind, mkey, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
++        if (!mdx_find(dw->ind, mkey, is3d ? 3u : 0u, 0, &ind) || (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu))) {
+             mdx_run(dw, NULL);
+-            if (!mdx_find(dw->ind, mkey, &ind)) ind = 0;
++            if (!mdx_find(dw->ind, mkey, is3d ? 3u : 0u, 0, &ind)) ind = 0;
+             if (is3d && !mdx_find_c0(dw->ind, site, &c0_buf, &c0_gpu, &c0_cpu)) c0_cpu = NULL;
+         }
+         if (!ind || (!is3d && !mtl_gpu_addr(dw->ind, 8, &mb, &mo, &ind_rec))) { RED_ONCE(154, "DrawMeshTasksIndirect record at %#llx is in no memory pool: draw skipped", (unsigned long long)dw->ind); return; }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -2481,7 +2481,7 @@ static inline __attribute__((always_inline)) uint64_t pool_gen_cur(void) {
+ // For virtual pools, and for a chunk that answers one as far as an NVNbuffer reaches, MTL_LEN_UNKNOWN also depends on live NVNbuffer bounds (g_vbuf_gen); explicit-size lookups depend only on g_pool_gen.
+ static inline int pc_holds(const pc_ent *c, uint64_t addr, uint64_t len) {
+     if (len == MTL_LEN_UNKNOWN) {
+-        if (c->reach == REACH_SHORT) return 0;
++        if (c->reach == REACH_SHORT || c->reach == REACH_SPAN) return 0;   // a span may end where the lookup that made it did
+         return !c->vbuf_gen || c->vbuf_gen == atomic_load_explicit(&g_vbuf_gen, memory_order_acquire);
+     }
+     return len <= UINT64_MAX - addr && addr + len <= c->end;
+@@ -3556,7 +3556,12 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
+                 }
+                 return bi;
+             }
+-            return vspan_get_locked(want_lo, want_hi);
++            int si = vspan_get_locked(want_lo, want_hi);
++            if (si >= 0 && pc_lo && pc_hi && pc_reach) {
++                *pc_lo = has_buf ? want_lo : g_pools[si].lo; *pc_hi = has_buf ? want_hi : g_pools[si].hi;
++                *pc_reach = (has_buf || chi == g_pools[si].hi) ? REACH_END : REACH_SHORT;
++            }
++            return si;
+         }
+         uint64_t span = len ? len : 1;
+         if (span > UINT64_MAX - addr || addr + span > chi) return -1;
+@@ -3575,7 +3580,9 @@ static int pool_find_ex_pc(uint64_t addr, uint64_t len, const char *why, const v
+         if (vrange_find_max(&g_vbuf, (uintptr_t)addr, &blo, &bhi) && blo <= slo && bhi >= shi) {
+             slo = MAX(blo, clo); shi = MIN(bhi, chi);
+         }
+-        return vspan_get_locked(slo, shi);
++        int si = vspan_get_locked(slo, shi);
++        if (si >= 0 && pc_lo && pc_hi && pc_reach) { *pc_lo = g_pools[si].lo; *pc_hi = g_pools[si].hi; *pc_reach = REACH_SHORT; }
++        return si;
+     }
+     return pool_held(addr, len);
+ }
+@@ -33318,6 +33325,7 @@ static void fb_snap_invalidate(uint64_t ser) {
+ // that is the attachment's level and layer in its own format with no channel mapping beyond filling missing channels (sw_tile), and not with the alpha test, a logic operation, multisampling, or a geometry or slice-merged draw. The pipeline is built in the background on first use, as sm_amp_get does: until it is there the draw
+ // takes a snapshot, so no frame waits for the compiler. lmap is the identity over the shader's outputs (an attachment it does not write keeps its content, as in pso_desc)
+ static int fb_tile_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_FB_TILE"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("same-pass feedback sampling: no tile reads (DM_NVN_FB_TILE=0)"); } return v; }
++static int pv_mesh_drawing(void);   // a draw of nvn_pv_mesh.inc, whose pipeline is its own too
+ static int geo_drawing(void);   // a draw of the geometry path (nvn_geometry.inc), whose pipeline is its own
+ static uint64_t g_fb_tile_draws, g_fb_tile_wait, g_fb_tseq; static id<MTLFunction> g_fb_tfn; static uint8_t g_fb_tlmap[8]; static pso_fz_desc g_fb_tdesc;
+ enum { FB_TP_MAX = 256 };
+@@ -33500,7 +33508,7 @@ static int fb_tile_plan(NvProg *pr, uint32_t wm, uint64_t tile[4]) {
+         else pi = e->pi;
+     }
+     uint32_t cls;
+-    if (atest_on() || lop_on() || pi.samples > 1 || S.rast_discard || geo_drawing() || ((S.color.blend_en & 1) && blend_reads_src1(adv_blend(S.blend[0]))) || (!learn && pso_cls_cfmt(pi.cfmt, fs, &cls))) return 0;
++    if (atest_on() || lop_on() || pi.samples > 1 || S.rast_discard || geo_drawing() || pv_mesh_drawing() || ((S.color.blend_en & 1) && blend_reads_src1(adv_blend(S.blend[0]))) || (!learn && pso_cls_cfmt(pi.cfmt, fs, &cls))) return 0;
+     NSUInteger W = pi.tw, H = pi.th;
+     int fx[32]; for (int i = 0; i < 32; i++) fx[i] = -1; uint8_t fbmask = 0;
+     for (int i = 0; i < fs->rf.nb; i++) { const nvn_rbind *b = &fs->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
+@@ -35175,6 +35183,7 @@ static __attribute__((noinline)) int ubd_conflict_slow(__unsafe_unretained NvPro
+     }
+     uint64_t ib = di && di->ibuf ? ubd_ib_bytes(di) : 0;
+     if (ib && (ib > UINT64_MAX - di->ibuf || ubd_overlaps_phys(di->ibuf, di->ibuf + ib))) return 1;
++    if (di && di->ind && pv_mesh_drawing() && ubd_sbuf_addr_hit(di->ibuf)) return 1;   // the mesh shader reads the indices itself, how far only the GPU knows
+     uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
+     if (ind && (32ull > UINT64_MAX - ind || ubd_overlaps_phys(ind, ind + 32))) return 1;
+     for (int st = 0; pr && st < 2; st++) if (pr->sh[st] && ubd_conflict_sh(pr->sh[st], st)) return 1;
+@@ -35189,7 +35198,7 @@ static inline __attribute__((always_inline)) int ubd_conflict(__unsafe_unretaine
+             uint64_t ib = di ? di->ibuf : 0, ib_bytes = di ? ubd_ib_bytes(di) : 0;
+             uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
+             int env_ok = !g_ubd_has_alias && g_ubd_sparse_gen == sgen;
+-            if (__builtin_expect((!ib || !ib_bytes || (env_ok && ib_bytes <= UINT64_MAX - ib && (ib + ib_bytes <= g_ubd_env_lo || ib >= g_ubd_env_hi))) &&
++            if (__builtin_expect((!ib || (!ib_bytes && !(di->ind && pv_mesh_drawing())) || (ib_bytes && env_ok && ib_bytes <= UINT64_MAX - ib && (ib + ib_bytes <= g_ubd_env_lo || ib >= g_ubd_env_hi))) &&
+                                  (!ind || (env_ok && 32ull <= UINT64_MAX - ind && (ind + 32ull <= g_ubd_env_lo || ind >= g_ubd_env_hi))), 1)) {
+                 uint64_t ver = g_ubd_ver, fgen = fbc_gen_load();
+                 int vs_ok = !vs || (vs->ubsc_ver == ver && vs->ubsc_sgen == sgen && vs->ubsc_agen == g_args_gen[0] && vs->ubsc_fgen == fgen &&
+@@ -35318,28 +35327,104 @@ static uint32_t mdi_count(uint64_t cnt) {
+ // (6 ms of work), and the game ran at 36–54 fps. Instead a compute pass copies each such draw's record into the frame arena, or zeros for a draw past the count, and the draw reads the copy:
+ // past the count it draws nothing, and the CPU never waits. As in ixc_run, a compute pass cannot run inside a render pass: at the first such draw with no copy yet, mdx_run copies it and every
+ // such draw after it in replay order up to the next write that could change a record or count (a dispatch, copy, fill or texture → buffer copy, which bump g_mdx_epoch; a uniform update only
+-// when it covers one: g_mdx_stop), so only a draw met inside an open render pass splits it. Copies are found by record and count address in an open-addressing table, valid for one g_mdx_tag
++// when it covers one: g_mdx_stop, mdx_note_update), so only a draw met inside an open render pass splits it. Copies are found by record, count address and draw index (mdx_idx) in an open-addressing table, valid for one g_mdx_tag
+ // (Kamura Village draws the same records with two counts between the same writes: keyed by the record alone, the second multi-draw found no copy and waited for the GPU each frame)
+ #define MDX_SLOTS 16384   // a power of two; a scan fills at most a quarter
+ static const p_multi_draw *g_mdx_range;   // only while replaying a compact range through the GPU mask
+-typedef struct { uint64_t ind, cnt, out, tag; uint32_t extra; } mdx_ent;   // out: GPU address of the copy, 0 when the record or count is in no Metal buffer (those draws wait, mdi_live); extra: the high bits of mdx.metal's words for a draw of nvn_pv_mesh.inc (0 for any other)
++typedef struct { uint64_t ind, cnt, out, tag; uint32_t words, i; } mdx_ent;   // out: GPU address of the copy, 0 when the record or count is in no Metal buffer (those draws wait, mdi_live); words: mdx.metal's (a draw of nvn_pv_mesh.inc has high bits); i: mdx_idx
+ typedef struct { uint64_t ind, site, gpu, tag; void *buf; uint8_t *cpu; } mdx_c0_ent;   // per-draw c0 slice whose +DMSH_C0_MESH_DIM mdx_mask filled on the GPU
+ static mdx_ent g_mdx[MDX_SLOTS]; static mdx_c0_ent g_mdx_c0[MDX_SLOTS]; static int g_mdx_n, g_mdx_c0_n; static uint64_t g_mdx_tag = 1, g_mdx_ep = ~0ull, g_mdx_sub, g_mdx_runs, g_mdx_splits, g_mdx_draws, g_mdx_fast, g_mdx_pre, g_mdx_wr = ~0ull; static const uint8_t *g_mdx_stop;
++// The records and counts copied in this tag, where the game addresses them (g_mdx_vr) and as sorted disjoint ranges of the memory behind (g_mdx_rng: nvn_sparse_backing_span, as the mappings
++// were at generation g_mdx_rng_gen; g_mdx_unknown: one of them is in no single piece). A uniform update that meets one ends the copies (mdx_note_update)
++typedef struct { uint64_t lo, hi; } mdx_rng;
++static mdx_rng *g_mdx_vr, *g_mdx_rng; static int g_mdx_vr_n, g_mdx_vr_cap, g_mdx_rng_n, g_mdx_rng_cap, g_mdx_unknown; static uint64_t g_mdx_rng_gen;
+ // g_mdx_wr: the shader-write count (g_vbuf_write_epoch, swrite_note) when this tag's first copies were made, ~0 before. Draws can write records too, which NVN orders for indirect
+ // fetch by ORDER_PRIMITIVES or ORDER_INDIRECT_DATA (GAME_BARRIER_FULL): such a barrier after a shader write since then ends the copies (g_mdx_epoch, at OP_BARRIER), and the draws after it copy again.
+ // A primitive barrier also orders a draw-written visibility flag used as a count; keeping its earlier zero copy hid Bayonetta 3's colour draws after its depth prepass.
+ // The kernel mdx_mask: dm/gfx/msl/mdx.metal
+ static uint32_t pv_mdx_extra_bst(const prog_t *const bst[5], const p_draw *dw, const p_draw_idx *di);
+ static int mdx_wanted(const p_draw *dw, const p_draw_idx *di) { return (dw ? dw->prim : di->prim) != 8 && (dw ? dw->mdi_cnt && !ixc_wanted(dw, NULL) : di->mdi_cnt && !ixc_wanted(NULL, di)); }
+-static mdx_ent *mdx_slot(uint64_t ind, uint64_t cnt, uint32_t extra) {   // its entry in this tag, or the free slot for it
+-    for (uint64_t h = ((ind ^ cnt * 0xD6E8FEB86659FD93ull ^ (uint64_t)extra * 0xBF58476D1CE4E5B9ull) * 0x9E3779B97F4A7C15ull) >> 50;; h = (h + 1) & (MDX_SLOTS - 1)) { mdx_ent *e = &g_mdx[h]; if (e->tag != g_mdx_tag || (e->ind == ind && e->cnt == cnt && e->extra == extra)) return e; }
++// The bytes of count records of width bytes from ind on in steps of stride (0: the same record, negative: downwards); 0 when they pass the end of the address space
++static int mdx_multi_span(uint64_t ind, int64_t stride, uint32_t count, uint64_t width, uint64_t *lo, uint64_t *span) {
++    if (!ind || !count) return 0;
++    uint64_t step = stride < 0 ? 0ull - (uint64_t)stride : (uint64_t)stride, back, base = ind, bytes;
++    if (__builtin_mul_overflow((uint64_t)(count - 1u), step, &back) || back > (uint64_t)INT64_MAX) return 0;
++    if (stride < 0 && __builtin_sub_overflow(base, back, &base)) return 0;
++    if (__builtin_add_overflow(back, width, &bytes) || bytes > UINT64_MAX - base) return 0;
++    *lo = base; *span = bytes;
++    return 1;
++}
++static inline int mdx_live(void) { return g_mdx_ep == g_mdx_epoch && g_mdx_sub == g_sub_serial; }
++static inline void mdx_rng_reset(void) { g_mdx_vr_n = g_mdx_rng_n = g_mdx_unknown = 0; }
++static void mdx_rng_add(uint64_t addr, uint64_t bytes) {
++    if (!addr || bytes > UINT64_MAX - addr) return;   // in no memory: never copied
++    if (g_mdx_vr_n) {   // the records of one multi-draw and its count make two ranges
++        mdx_rng *last = &g_mdx_vr[g_mdx_vr_n - 1];
++        if (addr <= last->hi && addr + bytes >= last->lo) { last->lo = MIN(last->lo, addr); last->hi = MAX(last->hi, addr + bytes); return; }
++        if (g_mdx_vr_n > 1 && addr >= last[-1].lo && addr + bytes <= last[-1].hi) return;
++    }
++    if (g_mdx_vr_n == g_mdx_vr_cap) { g_mdx_vr_cap = g_mdx_vr_cap ? g_mdx_vr_cap * 2 : 64; g_mdx_vr = realloc_or_die(g_mdx_vr, (size_t)g_mdx_vr_cap * sizeof *g_mdx_vr, "the ranges of the copied draw records"); }
++    g_mdx_vr[g_mdx_vr_n++] = (mdx_rng){addr, addr + bytes};
++}
++// Where n bytes at addr lie: → the pieces of memory (at most max), or -1 when a page of them is in none that can be compared (nvn_sparse_backing_span)
++enum { MDX_PIECES = 17 };   // 64 KB, the most a uniform update writes, in pages
++static int mdx_where(uint64_t addr, uint64_t n, mdx_rng *out, int max) {
++    uint64_t b = nvn_sparse_backing_span(addr, n);
++    if (b) { out[0] = (mdx_rng){b, b + n}; return b + n > b ? 1 : -1; }
++    if (!addr || !n || n > UINT64_MAX - addr) return -1;
++    int m = 0;
++    for (uint64_t a = addr, e, end = addr + n; a < end; a = e) {
++        e = MIN((a | 0xfff) + 1, end); if (!(b = nvn_sparse_backing_span(a, e - a))) return -1;
++        if (m && out[m - 1].hi == b) out[m - 1].hi += e - a;
++        else if (m == max) return -1;
++        else out[m++] = (mdx_rng){b, b + (e - a)};
++    }
++    return m;
+ }
+-static int mdx_find_ex(uint64_t ind, uint64_t cnt, uint32_t extra, uint64_t *out) {   // → 1 when mdx_run has taken this draw (*out: its copy, or 0)
+-    if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_sub_serial) return 0;
+-    const mdx_ent *e = mdx_slot(ind, cnt, extra); if (e->tag != g_mdx_tag) return 0;
++static int mdx_rng_cmp(const void *a, const void *b) { uint64_t x = ((const mdx_rng *)a)->lo, y = ((const mdx_rng *)b)->lo; return x < y ? -1 : x > y; }
++static void mdx_rng_resolve(void) {   // g_mdx_rng from g_mdx_vr, under the mappings of now
++    g_mdx_rng_gen = nvn_sparse_gen(); g_mdx_rng_n = g_mdx_unknown = 0;
++    for (int i = 0; i < g_mdx_vr_n; i++)
++        for (uint64_t a = g_mdx_vr[i].lo, e; a < g_mdx_vr[i].hi; a = e) {
++            mdx_rng pc[MDX_PIECES]; int n = mdx_where(a, g_mdx_vr[i].hi - a, pc, 1); e = g_mdx_vr[i].hi;
++            if (n < 0) { e = MIN((a | 0xffff) + 1, e); n = mdx_where(a, e - a, pc, MDX_PIECES); }
++            if (n < 0) { g_mdx_unknown = 1; return; }
++            if (g_mdx_rng_n + n > g_mdx_rng_cap) { g_mdx_rng_cap = 2 * (g_mdx_rng_n + n) + 64; g_mdx_rng = realloc_or_die(g_mdx_rng, (size_t)g_mdx_rng_cap * sizeof *g_mdx_rng, "the ranges of the copied draw records"); }
++            for (int k = 0; k < n; k++) g_mdx_rng[g_mdx_rng_n++] = pc[k];
++        }
++    if (g_mdx_rng_n < 2) return;
++    qsort(g_mdx_rng, (size_t)g_mdx_rng_n, sizeof *g_mdx_rng, mdx_rng_cmp);
++    int w = 0;
++    for (int i = 1; i < g_mdx_rng_n; i++) { if (g_mdx_rng[i].lo <= g_mdx_rng[w].hi) g_mdx_rng[w].hi = MAX(g_mdx_rng[w].hi, g_mdx_rng[i].hi); else g_mdx_rng[++w] = g_mdx_rng[i]; }
++    g_mdx_rng_n = w + 1;
++}
++static int mdx_rng_hits(uint64_t lo, uint64_t hi) {
++    if (!g_mdx_rng_n || lo >= g_mdx_rng[g_mdx_rng_n - 1].hi || hi <= g_mdx_rng[0].lo) return 0;
++    int a = 0, b = g_mdx_rng_n;
++    while (a < b) { int mid = a + (b - a) / 2; if (g_mdx_rng[mid].hi <= lo) a = mid + 1; else b = mid; }
++    return a < g_mdx_rng_n && g_mdx_rng[a].lo < hi;
++}
++// A uniform update about to be replayed (at p): the copies end when it is where the scan stopped, or when it writes one of the records or counts copied. Exact ranges, not their hull:
++// Monster Hunter Rise's records are spread over 218 MB, and every update between them ended the copies and split the pass, 710 times a frame
++static void mdx_note_update(const uint8_t *p, uint64_t dst, uint64_t n) {
++    if (p && p == g_mdx_stop) { g_mdx_epoch++; g_mdx_stop = NULL; return; }
++    if (!n || !g_mdx_vr_n || !mdx_live()) return;
++    if (g_mdx_rng_gen != nvn_sparse_gen()) mdx_rng_resolve();   // the game mapped sparse memory since: the copies stay, where their records lie is looked up again
++    mdx_rng pc[MDX_PIECES]; int np = g_mdx_unknown ? -1 : mdx_where(dst, n, pc, MDX_PIECES), hit = np < 0;
++    for (int k = 0; k < np && !hit; k++) hit = mdx_rng_hits(pc[k].lo, pc[k].hi);
++    if (hit) { g_mdx_epoch++; g_mdx_stop = NULL; }
++}
++// The draw's index in its multi-draw, which mdx_mask compares with the count: two multi-draws can reach one record at different indices, and only one of them may be past the count.
++// 0 where no count is read (an indirect mesh draw, words bit 3), so those draws share a copy whatever their index
++static inline uint32_t mdx_idx(uint32_t words, uint32_t i) { return (words & 7u) >= 4u && !(words & 8u) ? i : 0; }
++static mdx_ent *mdx_slot(uint64_t ind, uint64_t cnt, uint32_t words, uint32_t i) {   // its entry in this tag, or the free slot for it; i: mdx_idx
++    for (uint64_t h = ((ind ^ cnt * 0xD6E8FEB86659FD93ull ^ ((uint64_t)i << 32 | words) * 0xBF58476D1CE4E5B9ull) * 0x9E3779B97F4A7C15ull) >> 50;; h = (h + 1) & (MDX_SLOTS - 1)) { mdx_ent *e = &g_mdx[h]; if (e->tag != g_mdx_tag || (e->ind == ind && e->cnt == cnt && e->words == words && e->i == i)) return e; }
++}
++static int mdx_find(uint64_t ind, uint64_t cnt, uint32_t words, int i, uint64_t *out) {   // → 1 when mdx_run has taken this draw (*out: its copy, or 0)
++    if (!mdx_live()) return 0;
++    const mdx_ent *e = mdx_slot(ind, cnt, words, mdx_idx(words, (uint32_t)i)); if (e->tag != g_mdx_tag) return 0;
+     *out = e->out; return 1;
+ }
+-static int mdx_find(uint64_t ind, uint64_t cnt, uint64_t *out) { return mdx_find_ex(ind, cnt, 0, out); }
+ static uint64_t mdx_site(const uint8_t *p, const uint8_t *const *ret, int ret_n) {
+     uint64_t h = (uint64_t)(uintptr_t)p * 0x9E3779B97F4A7C15ull ^ ((uint64_t)(uint32_t)ret_n << 32);
+     for (int i = 0; i < ret_n; i++) { h ^= (uint64_t)(uintptr_t)ret[i]; h *= 0xBF58476D1CE4E5B9ull; h ^= h >> 27; }
+@@ -35349,34 +35434,60 @@ static uint64_t mdx_site(const uint8_t *p, const uint8_t *const *ret, int ret_n)
+     for (uint64_t h = ((ind ^ site * 0xD6E8FEB86659FD93ull) * 0x9E3779B97F4A7C15ull) >> 50;; h = (h + 1) & (MDX_SLOTS - 1)) { mdx_c0_ent *e = &g_mdx_c0[h]; if (e->tag != g_mdx_tag || (e->ind == ind && e->site == site)) return e; }
+ }
+ static int mdx_find_c0(uint64_t ind, uint64_t site, __unsafe_unretained id<MTLBuffer> *buf, uint64_t *gpu, uint8_t **cpu) {
+-    if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_sub_serial || !ind) return 0;
++    if (!mdx_live() || !ind) return 0;
+     const mdx_c0_ent *e = mdx_c0_slot(ind, site); if (e->tag != g_mdx_tag || !e->cpu) return 0;
+     *buf = (__bridge id<MTLBuffer>)e->buf; *gpu = e->gpu; *cpu = e->cpu; return 1;
+ }
+-static void mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_extra) {
++static void lc_land_storage_range(uint64_t lo, uint64_t hi);
++enum { MDX_UPD = 256 };
++typedef struct { uint64_t lo, hi; const uint8_t *p; } mdx_upd;   // the memory of uniform updates the scan went past, p: the last of them
++// The update among n (within hull) that writes one of these pieces of memory (np < 0: unknown, so any of them may), NULL when none does
++static const uint8_t *mdx_upd_hit(const mdx_upd *u, int n, mdx_rng hull, const mdx_rng *pc, int np) {
++    if (n && np < 0) return u[n - 1].p;
++    for (int k = 0; k < np; k++) if (pc[k].lo < hull.hi && hull.lo < pc[k].hi) for (int i = 0; i < n; i++) if (pc[k].lo < u[i].hi && u[i].lo < pc[k].hi) return u[i].p;
++    return NULL;
++}
++static void mdx_upd_add(mdx_upd *u, int *n, mdx_rng *hull, mdx_rng w, const uint8_t *p) {   // joined to one it meets or touches (updates laid end to end are one range), or with the table full to the nearest
++    int at = -1; uint64_t best = ~0ull;
++    for (int i = *n - 1; i >= 0 && at < 0; i--) if (w.lo <= u[i].hi && u[i].lo <= w.hi) at = i;
++    if (at < 0 && *n == MDX_UPD) for (int i = 0; i < *n; i++) { uint64_t far = w.lo > u[i].hi ? w.lo - u[i].hi : u[i].lo - w.hi; if (far < best) { best = far; at = i; } }
++    if (at < 0) u[(*n)++] = (mdx_upd){w.lo, w.hi, p};
++    else u[at] = (mdx_upd){MIN(u[at].lo, w.lo), MAX(u[at].hi, w.hi), p};
++    hull->lo = MIN(hull->lo, w.lo); hull->hi = MAX(hull->hi, w.hi);
++}
++// → the copy of the draw that asked (dw / di), or 0. lead_extra: the high bits of its words (nvn_pv_mesh.inc)
++static uint64_t mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_extra) {
+     static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int failed;
+-    if (failed) return;
++    if (failed) return 0;
+     if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("mdx", &e); id<MTLFunction> f = [lib newFunctionWithName:@"mdx_mask"];
+         ps = f ? dev_cps(f, &e) : nil;
+         MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
+-        if (!at) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return; } }
+-    if (g_mdx_ep != g_mdx_epoch || g_mdx_sub != g_sub_serial || g_mdx_n > MDX_SLOTS / 4 || g_mdx_c0_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; g_mdx_wr = ~0ull; }
++        if (!at) { failed = 1; MLOG("[RED] indirect-count multi-draw masking: cannot create the compute pipeline %s (those draws wait for the GPU)", e.localizedDescription.UTF8String); return 0; } }
++    if (!mdx_live() || g_mdx_n > MDX_SLOTS / 4 || g_mdx_c0_n > MDX_SLOTS / 4) { g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdx_ep = g_mdx_epoch; g_mdx_sub = g_sub_serial; g_mdx_wr = ~0ull; mdx_rng_reset(); g_mdx_stop = NULL; }
++    int prior = g_mdx_n || g_mdx_c0_n;   // copies of an earlier scan, still good
+     enum { QMAX = MDX_SLOTS / 4 };
+-    static struct { mdx_ent *e; mdx_c0_ent *c0; uint64_t ind, cnt; uint32_t i, words; } q[QMAX]; int nq = 0;
+-    uint64_t lo = ~0ull, hi = 0;   // the hull of the records and counts taken, for the uniform update check
+-    #define MDX_TAKE(IND, CNT, I, W) do { uint32_t ex_ = (W) & ~7u; mdx_ent *e_ = mdx_slot((IND), (CNT), ex_); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, ex_}; g_mdx_n++; \
+-        uint32_t bw_ = (W) & 7u; q[nq].e = e_; q[nq].c0 = NULL; q[nq].ind = (IND); q[nq].cnt = (CNT); q[nq].i = (uint32_t)(I); q[nq++].words = (W); lo = MIN(lo, MIN((IND), (CNT))); hi = MAX(hi, MAX((IND) + 4 * (bw_ ? bw_ : 2), (CNT) + 4)); } } while (0)
+-    #define MDX_TAKE_3D(IND, SITE) do { mdx_ent *e_ = mdx_slot((IND), (IND) + 1, 0); mdx_c0_ent *c0_ = (IND) ? mdx_c0_slot((IND), (SITE)) : NULL; \
++    static struct { mdx_ent *e; mdx_c0_ent *c0; uint64_t ind, cnt, site; uint32_t i, words; mdx_rng at[3]; int8_t nat; } q[QMAX]; int nq = 0;   // at: where the record (in two pieces at most: a page's end) and the count lie, nat < 0: unknown
++    mdx_rng qh = {~0ull, 0}; int unk = 0; const uint8_t *stop = NULL;   // the hull of the records and counts taken, for the uniform update check; stop: the update the scan ends at
++    #define MDX_BYTES(W) (4ull * (((W) & 7u) ? ((W) & 7u) : 2u))
++    #define MDX_CNT(W) (((W) & 7u) >= 4u && !((W) & 8u))   // the draw reads a count
++    #define MDX_AT(IND, CNT, W) do { int n_ = mdx_where((IND), MDX_BYTES(W), q[nq].at, 2), c_ = n_ >= 0 && MDX_CNT(W) ? mdx_where((CNT), 4, q[nq].at + n_, 1) : 0; \
++        q[nq].nat = (int8_t)(n_ < 0 || c_ < 0 ? -1 : n_ + c_); unk |= q[nq].nat < 0; \
++        for (int a_ = 0; a_ < q[nq].nat; a_++) { qh.lo = MIN(qh.lo, q[nq].at[a_].lo); qh.hi = MAX(qh.hi, q[nq].at[a_].hi); } } while (0)
++    #define MDX_TAKE(IND, CNT, I, W) do { uint32_t i_ = mdx_idx((W), (uint32_t)(I)); mdx_ent *e_ = mdx_slot((IND), (CNT), (W), i_); if (e_->tag != g_mdx_tag && nq < QMAX) { *e_ = (mdx_ent){(IND), (CNT), 0, g_mdx_tag, (W), i_}; g_mdx_n++; \
++        q[nq].e = e_; q[nq].c0 = NULL; q[nq].site = 0; q[nq].ind = (IND); q[nq].cnt = (CNT); q[nq].i = (uint32_t)(I); q[nq].words = (W); \
++        MDX_AT(IND, CNT, W); nq++; } } while (0)
++    #define MDX_TAKE_3D(IND, SITE) do { mdx_ent *e_ = mdx_slot((IND), (IND) + 1, 3u, 0); mdx_c0_ent *c0_ = (IND) ? mdx_c0_slot((IND), (SITE)) : NULL; \
+         int need_e = e_->tag != g_mdx_tag, need_c = c0_ && c0_->tag != g_mdx_tag; \
+         if ((need_e || need_c) && nq < QMAX) { \
+-            if (need_e) { *e_ = (mdx_ent){(IND), (IND) + 1, 0, g_mdx_tag, 0}; g_mdx_n++; } \
++            if (need_e) { *e_ = (mdx_ent){(IND), (IND) + 1, 0, g_mdx_tag, 3u, 0}; g_mdx_n++; } \
+             if (need_c) { *c0_ = (mdx_c0_ent){(IND), (SITE), 0, g_mdx_tag, NULL, NULL}; g_mdx_c0_n++; } \
+-            q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].ind = (IND); q[nq].cnt = (IND) + 1; \
+-            q[nq].i = DMSH_MESH_GRID; q[nq++].words = 3; lo = MIN(lo, (IND)); hi = MAX(hi, (IND) + 12); } } while (0)
++            q[nq].e = need_e ? e_ : NULL; q[nq].c0 = need_c ? c0_ : NULL; q[nq].site = (SITE); q[nq].ind = (IND); q[nq].cnt = (IND) + 1; \
++            q[nq].i = DMSH_MESH_GRID; q[nq].words = 3; MDX_AT(IND, 0, 3u); nq++; } } while (0)
+     if (dw && dw->prim == DM_PRIM_MESH_TASKS) MDX_TAKE(dw->ind, dw->ind, DMSH_MESH_GRID, 0);
+     else if (dw && dw->prim == DM_PRIM_MESH_TASKS_3D) MDX_TAKE_3D(dw->ind, g_exec_cur ? mdx_site(g_exec_cur, g_ret, g_ret_n) : 0);
+     else if (dw) MDX_TAKE(dw->ind, dw->mdi_cnt ? dw->mdi_cnt : dw->ind, dw->mdi_i, 4u | lead_extra);
+     else if (di) MDX_TAKE(di->ind, di->mdi_cnt ? di->mdi_cnt : di->ind, di->mdi_i, 5u | lead_extra);   // words 0 / 3: 1D / 3D indirect mesh draw (i: mesh grid limit, mdx.metal); high bits: a draw of nvn_pv_mesh.inc; neither: mdx_prescan
++    int lead = nq > 0;
+     if (g_mdx_range && (dw || di)) {
+         const p_multi_draw *m = g_mdx_range;
+         for (int i = (dw ? dw->mdi_i : di->mdi_i) + 1; i < m->max && nq < QMAX; i++) {
+@@ -35387,8 +35498,11 @@ static void mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_ext
+         op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+         const uint8_t *p; op_hdr h; const void *a;
+         int track_pv = pv_on(); const prog_t *sp[5]; if (track_pv) memcpy(sp, S.bst, sizeof sp);
++        // Uniform updates the scan went past: a later draw whose record or count one of them writes is not copied ahead of it (the copy would hold the old bytes), and the scan stops there
++        static mdx_upd up[MDX_UPD]; int nup = 0; mdx_rng uh = {~0ull, 0};
+         for (int guard = 0; guard < 200000 && nq < QMAX && op_next(&cur, &p, &h, &a); guard++) {
+-            if (h.op == OP_DISPATCH || h.op == OP_RT_DISPATCH || h.op == OP_AS_BUILD || h.op == OP_AS_COPY || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B) break;
++            if (h.op == OP_DISPATCH || h.op == OP_RT_DISPATCH || h.op == OP_AS_BUILD || h.op == OP_AS_COPY || h.op == OP_COPY_B2B || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B || h.op == OP_TF_STATE) break;
++            if (track_pv && h.op == OP_RAST_DISCARD) break;   // pv_mdx_extra_bst asks for it as it is now
+             if (track_pv && h.op == OP_BIND_PROGRAM) {
+                 const p_bind_program *b = a; int gb = gfx_stage_bits(b->stages);
+                 if (b->prog && (gb & 1)) { uint8_t m = prog_stage_mask(b->prog); if ((m & 0x1e) && !(m & (1u | PROG_ST_MESH | PROG_ST_UNKNOWN))) gb &= ~1; }
+@@ -35396,38 +35510,65 @@ static void mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_ext
+                 continue;
+             }
+             if (h.op == OP_UPDATE_UB) { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
+-                int hit = 0; for (int k = 0; d < hi && lo < d + n && k < nq && !hit; k++) { uint32_t bw = q[k].words & 7u; hit = (d < q[k].ind + 4 * (bw ? bw : 2) && q[k].ind < d + n) || (bw >= 4 && !(q[k].words & 8u) && d < q[k].cnt + 4 && q[k].cnt < d + n); }
+-                if (hit) { g_mdx_stop = p; break; } continue; }
++                if (!n) continue;
++                mdx_rng w[MDX_PIECES]; int nw = mdx_where(d, n, w, MDX_PIECES), hit = nw < 0 || (unk && nq);
++                for (int z = 0; z < nw && !hit; z++) if (w[z].lo < qh.hi && qh.lo < w[z].hi)
++                    for (int k = 0; k < nq && !hit; k++) for (int y = 0; y < q[k].nat; y++) hit |= w[z].lo < q[k].at[y].hi && q[k].at[y].lo < w[z].hi;
++                if (hit) { stop = p; break; }
++                for (int z = 0; z < nw; z++) mdx_upd_add(up, &nup, &uh, w[z], p);
++                continue; }
+             p_draw dt; p_draw_idx it; const p_draw *d = h.op == OP_DRAW ? draw_rec(a, h.size, &dt) : NULL; const p_draw_idx *x = h.op == OP_DRAW_IDX ? draw_idx_rec(a, h.size, &it) : NULL;
+-            if (d && d->prim == DM_PRIM_MESH_TASKS && d->ind) MDX_TAKE(d->ind, d->ind, DMSH_MESH_GRID, 0);
+-            else if (d && d->prim == DM_PRIM_MESH_TASKS_3D && d->ind) MDX_TAKE_3D(d->ind, mdx_site(p, cur.ret, cur.ret_n));
+-            else if (d && d->ind) {
+-                uint32_t pe = track_pv ? pv_mdx_extra_bst(sp, d, NULL) : 0;
+-                if (pe) MDX_TAKE(d->ind, d->mdi_cnt ? d->mdi_cnt : d->ind, d->mdi_i, 4u | pe);
+-                else if (mdx_wanted(d, NULL)) MDX_TAKE(d->ind, d->mdi_cnt, d->mdi_i, 4u);
+-            } else if (x && x->ind) {
+-                uint32_t pe = track_pv ? pv_mdx_extra_bst(sp, NULL, x) : 0;
+-                if (pe) MDX_TAKE(x->ind, x->mdi_cnt ? x->mdi_cnt : x->ind, x->mdi_i, 5u | pe);
+-                else if (mdx_wanted(NULL, x)) MDX_TAKE(x->ind, x->mdi_cnt, x->mdi_i, 5u);
+-            }
+-        }
++            uint64_t ind = d ? d->ind : x ? x->ind : 0; if (!ind) continue;
++            int m1 = d && d->prim == DM_PRIM_MESH_TASKS, m3 = d && d->prim == DM_PRIM_MESH_TASKS_3D;
++            uint64_t cnt = m1 || m3 ? 0 : d ? d->mdi_cnt : x->mdi_cnt; uint32_t pe = track_pv && !m1 && !m3 ? pv_mdx_extra_bst(sp, d, x) : 0;
++            if (!m1 && !m3 && !pe && !mdx_wanted(d, x)) continue;
++            uint32_t w = m1 ? 0u : m3 ? 3u : (d ? 4u : 5u) | pe;
++            if (nup) { mdx_rng at_[3]; int n_ = mdx_where(ind, MDX_BYTES(w), at_, 2), c_ = n_ >= 0 && cnt ? mdx_where(cnt, 4, at_ + n_, 1) : 0; if ((stop = mdx_upd_hit(up, nup, uh, at_, n_ < 0 || c_ < 0 ? -1 : n_ + c_))) break; }
++            if (m1) MDX_TAKE(ind, ind, DMSH_MESH_GRID, 0);
++            else if (m3) MDX_TAKE_3D(ind, mdx_site(p, cur.ret, cur.ret_n));
++            else MDX_TAKE(ind, cnt ? cnt : ind, d ? d->mdi_i : x->mdi_i, w);
++        }
++        if (stop) g_mdx_stop = stop;
+     }
+     #undef MDX_TAKE_3D
+     #undef MDX_TAKE
+-    if (!nq) return;
++    #undef MDX_AT
++    if (!nq) return 0;
+     if (g_enc) { g_mdx_splits++; PD("M %llu indirect-count multi-draw masking: render pass split here", g_stat_pass); rp_end(); }
++    if (__builtin_expect(g_nlc != 0, 0)) for (int k = 0; g_nlc && k < nq; k++) {   // a waiting clear over a record or count is written before the copy reads it
++        lc_land_storage_range(q[k].ind, q[k].ind + MDX_BYTES(q[k].words)); if (MDX_CNT(q[k].words)) lc_land_storage_range(q[k].cnt, q[k].cnt + 4); }
++    if (__builtin_expect(g_nrtmd != 0, 0)) for (int k = 0; k < nq; k++)   // and so is a target the CPU can read
++        if (rtmd_hits_range(q[k].ind, q[k].ind + MDX_BYTES(q[k].words)) || (MDX_CNT(q[k].words) && rtmd_hits_range(q[k].cnt, q[k].cnt + 4))) { rt_mirror_drain(); break; }
++    ubd_land_compute();
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++    // The end of the pass (rt_mirror_defer, gsb_swz_one, draw_copy_flush) and the writes above may have ended this tag's copies (g_mdx_epoch): the ones made now, after them, are good, and only
++    // the earlier ones go
++    if (g_mdx_ep != g_mdx_epoch) {
++        if (prior) {
++            g_mdx_tag++; g_mdx_n = 0; g_mdx_c0_n = 0; g_mdx_wr = ~0ull; mdx_rng_reset(); g_mdx_stop = stop;
++            for (int k = 0; k < nq; k++) {   // a draw left out of q as copied already is copied again when it comes
++                uint32_t i_ = mdx_idx(q[k].words, q[k].i); mdx_ent *e_ = mdx_slot(q[k].ind, q[k].cnt, q[k].words, i_);
++                if (e_->tag != g_mdx_tag) { *e_ = (mdx_ent){q[k].ind, q[k].cnt, 0, g_mdx_tag, q[k].words, i_}; g_mdx_n++; q[k].e = e_; } else q[k].e = NULL;
++                if (q[k].c0) { mdx_c0_ent *c0_ = mdx_c0_slot(q[k].ind, q[k].site); *c0_ = (mdx_c0_ent){q[k].ind, q[k].site, 0, g_mdx_tag, NULL, NULL}; g_mdx_c0_n++; q[k].c0 = c0_; }
++            }
++        }
++        g_mdx_ep = g_mdx_epoch;
++    }
++    for (int k = 0; k < nq; k++) { mdx_rng_add(q[k].ind, MDX_BYTES(q[k].words)); if (MDX_CNT(q[k].words)) mdx_rng_add(q[k].cnt, 4); }
++    mdx_rng_resolve();
+     typedef struct { uint64_t rec, cnt, out; uint32_t i, words; } mjob;
+     int nj = (nq + 63) & ~63;
+-    id<MTLBuffer> ab; size_t ao = arena_alloc((size_t)nj * sizeof(mjob) + (size_t)nq * 48, &ab);   // the jobs (padded to whole threadgroups), then the copies 48 bytes apart (3D mesh adds {count, 0} at +32; pv_mesh puts {gx, inst, 1} at +32)
++    id<MTLBuffer> ab; size_t ao = arena_alloc((size_t)nj * sizeof(mjob) + (size_t)nq * 48, &ab);   // the jobs (padded to whole threadgroups), then the copies 48 bytes apart (3D mesh adds {count, 0} at +32; nvn_pv_mesh.inc's {groups, instances, 1} are at +32)
+     mjob *j = (mjob *)((uint8_t *)ab.contents + ao); uint64_t og = ab.gpuAddress + ao + (uint64_t)nj * sizeof(mjob);
+     memset(j, 0, (size_t)nj * sizeof(mjob));
+-    for (int k = 0; k < nq; k++) { mdx_ent *e = q[k].e; mdx_c0_ent *c0 = q[k].c0; void *mb; uint64_t mo, rg, cg = 0, out_g = 0; uint32_t bw = q[k].words & 7u; int mesh = bw == 0 || bw == 3, no_cnt = (q[k].words & 8u) != 0u;
+-        if (!mtl_gpu_addr(q[k].ind, 4 * (bw ? bw : 2), &mb, &mo, &rg) || (!mesh && !no_cnt && !mtl_gpu_addr(q[k].cnt, 4, &mb, &mo, &cg))) continue;
++    for (int k = 0; k < nq; k++) { mdx_ent *e = q[k].e; mdx_c0_ent *c0 = q[k].c0; void *mb; uint64_t mo, rg, cg = 0, out_g = 0;
++        if (!mtl_gpu_addr(q[k].ind, MDX_BYTES(q[k].words), &mb, &mo, &rg) || (MDX_CNT(q[k].words) && !mtl_gpu_addr(q[k].cnt, 4, &mb, &mo, &cg))) continue;
+         if (e) { e->out = out_g = og + 48 * (uint64_t)k; }
+         if (c0) { __unsafe_unretained id<MTLBuffer> cb; arena_at cat = arena_take_u(DMSH_DRV_SIZE, &cb); c0->buf = (__bridge void *)cb; c0->gpu = cat.gpu; c0->cpu = cat.cpu; cg = cat.gpu + DMSH_C0_MESH_DIM; }
+-        else if (bw == 0) cg = rg;
++        else if (!(q[k].words & 7u)) cg = rg;
+         j[k] = (mjob){rg, cg, out_g, q[k].i, q[k].words}; }
++    #undef MDX_CNT
++    #undef MDX_BYTES
+     id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; at_addr(at, ab.gpuAddress + ao, 0, "multi-draw indirect table slot", 0); [ce setComputePipelineState:ps];
+     [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj / 64, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+     enc_c_end(ce);
+@@ -35436,8 +35577,9 @@ static void mdx_run_ex(const p_draw *dw, const p_draw_idx *di, uint32_t lead_ext
+     if (!g_mdx_runs++) MLOG("indirect-count multi-draw masking: first time, %d draws (their records are copied on the GPU, zeros past the count, before the render pass)", nq);
+     else if (g_mdx_runs % 3600 == 0) MLOG("indirect-count multi-draw masking: %llu times, %llu draws (%llu encoded alone, mdx_next), render pass split %llu times (scans at a pass's opening %llu); waits for the GPU-written count %llu",
+                                           (unsigned long long)g_mdx_runs, (unsigned long long)g_mdx_draws, (unsigned long long)g_mdx_fast, (unsigned long long)g_mdx_splits, (unsigned long long)g_mdx_pre, (unsigned long long)g_mdi_waits);
++    return lead && q[0].e ? q[0].e->out : 0;
+ }
+-static void mdx_run(const p_draw *dw, const p_draw_idx *di) { mdx_run_ex(dw, di, 0); }
++static uint64_t mdx_run(const p_draw *dw, const p_draw_idx *di) { return mdx_run_ex(dw, di, 0); }
+ // A render pass about to open for a draw that is not such a multi-draw: the multi-draws after it (up to the next write, as mdx_run scans) are copied now, before the pass, so that none of
+ // them opens the copy inside the pass and splits it. Mario Kart World's scene passes (2048x1152, colour and depth loaded again: 20 MB) were split this way at every frame. Once per epoch
+ // and submission: a scan taken up to its stop leaves nothing for a second one. Only in a game that has drawn such a multi-draw or an indirect mesh draw (g_mdx_runs): in others the scan
+@@ -35458,7 +35600,7 @@ static void mdx_chain(uint64_t cnt, int i, MTLPrimitiveType mp, MTLIndexType it,
+ static int mdx_next(const p_draw *dw, const p_draw_idx *di) {
+     uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt, out; int i = dw ? dw->mdi_i : di->mdi_i;
+     if (!g_mdxc.next || g_mdxc.next != g_exec_cur || !g_enc || g_mdxc.enc != (__bridge const void *)g_enc || g_mdxc.pass != g_stat_pass || g_mdxc.cnt != cnt || g_mdxc.i + 1 != i
+-        || passdump() || !mdx_find(dw ? dw->ind : di->ind, cnt, &out) || !out) return 0;
++        || passdump() || !mdx_find(dw ? dw->ind : di->ind, cnt, dw ? 4u : 5u, i, &out) || !out) return 0;
+     if (dw) enc_r_draw_indirect(g_enc, g_mdxc.mp, out); else enc_r_draw_indexed_indirect(g_enc, g_mdxc.mp, g_mdxc.it, g_mdxc.ig, g_mdxc.il, out);
+     g_stat_draw++; g_ua_rp_bar = g_fb_bar; g_mdx_fast++; g_mdxc.next = g_mdx_range ? g_exec_cur : g_exec_next; g_mdxc.i = i;
+     return 1;
+@@ -37306,10 +37448,8 @@ static void draw_multi(const p_multi_draw *m) {
+         if (m->cnt <= UINT64_MAX - 4) lc_land_storage_range(m->cnt, m->cnt + 4);
+         else lc_land_storage_backed();
+         if (m->ind) {   // every record the range can read; the stride is signed
+-            uint64_t step = m->stride < 0 ? 0ull - (uint64_t)m->stride : (uint64_t)m->stride, back = 0;
+-            int fits = m->max > 0 && !__builtin_mul_overflow((uint64_t)m->max - 1, step, &back) && back <= (uint64_t)INT64_MAX;
+-            uint64_t lo = m->stride < 0 ? m->ind - back : m->ind, hi = lo + back + (m->itype < 0 ? 16 : 20);
+-            if (fits && lo <= m->ind && hi > m->ind) lc_land_storage_range(lo, hi);
++            uint64_t lo, span;
++            if (mdx_multi_span(m->ind, m->stride, m->max > 0 ? (uint32_t)m->max : 0, m->itype < 0 ? 16 : 20, &lo, &span)) lc_land_storage_range(lo, lo + span);
+             else lc_land_storage_backed();
+         }
+     }
+@@ -37318,7 +37458,7 @@ static void draw_multi(const p_multi_draw *m) {
+     p_draw *dw = m->itype < 0 ? &arr : NULL;
+     p_draw_idx *di = dw ? NULL : &idx;
+     uint32_t n = (uint32_t)m->max;
+-    if (n <= MDX_SLOTS && m->stride && mdx_wanted(dw, di)) {
++    if (n <= MDX_SLOTS && mdx_wanted(dw, di)) {
+         g_mdx_range = m; g_md_masked_calls++; g_md_masked += n;
+     } else {
+         n = MIN(n, mdi_count(m->cnt));
+@@ -38009,7 +38149,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     if (!g_pvm.on && ixc_wanted(dw, di) && !ixc_find(dw, di)) ixc_run(dw, di);   // indirect quads / fans / 8-bit indices: converted on the GPU before the render pass, at their own place in the replay (see ixc_run)
+     uint64_t mdx = 0;   // the masked copy of the record (mdx_run); a draw it could not copy waits for the count instead
+     if (mdx_on) { uint64_t ind = dw ? dw->ind : di->ind, cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
+-        if (!mdx_find(ind, cnt, &mdx)) { mdx_run(dw, di); if (!mdx_find(ind, cnt, &mdx)) mdx = 0; }
++        if (!mdx_find(ind, cnt, dw ? 4u : 5u, i, &mdx)) mdx = mdx_run(dw, di);
+         if (!mdx && !mdi_live(cnt, i)) { drop_note(DR_PAST, NULL); return; } }
+     else if (!g_enc && g_exec_next) mdx_prescan();   // the pass this draw opens: its multi-draws copied first (see mdx_prescan)
+     if (di && !g_wl.on && !g_pvm.on && wide_wanted(di) && !wide_find(di)) wide_run(di);   // 8-bit indices written earlier in this submission: widened on the GPU before the render pass (see wide_run)
+@@ -42547,7 +42687,7 @@ void mtl_exec(const uint8_t *p) {
+             case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
+                 PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); sub_copy(s_, d, n, 1); break; }
+             case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
+-                if (p == g_mdx_stop) { g_mdx_epoch++; g_mdx_stop = NULL; }   // it writes a record or count that masked copies were made of (mdx_run)
++                mdx_note_update(p, d, n);   // it may write a record or count that masked copies were made of (mdx_run)
+                 PD("Y update_ub cmd=%p src=%#llx dst=%#llx bytes=%llu f=%g,%g,%g,%g", p, (unsigned long long)((const uint8_t *)a + 16), (unsigned long long)d, (unsigned long long)n,
+                    n >= 4 ? ((const float *)((const uint8_t *)a + 16))[0] : 0.f, n >= 8 ? ((const float *)((const uint8_t *)a + 16))[1] : 0.f, n >= 12 ? ((const float *)((const uint8_t *)a + 16))[2] : 0.f, n >= 16 ? ((const float *)((const uint8_t *)a + 16))[3] : 0.f); mtl_sub_update((const uint8_t *)a + 16, d, n); break; }
+             case OP_SET_RT: {
+@@ -42764,7 +42904,7 @@ int mtl_sub_can_coalesce(int has_write) {
+     return 1;
+ }
+ void mtl_sub_coalesce_step(void) {
+-    g_ubs_gen++;
++    g_ubs_gen++; g_mdx_stop = NULL;   // a place in the commands of the submission that ends here
+ }
+ 
+ // ---------- Present: draw the swapchain texture to the CAMetalLayer; optional screenshot ----------
+@@ -46659,7 +46799,7 @@ static int msf_draw_ok(msf_ctx *x, const p_draw *dw, const p_draw_idx *di, int o
+     if (!msf_shaders(&x->shc, sh, &none)) return MSF_W_HANDLE;
+     // an indirect-count draw: draw_ copies its record (mdx_run) or reads its count (mdi_count, which may wait) before it looks at the program: either would end the pass
+     if (!opening && ((dw && dw->mdi_cnt) || (di && di->mdi_cnt))) { uint64_t o = 0;
+-        if (!mdx_wanted(dw, di) || !mdx_find(dw ? dw->ind : di->ind, dw ? dw->mdi_cnt : di->mdi_cnt, &o) || !o) return MSF_W_PREP; }
++        if (!mdx_wanted(dw, di) || !mdx_find(dw ? dw->ind : di->ind, dw ? dw->mdi_cnt : di->mdi_cnt, dw ? 4u : 5u, dw ? dw->mdi_i : di->mdi_i, &o) || !o) return MSF_W_PREP; }
+     if (none) return 0;
+     int prim = dw ? dw->prim : di->prim;
+     if ((dw && dw->prim == DM_PRIM_MESH_TASKS) || prim == 14 || prim == 8 || sh[2] || sh[3] || sh[4] || !sh[0] || sh[0]->layer_out || S.rast_discard || S.tf_on) return MSF_W_PATH;
+@@ -46699,10 +46839,10 @@ static int msf_multi_ok(msf_ctx *x, const p_multi_draw *m, int *guard) {
+     p_draw arr = {.prim = m->prim, .instances = 1, .ind = m->ind, .mdi_cnt = m->cnt};
+     p_draw_idx idx = {.prim = m->prim, .itype = m->itype, .instances = 1, .ibuf = m->ibuf, .ind = m->ind, .mdi_cnt = m->cnt};
+     const p_draw *dw = m->itype < 0 ? &arr : NULL; const p_draw_idx *di = dw ? NULL : &idx;
+-    if (m->max < 0 || m->max > MDX_SLOTS || !m->stride || !mdx_wanted(dw, di)) return MSF_W_PREP;   // the count read on the CPU (mdi_count): a wait for the GPU ends the pass
++    if (m->max < 0 || m->max > MDX_SLOTS || !mdx_wanted(dw, di)) return MSF_W_PREP;   // the count read on the CPU (mdi_count): a wait for the GPU ends the pass
+     int why = msf_draw_ok(x, dw, di, 0); if (why) return why;   // the first draw's record (the same state for all)
+     for (int32_t i = 1; i < m->max; i++) { uint64_t o = 0; if (++*guard >= MSF_SCAN_MAX) return MSF_W_CAP;
+-        if (!mdx_find(m->ind + (uint64_t)i * (uint64_t)m->stride, m->cnt, &o) || !o) return MSF_W_PREP; }
++        if (!mdx_find(m->ind + (uint64_t)i * (uint64_t)m->stride, m->cnt, dw ? 4u : 5u, i, &o) || !o) return MSF_W_PREP; }
+     return 0;
+ }
+ // S put back from its copy, only the 64-byte blocks the replay changed: writing all of it after the replay cost 5-15 us on the M1 Pro where its lines were still another core's
+diff --git a/dm/gfx/nvn/nvn_pv_mesh.inc b/dm/gfx/nvn/nvn_pv_mesh.inc
+--- a/dm/gfx/nvn/nvn_pv_mesh.inc
++++ b/dm/gfx/nvn/nvn_pv_mesh.inc
+@@ -15,9 +15,9 @@ _Static_assert(sizeof(pvm_block) == 48, "pvm_block: dmsh_pvm.py dm_pv_draw's lay
+ typedef struct {
+     int on, miss;
+     uint32_t prims, groups_x, instances;
+-    uint64_t block, ind_grid, mdx_cnt;
++    uint64_t ind_grid, mdx_cnt, ib_guest, ib_len, ib_pgen, ib_vgen;   // ib_guest: the index buffer whose address tpl.ib is, as the pools were at ib_pgen and the buffers at ib_vgen (0: none, or a list assembled here)
+     int mdx_i;
+-    pvm_block tpl;   // template for fast multi-draw chaining (pvm_mdx_next)
++    pvm_block tpl;   // the draw's descriptor: written at its encode, and kept for the next draws of its multi-draw (pv_mdx_next)
+     __unsafe_unretained id<MTLFunction> mfn;
+ } pvm_state;
+ static pvm_state g_pvm;
+@@ -242,14 +242,16 @@ static uint32_t pv_mdx_extra_bst(const prog_t *const bst[5], const p_draw *dw, c
+ }
+ 
+ // Fast multi-draw chaining for consecutive indirect-count pv_mesh draws in the same open pass.
+-static struct { const uint8_t *next; const void *enc; uint64_t cnt, pass; int i; uint32_t prims, extra; pvm_block tpl; } g_pvm_mdxc;
++static struct { const uint8_t *next; const void *enc; uint64_t cnt, pass, ibuf, pgen, vgen; int i; uint32_t prims, words; pvm_block tpl; } g_pvm_mdxc;
+ 
+ static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
+     uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
+     if (!g_pvm_mdxc.next || g_pvm_mdxc.next != g_exec_cur || !g_enc || g_pvm_mdxc.enc != (__bridge const void *)g_enc
+-        || g_pvm_mdxc.pass != g_stat_pass || g_pvm_mdxc.cnt != cnt || g_pvm_mdxc.i + 1 != i || passdump()) return 0;
++        || g_pvm_mdxc.pass != g_stat_pass || g_pvm_mdxc.cnt != cnt || g_pvm_mdxc.i + 1 != i
++        || g_pvm_mdxc.tpl.prim != (uint32_t)(dw ? dw->prim : di->prim) || g_pvm_mdxc.tpl.itype != (di ? 1u << di->itype : 0u) || g_pvm_mdxc.ibuf != (di ? di->ibuf : 0)
++        || (di && (g_pvm_mdxc.pgen != pool_gen_cur() || g_pvm_mdxc.vgen != atomic_load_explicit(&g_vbuf_gen, memory_order_acquire))) || passdump()) return 0;
+     uint64_t out = 0;
+-    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.extra, &out) || !out) return 0;
++    if (!mdx_find(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, i, &out) || !out) return 0;
+     pvm_block blk = g_pvm_mdxc.tpl; blk.ind = out;
+     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
+     memcpy(at.cpu, &blk, sizeof blk);
+@@ -313,7 +315,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     g_pvm_mdxc.next = NULL;
+ 
+     uint32_t draw_cnt = (uint32_t)(dw ? dw->count : di->count);
+-    uint64_t ib_gpu = 0;
++    uint64_t ib_gpu = 0, ib_len = 0, ib_pgen = pool_gen_cur(), ib_vgen = atomic_load_explicit(&g_vbuf_gen, memory_order_acquire);
+     // Assembled on the CPU into a triangle list: a quad strip, whose indirect arguments draw_body has read already, and a list, fan or quads with a restart index among their indices, which
+     // ends a primitive there and starts the next one after it (the mesh shader only drops the triangles that touch it, and would take the ones after it from the wrong three indices)
+     const uint8_t *src = NULL; int strip = prim == 8, list = strip;
+@@ -353,9 +355,10 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+         if (ia) {
+             // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
+             // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
++            ib_len = MTL_LEN_UNKNOWN;
+             if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
+         } else {
+-            uint64_t ib_len = (uint64_t)di->count * isz;
++            ib_len = (uint64_t)di->count * isz;
+             if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");
+         }
+     }
+@@ -373,22 +376,19 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+     };
+     uint64_t ind_grid = 0;
+     if (ia) {
+-        uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
+-        uint64_t out = 0;
+-        if (!mdx_find_ex(ia, key_cnt, extra, &out)) {
+-            mdx_run_ex(dw, di, extra);
+-            mdx_find_ex(ia, key_cnt, extra, &out);
++        int i = dw ? dw->mdi_i : di->mdi_i; uint64_t out = 0;
++        if (!mdx_find(ia, mdx_cnt ? mdx_cnt : ia, (dw ? 4u : 5u) | extra, i, &out)) out = mdx_run_ex(dw, di, extra);
++        if (!out) {
++            if (mdx_cnt && !mdi_live(mdx_cnt, i)) return 1;   // past the count
++            PVM_NO("indirect draw arguments not in GPU memory");
+         }
+-        if (!out) PVM_NO("indirect draw arguments not in GPU memory");
+         blk.ind = out;
+         ind_grid = out + 32;
+     }
+-    __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
+-    memcpy(at.cpu, &blk, sizeof blk);
+     g_pvm = (pvm_state){
+         .on = 1, .prims = P, .groups_x = groups_x, .instances = instances,
+-        .block = at.gpu, .ind_grid = ind_grid, .mdx_cnt = mdx_cnt, .mdx_i = dw ? dw->mdi_i : di->mdi_i,
+-        .tpl = blk, .mfn = mfn,
++        .ind_grid = ind_grid, .mdx_cnt = mdx_cnt, .ib_guest = di && !list ? di->ibuf : 0, .ib_len = ib_len, .ib_pgen = ib_pgen, .ib_vgen = ib_vgen,
++        .mdx_i = dw ? dw->mdi_i : di->mdi_i, .tpl = blk, .mfn = mfn,
+     };
+     draw(dw, di);
+     int miss = g_pvm.miss;
+@@ -403,22 +403,30 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+ 
+ static void pv_mesh_encode(id<MTLRenderCommandEncoder> en_) {
+     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
++    uint64_t pgen = pool_gen_cur(), vgen = atomic_load_explicit(&g_vbuf_gen, memory_order_acquire), ib_gpu = 0;
++    if (g_pvm.ib_guest && (pgen != g_pvm.ib_pgen || vgen != g_pvm.ib_vgen) && ib_gpu_addr_why(g_pvm.ib_guest, g_pvm.ib_len, &ib_gpu, NULL, "per-vertex mesh draw's index buffer")) {   // the pools changed since pv_mesh_draw
++        g_pvm.tpl.ib = ib_gpu; g_pvm.ib_pgen = pgen; g_pvm.ib_vgen = vgen;
++    }
++    __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof g_pvm.tpl, &bb); (void)bb;
++    memcpy(at.cpu, &g_pvm.tpl, sizeof g_pvm.tpl);
+     enc_r_mesh_table(en);
+-    enc_r_vbuf(en, DMSH_PVM_DRAW_SLOT, g_pvm.block);
++    enc_r_vbuf(en, DMSH_PVM_DRAW_SLOT, at.gpu);
+     MTLSize tm = MTLSizeMake(3u * g_pvm.prims, 1, 1);
+     if (g_pvm.ind_grid) {
+         za_check(g_pvm.ind_grid, "indirect mesh draw record", -1);
+         [en drawMeshThreadgroupsWithIndirectBuffer:g_pvm.ind_grid threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:tm];
+         if (g_pvm.mdx_cnt) {
+             const uint8_t *next = g_mdx_range ? g_exec_cur : g_exec_next;
+-            uint32_t extra = (g_pvm.tpl.prim << 4) | (g_pvm.prims << 8);
+-            g_pvm_mdxc = !next ? (typeof(g_pvm_mdxc)){0} : (typeof(g_pvm_mdxc)){next, (__bridge const void *)en, g_pvm.mdx_cnt, g_stat_pass, g_pvm.mdx_i, g_pvm.prims, extra, g_pvm.tpl};
++            uint32_t words = (g_pvm.tpl.itype ? 5u : 4u) | (g_pvm.tpl.prim << 4) | (g_pvm.prims << 8);
++            g_pvm_mdxc = !next ? (typeof(g_pvm_mdxc)){0} : (typeof(g_pvm_mdxc)){next, (__bridge const void *)en, g_pvm.mdx_cnt, g_stat_pass, g_pvm.ib_guest, g_pvm.ib_pgen, g_pvm.ib_vgen, g_pvm.mdx_i, g_pvm.prims, words, g_pvm.tpl};
+         }
+     } else {
+         [en drawMeshThreadgroups:MTLSizeMake(g_pvm.groups_x, g_pvm.instances, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:tm];
+     }
+ }
+ 
++static int pv_mesh_drawing(void) { return g_pvm.on; }
++
+ static void pvm_teardown(void) {
+     nvn_hm_clear(&g_pso_pvm, hm_rel);
+     g_pvm_last_k = (pso_key){0}; g_pvm_last_ps = nil;
+diff --git a/dm/gfx/nvn/nvn_rec.h b/dm/gfx/nvn/nvn_rec.h
+--- a/dm/gfx/nvn/nvn_rec.h
++++ b/dm/gfx/nvn/nvn_rec.h
+@@ -326,7 +326,7 @@ static void rec_exec(const rec_t *r) {
+     case RO_R_DRAW_IND: [(id<MTL4RenderCommandEncoder>)e drawPrimitives:a[0] indirectBuffer:a[1]]; break;
+     case RO_R_DRAW_IDX: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexCount:a[1] indexType:a[2] indexBuffer:a[3] indexBufferLength:a[4] instanceCount:a[5] baseVertex:(NSInteger)a[6] baseInstance:a[7]]; break;
+     case RO_R_DRAW_IDX_IND: [(id<MTL4RenderCommandEncoder>)e drawIndexedPrimitives:a[0] indexType:a[1] indexBuffer:a[2] indexBufferLength:a[3] indirectBuffer:a[4]]; break;
+-    case RO_R_MESH: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
++    case RO_R_MESH: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroups:MTLSizeMake(a[0], a[3], a[4]) threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;
+     case RO_R_MESH_IND: [(id<MTL4RenderCommandEncoder>)e drawMeshThreadgroupsWithIndirectBuffer:a[0] threadsPerObjectThreadgroup:MTLSizeMake(a[2] ? a[2] : 1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(a[1], 1, 1)]; break;   // PR #1312's indirect task / mesh draws: the encode thread (iOS) aborted on the selector
+     case RO_R_STORE_C: [(id<MTL4RenderCommandEncoder>)e setColorStoreAction:a[0] atIndex:a[1]]; break;
+     case RO_R_STORE_D: [(id<MTL4RenderCommandEncoder>)e setDepthStoreAction:a[0]]; break;
+@@ -608,7 +608,7 @@ static inline id rec_table_real(__unsafe_unretained id t) { return [t isKindOfCl
+     rec_t *r = rec_put(RO_R_DRAW_IDX, 0); r->a[0] = p; r->a[1] = n; r->a[2] = t; r->a[3] = g; r->a[4] = len; r->a[5] = i; r->a[6] = (uint64_t)bv; r->a[7] = bi; }
+ - (void)drawIndexedPrimitives:(MTLPrimitiveType)p indexType:(MTLIndexType)t indexBuffer:(uint64_t)g indexBufferLength:(NSUInteger)len indirectBuffer:(uint64_t)ind {
+     rec_t *r = rec_put(RO_R_DRAW_IDX_IND, 0); r->a[0] = p; r->a[1] = t; r->a[2] = g; r->a[3] = len; r->a[4] = ind; }
+-- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = m.width; r->a[2] = o.width; }
++- (void)drawMeshThreadgroups:(MTLSize)g threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH, 0); r->a[0] = g.width; r->a[1] = m.width; r->a[2] = o.width; r->a[3] = g.height; r->a[4] = g.depth; }
+ - (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)ib threadsPerObjectThreadgroup:(MTLSize)o threadsPerMeshThreadgroup:(MTLSize)m { rec_t *r = rec_put(RO_R_MESH_IND, 0); r->a[0] = ib; r->a[1] = m.width; r->a[2] = o.width; }
+ - (void)setColorStoreAction:(MTLStoreAction)a atIndex:(NSUInteger)i { rec_t *r = rec_put(RO_R_STORE_C, 0); r->a[0] = a; r->a[1] = i; }
+ - (void)setDepthStoreAction:(MTLStoreAction)a { rec_put(RO_R_STORE_D, 0)->a[0] = a; }
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -439,6 +439,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     g_gw_evict_fence = 0;
+     memset(g_mdx, 0, sizeof g_mdx); g_mdx_n = 0; g_mdx_tag = 1; g_mdx_ep = ~0ull; g_mdx_sub = 0;
+     g_mdx_runs = g_mdx_splits = g_mdx_draws = g_mdx_fast = g_mdx_pre = 0; g_mdx_wr = ~0ull; g_mdx_range = NULL; g_mdx_stop = NULL; g_mdx_epoch = 0;
++    free(g_mdx_vr); free(g_mdx_rng); g_mdx_vr = g_mdx_rng = NULL; g_mdx_vr_cap = g_mdx_rng_cap = 0; mdx_rng_reset(); g_mdx_rng_gen = 0;
+ 
+     msl_image_reset();
+     dm_msl_trailer_teardown();
+diff --git a/dm/gfx/tests/t_large_mdi.m b/dm/gfx/tests/t_large_mdi.m
+--- a/dm/gfx/tests/t_large_mdi.m
++++ b/dm/gfx/tests/t_large_mdi.m
+@@ -27,6 +27,7 @@ static void begin(NVNcommandBuffer *cb, uint8_t *data, size_t size) {
+     h_nvnCommandBufferBeginRecording(cb);
+ }
+ 
++static int call_before;   // a call of 1,024 records with the same count comes first, ascending to the record the large one starts at
+ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, int lit_at, int stride) {
+     // The only nonempty argument record covers the target. Padding also checks that replay uses the supplied stride.
+     uint32_t *ind = (void *)(pool + 256);
+@@ -43,6 +44,12 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
+ 
+     NVNcommandBuffer cb = {0}, parent = {0};
+     begin(&cb, storage, sizeof storage);
++    if (call_before && indexed) {
++        h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64,
++                                                         arguments - 1023 * STRIDE, base, 1024, STRIDE);
++    } else if (call_before) {
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, arguments - 1023 * STRIDE, base, 1024, STRIDE);
++    }
+     if (indexed) {
+         h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64,
+                                                          arguments, base, maximum, stride);
+@@ -76,7 +83,7 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
+     serial_put(rt.serial, out);
+ 
+     ptrdiff_t bytes = CB(&cb)->cur - storage;
+-    int good = maximum <= 1024 || bytes <= 128;
++    int good = maximum <= 1024 || call_before || bytes <= 128;
+     // Reuse the same handle with two different GPU-produced counts. A count captured during recording, or
+     // a mask reused from a previous submission, can light the target in the wrong submission.
+     const int counts[] = {0, count};
+@@ -110,7 +117,7 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
+         unsigned red = pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
+         unsigned expected = lit_at < maximum && lit_at < live ? 255 : 0;
+         good &= red == expected && *(uint32_t *)pool == (uint32_t)live;
+-        if (maximum <= N && stride != 0)
++        if (maximum <= N)
+             good &= g_mdi_waits == waits;
+         printf("%s max=%d live=%d stride=%d sentinel=%d pixel=%u expected=%u recorded=%td waits=%llu\n",
+                indexed ? "indexed" : "arrays", maximum, live, stride, lit_at, red, expected, bytes,
+@@ -119,6 +126,70 @@ static int run(prog_t *pg, uint8_t *pool, int indexed, int maximum, int count, i
+     mtl_tex_release(&rt);
+     return good;
+ }
++// A clear waits on a linear render target over the record that would light the target: it must be written before the record is read, so nothing is drawn.
++// With a negative stride that record lies below the range's first one.
++static int run_cleared(prog_t *pg, NVNmemoryPool *physical, uint8_t *pool, int indexed, int stride) {
++    enum { MAX = 8192 };   // 256 KiB of records: the range starts well past the end of the texture
++    uint64_t base = (uint64_t)(uintptr_t)pool, arguments = base + 256;
++    memset(pool + 256, 0, MAX * STRIDE);
++    memcpy(pool + 256, (uint32_t[2]){3, 1}, 8);
++    for (uint32_t i = 0; i < 3; i++)
++        memcpy(pool + 64 + 4 * i, &i, 4);
++    if (stride < 0)
++        arguments += (uint64_t)(MAX - 1) * STRIDE;
++    NVNcommandBuffer cb = {0};
++    begin(&cb, storage, sizeof storage);
++    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
++    if (indexed)
++        h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64, arguments, base, MAX, stride);
++    else
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, arguments, base, MAX, stride);
++    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
++
++    tex_t over = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .mem = pool + 256, .pool = (pool_t *)physical, .off = 256};
++    over.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = 1, .depth = 1, .levels = 1, .samples = 1,
++                           .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256};
++    nvn_tex_layout(&over.d, &over.L);
++    mtl_tex_init(&over);
++    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
++    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
++    MTLTextureDescriptor *td = tex_desc(&rt, 0);
++    td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
++    res_add(out);
++    mtl_tex_init(&rt);
++    serial_put(rt.serial, out);
++    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
++    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
++    *(uint32_t *)(pool + 16) = MAX;
++    *(uint32_t *)pool = 0;
++
++    state_reset();
++    memset(&R, 0, sizeof R);
++    int linear = tex_mtl(&over) != nil;
++    mtl_sub_begin();
++    R.has_rt = 1;
++    R.rt = (p_set_rt){.n = 1, .color = {&over}};
++    R.clear_c[0] = 1;
++    lc_push();
++    int queued = g_nlc == 1;
++    R.rt = (p_set_rt){.n = 1, .color = {&rt}};
++    S.prog = pg;
++    S.ds.dt = S.ds.dw = S.ds.st = 0;
++    S.poly.cull = 0;
++    S.color.blend_en = 0;
++    S.chmask.mask = 0xffff;
++    mtl_exec((const uint8_t *)(uintptr_t)handle);
++    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
++    free((void *)(uintptr_t)handle);
++    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
++    unsigned red = pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
++    int good = linear && queued && done && red == 0;
++    printf("%s stride=%d, a clear waits over the lit record: pixel=%u expected=0 queued=%d %s\n", indexed ? "indexed" : "arrays", stride, red, queued, good ? "ok" : "FAILED");
++    mtl_tex_release(&over);
++    mtl_tex_release(&rt);
++    return good;
++}
+ int main(void) {
+     @autoreleasepool {
+         mtl_init();
+@@ -168,12 +239,20 @@ int main(void) {
+             failures += !run(&pg, pool, indexed, 4594, 8192, 4594, STRIDE);
+             failures += !run(&pg, pool, indexed, 8192, 8192, 8191, STRIDE);
+             failures += !run(&pg, pool, indexed, 4594, 4594, 4593, -STRIDE);
++            // The record that is live at index 0 was past the count at index 1023 of the call before; prescan must queue the negative-stride range without splitting the pass.
++            call_before = 1;
++            failures += !run(&pg, pool, indexed, 1025, 1, 0, -STRIDE);
++            call_before = 0;
+             failures += !run(&pg, pool, indexed, 1025, 1, 0, 0);
+             failures += !run(&pg, pool, indexed, INT_MAX, 2, 1, STRIDE);
+         }
+         failures += !run(&pg, alias, 0, 4594, 4594, 4593, STRIDE);
+         failures += !run(&pg, alias, 1, 8192, 8192, 8191, STRIDE);
+         h_nvnMemoryPoolFinalize(&virt);
++        for (int indexed = 0; indexed <= 1; indexed++) {   // no virtual pool maps the records any more: only their own addresses can find the clear
++            failures += !run_cleared(&pg, &physical, pool, indexed, STRIDE);
++            failures += !run_cleared(&pg, &physical, pool, indexed, -STRIDE);
++        }
+         h_nvnMemoryPoolFinalize(&physical);
+         serial_del(pg.serial);
+         mtl_drain();
+diff --git a/dm/gfx/tests/t_mdx_prescan.m b/dm/gfx/tests/t_mdx_prescan.m
+--- a/dm/gfx/tests/t_mdx_prescan.m
++++ b/dm/gfx/tests/t_mdx_prescan.m
+@@ -2,6 +2,7 @@
+ // copies their records first and is not split for them. An ORDER_INDIRECT_DATA barrier after a draw with shader writes ends the pass and invalidates those copies
+ // (g_mdx_wr): the multi-draw after it copies again before its pass opens (runs=2, splits=0); the same barrier with no shader write since the copies keeps them.
+ // A real fragment producer also checks ORDER_PRIMITIVES: the count starts at zero, the shader writes 65535, and a later indexed draw must paint red with its new mask.
++// Two multi-draws over the same records with the same count (mdx_idx): a record both reach at one index shares its mask, at two indices it needs two.
+ #import <Foundation/Foundation.h>
+ #define nvn_game_fps nvn_game_fps_mtl_default
+ #include "../nvn/nvn_mtl.m"
+@@ -133,6 +134,145 @@ static int run_fragment_writer(const char *name, uint8_t *pool, prog_t *prefix,
+     mtl_tex_release(&rt);
+     return good;
+ }
++// A green multi-draw, then a red one, each of MAXD records from record at[] in steps of step[], with the same count. Only record `lit` covers the target.
++typedef struct { const char *name; int at[2], step[2], lit; uint32_t live; const char *want; uint64_t masks; } pair_t;
++static int run_pair(const pair_t *t, int indexed, uint8_t *pool, prog_t *green, prog_t *red) {
++    enum { REC = 32 };
++    uint64_t base = (uint64_t)(uintptr_t)pool, ind = base + 256;
++    uint32_t *indices = (void *)(pool + 64);
++    indices[0] = 0; indices[1] = 1; indices[2] = 2;
++    memset(pool + 256, 0, 2 * MAXD * REC);
++    uint32_t *rec = (void *)(pool + 256 + t->lit * REC);
++    rec[0] = 3; rec[1] = 1;
++
++    NVNcommandBuffer cb = {0};
++    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
++    h_nvnCommandBufferBeginRecording(&cb);
++    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
++    for (int k = 0; k < 2; k++) {
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)(k ? red : green), 3);
++        uint64_t at = ind + (uint64_t)t->at[k] * REC;
++        if (indexed) h_nvnCommandBufferMultiDrawElementsIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_INT, base + 64, at, base, MAXD, t->step[k] * REC);
++        else h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, at, base, MAXD, t->step[k] * REC);
++    }
++    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
++
++    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
++    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
++    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
++    res_add(out); mtl_tex_init(&rt); serial_put(rt.serial, out);
++    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
++    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
++    *(uint32_t *)(pool + 16) = t->live;
++    *(uint32_t *)pool = ~t->live;
++    state_reset(); memset(&R, 0, sizeof R);
++    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
++    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
++    uint64_t masks = g_mdx_draws, runs = g_mdx_runs, waits = g_mdi_waits;
++    mtl_sub_begin(); mtl_exec((const uint8_t *)(uintptr_t)handle);
++    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
++    free((void *)(uintptr_t)handle);
++    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
++    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
++    const char *got = c[0] == 255 && c[1] == 0 ? "red" : c[0] == 0 && c[1] == 255 ? "green" : "neither";
++    int good = done && !strcmp(got, t->want) && g_mdx_draws - masks == t->masks && g_mdx_runs - runs == 1 && g_mdi_waits == waits;
++    printf("%-44s %s: %s (want %s) masks=%llu (want %llu) runs=%llu waits=%llu %s\n", t->name, indexed ? "indexed" : "arrays", got, t->want, (unsigned long long)(g_mdx_draws - masks),
++           (unsigned long long)t->masks, (unsigned long long)(g_mdx_runs - runs), (unsigned long long)(g_mdi_waits - waits), good ? "ok" : "FAILED");
++    mtl_tex_release(&rt);
++    return good;
++}
++// OP_UPDATE_UB strictly inside [g_mdx_lo, g_mdx_hi]:
++//   mode 0 (single CB, disjoint): count at +0, records at +512 and +1024, unrelated UBO updates at +128 and +256 inside the hull must not invalidate g_mdx or split the pass (runs=1, splits=0).
++//   mode 1 (two CBs, disjoint, g_mdx_stop==NULL): cb1 caches count at +0 and records at +512/+1024; cb2 updates unrelated UBO at +128 inside the hull then draws from +1024 (runs=1, splits=0).
++//   mode 2 (two CBs, count overlap, g_mdx_stop==NULL): cb1 caches count=0 at +0; cb2 updates count to 1 at +0 via OP_UPDATE_UB then draws red (mdx_rng_hits must invalidate: runs=2, pixel=red).
++//   mode 3 (two CBs, record overlap, g_mdx_stop==NULL): cb1 caches zeroed record at +512; cb2 writes {3,1,0,0} to +512 via OP_UPDATE_UB then draws red (mdx_rng_hits must invalidate: runs=2, pixel=red).
++static int run_ub_in_hull(const char *name, uint8_t *pool, prog_t *green, prog_t *red, int mode) {
++    uint64_t base = (uint64_t)(uintptr_t)pool;
++    memset(pool, 0, 2048);
++    uint32_t *rec1 = (void *)(pool + 512);
++    uint32_t *rec2 = (void *)(pool + 1024);
++    if (mode != 3) { rec1[0] = 3; rec1[1] = 1; }
++    rec2[0] = 3; rec2[1] = 1;
++    uint32_t ub_dummy[16] = {1, 2, 3, 4};
++    uint32_t ub_one = 1;
++    uint32_t ub_rec[4] = {3, 1, 0, 0};
++    NvProg *gp = serial_get(green->serial);
++    gp->c_sw = 1;
++
++    NVNcommandBuffer cb = {0};
++    CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
++    h_nvnCommandBufferBeginRecording(&cb);
++    h_nvnCommandBufferCopyBufferToBuffer(&cb, base + 16, base, sizeof(uint32_t), 0);
++    h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
++    h_nvnCommandBufferDrawArrays(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, 0, 3);
++    uint64_t h2 = 0;
++    if (mode == 0) {
++        h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 128, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++        h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 256, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
++    } else if (mode == 1) {
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
++    } else if (mode == 2) {
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)green, 3);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++    } else {
++        h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
++        h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++    }
++    uint64_t handle = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
++    if (mode >= 1) {
++        CB(&cb)->cur = storage; CB(&cb)->end = storage + sizeof storage;
++        h_nvnCommandBufferBeginRecording(&cb);
++        if (mode == 1) {
++            h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 128, sizeof ub_dummy, 0, sizeof ub_dummy, ub_dummy);
++            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
++            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 1024, base, MAXD, STRIDE);
++        } else if (mode == 2) {
++            h_nvnCommandBufferUpdateUniformBuffer(&cb, base, sizeof ub_one, 0, sizeof ub_one, &ub_one);
++            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
++            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++        } else {
++            h_nvnCommandBufferUpdateUniformBuffer(&cb, base + 512, sizeof ub_rec, 0, sizeof ub_rec, ub_rec);
++            h_nvnCommandBufferBindProgram(&cb, (const NVNprogram *)red, 3);
++            h_nvnCommandBufferMultiDrawArraysIndirectCount(&cb, NVN_DRAW_PRIMITIVE_TRIANGLES, base + 512, base, MAXD, STRIDE);
++        }
++        h2 = (uintptr_t)nvn_rec_linear(h_nvnCommandBufferEndRecording(&cb), NULL);
++    }
++
++    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
++    rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = PIXELS, .height = PIXELS, .depth = 1, .levels = 1, .samples = 1};
++    MTLTextureDescriptor *td = tex_desc(&rt, 0); td.storageMode = MTLStorageModeShared;
++    id<MTLTexture> out = [g_dev newTextureWithDescriptor:td];
++    res_add(out); mtl_tex_init(&rt); serial_put(rt.serial, out);
++    uint8_t pixels[PIXELS * PIXELS * 4] = {0};
++    [out replaceRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0 withBytes:pixels bytesPerRow:PIXELS * 4];
++    *(uint32_t *)(pool + 16) = (mode == 2) ? 0u : 1u;
++    *(uint32_t *)pool = ~*(uint32_t *)(pool + 16);
++    state_reset(); memset(&R, 0, sizeof R);
++    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &rt;
++    S.ds.dt = S.ds.dw = S.ds.st = 0; S.poly.cull = 0; S.color.blend_en = 0; S.chmask.mask = 0xffff;
++    uint64_t runs = g_mdx_runs, splits = g_mdx_splits, waits = g_mdi_waits;
++    mtl_sub_begin();
++    mtl_exec((const uint8_t *)(uintptr_t)handle);
++    if (h2) mtl_exec((const uint8_t *)(uintptr_t)h2);
++    int done = mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error();
++    free((void *)(uintptr_t)handle);
++    if (h2) free((void *)(uintptr_t)h2);
++    [out getBytes:pixels bytesPerRow:PIXELS * 4 fromRegion:MTLRegionMake2D(0, 0, PIXELS, PIXELS) mipmapLevel:0];
++    const uint8_t *c = &pixels[((PIXELS / 2) * PIXELS + PIXELS / 2) * 4];
++    int good = done && c[0] == 255 && c[1] == 0 && g_mdi_waits == waits &&
++               (mode <= 1 ? (g_mdx_runs - runs == 1 && g_mdx_splits - splits == 0) : (g_mdx_runs - runs == 2));
++    printf("%-44s pixel=%u,%u runs=%llu splits=%llu waits=%llu %s\n", name, c[0], c[1],
++           (unsigned long long)(g_mdx_runs - runs), (unsigned long long)(g_mdx_splits - splits), (unsigned long long)(g_mdi_waits - waits), good ? "ok" : "FAILED");
++    mtl_tex_release(&rt);
++    return good;
++}
+ int main(void) {
+     @autoreleasepool {
+         mtl_init();
+@@ -184,6 +324,19 @@ int main(void) {
+         failures += !run_fragment_writer("fragment count + primitive barrier", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
+         failures += !run_fragment_writer("fragment count + game barrier 0x21", pool, NULL, &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_INVALIDATE_SHADER_BIT);
+         failures += !run_fragment_writer("later fragment writer + primitive barrier", pool, &pg[0], &pg[2], &pg[1], NVN_BARRIER_ORDER_PRIMITIVES_BIT);
++        static const pair_t pairs[] = {
++            {"the same records twice: one mask each", {0, 0}, {1, 1}, 1, 2, "red", MAXD},
++            {"the second call starts one record later", {0, 1}, {1, 1}, 1, 1, "red", 2 * MAXD},
++            {"the second call starts one record earlier", {1, 0}, {1, 1}, 1, 1, "green", 2 * MAXD},
++            {"up, then down over the same records", {0, MAXD - 1}, {1, -1}, MAXD - 1, 1, "red", 2 * MAXD},
++            {"stride zero: one mask per index", {0, 0}, {0, 0}, 0, 1, "red", MAXD},
++        };
++        for (size_t k = 0; k < sizeof pairs / sizeof *pairs; k++)
++            for (int indexed = 0; indexed < 2; indexed++) failures += !run_pair(&pairs[k], indexed, pool, &pg[0], &pg[1]);
++        failures += !run_ub_in_hull("disjoint OP_UPDATE_UB in hull: no split", pool, &pg[0], &pg[1], 0);
++        failures += !run_ub_in_hull("2-CB disjoint OP_UPDATE_UB in hull", pool, &pg[0], &pg[1], 1);
++        failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on count", pool, &pg[0], &pg[1], 2);
++        failures += !run_ub_in_hull("2-CB overlapping OP_UPDATE_UB on record", pool, &pg[0], &pg[1], 3);
+         for (int k = 0; k < 3; k++) serial_del(pg[k].serial);
+         h_nvnMemoryPoolFinalize(&physical);
+         mtl_drain();
+diff --git a/dm/gfx/tests/t_sparse_seg.m b/dm/gfx/tests/t_sparse_seg.m
+--- a/dm/gfx/tests/t_sparse_seg.m
++++ b/dm/gfx/tests/t_sparse_seg.m
+@@ -888,7 +888,7 @@ int main(void) { @autoreleasepool {
+              "        uint raw = uint(((device const ushort *)d.ib)[first + tg.x * 96u + t]);\n"
+              "        bool r = d.restart != 0u && raw == d.ri;\n"
+              "        cut[t] = uchar(r);\n"
+-             "        uint vid = r ? 0u : (raw + uint(bv));\n"
++             "        uint vid = r ? 0u : (raw + uint(bv) + tg.y * 3u);\n"
+              "        device const uint *v = (device const uint *)(lay.s[0].base + vid * 32u);\n"
+              "        m.set_vertex(t, dm_pv_vout{float4(as_type<float>(v[0]), as_type<float>(v[1]), as_type<float>(v[2]), as_type<float>(v[3]))});\n"
+              "        s[t] = uint4(v[4], v[5], v[6], v[7]);\n"
+@@ -1013,6 +1013,189 @@ int main(void) { @autoreleasepool {
+         [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
+         CHECK("pv_mesh_draw reads indices at +48 MiB after big-pool promotion (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
+ 
++        // 5d. mdx_run_core / mdx_prescan across OP_UPDATE_UB:
++        //     Draw 1 (indirect at recA) triggers mdx_run_core lookahead past OP_UPDATE_UB writing recB (a different address)
++        //     before Draw 2 (indirect at recB). Previously mdx_run_core skipped OP_UPDATE_UB because recB was not yet in q[],
++        //     pre-masked stale red bytes of recB, and never set g_mdx_stop, so Draw 2 drew stale red instead of fresh green.
++        //     Also verify a subsequent OP_UPDATE_UB overwriting recB again (now cached in g_mdx) invalidates g_mdx_epoch.
++        PvVert *v6 = (PvVert *)(pm0 + 0x3000);
++        // Verts 0..2: red (bad pv0) fullscreen; Verts 3..5: green (good pv0) fullscreen; Verts 6..8: offscreen
++        v6[0] = (PvVert){{-1.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
++        v6[1] = (PvVert){{ 3.0f, -1.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
++        v6[2] = (PvVert){{-1.0f,  3.0f, 0.5f, 1.0f}, {0xDEADBEEFu, 0, 0, 0}};
++        v6[3] = verts[0]; v6[4] = verts[1]; v6[5] = verts[2];
++        v6[6] = (PvVert){{-10.0f, -10.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
++        v6[7] = (PvVert){{ -9.0f, -10.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
++        v6[8] = (PvVert){{-10.0f,  -9.0f, 0.5f, 1.0f}, {0, 0, 0, 0}};
++        uint16_t *idxU = (uint16_t *)(pm0 + 0x4000);
++        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;   // red
++        idxU[3] = 3; idxU[4] = 4; idxU[5] = 5;   // green
++        idxU[6] = 6; idxU[7] = 7; idxU[8] = 8;   // offscreen
++        uint32_t *recA = (uint32_t *)(pm0 + 0x5000);
++        uint32_t *recB = (uint32_t *)(pm0 + 0x5100);
++        recA[0] = 3u; recA[1] = 1u; recA[2] = 6u; recA[3] = 0u; recA[4] = 0u;   // offscreen
++        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;   // STALE: points to RED!
++        uint32_t freshGreen[5] = {3u, 1u, 3u, 0u, 0u};                          // FRESH: points to GREEN!
++        uint8_t cmdBuf[512]; size_t co2 = 0;
++        #define EMIT_OP(OP, PTR, SZ) do { op_hdr h_ = {(OP), (uint32_t)(8 + (SZ))}; memcpy(cmdBuf + co2, &h_, 8); if (SZ) memcpy(cmdBuf + co2 + 8, (PTR), (SZ)); co2 += 8 + (SZ); } while (0)
++        p_draw_idx dA = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5000};
++        p_draw_idx dB = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5100};
++        struct { uint64_t dst, n; uint32_t data[5]; } updB = {ibVa + 0x5100, sizeof freshGreen, {3u, 1u, 3u, 0u, 0u}};
++        EMIT_OP(OP_DRAW_IDX, &dA, sizeof dA);
++        EMIT_OP(OP_UPDATE_UB, &updB, sizeof updB);
++        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
++        EMIT_OP(OP_END, NULL, 0);
++        S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x3000, .size = sizeof(PvVert) * 9};
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        mtl_exec(cmdBuf);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("mdx_run_core does not pre-mask pv_mesh indirect draw past intervening OP_UPDATE_UB (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        // 5d-2. mdx_prescan() (non-indirect draw opens pass with nq==0) -> OP_UPDATE_UB(recB) -> indirect pv_mesh(recB):
++        //       g_mdx_runs > 0 from earlier draws, so the leading direct draw invokes mdx_prescan() before OP_UPDATE_UB.
++        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;   // STALE: points to RED!
++        co2 = 0;
++        p_draw_idx dDir = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = ibVa + 0x4000 + 12};   // offscreen direct draw
++        EMIT_OP(OP_DRAW_IDX, &dDir, sizeof dDir);
++        EMIT_OP(OP_UPDATE_UB, &updB, sizeof updB);
++        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
++        EMIT_OP(OP_END, NULL, 0);
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        mtl_exec(cmdBuf);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("mdx_prescan does not pre-mask pv_mesh indirect draw past intervening OP_UPDATE_UB (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        // 5e. Same-address reuse across OP_UPDATE_UB + deferred OP_UPDATE_UB into indirect index buffer:
++        //     Draw 1 (recB -> red), OP_UPDATE_UB overwrites idxU[0..2] from {0,1,2} (red) to {3,4,5} (green),
++        //     OP_UPDATE_UB rewrites recB -> {first=0}, Draw 2 (recB) must see BOTH updates (green pixel).
++        recB[0] = 3u; recB[1] = 1u; recB[2] = 0u; recB[3] = 0u; recB[4] = 0u;
++        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;   // red initially
++        co2 = 0;
++        struct { uint64_t dst, n; uint16_t idx[4]; } updIdx = {ibVa + 0x4000, 6, {3, 4, 5, 0}};
++        struct { uint64_t dst, n; uint32_t data[5]; } updB2 = {ibVa + 0x5100, 20, {3u, 1u, 0u, 0u, 0u}};
++        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
++        EMIT_OP(OP_UPDATE_UB, &updIdx, sizeof updIdx);
++        EMIT_OP(OP_UPDATE_UB, &updB2, sizeof updB2);
++        EMIT_OP(OP_DRAW_IDX, &dB, sizeof dB);
++        EMIT_OP(OP_END, NULL, 0);
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        mtl_exec(cmdBuf);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("OP_UPDATE_UB invalidates cached mdx entry and lands before indirect index read (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        // 5e-2. Two indirect-count multi-draws of two records, one record apart, with the same count (1): the record both reach (green) is past
++        //       the count at index 1 of the first call and live at index 0 of the second, so it needs a mask for each index (mdx_idx).
++        uint32_t *recM = (uint32_t *)(pm0 + 0x5200);
++        for (int r = 0; r < 3; r++) memcpy(recM + 8 * r, (uint32_t[5]){3u, 1u, r == 1 ? 3u : 6u, 0u, 0u}, 20);   // offscreen, green, offscreen
++        *(uint32_t *)(pm0 + 0x5300) = 1u;
++        co2 = 0;
++        for (int k = 0; k < 4; k++) {
++            p_draw_idx dM = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa + 0x4000, .ind = ibVa + 0x5200 + 32u * (uint32_t)(k / 2 + k % 2), .mdi_cnt = ibVa + 0x5300, .mdi_i = k % 2};
++            EMIT_OP(OP_DRAW_IDX, &dM, sizeof dM);
++        }
++        EMIT_OP(OP_END, NULL, 0);
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        mtl_exec(cmdBuf);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("pv_mesh multi-draws one record apart mask the shared record at each index (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++        #undef EMIT_OP
++
++        // 5f. Direct instanced pv_mesh draw (instances=2) verifies RO_R_MESH preserves grid height under DM_NVN_ENC_THREAD=1:
++        //     with idx={0,1,2}, instance 0 (tg.y=0) draws offscreen verts 0..2 and instance 1 (tg.y=1) draws green verts 3..5.
++        v6[0] = v6[6]; v6[1] = v6[7]; v6[2] = v6[8];
++        idxU[0] = 0; idxU[1] = 1; idxU[2] = 2;
++        R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++        mtl_sub_begin();
++        p_draw_idx dInst = {.prim = 4, .itype = 1, .count = 3, .instances = 2, .ibuf = ibVa + 0x4000};
++        CHECK("pv_mesh_draw handles direct instanced draw (instances=2)", pv_mesh_draw(npr, NULL, &dInst) == 1);
++        finish();
++        memset(px, 0, sizeof px);
++        [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++        CHECK("direct instanced pv_mesh draw renders instance 1 under encode thread (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++
++        // 5g. Truncated cross-segment explicit-size REACH_SPAN must NOT satisfy MTL_LEN_UNKNOWN for indirect index buffers:
++        //     3 contiguous 4 MiB segments (12 MiB total), explicit 6 MiB lookup builds a 6 MiB REACH_SPAN and caches it in t_pc,
++        //     then indirect pv_mesh_draw at seg0 with firstIndex in seg2 (+8 MiB + 0x1000) must widen to 12 MiB instead of reading OOB.
++        {
++            uint8_t *sm0 = pages(SEG), *sm1 = pages(SEG), *sm2 = pages(SEG);
++            pool_t sp0, sp1, sp2, svirt;
++            pool_init_sz(&sp0, sm0, SEG, PHYS);
++            pool_init_sz(&sp1, sm1, SEG, PHYS);
++            pool_init_sz(&sp2, sm2, SEG, PHYS);
++            pool_init_sz(&svirt, NULL, 3 * SEG, VIRT_GPU);
++            CHECK("map 12 MiB 3-segment sparse pool for 5g", map_req1(&svirt, &sp0, 0, 0, SEG) && map_req1(&svirt, &sp1, SEG, 0, SEG) && map_req1(&svirt, &sp2, 2 * SEG, 0, SEG));
++            uint64_t sva = h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&svirt);
++            memcpy(sm0 + 0x1000, verts, sizeof(PvVert) * 3);
++            uint16_t *sidx = (uint16_t *)(sm2 + 0x1000);
++            sidx[0] = 0; sidx[1] = 1; sidx[2] = 2;
++            uint32_t *srec = (uint32_t *)(sm0 + 0x2000);
++            srec[0] = 3u; srec[1] = 1u; srec[2] = (uint32_t)((2 * SEG + 0x1000u) / 2u); srec[3] = 0u; srec[4] = 0u;
++            void *smb = NULL; uint64_t smo = 0, sgpu = 0;
++            CHECK("explicit 6 MiB cross-segment lookup succeeds and caches REACH_SPAN", mtl_gpu_addr(sva, 6 * MB, &smb, &smo, &sgpu) && smb);
++            uint64_t ib_g = 0, ib_rem = 0;
++            CHECK("MTL_LEN_UNKNOWN does not reuse truncated 6 MiB REACH_SPAN (widens to 12 MiB)", ib_gpu_addr_why(sva, MTL_LEN_UNKNOWN, &ib_g, &ib_rem, "test 5g") && ib_rem >= 3 * SEG);
++            S.vbuf[0] = (NVNbufferRange){.address = sva + 0x1000, .size = 96};
++            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++            mtl_sub_begin();
++            p_draw_idx d5g = {.prim = 4, .itype = 1, .instances = 1, .ibuf = sva, .ind = sva + 0x2000};
++            CHECK("pv_mesh_draw handles indirect index buffer in seg2 after 6 MiB REACH_SPAN", pv_mesh_draw(npr, NULL, &d5g) == 1);
++            finish();
++            memset(px, 0, sizeof px);
++            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++            CHECK("pv_mesh_draw reads seg2 indices past prior 6 MiB REACH_SPAN (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&svirt);
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp0);
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp1);
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sp2);
++            mtl_drain(); munmap(sm0, SEG); munmap(sm1, SEG); munmap(sm2, SEG);
++        }
++
++        // 5h. Mid-pass mdx_run_core whose rp_end() bumps g_mdx_epoch (via rt_mirror_defer on a CPU-readable render target):
++        //     previously g_mdx_ep stayed at the pre-rp_end() epoch, so mdx_find_ex() immediately failed and logged
++        //     [RED] pre-Apple10 LDTRAM fallback unavailable: indirect draw arguments not in GPU memory.
++        {
++            uint8_t *rtm = pages(65536);
++            pool_t rtp; pool_init_sz(&rtp, rtm, 65536, PHYS);
++            tex_t rt_cpu = rt;
++            rt_cpu.serial = nvn_new_serial();
++            rt_cpu.mem = rtm; rt_cpu.L.size = 1024; rt_cpu.pool = &rtp;
++            serial_put(rt_cpu.serial, rtTex);
++            S.vbuf[0] = (NVNbufferRange){.address = ibVa + 0x1000, .size = 96};
++            R.rt.color[0] = &rt_cpu; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 1);
++            mtl_sub_begin();
++            void *enc5h = rp_begin_ex_ref(0);
++            CHECK("open render pass with CPU-readable RT for 5h", enc5h != NULL);
++            // Register rt_cpu in g_rtm so rp_end() triggers rt_mirror_defer() -> g_mdx_epoch++
++            g_rtm[g_nrtm++] = (typeof(g_rtm[0])){rt_cpu, (void *)CFBridgingRetain(rtTex), 0, 0, 1};
++            uint64_t ep_before = g_mdx_epoch;
++            p_draw_idx d5h = {.prim = 4, .itype = 1, .instances = 1, .ibuf = ibVa, .ind = ibVa + 0x2000};
++            CHECK("pv_mesh_draw succeeds when mid-pass rp_end() bumps g_mdx_epoch", pv_mesh_draw(npr, NULL, &d5h) == 1);
++            CHECK("rp_end() bumped g_mdx_epoch and mdx_live() stayed valid", g_mdx_epoch > ep_before && mdx_live());
++            // Another submission joined to this one: the stop, a position in the first one's commands, goes with them
++            g_mdx_stop = (const uint8_t *)0x1234;
++            mtl_sub_coalesce_step();
++            CHECK("mtl_sub_coalesce_step clears g_mdx_stop", g_mdx_stop == NULL);
++            finish();
++            memset(px, 0, sizeof px);
++            [rtTex getBytes:px bytesPerRow:64 fromRegion:MTLRegionMake2D(8, 8, 1, 1) mipmapLevel:0];
++            CHECK("mid-pass rp_end() pv_mesh indirect draw renders cleanly (green pixel)", px[0] == 0 && px[1] == 255 && px[2] == 0 && px[3] == 255);
++            R.rt.color[0] = &rt;
++            h_nvnMemoryPoolFinalize((NVNmemoryPool *)&rtp);
++            mtl_drain(); munmap(rtm, 65536);
++        }
++
+         g_pv_hw = save_pv_hw; g_pv_any = 0;
+         memset(&R, 0, sizeof R); state_reset();
+         h_nvnMemoryPoolFinalize((NVNmemoryPool *)&bigPool);

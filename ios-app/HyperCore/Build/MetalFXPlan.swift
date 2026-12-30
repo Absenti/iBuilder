@@ -90,8 +90,6 @@ struct MetalFXGeometry: Equatable {
     var barsTop: Int { y }
     var barsBottom: Int { drawableH - height - y }
     var fillsDrawable: Bool { x == 0 && y == 0 && width == drawableW && height == drawableH }
-    var isPillarboxed: Bool { barsLeft > 0 || barsRight > 0 }
-    var isLetterboxed: Bool { barsTop > 0 || barsBottom > 0 }
 
     /// Both bars of both axes are equal: no asymmetric rounding, no half-pixel shift.
     var isSymmetric: Bool {
@@ -209,16 +207,6 @@ struct MetalFXColorPipeline: Equatable {
         inputFormat: .rgba16Float,
         outputFormat: .rgba16Float,
         space: .linear)
-
-    #if canImport(MetalFX)
-    /// The exact value to assign to `MTLFXSpatialScalerDescriptor.colorProcessingMode`.
-    var processingMode: MTLFXSpatialScalerColorProcessingMode {
-        switch space {
-        case .perceptual: .perceptual
-        case .linear: .linear
-        }
-    }
-    #endif
 
     /// `nil` when the pair is coherent; the sentence to log otherwise.
     var violation: String? {
@@ -375,18 +363,6 @@ enum MetalFXPresenter {
         return src.sample(s, in.uv);
     }
     """
-
-    /// The private texture the scaler writes in A1: exactly the 16:9 rectangle, never the drawable.
-    static func makeOutputTexture(device: MTLDevice, geometry: MetalFXGeometry,
-                                  format: MTLPixelFormat) -> MTLTexture? {
-        let d = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: format, width: geometry.width, height: geometry.height, mipmapped: false)
-        d.storageMode = .private
-        d.usage = [.renderTarget, .shaderRead]
-        let t = device.makeTexture(descriptor: d)
-        t?.label = "mfxOutTex \(geometry.width)x\(geometry.height)"
-        return t
-    }
 
     /// Encode the final 1:1 pass: black clear over the whole drawable, then one triangle whose
     /// viewport is exactly `geometry` (integer origin and size, source size == viewport size, so a

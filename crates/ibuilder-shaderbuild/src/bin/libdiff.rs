@@ -6,6 +6,12 @@
 //! first line carries a time stamp, `--ignore-first-line <name>` compares everything after it and the line up to the stamp. Exit 0 identical, 1 different.
 use ibuilder_shader::romfs::Image;
 
+/// A file of the image, out of its record when it is stored compressed
+fn file_of<'a>(img: &Image<'a>, f: &ibuilder_shader::romfs::FileRef) -> std::borrow::Cow<'a, [u8]> {
+    ibuilder_libpack::stored(&f.name, img.bytes(f), false)
+        .unwrap_or_else(|e| panic!("{}: {e}", f.name))
+}
+
 fn manifest(args: &[String]) {
     use sha2::{Digest, Sha256};
     use std::io::Write;
@@ -27,7 +33,8 @@ fn manifest(args: &[String]) {
     let mut out = std::io::BufWriter::new(std::fs::File::create(&args[2]).unwrap());
     let mut all = Sha256::new();
     for fl in names {
-        let mut b = img.bytes(fl);
+        let plain = file_of(&img, fl);
+        let mut b = &plain[..];
         if ign.contains(&fl.name.as_str()) {
             let nl = b
                 .iter()
@@ -87,7 +94,7 @@ fn main() {
                 }
             }
             Some(fb) => {
-                let (x, y) = (a.bytes(fa), b.bytes(fb));
+                let (x, y) = (file_of(&a, fa), file_of(&b, fb));
                 if x == y {
                     same += 1;
                 } else if ign.contains(&fa.name.as_str()) {

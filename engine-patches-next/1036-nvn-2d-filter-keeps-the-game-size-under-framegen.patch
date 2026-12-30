@@ -1,0 +1,100 @@
+# 1036-nvn-2d-filter-keeps-the-game-size-under-framegen
+#
+# Point C2-26-2 (iBuilderNX night hunt; no upstream diff).
+#
+# Defect. With a 2D filter (DM_PRESENT_FILTER) and frame generation "Perf.", the snapshot was reduced and the filter then took a whole multiple of the reduced copy: a small picture in
+# the middle of the screen.
+#
+# Change. fg_shown_size returns 0 when a filter is set, which also leaves out the reduction to the screen's size.
+#
+# Test. t_fg_rate_gate filter: 1 failure of 2 without the change.
+
+diff --git a/dm/gfx/nvn/nvn_fg.inc b/dm/gfx/nvn/nvn_fg.inc
+index 4dafa3e..cd897c0 100644
+--- a/dm/gfx/nvn/nvn_fg.inc
++++ b/dm/gfx/nvn/nvn_fg.inc
+@@ -138,6 +138,7 @@ static int fg_rate_held(double period) {
+ static int fg_shown_size(NSUInteger cw, NSUInteger ch, NSUInteger *tw, NSUInteger *th) {
+     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer(); if (!layer || !cw || !ch) return 0;
+     CGSize ds = layer.drawableSize; if (ds.width < 16 || ds.height < 16) return 0;
++    if (present_filter_val()) return 0;   // the 2D filters take a whole multiple of the game's own pixels: a reduced copy would end small in the middle of the screen
+     double s = fmin(fmin(ds.width / cw, ds.height / ch), 1.0);
+     double f = fg_fixed_scale();
+     if (f > 0) s *= f;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 85ba23f..9fb0b3f 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -674,6 +674,7 @@ t_fg_rate_gate: $(OBJ_DIR)/t/t_fg_rate_gate.m.o $(MTL_T_NOHLE_OBJ)
+ .PHONY: check_t_fg_rate_gate
+ check_t_fg_rate_gate: t_fg_rate_gate
+ 	MTL_DEBUG_LAYER=1 ./t_fg_rate_gate
++	MTL_DEBUG_LAYER=1 ./t_fg_rate_gate filter
+ # engine-patches-next 0800: frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera): what decides, then real textures and queues ("truth <folder>...": presents of a real game)
+ t_fgcam: t_fgcam.c ../nvn/nvn_fgcam.h
+ 	clang -O1 -Wall -Wextra -o $@ t_fgcam.c -lm
+diff --git a/dm/gfx/tests/t_fg_rate_gate.m b/dm/gfx/tests/t_fg_rate_gate.m
+index 82a7e1e..dc334e2 100644
+--- a/dm/gfx/tests/t_fg_rate_gate.m
++++ b/dm/gfx/tests/t_fg_rate_gate.m
+@@ -1,5 +1,5 @@
+ // Frame generation above 30 fps makes no picture, so it must cost nothing and leave the frame as it is: no pyramid, no reduced snapshot (after a few presents, so a cadence
+-// around the limit does not remake the textures), one present to wait when 30 fps comes back
++// around the limit does not remake the textures), one present to wait when 30 fps comes back. Argument "filter": DM_PRESENT_FILTER=integer scales from the game's own pixels
+ #define nvn_game_fps nvn_game_fps_mtl_default
+ #include "../nvn/nvn_mtl.m"
+ #undef nvn_game_fps
+@@ -30,28 +30,36 @@ void svc_thread_dump(void) {}
+     for (int i = 0; i < 2000 && g_snap_ev.signaledValue < g_snap[k].ev; i++) usleep(1000);
+     return k;
+ }
+-int main(void) { @autoreleasepool {
++int main(int argc, char **argv) { @autoreleasepool {
++    int filter = argc > 1 && !strcmp(argv[1], "filter");
+     alarm(40); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
+     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1); setenv("DM_FRAMEGEN_SCALE", "0.5", 1);
++    if (filter) setenv("DM_PRESENT_FILTER", "integer", 1);
+     mtl_init();
+     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+     mtl_present_layer(W, H);
+     int k = 0;
+-    for (int i = 0; i < 4; i++) k = show(1 / 60.0);
+-    CHECK("60 fps: the snapshot keeps the game's size", g_snap[k].tex.width == W);
+-    CHECK("60 fps: no pyramid is built", !g_snap[k].pyr[0] && !g_snap[k].gen_ok);
+-    for (int i = 0; i < 12; i++) k = show(1 / 30.0);
+-    CHECK("30 fps: the snapshot at the reduced size, frames generated", g_snap[k].tex.width == W / 2 && g_snap[k].gen_ok);
+-    int held = 1;
+-    for (int i = 0; i < 12; i++) { k = show(i & 1 ? 1 / 30.0 : 1 / 60.0); held &= g_snap[k].tex.width == W / 2; }
+-    CHECK("a cadence around the limit keeps one size", held);
+-    for (int i = 0; i < 3; i++) k = show(1 / 30.0);
+-    k = show(1 / 60.0); k = show(1 / 30.0);
+-    CHECK("back at 30 fps: one present waits, the previous one has no pyramid", !g_snap[k].gen_ok);
+-    k = show(1 / 30.0);
+-    CHECK("then frames are generated again", g_snap[k].gen_ok);
+-    for (int i = 0; i < 16; i++) k = show(1 / 60.0);
+-    CHECK("60 fps for a while: the game's size again", g_snap[k].tex.width == W);
++    if (filter) {
++        for (int i = 0; i < 3; i++) k = show(1 / 30.0);
++        CHECK("with a 2D filter the snapshot keeps the game's size", g_snap[k].tex.width == W && g_snap[k].tex.height == H);
++        CHECK("and frames are still generated", g_snap[k].gen_ok);
++    } else {
++        for (int i = 0; i < 4; i++) k = show(1 / 60.0);
++        CHECK("60 fps: the snapshot keeps the game's size", g_snap[k].tex.width == W);
++        CHECK("60 fps: no pyramid is built", !g_snap[k].pyr[0] && !g_snap[k].gen_ok);
++        for (int i = 0; i < 12; i++) k = show(1 / 30.0);
++        CHECK("30 fps: the snapshot at the reduced size, frames generated", g_snap[k].tex.width == W / 2 && g_snap[k].gen_ok);
++        int held = 1;
++        for (int i = 0; i < 12; i++) { k = show(i & 1 ? 1 / 30.0 : 1 / 60.0); held &= g_snap[k].tex.width == W / 2; }
++        CHECK("a cadence around the limit keeps one size", held);
++        for (int i = 0; i < 3; i++) k = show(1 / 30.0);
++        k = show(1 / 60.0); k = show(1 / 30.0);
++        CHECK("back at 30 fps: one present waits, the previous one has no pyramid", !g_snap[k].gen_ok);
++        k = show(1 / 30.0);
++        CHECK("then frames are generated again", g_snap[k].gen_ok);
++        for (int i = 0; i < 16; i++) k = show(1 / 60.0);
++        CHECK("60 fps for a while: the game's size again", g_snap[k].tex.width == W);
++    }
+     mtl_drain();
+-    printf("t_fg_rate_gate: %d checks, %d failed\n", checks, failed); return failed != 0;
++    printf("t_fg_rate_gate%s: %d checks, %d failed\n", filter ? " filter" : "", checks, failed); return failed != 0;
+ } }

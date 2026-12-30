@@ -5,6 +5,8 @@
 //! fails when a file is in neither).
 #![allow(clippy::duplicate_mod)] // the shared helpers are a module of each file that uses them, as when it was a program of its own
 
+#[path = "format_readers.rs"]
+mod format_readers;
 #[path = "mods_chain.rs"]
 mod mods_chain;
 #[path = "nsp_stage1.rs"]

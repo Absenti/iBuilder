@@ -1,9 +1,6 @@
-//! Memory instrumentation and the thread-count decisions made from it.
-//!
-//! The Python chain printed "resident / peak / footprint / available" around every heavy step, from the kernel (`task_info`,
-//! `getrusage`, `os_proc_available_memory`) through `_dmgameapp.mem()`: jetsam on a real iPhone is the number that decides whether
-//! the build works at all (docs/MEMORY.md). `MemSource` is that module; `sys::mem::SystemMem` is the real one (macOS and iOS),
-//! tests use `FakeMem`.
+//! Memory instrumentation and the thread-count decisions made from it: the kernel's numbers around every heavy step, because
+//! jetsam decides whether a build works on an iPhone (docs/MEMORY.md). `sys::mem::SystemMem` is the real source, tests use
+//! `FakeMem`.
 
 use crate::config::Config;
 use crate::log::Log;
@@ -50,10 +47,8 @@ pub trait MemSource: Send + Sync {
     fn address_space(&self) -> Option<AddressSpace> {
         None
     }
-    /// `_dmgameapp.release_mimalloc()`: the Python app's *patched CPython* (paches/python/0001-mimalloc-release.patch, DECISIONS 82) could hand back what the free-threaded runtime's
-    /// allocator keeps after the rewrite's threads ended. That is specific to CPython's mimalloc: **Rust has no such allocator, so the default is the explicit, documented no-op**
-    /// -- `None` is "this runtime has no such function" (the Python branch `getattr(_dmgameapp, 'release_mimalloc', None) is None`). A host whose allocator can do it
-    /// (a build that links mimalloc, say) returns `Some(rc)` with `rc == 0` for success; [`release_mimalloc`] logs the footprint around it exactly as the Python did.
+    /// Hands back what the allocator keeps after the rewrite's threads ended (0 for success). `None`, the default: this runtime has no such function (the
+    /// Python app's patched CPython had one, DECISIONS 82).
     fn release_mimalloc(&self) -> Option<i32> {
         None
     }
@@ -121,10 +116,8 @@ pub fn mem_line(tag: &str, log: &dyn Log, mem: &dyn MemSource) {
     ));
 }
 
-/// `release_memory(tag, log)`: ask the allocator to hand its free pages back before the next heavy step, and print what came back
-/// and the memory line. (The CPython part -- `gc.collect()` -- is gone with the interpreter: Rust frees when it drops.)
-/// The honest result, measured on the phone with CPython: the footprint does not follow the live set down; that is why the boot
-/// has its own launch (docs/DECISIONS.md trap 17).
+/// Asks the allocator to hand its free pages back before the next heavy step, and prints what came back and the memory line. The
+/// footprint does not follow the live set down: that is why the boot has its own launch (docs/DECISIONS.md trap 17).
 pub fn release_memory(tag: &str, log: &dyn Log, mem: &dyn MemSource) {
     let relieved = mem.trim();
     log.line(&format!(
@@ -135,9 +128,8 @@ pub fn release_memory(tag: &str, log: &dyn Log, mem: &dyn MemSource) {
     mem_line(tag, log, mem);
 }
 
-/// `release_mimalloc(tag, log)`: hands back what the free-threaded runtime's allocator keeps after the rewrite's threads ended (trap 71). Logs the footprint before and after. Returns the
-/// MiB the footprint fell by, or `None` when the runtime has no such function ([`MemSource::release_mimalloc`] is `None`: the case for every Rust build, where this is a no-op that logs
-/// nothing) or the call did not succeed (logged).
+/// Runs [`MemSource::release_mimalloc`] and logs the footprint before and after. Returns the MiB it fell by, or `None` when the runtime has no such function
+/// (every Rust build: nothing is logged) or the call did not succeed.
 pub fn release_mimalloc(tag: &str, log: &dyn Log, mem: &dyn MemSource) -> Option<i64> {
     let before = mem.mem().footprint;
     let t0 = std::time::Instant::now();

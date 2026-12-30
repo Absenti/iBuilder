@@ -187,7 +187,8 @@ struct FlagDoctorCard: View {
                 CapsuleButton(title: "Fermer", kind: .secondary, height: 40, font: 14) { doctor.closeSession() }
             case .notFound?:
                 heading(String(localized: "Médecin automatique · rien trouvé"),
-                        String(localized: "Aucune combinaison essayée n'a tenu \(s.targetSeconds) s en \(s.runsUsed) essais. Tes réglages d'origine sont remis."))
+                        s.runsUsed == 1 ? String(localized: "Aucune combinaison essayée n'a tenu \(s.targetSeconds) s en 1 essai. Tes réglages d'origine sont remis.")
+                                        : String(localized: "Aucune combinaison essayée n'a tenu \(s.targetSeconds) s en \(s.runsUsed) essais. Tes réglages d'origine sont remis."))
                 history(s)
                 CapsuleButton(title: "Fermer", kind: .secondary, height: 40, font: 14) { doctor.closeSession() }
             }

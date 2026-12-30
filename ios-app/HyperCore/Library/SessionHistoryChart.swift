@@ -65,11 +65,7 @@ struct SessionHistoryChartCard: View {
             }
         }
         .padding(16)
-        .background(
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .fill(Theme.surface)
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).strokeBorder(Theme.line))
-        )
+        .cardSurface(radius: 20)
     }
 
     private func legendDot(color: Color, label: LocalizedStringKey) -> some View {
@@ -145,12 +141,12 @@ struct SessionHistoryChartCard: View {
         HStack(spacing: 8) {
             metricPill(
                 title: "FPS",
-                value: record.avgFps > 0 ? String(format: "%.1f", record.avgFps) : "—",
+                value: record.avgFps > 0 ? String(format: "%.1f", locale: .current, record.avgFps) : "—",
                 tint: accent
             )
             metricPill(
                 title: "GPU",
-                value: record.avgGpuMs.map { String(format: "%.1f ms", $0) } ?? "—",
+                value: record.avgGpuMs.map { String(format: "%.1f ms", locale: .current, $0) } ?? "—",
                 tint: Theme.ok
             )
             metricPill(
@@ -160,7 +156,7 @@ struct SessionHistoryChartCard: View {
             )
             metricPill(
                 title: "RAM",
-                value: record.peakMemMB > 0 ? String(format: "%.1f Go", Double(record.peakMemMB) / 1024.0) : "—",
+                value: record.peakMemMB > 0 ? MemoryFitLogic.gb(UInt64(record.peakMemMB) << 20) : "—",
                 tint: Theme.text
             )
         }

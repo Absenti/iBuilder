@@ -1,0 +1,766 @@
+# iBuilderNX (Claude) 2026-12-25: on iPhones before the 15 Pro, games drawn with OpenGL now get their compressed textures, decoded as they load, where those textures could not be made at all.
+diff --git a/dm/games/010029D00E740000/README.md b/dm/games/010029D00E740000/README.md
+index ce6ccdd..8d45fa1 100644
+--- a/dm/games/010029D00E740000/README.md
++++ b/dm/games/010029D00E740000/README.md
+@@ -63,5 +63,5 @@ Issue [#1180](https://github.com/seedds/nxnative/issues/1180) reported this game
+ ## Open
+ 
+ - Combat, the flashlight, later levels and Resurrection of Evil / The Lost Mission are not played yet (their shaders are captured).
+-- iPhone: not run. The GL layer is the same; the IPA needs an iPhone with BC formats (A17 Pro or later).
++- iPhone: not run. The GL layer is the same; on an iPhone without BC formats (before the A17 Pro) it decodes the game's BC textures as they are uploaded, which takes more memory (`t_gl_bc`).
+ - Aiming is by the right stick only (the game has no mouse aim).
+diff --git a/dm/gfx/gl/hle_gl.m b/dm/gfx/gl/hle_gl.m
+index 11b0ab3..c286317 100644
+--- a/dm/gfx/gl/hle_gl.m
++++ b/dm/gfx/gl/hle_gl.m
+@@ -20,6 +20,8 @@
+ // Environment: DM_GL_LOG=1 logs object creation and the deletion of shaders and programs; DM_GL_CAPTURE=<dir> writes every shader source the game compiles (<key>.vert / <key>.frag, read by gl_shaders.py).
+ #include "../../host/hle.h"
+ #include "../nvn/nvn_mtl.h"
++#include "../tex/nvn_bcdec.h"     // BC textures on a GPU without BC formats (bc_write)
++#include "../tex/nvn_bc2astc.h"
+ #include "../nvn/host_msl.h"
+ #include "gl_aliases.h"
+ #import <Metal/Metal.h>
+@@ -550,9 +552,14 @@ static void buf_bind_set(buf_bind_t *slot, GLuint name, buf_t *obj) {
+ // slevels: the level count glTexStorage gave (LÖVE allocates every level up front); swz: GL_TEXTURE_SWIZZLE_R..A (LÖVE's LA8 is RG8 read as R, R, R, G in a core profile)
+ #define MAXLV 16
+ typedef struct { void *data; size_t pitch, size; uint32_t w, h; } level_t;
++// A BC texture on a GPU without BC formats (mtl_no_bc: before the A17): the Metal texture holds the blocks decoded as they are uploaded (bc_write), as ASTC 4x4 for BC1-3 as the
++// NVN and Vulkan layers store them (mtl_no_bc_astc_mode), uncompressed for the rest. blk keeps each level's blocks as given (its layers, faces or slices one after the other),
++// so that reading the texture back or copying out of it gives the game's own bytes and not decoded ones
++typedef struct { uint32_t nvn; int astc, bpp; MTLPixelFormat pf; uint8_t *blk[MAXLV]; } bc_tex_t;
+ typedef struct {
+     GLenum target; int made, fmt, levels, slevels; uint32_t w, h, d; uint64_t use, gen;
+     level_t pend[6][MAXLV]; int defined;   // defined: bit per level whose face(s) were given
++    bc_tex_t *bc;   // a made BC texture that is decoded, else NULL
+     __strong id<MTLTexture> tex, linear_rt; __strong id<MTLSamplerState> smp;   // smp: the Metal sampler of its own parameters, made again when smp_dirty
+     samp_p sp; GLint maxlv, swz[4]; int smp_dirty, gen_mip;
+     GLint ifmt;   // GL base image format, including RGB images expanded to RGBA in Metal
+@@ -1075,7 +1082,8 @@ static MTLTextureSwizzleChannels tex_swz(const tex_t *t) {
+     return t->smp;
+ }
+ static void lv_free(level_t *l) { free(l->data); memset(l, 0, sizeof *l); }
+-static void tex_drop(tex_t *t) { for (int f = 0; f < 6; f++) for (int l = 0; l < MAXLV; l++) lv_free(&t->pend[f][l]); t->tex = t->linear_rt = nil; t->made = 0; t->defined = 0; t->levels = 0; t->gen++; }
++static void bc_free(tex_t *t) { if (t->bc) for (int l = 0; l < MAXLV; l++) free(t->bc->blk[l]); free(t->bc); t->bc = NULL; }
++static void tex_drop(tex_t *t) { for (int f = 0; f < 6; f++) for (int l = 0; l < MAXLV; l++) lv_free(&t->pend[f][l]); bc_free(t); t->tex = t->linear_rt = nil; t->made = 0; t->defined = 0; t->levels = 0; t->gen++; }
+ static void texture_buffer_attach(tex_t *t, buf_t *b) {
+     if (b != t->buffer) {
+         if (b) b->refs++;
+@@ -1135,6 +1143,84 @@ static NSUInteger texture_buffer_limit(void) {
+     return g_tbuf0;
+ }
+ static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch);
++static void tex_put(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch, size_t rows);
++// ---------- BC textures decoded (bc_tex_t) ----------
++static uint32_t bc_nvn_fmt(int f) {   // the format's NVN number, which the engine's decoders go by (nvn_bcdec.h); 0: not a BC format
++    static const uint8_t n[F_N] = {[F_BC1_RGB] = 0x41, [F_BC1] = 0x42, [F_BC2] = 0x43, [F_BC3] = 0x44, [F_BC1_SRGB] = 0x46, [F_BC2_SRGB] = 0x47, [F_BC3_SRGB] = 0x48,
++                                   [F_BC4] = 0x49, [F_BC4S] = 0x4a, [F_BC5] = 0x4b, [F_BC5S] = 0x4c, [F_BC7] = 0x4d, [F_BC7_SRGB] = 0x4e, [F_BC6S] = 0x4f, [F_BC6U] = 0x50};
++    return n[f];
++}
++// A level as Metal has it: its size, its layers, faces or 3D slices, and the bytes of a block row and of a slice of blocks
++typedef struct { uint32_t w, h, n; size_t row, slice; } bc_level_t;
++static bc_level_t bc_level(const tex_t *t, int lv) {
++    uint32_t w = umax(1, t->w >> lv), h = t->target == GL_TEXTURE_CUBE_MAP ? w : umax(1, t->h >> lv);
++    uint32_t n = t->target == GL_TEXTURE_3D ? umax(1, t->d >> lv) : t->target == GL_TEXTURE_2D_ARRAY ? t->d : (uint32_t)tex_faces(t);
++    size_t row = fmt_pitch(t->fmt, w);
++    return (bc_level_t){w, h, n, row, row * fmt_rows(t->fmt, h)};
++}
++// The w x h texels of the blocks at src (pitch bytes a block row) as the Metal texture holds them, ASTC blocks or pixels: dp bytes a row, rows of them. The caller frees it
++static uint8_t *bc_decode(const bc_tex_t *b, const uint8_t *src, size_t pitch, uint32_t w, uint32_t h, size_t *dp, size_t *rows) {
++    size_t d = b->astc ? (size_t)((w + 3) / 4) * 16 : (size_t)w * b->bpp, n = b->astc ? (h + 3) / 4 : h;
++    uint8_t *out = zalloc(d * n);
++    if (b->astc) {   // bands of 16 block rows, over the cores (nvn_bc_decode_par does the same for the others)
++        uint32_t nvn = b->nvn;
++        dispatch_apply((n + 15) / 16, DISPATCH_APPLY_AUTO, ^(size_t i) {
++            uint32_t y = (uint32_t)i * 64; nvn_bc2astc(nvn, src + i * 16 * pitch, pitch, w, umin(64, h - y), out + i * 16 * d, d);
++        });
++    } else nvn_bc_decode_par(b->nvn, src, pitch, w, h, out, d);
++    *dp = d; *rows = n;
++    return out;
++}
++// tex_write for a decoded texture: the blocks are kept, then decoded into the Metal texture
++static void bc_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch) {
++    bc_level_t l = bc_level(t, lv);
++    uint32_t k = t->target == GL_TEXTURE_3D ? z : (uint32_t)face;
++    size_t bytes = g_fmt[t->fmt].bytes, n = fmt_pitch(t->fmt, w), rows = fmt_rows(t->fmt, h), left = (size_t)(x / 4) * bytes;
++    if (x % 4 || y % 4 || x >= l.w || y >= l.h || k >= l.n || left + n > l.row || (y / 4 + rows) * l.row > l.slice) {
++        RED1("%s upload of %ux%u at %u,%u outside level %d (%ux%u)", g_fmt[t->fmt].name, w, h, x, y, lv, l.w, l.h); return; }
++    uint8_t *keep = t->bc->blk[lv] + k * l.slice + (size_t)(y / 4) * l.row + left;
++    for (size_t r = 0; r < rows; r++) memcpy(keep + r * l.row, (const uint8_t *)data + r * pitch, n);
++    size_t dp, dr; w = umin(w, l.w - x); h = umin(h, l.h - y);
++    uint8_t *out = bc_decode(t->bc, data, pitch, w, h, &dp, &dr);
++    tex_put(t, face, lv, x, y, z, w, h, out, dp, dr);
++    free(out);
++}
++// A level or slice never given holds what zeroed blocks decode to (a block of zeros is no ASTC block). Every pixel of such a block is the same: one is decoded and repeated
++static void bc_zero(tex_t *t, int face, int lv, uint32_t z) {
++    static const uint8_t zero[16];
++    bc_level_t l = bc_level(t, lv); const bc_tex_t *b = t->bc;
++    size_t dp, rows, unit = b->astc ? 16 : (size_t)b->bpp;
++    uint8_t *one = bc_decode(b, zero, sizeof zero, 4, 4, &dp, &rows);
++    dp = b->astc ? (size_t)((l.w + 3) / 4) * 16 : (size_t)l.w * b->bpp; rows = b->astc ? (l.h + 3) / 4 : l.h;
++    uint8_t *img = zalloc(dp * rows);
++    for (size_t i = 0; i < dp * rows; i += unit) memcpy(img + i, one, unit);
++    tex_put(t, face, lv, 0, 0, z, l.w, l.h, img, dp, rows);
++    free(img); free(one);
++}
++// What a BC texture is made as on this GPU: decoded when it has no BC formats (t->bc set), else nothing to do
++static void bc_new(tex_t *t) {
++    uint32_t nvn = bc_nvn_fmt(t->fmt);
++    if (!nvn || !mtl_no_bc()) return;
++    static int told; if (!told) { told = 1; GLOG("this GPU has no BC texture formats: the game's BC textures are decoded as they are uploaded (more memory)"); }
++    bc_tex_t *b = t->bc = zalloc(sizeof *b); b->nvn = nvn;
++    uint32_t pf; int kind, mode = mtl_no_bc_astc_mode();
++    if (mode && t->target != GL_TEXTURE_3D && nvn_bc_astc_fmt(nvn, &pf, &kind) && (mode == 2 || kind == NVN_BCA_BC1_RGBA || kind == NVN_BCA_BC1_RGB)) b->astc = 1;
++    else nvn_bc_unpacked(nvn, &pf, &b->bpp);
++    b->pf = (MTLPixelFormat)pf;
++}
++// glGetTexImage of a decoded texture, as the kernel reads a BC one (read_bc_rgba8): the rectangle's texels through the texture's swizzle, RGBA8, rows packed
++static void bc_read_rgba8(const tex_t *t, int lv, uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint8_t *out) {
++    bc_level_t l = bc_level(t, lv); uint32_t pf; int bpp; nvn_bc_unpacked(t->bc->nvn, &pf, &bpp);
++    uint8_t *img = zalloc((size_t)l.w * l.h * bpp);
++    nvn_bc_decode_par(t->bc->nvn, t->bc->blk[lv], l.row, l.w, l.h, img, (size_t)l.w * bpp);
++    MTLTextureSwizzleChannels sw = tex_swz(t); const MTLTextureSwizzle s[4] = {sw.red, sw.green, sw.blue, sw.alpha};
++    for (uint32_t r = 0; r < h; r++) for (uint32_t i = 0; i < w; i++) {
++        const uint8_t *p = img + ((size_t)(y + r) * l.w + x + i) * bpp;
++        const uint8_t c[4] = {p[0], bpp > 1 ? p[1] : 0, bpp > 2 ? p[2] : 0, bpp > 3 ? p[3] : 255};
++        for (int k = 0; k < 4; k++) out[((size_t)r * w + i) * 4 + k] = s[k] == MTLTextureSwizzleZero ? 0 : s[k] == MTLTextureSwizzleOne ? 255 : c[s[k] - MTLTextureSwizzleRed];
++    }
++    free(img);
++}
+ // Make the Metal texture from the levels given so far: as many levels as are given in a row from level 0 (and fit the size), or as glTexStorage said. rt: made for a framebuffer attachment
+ static int tex_make(tex_t *t, int rt) {
+     if (t->made) return t->tex != nil;
+@@ -1148,7 +1234,8 @@ static int tex_make(tex_t *t, int rt) {
+     @autoreleasepool {
+         MTLTextureDescriptor *td = [MTLTextureDescriptor new];
+         td.textureType = faces == 6 ? MTLTextureTypeCube : vol ? MTLTextureType3D : arr ? MTLTextureType2DArray : MTLTextureType2D;
+-        td.pixelFormat = m->pf; td.width = t->w; td.height = faces == 6 ? t->w : t->h;
++        bc_new(t);
++        td.pixelFormat = t->bc ? t->bc->pf : m->pf; td.width = t->w; td.height = faces == 6 ? t->w : t->h;
+         if (vol) td.depth = umax(1, t->d); else if (arr) td.arrayLength = umax(1, t->d);
+         td.mipmapLevelCount = lv;
+         MTLTextureSwizzleChannels sw = tex_swz(t);
+@@ -1161,12 +1248,14 @@ static int tex_make(tex_t *t, int rt) {
+         if (swz) td.swizzle = sw;
+         if (swz && rt) RED1("texture %ux%u %s with a swizzle is a framebuffer attachment (Metal renders into no swizzled texture)", t->w, t->h, m->name);
+         t->linear_rt = nil; t->tex = [g_dev newTextureWithDescriptor:td];
+-        if (!t->tex) { GLOG("[RED] texture %ux%u %s (%d levels) could not be made", t->w, t->h, m->name, lv); t->made = 1; return 0; }
++        if (!t->tex) { GLOG("[RED] texture %ux%u %s (%d levels) could not be made", t->w, t->h, m->name, lv); bc_free(t); t->made = 1; return 0; }
++        if (t->bc) for (int l = 0; l < lv; l++) { bc_level_t bl = bc_level(t, l); t->bc->blk[l] = zalloc(bl.slice * bl.n); }
+         // The levels given so far go in through tex_write: a CPU write into a shared texture, a blit into a private one. Depth textures are always private, and a
+         // glTexImage2D(GL_DEPTH_COMPONENT, ..., pixels) level was once freed here unwritten (only shared textures were filled). No command buffer has the new texture yet
+         t->use = 0;
+         for (int f = 0; f < faces; f++) for (int l = 0; l < lv; l++) {
+             level_t *p = &t->pend[f][l];
++            if (!p->data && t->bc) for (uint32_t k = 0; k < bc_level(t, l).n / faces; k++) bc_zero(t, arr ? (int)k : f, l, vol ? k : 0);
+             if (p->data) {
+                 size_t layer = p->pitch * fmt_rows(t->fmt, p->h);
+                 for (uint32_t k = 0; k < (arr ? t->d : 1); k++)
+@@ -1190,8 +1279,12 @@ static int tex_make(tex_t *t, int rt) {
+ // else a blit from transient memory (in this frame's command buffer, after ending its render pass, when this frame used it; in a command buffer of its own otherwise).
+ // face: the cube face or array layer; z: the slice of a 3D texture
+ static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch) {
++    if (t->bc) bc_write(t, face, lv, x, y, z, w, h, data, pitch);   // blocks, on a GPU without BC formats
++    else tex_put(t, face, lv, x, y, z, w, h, data, pitch, fmt_rows(t->fmt, h));
++}
++// Bytes already in the Metal texture's format: `rows` rows of pitch bytes (block rows of a compressed one)
++static void tex_put(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32_t z, uint32_t w, uint32_t h, const void *data, size_t pitch, size_t rows) {
+     g_n_up++;
+-    size_t rows = fmt_rows(t->fmt, h);
+     if (t->use <= atomic_load(&g_done) && t->tex.storageMode == MTLStorageModeShared) {
+         [t->tex replaceRegion:MTLRegionMake3D(x, y, z, w, h, 1) mipmapLevel:lv slice:face withBytes:data bytesPerRow:pitch bytesPerImage:t->target == GL_TEXTURE_3D ? pitch * rows : 0];
+         return;
+@@ -4012,6 +4105,47 @@ static MTLSize copy_image_extent(const copy_image_t *a, id<MTLTexture> t, uint64
+     if ((w % f->bw && w != rw) || (h % f->bh && h != rh)) return MTLSizeMake(0, 0, 0);
+     return MTLSizeMake(w, h, 1);
+ }
++// glCopyImageSubData with a decoded texture on either side (bc_tex_t): the copy is one of blocks, from the source's kept ones (read back from the GPU for an uncompressed
++// source) into the destination's, decoded there, or into an uncompressed destination's texels in command order. pitch, bh: a block row's bytes and the block rows copied
++static void copy_image_blocks(const copy_image_args *a, const tex_t *st, id<MTLTexture> src, tex_t *dt, id<MTLTexture> dst, MTLSize ss, MTLSize ds, size_t pitch, uint32_t bh, size_t bytes) {
++    size_t image = pitch * bh;
++    int svol = a->src.target == GL_TEXTURE_3D, dvol = a->dst.target == GL_TEXTURE_3D;
++    uint8_t *blocks = zalloc(image * a->d);
++    if (st && st->bc) {
++        bc_level_t l = bc_level(st, a->src.level);
++        for (int i = 0; i < a->d; i++) for (uint32_t r = 0; r < bh; r++)
++            memcpy(blocks + i * image + r * pitch, st->bc->blk[a->src.level] + (size_t)(a->src.z + i) * l.slice + (size_t)(a->src.y / 4 + r) * l.row + (size_t)(a->src.x / 4) * bytes, pitch);
++    } else {
++        id<MTLBuffer> out = [g_dev newBufferWithLength:image * a->d options:MTLResourceStorageModeShared];
++        if (!out) { gl_error_at(GL_OUT_OF_MEMORY, "glCopyImageSubData"); free(blocks); return; }
++        dm_gfx_enter();
++        pass_end();
++        id<MTLCommandBuffer> cb = cb_get();
++        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
++        for (int i = 0; i < a->d; i++)
++            [b copyFromTexture:src sourceSlice:svol ? 0 : a->src.z + i sourceLevel:a->src.level sourceOrigin:MTLOriginMake(a->src.x, a->src.y, svol ? a->src.z + i : 0) sourceSize:ss
++                      toBuffer:out destinationOffset:i * image destinationBytesPerRow:pitch destinationBytesPerImage:image];
++        [b endEncoding];
++        cb_commit(); [cb waitUntilCompleted];
++        dm_gfx_leave();
++        if (cb.status != MTLCommandBufferStatusCompleted) { free(blocks); return; }
++        memcpy(blocks, out.contents, image * a->d);
++    }
++    if (dt && dt->bc) {
++        for (int i = 0; i < a->d; i++)
++            tex_write(dt, dvol ? 0 : a->dst.z + i, a->dst.level, a->dst.x, a->dst.y, dvol ? a->dst.z + i : 0, (uint32_t)ds.width, (uint32_t)ds.height, blocks + i * image, pitch);
++    } else {
++        size_t off; id<MTLBuffer> staging = arena_alloc(image * a->d, &off);
++        memcpy((uint8_t *)staging.contents + off, blocks, image * a->d);
++        pass_end();
++        id<MTLBlitCommandEncoder> b = [cb_get() blitCommandEncoder];
++        for (int i = 0; i < a->d; i++)
++            [b copyFromBuffer:staging sourceOffset:off + i * image sourceBytesPerRow:pitch sourceBytesPerImage:image sourceSize:ds toTexture:dst destinationSlice:dvol ? 0 : a->dst.z + i
++             destinationLevel:a->dst.level destinationOrigin:MTLOriginMake(a->dst.x, a->dst.y, dvol ? a->dst.z + i : 0)];
++        [b endEncoding]; g_n_blit++;
++    }
++    free(blocks);
++}
+ static void copy_image_impl(const copy_image_args *a) __attribute__((used));
+ BIGSTUB(copy_image_impl);
+ static void copy_image_impl(const copy_image_args *a) {
+@@ -4022,10 +4156,14 @@ static void copy_image_impl(const copy_image_args *a) {
+         const fmt_t *sf = NULL, *df = NULL;
+         id<MTLTexture> src = copy_image_tex(&a->src, &sf), dst = copy_image_tex(&a->dst, &df);
+         if (!src || !dst) { gl_error_at(GL_INVALID_VALUE, "glCopyImageSubData"); return; }
+-        int through_buffer = src.pixelFormat != dst.pixelFormat;
++        tex_t *st = a->src.target == GL_RENDERBUFFER ? NULL : tex_of(a->src.name), *dt = a->dst.target == GL_RENDERBUFFER ? NULL : tex_of(a->dst.name);
++        int decoded = (st && st->bc) || (dt && dt->bc);
++        // a decoded texture counts as the format the game gave it: its Metal one says nothing of which copies are allowed
++        MTLPixelFormat spf = st && st->bc ? sf->pf : src.pixelFormat, dpf = dt && dt->bc ? df->pf : dst.pixelFormat;
++        int through_buffer = spf != dpf;
+         int block_copy = (sf->kind == K_BLOCK && df->kind == K_COL) || (sf->kind == K_COL && df->kind == K_BLOCK);
+         if ((through_buffer && (!block_copy || sf->bytes != df->bytes)) || src.sampleCount != dst.sampleCount) {
+-            RED1("glCopyImageSubData between Metal formats %lu and %lu not implemented", (unsigned long)src.pixelFormat, (unsigned long)dst.pixelFormat);
++            RED1("glCopyImageSubData between Metal formats %lu and %lu not implemented", (unsigned long)spf, (unsigned long)dpf);
+             gl_error_at(GL_INVALID_OPERATION, "glCopyImageSubData"); return;
+         }
+         uint64_t bw = ((uint64_t)a->w + sf->bw - 1) / sf->bw, bh = ((uint64_t)a->h + sf->bh - 1) / sf->bh;
+@@ -4034,6 +4172,7 @@ static void copy_image_impl(const copy_image_args *a) {
+         if (!ss.width || !ds.width || (!through_buffer && (ss.width != ds.width || ss.height != ds.height))) {
+             gl_error_at(GL_INVALID_VALUE, "glCopyImageSubData"); return;
+         }
++        if (decoded) { copy_image_blocks(a, st, src, dt, dst, ss, ds, bw * sf->bytes, (uint32_t)bh, sf->bytes); return; }
+         int svol = a->src.target == GL_TEXTURE_3D, dvol = a->dst.target == GL_TEXTURE_3D;
+         int layers = !through_buffer && svol && dvol ? 1 : a->d;
+         ss.depth = a->d / layers;
+@@ -4085,7 +4224,7 @@ static void tex_copy(GLenum target, GLint level, GLint xo, GLint yo, GLint zo, G
+     if (w <= 0 || h <= 0) return;
+     w = (GLsizei)umin((uint32_t)w, umin(sw - umin((uint32_t)x, sw), tw - umin((uint32_t)xo, tw))); h = (GLsizei)umin((uint32_t)h, umin(sh - umin((uint32_t)y, sh), th - umin((uint32_t)yo, th)));
+     if (w <= 0 || h <= 0) return;
+-    if (src.pixelFormat != t->tex.pixelFormat || src.sampleCount != t->tex.sampleCount) {
++    if (t->bc || src.pixelFormat != t->tex.pixelFormat || src.sampleCount != t->tex.sampleCount) {   // no framebuffer holds blocks, decoded or not
+         RED1("%s from a %lu image into a %lu texture: only the same format is copied", name, (unsigned long)src.pixelFormat, (unsigned long)t->tex.pixelFormat); return;
+     }
+     pass_end();
+@@ -4133,6 +4272,7 @@ static void readpix_impl(const readpix_args *a) {
+         if ((!pb && !a->data) || (!a->target && (a->w <= 0 || a->h <= 0))) return;
+         int lv, sl;
+         id<MTLTexture> src;
++        const tex_t *bct = NULL;   // glGetTexImage of a decoded texture (bc_tex_t)
+         readpix_args tex = *a;
+         if (!a->target) src = fb_color(S.read_fb, -1, &lv, &sl);
+         else {
+@@ -4144,10 +4284,11 @@ static void readpix_impl(const readpix_args *a) {
+             lv = a->level; sl = cube ? (int)(a->target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
+             if (lv < 0 || lv >= t->levels) { gl_error(GL_INVALID_VALUE); return; }
+             src = t->tex;
++            if (t->bc) bct = t;
+             tex.w = (GLsizei)umax(1, t->w >> lv); tex.h = (GLsizei)umax(1, t->h >> lv);
+             a = &tex;
+         }
+-        MTLPixelFormat pf = src.pixelFormat;
++        MTLPixelFormat pf = bct ? g_fmt[bct->fmt].pf : src.pixelFormat;   // the same formats are read back whether the GPU has BC or not
+         int bgra = pf == MTLPixelFormatBGRA8Unorm, bytes = 0;
+         int decompress = src.textureType == MTLTextureType2D &&
+             (pf == MTLPixelFormatBC1_RGBA || pf == MTLPixelFormatBC2_RGBA || pf == MTLPixelFormatBC3_RGBA || pf == MTLPixelFormatBC4_RUnorm);
+@@ -4189,7 +4330,7 @@ static void readpix_impl(const readpix_args *a) {
+         }
+         id<MTLBuffer> out = [g_dev newBufferWithLength:pitch * a->h options:MTLResourceStorageModeShared];
+         if (!out) { gl_error_at(GL_OUT_OF_MEMORY, fn); return; }
+-        if (decompress && !g_read_bc_pso) {
++        if (decompress && !bct && !g_read_bc_pso) {
+             id<MTLFunction> fn_dec = [g_util newFunctionWithName:@"read_bc_rgba8"];
+             if (!fn_dec) { RED1("compressed texture readback kernel is missing"); return; }
+             NSError *error = nil;
+@@ -4199,7 +4340,8 @@ static void readpix_impl(const readpix_args *a) {
+         dm_gfx_enter();
+         pass_end();
+         id<MTLCommandBuffer> cb = cb_get();
+-        if (decompress) {
++        if (decompress && bct) bc_read_rgba8(bct, lv, (uint32_t)a->x, (uint32_t)a->y, (uint32_t)a->w, (uint32_t)a->h, out.contents);   // from the kept blocks
++        else if (decompress) {
+             id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+             uint32_t region[] = {(uint32_t)a->x, (uint32_t)a->y, (uint32_t)a->w, (uint32_t)a->h}, level = (uint32_t)lv;
+             [c setComputePipelineState:g_read_bc_pso]; [c setTexture:src atIndex:0]; [c setBuffer:out offset:0 atIndex:0];
+@@ -4257,6 +4399,11 @@ static void readpix_impl(const readpix_args *a) {
+         int cube = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z;
+         NSUInteger face = cube ? target - GL_TEXTURE_CUBE_MAP_POSITIVE_X : 0;
+         NSUInteger layers = target == GL_TEXTURE_2D_ARRAY ? t->d : 1;
++        if (t->bc) {   // the blocks as given: no GPU work. (A level's slice and the image GL reports differ only for a cube whose faces are not square, which GL refuses)
++            bc_level_t l = bc_level(t, level);
++            for (NSUInteger i = 0; i < layers; i++) memcpy((uint8_t *)data + i * image, t->bc->blk[level] + (face + i) * l.slice, image < l.slice ? image : l.slice);
++            return;
++        }
+         id<MTLBuffer> out = [g_dev newBufferWithLength:image * layers options:MTLResourceStorageModeShared];
+         if (!out) { gl_error(GL_OUT_OF_MEMORY); return; }
+         if (g_pend_clear.bits) clears_flush();
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 62bdf0f..8947335 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1363,6 +1363,12 @@ t_gl_msl_src: t_gl_msl_src.m ../gl/hle_gl.m ../gl/gl_aliases.h ../layer_msl.h ..
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_msl_src.m ../../host/hle.c $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
+ check_t_gl_msl_src: t_gl_msl_src
+ 	MTL_DEBUG_LAYER=1 ./t_gl_msl_src && MTL_DEBUG_LAYER=1 ./t_gl_msl_src off
++# BC textures through the GL layer with and without the GPU's BC formats (DM_TEST_NO_BC): every format and upload path samples the same
++t_gl_bc: t_gl_bc.m ../gl/hle_gl.m ../gl/hle_gl_teardown.inc ../gl/gl_aliases.h $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_gl_bc.m $(OBJ_DIR)/up2/host/hle.c.o $(MTL_T_OBJ) $(NVN_MTL_OBJ) $(FW)
++.PHONY: check_t_gl_bc
++check_t_gl_bc: t_gl_bc
++	MTL_DEBUG_LAYER=1 ./t_gl_bc
+ # engine-patches-next/0646: the GL and Vulkan layers' pipeline archive (layer_pso_archive.h)
+ t_layer_pso_archive: t_layer_pso_archive.m ../layer_pso_archive.h
+ 	clang $(CFLAGS) -fobjc-arc -o $@ t_layer_pso_archive.m -framework Foundation -framework Metal
+diff --git a/dm/gfx/tests/t_gl_bc.m b/dm/gfx/tests/t_gl_bc.m
+new file mode 100644
+index 0000000..bf5031e
+--- /dev/null
++++ b/dm/gfx/tests/t_gl_bc.m
+@@ -0,0 +1,434 @@
++// BC textures through the GL layer, with the GPU's BC formats and without them (DM_TEST_NO_BC=1, as before the A17): the layer then decodes them as they are uploaded.
++// The same uploads are made three times, each in a process of its own (mtl_no_bc answers once): with BC, without it with everything decompressed (DM_NO_BC_ASTC=0, BC6H as
++// RGBA16F), and without it as an iPhone runs (BC1-3 as ASTC 4x4, BC6H as RGB9E5). What every level, layer and face samples is compared, and what reading the textures back
++// gives (the blocks exactly). Every BC format; pending levels and made textures, sub-images, storage with levels never given, 2D arrays, cube maps, a 3D texture, pixel
++// unpack buffers, an upload while the GPU reads the texture, and copies between compressed textures and to and from uncompressed ones. The blocks are random, made up here.
++#include "../gl/hle_gl.m"
++#include "../nvn/nvn_protos.h"
++#include <assert.h>
++#include <spawn.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++struct dm_flags g_flag;
++pthread_key_t g_key18;
++void svc_thread_dump(void) {}
++void dm_vi_layer_size(int *w, int *h) { *w = 1280; *h = 720; }
++void dm_vi_layer_crop(int c[4]) { memset(c, 0, 4 * sizeof *c); }
++int dm_opmode(void) { return 1; }
++uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++uint64_t guest_ns(void) { return 0; }
++uint64_t guest_ticks(void) { return 0; }
++void guest_clock_read_wait(void) {}
++void guest_applet_wait(void) {}
++void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
++void thr_svc_leave(void) {}
++void dm_spin_wait(uint64_t r, uint64_t a) { (void)r; (void)a; }
++uint64_t svc_dispatch(int n, uint64_t *r, uint64_t a) { (void)n; (void)r; (void)a; return 0; }
++void dm_guest_frame_tick(void) {}
++uint64_t unimpl_stubs[4096];
++void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; (void)name; return fn; }
++
++// kind: how two runs of a record are compared
++enum { K_UNORM, K_SRGB, K_SNORM, K_HDR, K_BYTES, K_RGBA8 };
++typedef struct { const char *name; GLenum fmt; int bytes, kind, cls; } bcf_t;   // cls: the block layout (1, 2, 3 = BC1-3, 4 = BC4/5, 6 = BC6H, 7 = BC7)
++static const bcf_t F_[] = {
++    {"dxt1-rgb", GL_COMPRESSED_RGB_S3TC_DXT1, 8, K_UNORM, 1},        {"dxt1", GL_COMPRESSED_RGBA_S3TC_DXT1, 8, K_UNORM, 1},
++    {"dxt3", GL_COMPRESSED_RGBA_S3TC_DXT3, 16, K_UNORM, 2},          {"dxt5", GL_COMPRESSED_RGBA_S3TC_DXT5, 16, K_UNORM, 3},
++    {"dxt1-srgb", GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1, 8, K_SRGB, 1}, {"dxt3-srgb", GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3, 16, K_SRGB, 2},
++    {"dxt5-srgb", GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5, 16, K_SRGB, 3},
++    {"bc4", GL_COMPRESSED_RED_RGTC1, 8, K_UNORM, 4},                 {"bc4s", GL_COMPRESSED_SIGNED_RED_RGTC1, 8, K_SNORM, 4},
++    {"bc5", GL_COMPRESSED_RG_RGTC2, 16, K_UNORM, 4},                 {"bc5s", GL_COMPRESSED_SIGNED_RG_RGTC2, 16, K_SNORM, 4},
++    {"bc7", GL_COMPRESSED_RGBA_BPTC_UNORM, 16, K_UNORM, 7},          {"bc7-srgb", GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM, 16, K_SRGB, 7},
++    {"bc6h-s", GL_COMPRESSED_RGB_BPTC_SIGNED_FLOAT, 16, K_HDR, 6},   {"bc6h-u", GL_COMPRESSED_RGB_BPTC_UNSIGNED_FLOAT, 16, K_HDR, 6},
++};
++#define NF (int)(sizeof F_ / sizeof *F_)
++
++static FILE *g_out;
++static id<MTLCommandQueue> g_tq;
++static id<MTLComputePipelineState> g_read[4];   // 2D, 2D array, cube, 3D
++
++static void record(const char *what, int f, int kind, const void *data, uint32_t n) {
++    char name[96]; snprintf(name, sizeof name, "%s %s", F_[f].name, what);
++    uint32_t len = (uint32_t)strlen(name), head[3] = {len, (uint32_t)(kind * 16 + F_[f].cls), n};
++    fwrite(head, sizeof head, 1, g_out); fwrite(name, len, 1, g_out); fwrite(data, 1, n, g_out);
++}
++
++// Blocks, the same in every run: random ones (BC7 and BC6H in a defined mode, a reserved one has no defined value), or, for BC1-3 with g_near, ones with the two colours
++// (and alphas) of a block close together, as in a picture: what ASTC 4x4 can stand for. Each block still has its own colour, so a block put elsewhere shows
++static uint32_t g_rng = 0x9e3779b9;
++static int g_near;
++static uint32_t rnd(void) { g_rng ^= g_rng << 13; g_rng ^= g_rng >> 17; g_rng ^= g_rng << 5; return g_rng; }
++static void near_block(int f, uint8_t *p) {
++    uint8_t *c = F_[f].bytes == 16 ? p + 8 : p;
++    uint16_t c0 = (uint16_t)rnd();
++    int r = c0 >> 11, gr = c0 >> 5 & 63, bl = c0 & 31;
++    uint16_t c1 = (uint16_t)(((r ^ 1) << 11) | ((gr ^ (int)(rnd() & 3)) << 5) | (bl ^ 1));
++    if (!strcmp(F_[f].name, "dxt1-rgb") && c0 < c1) { uint16_t x = c0; c0 = c1; c1 = x; }   // four colours: the three-colour mode's black is no near colour
++    memcpy(c, &c0, 2); memcpy(c + 2, &c1, 2);
++    if (F_[f].cls == 2) { int v = (int)(rnd() % 14); for (int k = 0; k < 8; k++) p[k] = (uint8_t)((v + (rnd() & 1)) | (v + (rnd() & 1)) << 4); }
++    if (F_[f].cls == 3) { p[1] = (uint8_t)(rnd() % 240); p[0] = (uint8_t)(p[1] + 8); }
++}
++static uint8_t *blocks(int f, int w, int h, int d) {
++    size_t n = (size_t)((w + 3) / 4) * ((h + 3) / 4) * d;
++    uint8_t *b = malloc(n * F_[f].bytes);
++    for (size_t i = 0; i < n * F_[f].bytes; i++) b[i] = (uint8_t)rnd();
++    static const uint8_t modes[14] = {0x00, 0x01, 0x02, 0x06, 0x0a, 0x0e, 0x12, 0x16, 0x1a, 0x1e, 0x03, 0x07, 0x0b, 0x0f};
++    for (size_t i = 0; i < n; i++) {
++        uint8_t *p = b + i * F_[f].bytes;
++        if (F_[f].cls == 7 && !p[0]) p[0] = 0x40;
++        if (F_[f].cls == 6) { uint8_t m = modes[rnd() % 14]; p[0] = m < 2 ? (p[0] & 0xfc) | m : (p[0] & 0xe0) | m; }
++        if (g_near && F_[f].cls <= 3) near_block(f, p);
++    }
++    return b;
++}
++static int size_of(int f, int w, int h, int d) { return (w + 3) / 4 * ((h + 3) / 4) * d * F_[f].bytes; }
++
++static tex_t *make(GLuint n) {
++    tex_t *t = tex_of(n);
++    assert(t && tex_make(t, 0) && t->tex);
++    MTLPixelFormat pf = t->tex.pixelFormat;
++    int bc = pf >= MTLPixelFormatBC1_RGBA && pf <= MTLPixelFormatBC7_RGBAUnorm_sRGB;
++    if (mtl_no_bc() && g_fmt[t->fmt].kind == K_BLOCK && bc) { fprintf(stderr, "t_gl_bc: a BC texture was made on a GPU without BC formats\n"); exit(1); }
++    return t;
++}
++// What every texel of every level and slice samples (through the swizzle and the sRGB decoding). Bit lv of `levels` and bit s of `slices`: given by the case, compared with the
++// run with BC. The rest GL leaves undefined: without BC it is black, what zeroed blocks decode to (never the colour of an invalid ASTC block)
++static void sample_given(const char *what, int f, GLuint n, uint32_t levels, uint32_t slices_given) {
++    h_glFinish();
++    tex_t *t = make(n);
++    int kind = t->target == GL_TEXTURE_2D_ARRAY ? 1 : t->target == GL_TEXTURE_CUBE_MAP ? 2 : t->target == GL_TEXTURE_3D ? 3 : 0;
++    for (int lv = 0; lv < t->levels; lv++) {
++        uint32_t w = umax(1, t->w >> lv), h = umax(1, t->h >> lv);
++        uint32_t slices = kind == 1 ? t->d : kind == 2 ? 6 : kind == 3 ? umax(1, t->d >> lv) : 1;
++        id<MTLBuffer> out = [g_dev newBufferWithLength:(size_t)w * h * 16 * slices options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = [g_tq commandBuffer];
++        id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
++        [c setComputePipelineState:g_read[kind]]; [c setTexture:t->tex atIndex:0];
++        for (uint32_t s = 0; s < slices; s++) {
++            uint32_t p[2] = {(uint32_t)lv, s};
++            [c setBytes:p length:sizeof p atIndex:1]; [c setBuffer:out offset:(size_t)w * h * 16 * s atIndex:0];
++            [c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
++        }
++        [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        assert(cb.status == MTLCommandBufferStatusCompleted);
++        const float *px = out.contents;
++        for (uint32_t s = 0; s < slices; s++) {
++            if (levels >> lv & 1 && slices_given >> s & 1) {
++                char name[64]; snprintf(name, sizeof name, "%s sample lv%d slice%u", what, lv, s);
++                record(name, f, F_[f].kind, px + (size_t)w * h * 4 * s, w * h * 16);
++            } else if (mtl_no_bc())
++                for (size_t i = (size_t)w * h * s; i < (size_t)w * h * (s + 1); i++) assert(px[4 * i] == 0 && px[4 * i + 1] == 0 && px[4 * i + 2] == 0);
++        }
++    }
++}
++static void sample(const char *what, int f, GLuint n) { sample_given(what, f, n, ~0u, ~0u); }
++// glGetCompressedTexImage of every level (the target: the texture's, or one cube face): the blocks exactly as given
++static void read_blocks(const char *what, int f, GLenum target, int levels, int layers) {
++    for (int lv = 0; lv < levels; lv++) {
++        GLint w = 0, h = 0, size = 0;
++        h_glGetTexLevelParameteriv(target, lv, 0x1000, &w); h_glGetTexLevelParameteriv(target, lv, 0x1001, &h); h_glGetTexLevelParameteriv(target, lv, 0x86a0, &size);
++        assert(w > 0 && h > 0 && size == size_of(f, w, h, layers));
++        uint8_t *got = calloc(1, (size_t)size);
++        h_glGetCompressedTexImage(target, lv, got);
++        char name[64]; snprintf(name, sizeof name, "%s blocks lv%d", what, lv);
++        record(name, f, K_BYTES, got, (uint32_t)size);
++        free(got);
++    }
++}
++// glGetTexImage as RGBA8 (the layer decodes BC1-3 and BC4). Level 0 is compared with the run with BC (there the layer's kernel reads level 0 whatever level is asked for);
++// without BC every level is compared with what it samples
++static void read_rgba(const char *what, int f, GLuint n, int levels) {
++    if (!(F_[f].kind == K_UNORM && F_[f].cls != 7) || !strcmp(F_[f].name, "bc5")) return;
++    for (int lv = 0; lv < levels; lv++) {
++        GLint w = 0, h = 0;
++        h_glGetTexLevelParameteriv(GL_TEXTURE_2D, lv, 0x1000, &w); h_glGetTexLevelParameteriv(GL_TEXTURE_2D, lv, 0x1001, &h);
++        uint8_t *got = calloc(4, (size_t)w * h);
++        h_glGetTexImage(GL_TEXTURE_2D, lv, GL_RGBA, GL_UNSIGNED_BYTE, got);
++        if (!lv) { char name[64]; snprintf(name, sizeof name, "%s rgba lv0", what); record(name, f, K_RGBA8, got, (uint32_t)(4 * w * h)); }
++        if (mtl_no_bc() && !mtl_no_bc_astc_mode()) {
++            id<MTLBuffer> out = [g_dev newBufferWithLength:(size_t)w * h * 16 options:MTLResourceStorageModeShared];
++            id<MTLCommandBuffer> cb = [g_tq commandBuffer];
++            id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
++            uint32_t p[2] = {(uint32_t)lv, 0};
++            [c setComputePipelineState:g_read[0]]; [c setTexture:tex_of(n)->tex atIndex:0]; [c setBytes:p length:sizeof p atIndex:1]; [c setBuffer:out offset:0 atIndex:0];
++            [c dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
++            [c endEncoding]; [cb commit]; [cb waitUntilCompleted];
++            const float *px = out.contents;
++            for (int i = 0; i < 4 * w * h; i++) assert(abs((int)got[i] - (int)lrintf(px[i] * 255)) <= 1);
++        }
++        free(got);
++    }
++}
++static GLuint new_tex(GLenum target) { GLuint n; h_glGenTextures(1, &n); h_glBindTexture(target, n); return n; }
++static void image2d(int f, GLenum target, int lv, int w, int h, const void *data) { h_glCompressedTexImage2D(target, lv, F_[f].fmt, w, h, 0, size_of(f, w, h, 1), data); }
++static void sub2d(int f, GLenum target, int lv, int x, int y, int w, int h, const void *data) { h_glCompressedTexSubImage2D(target, lv, x, y, w, h, F_[f].fmt, size_of(f, w, h, 1), data); }
++static void sub_random(int f, GLenum target, int lv, int x, int y, int w, int h) { uint8_t *b = blocks(f, w, h, 1); sub2d(f, target, lv, x, y, w, h, b); free(b); }
++
++// Levels given one by one (glCompressedTexImage2D), a size that is no multiple of 4, sub-images before the texture is made and after, one while the GPU reads it
++static void case_levels(int f) {
++    static const int dim[5][2] = {{20, 12}, {10, 6}, {5, 3}, {2, 1}, {1, 1}};
++    GLuint n = new_tex(GL_TEXTURE_2D);
++    for (int l = 0; l < 5; l++) { uint8_t *b = blocks(f, dim[l][0], dim[l][1], 1); image2d(f, GL_TEXTURE_2D, l, dim[l][0], dim[l][1], b); free(b); }
++    sub_random(f, GL_TEXTURE_2D, 0, 4, 4, 8, 8);   // into the pending level
++    sample("levels", f, n);
++    sub_random(f, GL_TEXTURE_2D, 0, 8, 0, 12, 8);   // to the right edge
++    sub_random(f, GL_TEXTURE_2D, 1, 4, 4, 6, 2);    // to both edges of 10x6
++    sub_random(f, GL_TEXTURE_2D, 2, 0, 0, 5, 3);
++    tex_of(n)->use = g_serial;   // the frame's commands read it: the upload is a blit after them
++    sub_random(f, GL_TEXTURE_2D, 0, 0, 0, 8, 4);
++    sample("levels-sub", f, n);
++    read_blocks("levels", f, GL_TEXTURE_2D, 5, 1);
++    read_rgba("levels", f, n, 3);
++    h_glDeleteTextures(1, &n);
++}
++// glTexStorage2D: levels 1 and 3 are never given
++static void case_storage(int f) {
++    GLuint n = new_tex(GL_TEXTURE_2D);
++    h_glTexStorage2D(GL_TEXTURE_2D, 4, F_[f].fmt, 32, 32);
++    sub_random(f, GL_TEXTURE_2D, 0, 0, 0, 32, 32);
++    sub_random(f, GL_TEXTURE_2D, 2, 0, 0, 8, 8);
++    sub_random(f, GL_TEXTURE_2D, 2, 4, 0, 4, 8);
++    sample_given("storage", f, n, 1 | 4, ~0u);
++    read_blocks("storage", f, GL_TEXTURE_2D, 4, 1);
++    h_glDeleteTextures(1, &n);
++}
++static void sub3d(int f, int lv, int x, int y, int z, int w, int h, int d) {
++    uint8_t *b = blocks(f, w, h, d);
++    h_glCompressedTexSubImage3D(GL_TEXTURE_2D_ARRAY, lv, x, y, z, w, h, d, F_[f].fmt, (uint64_t)size_of(f, w, h, d), b);
++    free(b);
++}
++static void case_array(int f) {
++    GLuint n = new_tex(GL_TEXTURE_2D_ARRAY);
++    for (int l = 0; l < 2; l++) { int s = 16 >> l; uint8_t *b = blocks(f, s, s, 3); h_glCompressedTexImage3D(GL_TEXTURE_2D_ARRAY, l, F_[f].fmt, s, s, 3, 0, size_of(f, s, s, 3), b); free(b); }
++    sub3d(f, 0, 4, 4, 1, 8, 8, 2);
++    sample("array", f, n);
++    sub3d(f, 0, 0, 8, 0, 16, 4, 1);
++    sub3d(f, 1, 0, 0, 2, 8, 8, 1);
++    sample("array-sub", f, n);
++    read_blocks("array", f, GL_TEXTURE_2D_ARRAY, 2, 3);
++    h_glDeleteTextures(1, &n);
++    n = new_tex(GL_TEXTURE_2D_ARRAY);   // storage, one layer given: the others hold zeroed blocks
++    h_glTexStorage3D(GL_TEXTURE_2D_ARRAY, 2, F_[f].fmt, 16, 16, 4);
++    sub3d(f, 0, 0, 0, 2, 16, 16, 1);
++    sample_given("array-storage", f, n, 1, 1 << 2);
++    h_glDeleteTextures(1, &n);
++}
++static void case_cube(int f) {
++    GLuint n = new_tex(GL_TEXTURE_CUBE_MAP);
++    for (int l = 0; l < 2; l++) for (int face = 0; face < 6; face++) {
++        int s = 16 >> l; uint8_t *b = blocks(f, s, s, 1); image2d(f, GL_TEXTURE_CUBE_MAP_POSITIVE_X + face, l, s, s, b); free(b);
++    }
++    sample("cube", f, n);
++    sub_random(f, GL_TEXTURE_CUBE_MAP_POSITIVE_X + 3, 0, 4, 8, 8, 8);
++    sample("cube-sub", f, n);
++    read_blocks("cube-face4", f, GL_TEXTURE_CUBE_MAP_POSITIVE_X + 4, 2, 1);
++    h_glDeleteTextures(1, &n);
++}
++static void case_pbo(int f) {
++    GLuint buf; h_glGenBuffers(1, &buf);
++    int whole = size_of(f, 16, 16, 1), part = size_of(f, 8, 8, 1);
++    uint8_t *data = calloc(1, (size_t)(64 + whole + part)), *a = blocks(f, 16, 16, 1), *b = blocks(f, 8, 8, 1);
++    memcpy(data + 64, a, (size_t)whole); memcpy(data + 64 + whole, b, (size_t)part);
++    GLuint n = new_tex(GL_TEXTURE_2D);
++    h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, buf);
++    h_glBufferData(GL_PIXEL_UNPACK_BUFFER, 64 + whole + part, data, 0);
++    image2d(f, GL_TEXTURE_2D, 0, 16, 16, (const void *)(uintptr_t)64);
++    sample("pbo", f, n);
++    sub2d(f, GL_TEXTURE_2D, 0, 8, 4, 8, 8, (const void *)(uintptr_t)(64 + whole));
++    h_glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
++    sample("pbo-sub", f, n);
++    read_blocks("pbo", f, GL_TEXTURE_2D, 1, 1);
++    h_glDeleteTextures(1, &n); h_glDeleteBuffers(1, &buf);
++    free(data); free(a); free(b);
++}
++// A 3D texture: its blocks through glTexSubImage3D, slice by slice
++static void case_volume(int f) {
++    GLuint n = new_tex(GL_TEXTURE_3D);
++    h_glTexStorage3D(GL_TEXTURE_3D, 2, F_[f].fmt, 8, 8, 4);
++    uint8_t *b = blocks(f, 8, 8, 3);
++    h_glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 1, 8, 8, 3, 0, 0, b);
++    free(b);
++    sample_given("volume", f, n, 1, 7 << 1);
++    h_glDeleteTextures(1, &n);
++}
++static GLuint filled(int f, GLenum target, int w, int h, int layers) {
++    GLuint n = new_tex(target);
++    for (int l = 0; l < 2; l++) {
++        uint8_t *b = blocks(f, w >> l, h >> l, layers);
++        if (target == GL_TEXTURE_2D_ARRAY) h_glCompressedTexImage3D(target, l, F_[f].fmt, w >> l, h >> l, layers, 0, size_of(f, w >> l, h >> l, layers), b);
++        else image2d(f, target, l, w >> l, h >> l, b);
++        free(b);
++    }
++    return n;
++}
++static void copy(GLuint s, GLenum st, int sl, int sx, int sy, int sz, GLuint d, GLenum dt, int dl, int dx, int dy, int dz, int w, int h, int depth) {
++    h_glCopyImageSubData(s, st, sl, sx, sy, sz, d, dt, dl, dx, dy, dz, w, h, depth);
++    assert(h_glGetError() == GL_NO_ERROR);
++}
++static void case_copy(int f) {
++    GLuint a = filled(f, GL_TEXTURE_2D, 16, 16, 1), b = filled(f, GL_TEXTURE_2D, 16, 16, 1);
++    copy(a, GL_TEXTURE_2D, 0, 4, 4, 0, b, GL_TEXTURE_2D, 0, 8, 8, 0, 8, 8, 1);
++    copy(a, GL_TEXTURE_2D, 1, 0, 0, 0, b, GL_TEXTURE_2D, 1, 0, 0, 0, 8, 8, 1);
++    sample("copy", f, b);
++    h_glBindTexture(GL_TEXTURE_2D, b); read_blocks("copy", f, GL_TEXTURE_2D, 2, 1);
++    copy(b, GL_TEXTURE_2D, 0, 8, 8, 0, b, GL_TEXTURE_2D, 0, 0, 0, 0, 8, 8, 1);   // within one texture
++    sample("copy-self", f, b);
++    GLuint c = filled(f, GL_TEXTURE_2D_ARRAY, 16, 16, 3), d = filled(f, GL_TEXTURE_2D_ARRAY, 16, 16, 3);
++    copy(c, GL_TEXTURE_2D_ARRAY, 0, 0, 4, 1, d, GL_TEXTURE_2D_ARRAY, 0, 4, 0, 0, 12, 8, 2);
++    sample("copy-array", f, d);
++    h_glBindTexture(GL_TEXTURE_2D_ARRAY, d); read_blocks("copy-array", f, GL_TEXTURE_2D_ARRAY, 2, 3);
++    // compressed -> uncompressed: a texel takes a block's bytes
++    int wide = F_[f].bytes == 16;
++    GLuint u = new_tex(GL_TEXTURE_2D);
++    h_glTexStorage2D(GL_TEXTURE_2D, 1, wide ? GL_RGBA32UI : GL_RG32UI, 4, 4);
++    copy(a, GL_TEXTURE_2D, 0, 0, 0, 0, u, GL_TEXTURE_2D, 0, 0, 0, 0, 16, 16, 1);
++    h_glFinish();
++    {
++        tex_t *t = make(u);
++        size_t pitch = 4 * (size_t)F_[f].bytes;
++        id<MTLBuffer> out = [g_dev newBufferWithLength:pitch * 4 options:MTLResourceStorageModeShared];
++        id<MTLCommandBuffer> cb = [g_tq commandBuffer];
++        id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++        [e copyFromTexture:t->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1) toBuffer:out destinationOffset:0
++            destinationBytesPerRow:pitch destinationBytesPerImage:pitch * 4];
++        [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        record("copy-to-texels", f, K_BYTES, out.contents, (uint32_t)out.length);
++    }
++    // uncompressed -> compressed: texels written on the GPU's side become blocks
++    GLuint v = new_tex(GL_TEXTURE_2D);
++    h_glTexStorage2D(GL_TEXTURE_2D, 1, wide ? GL_RGBA32UI : GL_RG32UI, 2, 2);
++    uint8_t *texels = blocks(f, 8, 8, 1);
++    h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, wide ? GL_RGBA_INTEGER : GL_RG_INTEGER, GL_UNSIGNED_INT, texels);
++    free(texels);
++    copy(v, GL_TEXTURE_2D, 0, 0, 0, 0, b, GL_TEXTURE_2D, 0, 4, 8, 0, 2, 2, 1);
++    sample("copy-from-texels", f, b);
++    h_glBindTexture(GL_TEXTURE_2D, b); read_blocks("copy-from-texels", f, GL_TEXTURE_2D, 1, 1);
++    GLuint all[] = {a, b, c, d, u, v};
++    h_glDeleteTextures(6, all);
++}
++
++static void run(const char *path) {
++    g_out = fopen(path, "wb");
++    assert(g_out);
++    dev_init();
++    assert(g_dev);
++    g_tq = [g_dev newCommandQueue];
++    static const char *src = "#include <metal_stdlib>\n using namespace metal;\n"
++        "kernel void r2(texture2d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], constant uint2 &p [[buffer(1)]], uint2 g [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) { o[g.y * n.x + g.x] = t.read(g, p.x); }\n"
++        "kernel void ra(texture2d_array<float> t [[texture(0)]], device float4 *o [[buffer(0)]], constant uint2 &p [[buffer(1)]], uint2 g [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) { o[g.y * n.x + g.x] = t.read(g, p.y, p.x); }\n"
++        "kernel void rc(texturecube<float> t [[texture(0)]], device float4 *o [[buffer(0)]], constant uint2 &p [[buffer(1)]], uint2 g [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) { o[g.y * n.x + g.x] = t.read(g, p.y, p.x); }\n"
++        "kernel void r3(texture3d<float> t [[texture(0)]], device float4 *o [[buffer(0)]], constant uint2 &p [[buffer(1)]], uint2 g [[thread_position_in_grid]], uint2 n [[threads_per_grid]]) { o[g.y * n.x + g.x] = t.read(uint3(g, p.y), p.x); }\n";
++    NSError *err = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@(src) options:nil error:&err];
++    assert(lib);
++    const char *names[4] = {"r2", "ra", "rc", "r3"};
++    for (int i = 0; i < 4; i++) { g_read[i] = [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@(names[i])] error:&err]; assert(g_read[i]); }
++    for (int f = 0; f < NF; f++) @autoreleasepool {
++        g_rng = 0x1234567u + (uint32_t)f * 7919u;
++        case_levels(f); case_storage(f); case_array(f); case_cube(f); case_pbo(f); case_volume(f); case_copy(f);
++        assert(h_glGetError() == GL_NO_ERROR);
++    }
++    fclose(g_out);
++}
++
++static double srgb(double v) { return v <= 0.0031308 ? v * 12.92 : 1.055 * pow(v, 1 / 2.4) - 0.055; }
++// The largest difference of two records, in 1/255 steps (bytes), 1/127 (signed), or relative to the value (HDR)
++static double differs(int kind, const uint8_t *a, const uint8_t *b, uint32_t n, int clamp_negative, int approx) {
++    double worst = 0;
++    if (kind == K_BYTES || kind == K_RGBA8) { for (uint32_t i = 0; i < n; i++) { double d = abs(a[i] - b[i]); if (d > worst) worst = d; } return worst; }
++    for (uint32_t i = 0; i < n / 4; i++) {
++        float x, y; memcpy(&x, a + 4 * i, 4); memcpy(&y, b + 4 * i, 4);
++        if (memcmp(&x, &y, 4) == 0) continue;
++        if (approx && i % 4 != 3) {   // a transparent texel: its colour is not the BC block's once transcoded (the transcoder's choice, as the NVN layer's)
++            float ax, ay; memcpy(&ax, a + 4 * (i | 3), 4); memcpy(&ay, b + 4 * (i | 3), 4);
++            if (ax == 0 && ay == 0) continue;
++        }
++        double u = x, v = y, d;
++        if (kind == K_SRGB && i % 4 != 3) { u = srgb(u); v = srgb(v); }
++        if (kind == K_HDR) {
++            if (clamp_negative && u < 0) u = 0;
++            if (isnan(u) && isnan(v)) continue;
++            d = fabs(u - v) / fmax(1.0 / 64, fmax(fabs(u), fabs(v)));
++            if (clamp_negative && u > 65408 && v >= 65408) d = 0;   // RGB9E5's largest value
++        } else d = fabs(u - v) * (kind == K_SNORM ? 127 : 255);
++        if (!(d <= worst)) worst = isnan(d) ? 1e30 : d;
++    }
++    return worst;
++}
++// The records of the run without BC against the run with it. astc: BC1-3 are approximated; rgb9e5: BC6H keeps 9 bits of mantissa, no negative value, one exponent a texel
++static int compare(const char *with, const char *without, int astc, int rgb9e5, const char *label) {
++    FILE *a = fopen(with, "rb"), *b = fopen(without, "rb");
++    assert(a && b);
++    int bad = 0, records = 0;
++    double worst[8] = {0};
++    uint32_t ha[3], hb[3];
++    while (fread(ha, sizeof ha, 1, a) == 1) {
++        assert(fread(hb, sizeof hb, 1, b) == 1 && !memcmp(ha, hb, sizeof ha));
++        char name[128] = {0}, other[128] = {0};
++        assert(fread(name, ha[0], 1, a) == 1 && fread(other, hb[0], 1, b) == 1 && !strcmp(name, other));
++        uint8_t *x = malloc(ha[2]), *y = malloc(ha[2]);
++        assert(fread(x, 1, ha[2], a) == ha[2] && fread(y, 1, ha[2], b) == ha[2]);
++        int kind = (int)ha[1] / 16, cls = (int)ha[1] % 16, approx = astc && cls <= 3 && kind != K_BYTES && kind != K_RGBA8;
++        double d = differs(kind, x, y, ha[2], rgb9e5, approx), max;
++        // decompressed: the GPU's own rounding of the block (BC1-3 up to 3 steps from the decoder's, BC4 / BC5 up to 2.5). ASTC 4x4 has other endpoints and weights
++        if (kind == K_BYTES) max = 0;
++        else if (kind == K_RGBA8) max = 2;
++        else if (kind == K_HDR) max = rgb9e5 ? 1.0 / 128 : 1e-6;
++        else max = approx ? 8 : cls <= 3 ? 3.01 : cls == 4 ? 2.5 : 1.01;
++        // RGB9E5 has one exponent for the three channels: a small channel beside a large one loses its low bits, so only the largest sets the step
++        if (kind == K_HDR && rgb9e5) {
++            d = 0;
++            for (uint32_t i = 0; i + 16 <= ha[2]; i += 16) {
++                float u[3], v[3]; memcpy(u, x + i, 12); memcpy(v, y + i, 12);
++                double peak = 1.0 / 65536, off = 0;
++                for (int k = 0; k < 3; k++) { double p = u[k] < 0 ? 0 : u[k] > 65408 ? 65408 : u[k]; if (p > peak) peak = p; if (fabs(p - v[k]) > off) off = fabs(p - v[k]); }
++                if (off / peak > d) d = off / peak;
++            }
++        }
++        if (approx && d > worst[cls]) worst[cls] = d;
++        if (!(d <= max)) { if (bad++ < 12) fprintf(stderr, "  %s: %s differs by %g (at most %g)\n", label, name, d, max); }
++        records++;
++        free(x); free(y);
++    }
++    assert(fread(hb, 1, 1, b) == 0);
++    fclose(a); fclose(b);
++    printf("t_gl_bc %s: %d records, %d differ", label, records, bad);
++    if (astc) printf(" (ASTC, largest step off: BC1 %.1f, BC2 %.1f, BC3 %.1f)", worst[1], worst[2], worst[3]);
++    printf("\n");
++    return bad != 0 || records < 100;
++}
++
++static int child(const char *self, const char *out, const char *near, const char *no_bc, const char *astc, const char *rgb9e5) {
++    fflush(stdout); fflush(stderr);
++    pid_t p = fork();
++    if (!p) {
++        if (no_bc) setenv("DM_TEST_NO_BC", no_bc, 1); else unsetenv("DM_TEST_NO_BC");
++        if (astc) setenv("DM_NO_BC_ASTC", astc, 1); else unsetenv("DM_NO_BC_ASTC");
++        if (rgb9e5) setenv("DM_BC6H_RGB9E5", rgb9e5, 1); else unsetenv("DM_BC6H_RGB9E5");
++        execl(self, self, out, near, (char *)NULL);
++        _exit(127);
++    }
++    int st = 0; waitpid(p, &st, 0);
++    if (!WIFEXITED(st) || WEXITSTATUS(st)) { fprintf(stderr, "t_gl_bc: the run %s failed (status %#x)\n", out, st); return 1; }
++    return 0;
++}
++
++int main(int argc, char **argv) {
++    @autoreleasepool {
++        if (argc == 3) { g_near = atoi(argv[2]); run(argv[1]); return 0; }
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!dev.supportsBCTextureCompression) { printf("t_gl_bc: this GPU has no BC formats, nothing to compare with\n"); return 0; }
++        char dir[] = "/tmp/t_gl_bc.XXXXXX", bc[64], exact[64], near[64], phone[64];
++        assert(mkdtemp(dir));
++        snprintf(bc, sizeof bc, "%s/bc", dir); snprintf(exact, sizeof exact, "%s/exact", dir); snprintf(near, sizeof near, "%s/near", dir); snprintf(phone, sizeof phone, "%s/phone", dir);
++        int bad = child(argv[0], bc, "0", NULL, NULL, NULL) || child(argv[0], exact, "0", "1", "0", "0") || child(argv[0], near, "1", NULL, NULL, NULL) || child(argv[0], phone, "1", "1", NULL, NULL);
++        if (!bad) bad = compare(bc, exact, 0, 0, "without BC, decompressed") | compare(near, phone, 1, 1, "without BC, as an iPhone");
++        unlink(bc); unlink(exact); unlink(near); unlink(phone); rmdir(dir);
++        if (!bad) printf("t_gl_bc OK\n");
++        return bad;
++    }
++}

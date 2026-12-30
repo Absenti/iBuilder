@@ -991,3 +991,185 @@ fn the_patched_copy_replaces_the_old_one_and_a_module_name_cannot_leave_its_fold
     );
     assert!(is_module_name("main") && is_module_name("subsdk0") && !is_module_name("a/b"));
 }
+
+#[test]
+fn files_that_two_enabled_mods_both_replace_are_listed_by_pair() {
+    let docs = Tmp::new();
+    let tid = "0100000000010000";
+    let game = docs.0.join("games").join(tid);
+    put(&game, "A/romfs/dir/x.bin", "a");
+    put(&game, "A/romfs/y.bin", "a");
+    put(&game, "A/romfs/.hidden", "a");
+    put(&game, "A/aoc/1/z.bin", "a");
+    put(&game, "B/romfs/dir/x.bin", "b");
+    put(&game, "B/romfs/y.bin", "b");
+    put(&game, "B/romfs/.hidden", "b");
+    put(&game, "B/aoc/01/z.bin", "b"); // the same DLC index as A's "1"
+    put(&game, "C/aoc/2/z.bin", "c"); // another DLC
+    put(&game, "C/romfs/y.bin", "c");
+    put(&game, "Off/romfs/y.bin", "off");
+    put(&game, "p:q/romfs/y.bin", "colon"); // the engine never sees this folder
+    fs::write(
+        game.join("mods.tsv"),
+        "mod\tA\t1\nmod\tB\t1\nmod\tC\t1\nmod\tOff\t0\nmod\tp:q\t1\n",
+    )
+    .unwrap();
+    let pair = |winner: &str, loser: &str, count, sample: &str| FileConflict {
+        winner: winner.into(),
+        loser: loser.into(),
+        count,
+        sample: sample.into(),
+    };
+    assert_eq!(
+        file_conflicts(&docs.0, tid).unwrap(),
+        vec![
+            pair("A", "B", 3, "romfs/dir/x.bin"),
+            pair("A", "C", 1, "romfs/y.bin"),
+        ]
+    );
+    // nothing is removed
+    assert!(game.join("mods/B/romfs/y.bin").is_file());
+}
+
+// ---- C2-13-1: a cheat relocated to another build must not keep the old build's jumps ----
+
+/// One function at `at`; `bl` is its call, whose distance differs from one build to the next
+fn cheat_build(bid: &[u8], at: usize, bl: u32) -> Vec<u8> {
+    let func: [u32; 8] = [
+        0xD100_43FF, // +00 sub sp, sp, #0x10
+        0x5280_0021, // +04 mov w1, #1
+        bl,          // +08 bl
+        0x5280_03C0, // +0c mov w0, #30
+        0x5280_0042, // +10 mov w2, #2
+        0x3400_0040, // +14 cbz w0, +8
+        0xA8C1_7BFD, // +18 ldp x29, x30, [sp], #0x10
+        0xD65F_03C0, // +1c ret
+    ];
+    let mut text = vec![0u8; 0x1000];
+    for (i, w) in func.iter().enumerate() {
+        text[at + 4 * i..at + 4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    let ro = vec![0u8; 0x1000];
+    let mut data = vec![0u8; 0x1000];
+    for (i, b) in data[..0x40].iter_mut().enumerate() {
+        *b = 0xA0 + i as u8;
+    }
+    let mut h = vec![0u8; 0x100];
+    h[..4].copy_from_slice(b"NSO0");
+    for (i, (mo, seg)) in [(0u32, &text), (0x1000, &ro), (0x2000, &data)]
+        .into_iter()
+        .enumerate()
+    {
+        let fo = 0x100 + 0x1000 * i as u32;
+        for (k, v) in [fo, mo, seg.len() as u32].into_iter().enumerate() {
+            h[0x10 + i * 0x10 + 4 * k..0x14 + i * 0x10 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        h[0x60 + 4 * i..0x64 + 4 * i].copy_from_slice(&(seg.len() as u32).to_le_bytes());
+    }
+    h[0x40..0x40 + bid.len()].copy_from_slice(bid);
+    [h, text, ro, data].concat()
+}
+
+/// The cheat file of the old build (function at 0x100), as the boot hands it to the new one (function at 0x200)
+fn across_update(cheat: &str) -> String {
+    let docs = Tmp::new();
+    let tid = "0100000000010000";
+    let game = docs.0.join("games").join(tid);
+    let (old, new) = ("1111222233334444", "AAAABBBBCCCCDDDD");
+    let bytes = |s: &str| -> Vec<u8> {
+        (0..8)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    };
+    put(&game, &format!("m/cheats/{old}.txt"), cheat);
+    fs::write(game.join("mods.tsv"), "mod\tm\t1\n").unwrap();
+    fs::write(game.join("build_ids.txt"), format!("main\t{new}\n")).unwrap();
+    fs::create_dir_all(game.join("mods-ref")).unwrap();
+    for (bid, at, bl) in [(old, 0x100, 0x9400_0100), (new, 0x200, 0x9400_0200)] {
+        fs::write(
+            game.join("mods-ref").join(format!("{bid}.bin")),
+            cheat_build(&bytes(bid), at, bl),
+        )
+        .unwrap();
+    }
+    apply_boot(&docs.0, tid, &mut |_| {}, &mut BTreeMap::new()).unwrap();
+    fs::read_to_string(game.join("cheats-run").join(format!("{new}.txt")))
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
+}
+
+#[test]
+fn a_relocated_cheat_restores_the_new_builds_original_word() {
+    assert_eq!(
+        across_update("[On]\n04000000 00000108 D503201F\n[Off]\n04000000 00000108 94000100\n"),
+        "[On]\n04000000 00000208 D503201F\n[Off]\n04000000 00000208 94000200"
+    );
+    // 8 bytes: the high word (the mov at +0c) first, then the low one (the bl at +08)
+    assert_eq!(
+        across_update("[Off8]\n08000000 00000108 528003C0 94000100\n"),
+        "[Off8]\n08000000 00000208 528003C0 94000200"
+    );
+    // a comparison with the original word ("check before writing")
+    assert_eq!(
+        across_update("[If]\n14000000 00000108 94000100\n04000000 00000108 D503201F\n20000000\n"),
+        "[If]\n14000000 00000208 94000200\n04000000 00000208 D503201F\n20000000"
+    );
+    // 2 bytes: the low half of the original call
+    assert_eq!(
+        across_update("[Half]\n02000000 00000108 00000100\n"),
+        "[Half]\n02000000 00000208 00000200"
+    );
+}
+
+#[test]
+fn a_relocated_cheat_that_would_keep_an_old_distance_is_set_aside() {
+    for (what, line) in [
+        ("bl", "04000000 0000010C 94000400"),
+        ("far b", "04000000 0000010C 14000400"),
+        ("far b.cond", "04000000 0000010C 54004000"),
+        ("far cbz", "04000000 0000010C 34004000"),
+        ("far tbz", "04000000 0000010C 36004000"),
+        ("adr", "04000000 0000010C 10000040"),
+        ("adrp", "04000000 0000010C 90000040"),
+        ("ldr literal", "04000000 0000010C 58000040"),
+        ("short b past the ret", "04000000 0000010C 14000005"),
+        ("8 bytes, bl high", "08000000 0000010C 94000400 D503201F"),
+        ("8 bytes, bl low", "08000000 0000010C D503201F 94000400"),
+        ("1 byte into a bl", "01000000 00000108 00000077"),
+        ("compare with another bl", "14000000 00000108 94000400"),
+    ] {
+        let got = across_update(&format!("[X]\n{line}\n[Ok]\n04000000 0000010C D503201F\n"));
+        assert_eq!(got, "[Ok]\n04000000 0000020C D503201F", "{what}");
+    }
+}
+
+#[test]
+fn a_relocated_cheat_keeps_short_jumps_and_data() {
+    for (what, value) in [
+        ("b", "14000002"),
+        ("b.cond", "54000040"),
+        ("cbz", "34000040"),
+    ] {
+        assert_eq!(
+            across_update(&format!("[J]\n04000000 0000010C {value}\n")),
+            format!("[J]\n04000000 0000020C {value}"),
+            "{what}"
+        );
+    }
+    // a constant of .data that reads like a jump stays as it is
+    assert_eq!(
+        across_update("[D]\n04000000 00002010 14000400\n"),
+        "[D]\n04000000 00002010 14000400"
+    );
+}
+
+#[test]
+fn a_master_code_set_aside_takes_its_whole_file_with_it() {
+    assert_eq!(
+        across_update(
+            "{Master}\n04000000 0000010C 94000400\n[Other]\n04000000 0000010C D503201F\n"
+        ),
+        ""
+    );
+}

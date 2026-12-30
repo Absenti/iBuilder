@@ -368,6 +368,51 @@ fn an_export_without_shaders_leaves_the_library_out_and_keeps_its_small_tables()
     assert!(rep.sizes.total + lib <= p_with.sizes.total + 200);
 }
 
+/// The game's seed list is downloaded, and an exported app downloads nothing: the one this app holds goes with a library (or its tables) that has none of its own.
+#[test]
+fn the_downloaded_seed_list_travels_with_a_library_that_lacks_it() {
+    let list = "S\taa_b\t0\n";
+    for (own, shaders, carried) in [
+        ("G\tv\tg\n", true, true),
+        ("G\tv\tg\n", false, true),
+        ("R\t00\n", true, false),
+    ] {
+        let f = fixture(&format!("seed-list-{shaders}-{carried}"), "sparse");
+        add_pack_tables(&f);
+        write(f.pack.join("pso_manifest.tsv"), own);
+        write(
+            f.docs
+                .join("seed-lists")
+                .join(TID)
+                .join("pso_manifest.tsv.gz"),
+            list,
+        );
+        let p = plan(&request(&f, shaders)).unwrap();
+        let rep = run(&request(&f, shaders)).unwrap();
+        assert_eq!(rep.sizes, p.sizes);
+        let z = Zip::open(&rep.ipa);
+        let at = if shaders { "pack" } else { "shader-tables" };
+        let name = format!("{APP}ExportedGame/{at}/pso_manifest.tsv.gz");
+        assert_eq!(z.entries.contains_key(&name), carried, "{at}, {own:?}");
+        if carried {
+            assert_eq!(z.read(&name), list.as_bytes());
+        }
+    }
+}
+
+/// The licence texts are files of the app's bundle: an exported game carries them all, unchanged.
+#[test]
+fn the_licences_travel_with_the_exported_game() {
+    let f = fixture("licences", "sparse");
+    for n in ["components.tsv", "openssl.txt", "NOTICE.md"] {
+        write(f.app.join("Licenses").join(n), n);
+    }
+    let z = Zip::open(&run(&request(&f, false)).unwrap().ipa);
+    for n in ["components.tsv", "openssl.txt", "NOTICE.md"] {
+        assert_eq!(z.read(&format!("{APP}Licenses/{n}")), n.as_bytes());
+    }
+}
+
 #[test]
 fn an_export_without_shaders_does_not_need_a_library_on_disk() {
     let f = fixture("no-shaders-no-lib", "sparse");

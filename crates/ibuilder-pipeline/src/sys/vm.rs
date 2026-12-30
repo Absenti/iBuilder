@@ -1,18 +1,16 @@
-//! The address space, and the guest block taken before the app's own loading fragments it (DECISIONS traps 22, 24, 25, 27). Port of `as_census`, `as_profile_hex`,
-//! `gameapp_as_reserve`, `as_reserve_block`, `gameapp_address_space` of `gameapp_shim.c`.
+//! The address space, and the guest block taken before the app's own loading fragments it (DECISIONS traps 22, 24, 25, 27).
 //!
-//! An iPhone gives a process under 450 GB of address space and the system itself reserves almost all of it before `main()` runs (measured 2026-11-17: 445.94 GB in use, of which 385.0 GB is
-//! one VM_MEMORY_GUARD region and 54.8 GB an untagged one; 4.02 GB free in gaps of 2.96, 0.58 and 0.28 GB). The engine asks for ONE contiguous block (the profile's `mem_reserve`, 5 GB) when
-//! the guest reaches `nnosInitialize`, and by then this app has loaded the runtime and the 195 MB framework, so no 5 GB hole is left: `die("reserve guest AS")`. So the block is taken at the
-//! earliest point this app controls (a Mach-O initializer: `ibuilder-ffi`'s `__mod_init_func`) and the engine is told where it is: `DM_AS_AT`, mapped `MAP_FIXED` over this reservation
-//! (paches/0006). Nothing is committed -- PROT_NONE costs address space only, no memory, no jetsam.
+//! iOS reserves almost all of a process's address space before `main()` runs (measured: 4.02 GB free, in gaps of 2.96, 0.58 and 0.28 GB). The engine asks for
+//! ONE contiguous block (the profile's `mem_reserve`, 5 GB) when the guest reaches `nnosInitialize`, and by then the runtime and the framework have left no
+//! such hole. So the block is taken at the earliest point this app controls (a Mach-O initializer: `ibuilder-ffi`'s `__mod_init_func`) and the engine is told
+//! where it is: `DM_AS_AT`, mapped `MAP_FIXED` over this reservation. PROT_NONE costs address space only, no memory, no jetsam.
 //!
-//! Only a launch that BOOTS takes it, and only below a ceiling of 5 GiB (above it the engine keeps the guest pool in sparse files and a 5 GB block would only take the room the framework
-//! needs to dlopen). At a low ceiling the block goes right AFTER the framework is dlopen'd (trap 25: framework first, block immediately after).
+//! Only a launch that BOOTS takes it, and only below a ceiling of 5 GiB (above it the engine keeps the guest pool in sparse files and the block would only take
+//! the room the dlopen needs). At a low ceiling the block goes right AFTER the framework is dlopen'd (trap 25).
 //!
-//! A block in one piece is not always possible. Super Mario Sunshine asks for 5.75 GB; an iPhone 15 Pro in LiveContainer had 5.17 GB after the dlopen, so the block lost its end, where the
-//! game maps the GameCube's locked cache, and the game stopped by itself. Such a game reserves far more of its alias region than it maps: its profile names the parts it never maps
-//! (`mem_alias_holes`), and the block is then laid out in pieces ([`SplitPlan`]): those parts are left to the system, and the heap and stack regions go inside one of them.
+//! A block in one piece is not always possible (Super Mario Sunshine asks for 5.75 GB; LiveContainer leaves 5.17 GB after the dlopen). A game that reserves far
+//! more alias region than it maps names in its profile the parts it never maps (`mem_alias_holes`), and the block is then laid out in pieces ([`SplitPlan`]):
+//! those parts are left to the system, and the heap and stack regions go inside one of them.
 
 use crate::env::Env;
 use crate::tsv::profile_hex;
@@ -213,11 +211,6 @@ fn early() -> std::sync::MutexGuard<'static, Vec<(usize, usize)>> {
     EARLY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The first range held for the boot (the whole block when it is in one piece).
-pub fn early_block() -> Option<(usize, usize)> {
-    early().first().copied()
-}
-
 /// How the block is sized, from the profile and the environment (pure: the part of `as_reserve_block` worth testing).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReservePlan {
@@ -241,10 +234,10 @@ const PROVEN_BLOCK: usize = 0x1_4000_0000;
 /// What a block that hit the address-space wall gives back by default: one NVN virtual pool's own range on iOS (hle_nvn.c vpool_reserve, 1 GB) for Metal and the GPU.
 pub const DEFAULT_HEADROOM: usize = 0x4000_0000;
 
-/// A block that ran into the wall (`took < plan.want`) took the whole hole iOS grants without the entitlements, and left the GPU nothing: Plants vs. Zombies in LiveContainer took 6.00 GB
-/// of the 7.2 GB free, then « virtual pool: cannot reserve 0x40000000 (errno 12) » and Metal stopped in libCoreFSCache with 369 MiB left. For a virtual-address-memory game the engine
-/// tells the game the console's alias size anyway (0660) and only real mappings need the block, so give `DM_AS_HEADROOM` (default 1 GB) back, never under the 5 GB proven block or the
-/// floor. Other games keep the whole block: their alias size is what the game is told. Returns the size to keep.
+/// A block that ran into the wall (`took < plan.want`) took the whole hole iOS grants without the entitlements, and left the GPU nothing (Plants vs. Zombies in
+/// LiveContainer: « virtual pool: cannot reserve 0x40000000 (errno 12) »). For a virtual-address-memory game the engine tells the game the console's alias size
+/// anyway (0660), so `DM_AS_HEADROOM` (default 1 GB) is given back, never under the 5 GB proven block or the floor. Other games keep the whole block. Returns
+/// the size to keep.
 pub fn keep_after_wall(plan: &ReservePlan, took: usize, env: &dyn Env) -> usize {
     let headroom = headroom_setting(
         env.get("DM_ALIAS_OVERCOMMIT").as_deref(),
@@ -605,11 +598,11 @@ pub struct Reserved {
     pub split: bool,
 }
 
-/// `as_reserve_block`: take the block (shrinking in 128 MB steps down to `floor`), set `DM_AS_AT` (and `DM_ALIAS_SIZE` when it landed short) in the real process environment and say what
-/// happened, with the census after. `say` receives the `[gameapp] as-...` lines.
+/// Takes the block (shrinking in 128 MB steps down to `floor`), sets `DM_AS_AT` (and `DM_ALIAS_SIZE` when it landed short) in the real process environment and
+/// says what happened through `say`, with the census after.
 ///
-/// A profile that names the holes of its alias region gets a block in pieces instead, unless the whole block fits and leaves the GPU a range of 1 GB: then nothing changes for it either.
-/// `holes`: the loaded host can lay such a block out. One that cannot would read `DM_AS_AT` alone and map its block in one piece there, over memory this function did not hold.
+/// A profile that names the holes of its alias region gets a block in pieces instead, unless the whole block fits and leaves the GPU a range of 1 GB. `holes`:
+/// the loaded host can lay such a block out. One that cannot would map its block in one piece at `DM_AS_AT`, over memory this function did not hold.
 pub fn reserve_block(
     profile: &Path,
     env: &dyn Env,
@@ -753,11 +746,9 @@ fn next_size(size: usize, plan: &ReservePlan) -> usize {
     }
 }
 
-/// Why the game must not boot in this process, which built one before (its address space is in pieces), when `reserve_block` left it less than a new process has: `took` is smaller than
-/// what the profile asks (a virtual-address-memory game is told the console's size anyway: the phone-proven 5 GB do), or the largest hole left (`hole`) is under the 1 GB Metal and
-/// one NVN virtual pool need. Horizon Chase 2, built then played in the same session: 4.88 GB instead of 5, 0.26 GB left, a crash; the same build in a new process ran (C-1.8).
-///
-/// A block with holes has every region whole, and what it leaves is the holes: it only needs [`SPLIT_HEADROOM`] in one piece beside it.
+/// Why the game must not boot in this process, which built one before (its address space is in pieces): `took` is smaller than what the profile asks (for a
+/// virtual-address-memory game, than the phone-proven 5 GB), or the largest hole left (`hole`) is under the 1 GB Metal and one NVN virtual pool need. A block
+/// with holes has every region whole: it only needs [`SPLIT_HEADROOM`] in one piece beside it.
 pub fn needs_new_process(
     plan: &ReservePlan,
     took: Option<Reserved>,
@@ -809,9 +800,9 @@ pub fn flat_is_arm32(flat: &Path) -> bool {
         .any(|l| l.split_whitespace().skip(1).eq(["ARCH", "32"]))
 }
 
-/// Holds the addresses the guest needs, before anything else of the boot takes them: [`reserve_block`]; for a 32-bit game nothing, the engine maps its window itself, and the block kept it out
-/// (« FATAL arm32: cannot reserve 4 GiB », New Super Mario Bros. U Deluxe in LiveContainer). `flat`: the program's rewritten modules. Returns why the game must not boot in a process that
-/// built one before ([`needs_new_process`]), or `None`.
+/// Holds the addresses the guest needs, before anything else of the boot takes them: [`reserve_block`]; for a 32-bit game nothing, the engine maps its window
+/// itself and the block kept it out (New Super Mario Bros. U Deluxe in LiveContainer). `flat`: the program's rewritten modules. Returns why the game must not
+/// boot in a process that built one before ([`needs_new_process`]), or `None`.
 pub fn reserve_for_guest(
     flat: &Path,
     profile: &Path,
@@ -1068,10 +1059,10 @@ mod tests {
             "{:?}",
             lines.lock().unwrap()
         );
-        assert_eq!(early_block(), Some((addr, size)));
+        assert_eq!(*early(), [(addr, size)]);
         // the block is address space only: it is released here so the test leaves the process as it found it
         release_block();
-        assert_eq!(early_block(), None);
+        assert!(early().is_empty());
         release_block(); // nothing held: nothing unmapped
     }
 
@@ -1086,7 +1077,7 @@ mod tests {
         let boot = || {
             let env = MapEnv::new();
             reserve_for_guest(&flat, &p, &env, true, &|_| {});
-            let held = (env.get("DM_AS_AT").is_some(), early_block().is_some());
+            let held = (env.get("DM_AS_AT").is_some(), !early().is_empty());
             release_block();
             held
         };

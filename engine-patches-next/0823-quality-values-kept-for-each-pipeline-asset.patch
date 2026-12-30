@@ -1,0 +1,80 @@
+# iBuilderNX (Claude) 2026-12-24: « Qualité du jeu » keeps what each of the game's pipeline assets held, so one is never given another's lower value back; the log no longer says that a load's frames wait for the screen again when they only stay free for another reason
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -4332,7 +4332,7 @@ static void load_pace_present(const win_t *o, uint64_t draws) {   // once a pres
+     if (f == LOAD_SCREEN && !atomic_load(&g_load_since)) { mtl_load_free_set(0); f = 0; }   // taken back meanwhile (nvn_load_signal)
+     if (f == was) return;
+     static const char *const why[] = {"it is over", "the time limit", "it draws a scene", "a movie plays", "the device is hot", "the load needs the processor"};
+-    if (was && nlog <= 40) LOG("[nvn] load: the frames wait for the screen again (%s): %llu frames in %.2f s%s", why[f ? 0 : s.why], (unsigned long long)(g_frame - p0), (now - t0) / 1e9, nlog == 40 ? "; further loads are not written" : "");
++    if (was && !f && nlog <= 40) LOG("[nvn] load: the frames wait for the screen again (%s): %llu frames in %.2f s%s", why[s.why], (unsigned long long)(g_frame - p0), (now - t0) / 1e9, nlog == 40 ? "; further loads are not written" : "");
+     if (f && nlog++ < 40) LOG("[nvn] load: the frames no longer wait for the screen: %s (frame %llu, interval %d; at most %d times the game's rate, %d s; DM_LOAD_PACE=0 turns this off)",
+                               f == LOAD_SCREEN ? "the game shows a loading screen" : "the game set present interval 0 and makes its pipelines", (unsigned long long)g_frame, o->interval, LOAD_PACE_FASTER, f == LOAD_SCREEN ? LOAD_SCREEN_S : LOAD_WARM_S);
+     was = f; t0 = now; p0 = g_frame;   // the frame count: a game that makes its window again starts its presents over
+diff --git a/dm/host/hle_gamequality.c b/dm/host/hle_gamequality.c
+--- a/dm/host/hle_gamequality.c
++++ b/dm/host/hle_gamequality.c
+@@ -24,7 +24,7 @@ static _Atomic(const char *) g_reason;           // what the last change was for
+ static gq_gov g_gov;
+ static struct { char name[48]; uint64_t off; } g_row[24]; static int g_nrow;
+ static uint8_t *g_base; static int g_unity; static uint64_t g_sink;
+-static gq_val g_ue[GQ_N(GQ_UE)], g_lod, g_urp[GQ_N(GQ_URP)]; static struct { int have, aa, method; } g_fxaa;
++static gq_val g_ue[GQ_N(GQ_UE)], g_lod; static struct { int have, aa, method; } g_fxaa;
+ static int g_nlog;
+ static uint64_t g_poll_next, g_t0, g_last; static int g_poll_gen = -1, g_n; static double g_gap;
+ 
+@@ -87,6 +87,13 @@ static int cstr(uint64_t a, char *o, size_t n) { for (size_t k = 0; k + 1 < n; k
+ // The pipeline's asset: the managed object itself (up to 2023), or a handle that points at it (Unity 6). Its class holds the name at +0x10 and, at an offset that moves between versions,
+ // the table of its fields: 32 bytes each, {name, type, class, offset, token}, recognised by the class pointer every entry carries
+ static uint64_t g_urp_class; static int32_t g_urp_off[GQ_N(GQ_URP)];
++// What each asset held: a game may have one for the handheld mode and one for the dock, and what one was raised to can be the other's own value
++static struct { uint64_t o, seen; gq_val v[GQ_N(GQ_URP)]; } g_urp[8]; static uint64_t g_urp_seen;
++static gq_val *urp_vals(uint64_t o) {
++    int at = 0; for (int i = 0; i < GQ_N(g_urp); i++) { if (g_urp[i].o == o) { at = i; break; } if (g_urp[i].seen < g_urp[at].seen) at = i; }
++    if (g_urp[at].o != o) { memset(&g_urp[at], 0, sizeof g_urp[at]); g_urp[at].o = o; }   // the one not seen for longest gives its place
++    g_urp[at].seen = ++g_urp_seen; return g_urp[at].v;
++}
+ static uint64_t urp_asset(void) {
+     uint64_t f = row("render_pipeline"), v, k, s; char n[64]; if (!f) return 0;
+     v = ((uint64_t (*)(void))(uintptr_t)(g_base + f))();
+@@ -114,11 +121,11 @@ static void unity(int level) {
+         double cur = ((float (*)(void))(uintptr_t)(g_base + get))(), to = gq_track(&g_lod, &GQ_UNITY_LOD, cur, level);
+         if (g_lod.changed) { ((void (*)(float))(uintptr_t)(g_base + set))((float)to); note(GQ_UNITY_LOD.name, cur, to); }
+     }
+-    uint64_t o = urp_asset();
++    uint64_t o = urp_asset(); gq_val *v = o ? urp_vals(o) : NULL;
+     for (int i = 0; o && i < GQ_N(GQ_URP); i++) {
+         const gq_row *r = &GQ_URP[i]; uint32_t u; if (!g_urp_off[i] || !rd(o + (uint64_t)g_urp_off[i], &u, 4)) continue;
+-        double cur = value(u, r->is_float), to = gq_track(&g_urp[i], r, cur, level);
+-        if (g_urp[i].changed) { wr32(o + (uint64_t)g_urp_off[i], bits(to, r->is_float)); note(r->name, cur, to); }
++        double cur = value(u, r->is_float), to = gq_track(&v[i], r, cur, level);
++        if (v[i].changed) { wr32(o + (uint64_t)g_urp_off[i], bits(to, r->is_float)); note(r->name, cur, to); }
+     }
+ }
+ 
+diff --git a/dm/host/tests/t_gamequality.c b/dm/host/tests/t_gamequality.c
+--- a/dm/host/tests/t_gamequality.c
++++ b/dm/host/tests/t_gamequality.c
+@@ -82,9 +82,9 @@ static float getf(const int32_t *v) { float f; memcpy(&f, v, 4); assert(v[0] ==
+ static float u_lod = 1; static float lod_get(void) { return u_lod; } static void lod_set(float f) { u_lod = f; }
+ typedef struct { const char *name; void *type, *klass; int32_t off; uint32_t token; } field;
+ static struct { void *image, *gc; const char *name, *space; void *more[12]; field *fields; void *rest[8]; } klass = {0, 0, "UniversalRenderPipelineAsset", "UnityEngine.Rendering.Universal", {0}, NULL, {0}};
+-static struct { void *klass, *monitor; int32_t pad[4], msaa, res; float dist; } asset = {&klass, 0, {0}, 1, 1024, 25};
++static struct { void *klass, *monitor; int32_t pad[4], msaa, res; float dist; } asset = {&klass, 0, {0}, 1, 1024, 25}, docked = {&klass, 0, {0}, 4, 4096, 25}, *shown = &asset;   // the game has one for each mode
+ static field fields[] = {{"m_Renderers", 0, &klass, 0x10, 0}, {"m_MSAA", 0, &klass, 0x20, 0}, {"m_MainLightShadowmapResolution", 0, &klass, 0x24, 0}, {"m_ShadowDistance", 0, &klass, 0x28, 0}, {0}};
+-static void *handle = &asset; static int by_handle; static void *pipeline(void) { return by_handle ? (void *)&handle : (void *)&asset; }
++static void *handle = &asset; static int by_handle; static void *pipeline(void) { handle = shown; return by_handle ? (void *)&handle : (void *)shown; }
+ 
+ static void fixups(const char *dir, const char *rows) {
+     char p[600]; snprintf(p, sizeof p, "%s/main.fixups.tsv", dir); FILE *f = fopen(p, "w"); assert(f);
+@@ -124,6 +124,10 @@ static void game(int which, const char *dir) {
+     assert(u_lod == 3 && asset.msaa == 4 && asset.res == 4096 && asset.dist == 37.5f);
+     t_hot = 2; play(2, 5); assert(u_lod == 1 && asset.msaa == 1 && asset.res == 1024 && asset.dist == 25);
+     t_hot = -1; setenv("DM_GAME_QUALITY", "1", 1); play(3, 5); assert(u_lod == 2 && asset.msaa == 1 && asset.res == 2048 && asset.dist == 25);
++    setenv("DM_GAME_QUALITY", "2", 1); play(3, 5); assert(asset.res == 4096 && asset.msaa == 4);
++    shown = &docked; play(3, 5); assert(docked.res == 4096 && docked.msaa == 4 && docked.dist == 37.5f);   // its own values are what the other was raised to
++    t_hot = 2; play(2, 5); assert(docked.res == 4096 && docked.msaa == 4 && docked.dist == 25);             // the level goes back: they stay its own
++    shown = &asset; play(2, 5); assert(asset.res == 1024 && asset.msaa == 1 && asset.dist == 25); t_hot = -1; setenv("DM_GAME_QUALITY", "1", 1);   // and the first one's come back with it
+     if (which == 5) return;
+     dm_game_quality_teardown(); u_lod = 1; klass.name = "HDRenderPipelineAsset"; asset.res = 1024; dm_game_quality_arm(); play(3, 5); assert(u_lod == 2 && asset.res == 1024);   // another pipeline: only lodBias
+ }

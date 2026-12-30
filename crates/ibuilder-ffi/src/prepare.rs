@@ -1,27 +1,19 @@
-//! `ibuilder_prepare_*`: « Préparer les shaders » (docs/SHADERS-PREPARE.md). Additive: nothing here changes an existing entry point.
+//! `ibuilder_prepare_*`: « Préparer les shaders » (docs/SHADERS-PREPARE.md; contract: `ibuilder.h`). The logic is `ibuilder_pipeline::prepare`; this file is
+//! the C seam.
 //!
-//! The logic is `ibuilder_pipeline::prepare` (the plan, the order, the state file, the workers); this file is the C seam. The compile itself stays on the app's side: a game's Metal libraries are
-//! compiled by a callback the app registers (`ibuilder_prepare_set_compiler`, Metal's `makeLibrary(source:options:)` with the options the engine uses: engine-patches-next/0548 pins them), because
-//! the engine host is never loaded into the app just for this (two images of the host in one process would shadow the framework the player boots later).
-//!
-//! * `ibuilder_prepare_plan`      what a run would do for a game, without compiling: JSON `{title, chain, total, in_pack, groups{played,seen,seed,learned,rest}, pipelines, prepared, done_cap_mib, start{total, done_cap_mib}, huge_skipped, huge_skipped_mib, huge_named, nothing}`.
-//! * `ibuilder_prepare_start`     one run at a time: workers at a QoS (0 background, 1 utility, 2 default), `cap` distinct libraries at most, resumable. Refused while a game runs in this process.
-//! * `ibuilder_prepare_state`     JSON `{state: idle|running|paused|done|cancelled|failed, title, total, done, compiled, hit, skipped, failed, ms, elapsed, pipelines, groups, workers, message, compiler, log[]}`.
-//! * `ibuilder_prepare_pause` / `_cancel` / `_set_workers` / `_set_heat` / `_set_cooling` / `_set_heat_pause`: live controls (heat: the thermal state 0..3 and Low performance, as the app reads them every few seconds; the thermal state only counts while `heat_pause` is on, which it is not by default).
-//! * `ibuilder_prepare_boot_head` the libraries the engine's boot head needs (the head of the prewarm lists, the compute kernels played and seen), to compile again just before the game starts: JSON `{lines, missing, nothing, items[{n, p, o, s}]}` (name, file, offset or null, size).
-//! * `ibuilder_prepare_stamp`     the stamp the other entries take (`prepare::stamp`: OS version, engine, compile-options revision; never the app build nor a path).
-//! * `ibuilder_prepare_clear`     forgets a finished run (state goes back to idle); `ibuilder_prepare_reset` forgets a game's rows (`prepare.tsv`).
+//! The compile itself stays on the app's side: a callback it registers (`ibuilder_prepare_set_compiler`, Metal's `makeLibrary(source:options:)` with the
+//! engine's options: engine-patches-next/0548 pins them). The engine host is never loaded into the app just for this: two images of the host in one process
+//! would shadow the framework the player boots later.
 
 use ibuilder_pipeline::prepare::{self, Compiler, Config, Job};
 use ibuilder_pipeline::sys::qos::WorkerClass;
 use serde_json::json;
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{E_BAD_ARG, E_BUSY, E_PANIC, cstr, fill, guard, set_error};
+use super::{E_BAD_ARG, E_BUSY, E_IO, E_PANIC, cstr, fill, guard, set_error};
 
 /// The preparation cannot start: no compile function registered, nothing to prepare, or a game runs. The reason, in French, is in `ibuilder_last_error()`.
 pub const E_PREPARE: c_int = -10;
@@ -117,9 +109,6 @@ pub unsafe extern "C" fn ibuilder_prepare_set_compiler(
 }
 
 static LIVE_THERMAL_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static LIVE_HEAT_STATE: AtomicI32 = AtomicI32::new(0);
-static LIVE_LOW_PERF: AtomicBool = AtomicBool::new(false);
-static LIVE_COOLING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn set_live_prep_thermal_path(path: PathBuf) {
     *LIVE_THERMAL_PATH.lock().unwrap() = Some(path);
@@ -162,13 +151,8 @@ fn install_live_prep_hook() {
                                 .map(ibuilder_pipeline::thermal::read_thermal)
                                 .unwrap_or((0, false));
                         }
-                        let heat_state = LIVE_HEAT_STATE.load(Ordering::Relaxed).clamp(0, 3) as u8;
-                        let thermal_state = cached_thermal.0.max(heat_state);
-                        let low_perf = cached_thermal.1 || LIVE_LOW_PERF.load(Ordering::Relaxed);
-                        let gentle = LIVE_COOLING.load(Ordering::Relaxed)
-                            || ibuilder_pipeline::env::rust_option("IBUILDER_BUILD_GENTLE")
-                                .as_deref()
-                                == Some("1");
+                        let (thermal_state, low_perf) = cached_thermal;
+                        let gentle = ibuilder_pipeline::sys::qos::gentle_build();
                         let stop = ibuilder_pipeline::stop::requested();
                         let avail = super::ibuilder_available_bytes();
                         if live_prep_should_skip(stop, avail, thermal_state, low_perf, gentle) {
@@ -244,8 +228,9 @@ pub unsafe extern "C" fn ibuilder_prepare_plan(
         let p = prepare::plan(Path::new(&docs), Path::new(&root), &tid, &chain);
         let (prepared, done_cap, start_done) = if p.nothing.is_none() {
             (
-                prepare::prepared_count_in(
+                prepare::prepared_count_for_pack(
                     Path::new(&docs),
+                    &p.pack,
                     &tid,
                     &chain,
                     size_level != 0,
@@ -273,11 +258,9 @@ pub unsafe extern "C" fn ibuilder_prepare_plan(
     })
 }
 
-/// Starts the preparation of `title_id`: 0, `IBUILDER_E_BUSY` (a run is under way, or a game runs in this process), `IBUILDER_E_PREPARE` (no compile function, nothing to prepare: the reason is in
-/// `ibuilder_last_error()`), `IBUILDER_E_BAD_ARG`. `cap`: libraries at most (0: no limit). `cap_mib`: MiB of source at most (0: the default, 700: Metal's compile cache is a ring of about
-/// 1 GiB per app and the game compiles some libraries itself; `i32::MAX`: no limit in practice). The run keeps the most important libraries that fit and compiles them from the least to the most important (the start of the game last). `workers`: 1..8 (0: 2). `qos`: 0 background, 1 utility, 2 default. `flags` bit 0: compile for
-/// size (the engine's `DM_MTL_OPT_SIZE`, on by default), bit 4 (16): scope « Début du jeu » (only the `played` and `seen` groups; refused with `IBUILDER_E_PREPARE` when the game has neither), bit 5 (32): « Mode doux » (one worker at most, the caller's low QoS), bit 6 (64): « Pause quand l'iPhone chauffe » (without it the thermal state never pauses nor reduces the run). A finished
-/// run is replaced.
+/// Starts the preparation of `title_id` (contract: `ibuilder.h`). `cap_mib` 0 is 700 MiB of source: Metal's compile cache is a ring of about 1 GiB per app and
+/// the game compiles some libraries itself. `flags` bit 0: compile for size, bit 4: scope « Début du jeu », bit 5: « Mode doux », bit 6: « Pause quand l'iPhone
+/// chauffe ». A finished run is replaced.
 ///
 /// # Safety
 /// Every string is NUL-terminated.
@@ -416,20 +399,13 @@ pub extern "C" fn ibuilder_prepare_set_workers(n: c_int) {
 /// cools. With it off (the default) the thermal state changes nothing. Low performance: one worker either way.
 #[unsafe(no_mangle)]
 pub extern "C" fn ibuilder_prepare_set_heat(state: c_int, low_performance: c_int) {
-    guard((), || {
-        LIVE_HEAT_STATE.store(state, Ordering::Relaxed);
-        LIVE_LOW_PERF.store(low_performance != 0, Ordering::Relaxed);
-        with_job(|j| j.set_heat(state, low_performance != 0));
-    })
+    guard((), || with_job(|j| j.set_heat(state, low_performance != 0)))
 }
 
 /// The « Mode doux » live (also given at start by `flags` bit 5): one worker at most. Whether heat pauses it is `ibuilder_prepare_set_heat_pause`.
 #[unsafe(no_mangle)]
 pub extern "C" fn ibuilder_prepare_set_cooling(on: c_int) {
-    guard((), || {
-        LIVE_COOLING.store(on != 0, Ordering::Relaxed);
-        with_job(|j| j.set_cooling(on != 0));
-    })
+    guard((), || with_job(|j| j.set_cooling(on != 0)))
 }
 
 /// « Pause quand l'iPhone chauffe », live (also given at start by `flags` bit 6; off by default: the user's choice). On: thermal fair runs one worker, serious or worse none until the phone has cooled
@@ -439,11 +415,9 @@ pub extern "C" fn ibuilder_prepare_set_heat_pause(on: c_int) {
     guard((), || with_job(|j| j.set_heat_pause(on != 0)))
 }
 
-/// The libraries the engine's boot head needs, as JSON `{"lines": n, "missing": n, "nothing": null | "why", "items": [{"n": name, "p": file, "o": offset | null, "s": size}]}`: the head of this game's prewarm
-/// lists (this device's `pso_user.tsv`, then the seed with `shader_seen.tsv` first), its length mirroring `DM_PSO_PREPARE_PERCENT`, plus the compute kernels played and seen, each library with its side
-/// libraries. The app compiles them again, in this process, before it hands over to the engine: the ones the system's compile cache still holds come back in about a millisecond, the evicted ones
-/// are built under a visible bar instead of behind a black screen. `p` is the file to read (the pack's library image or a loose file), `o` the offset of the source in it (null: the whole file) and `s` its size.
-/// Returns the length the JSON needs.
+/// The libraries the engine's boot head needs, as JSON (contract: `ibuilder.h`): the head of this game's prewarm lists plus the compute kernels played and
+/// seen, each library with its side libraries. The app compiles them again, in this process, before it hands over to the engine: those the system's compile
+/// cache still holds come back at once, the evicted ones are built under a visible bar instead of behind a black screen. Returns the length the JSON needs.
 ///
 /// # Safety
 /// Every string is NUL-terminated; `buf` is NULL or valid for `cap` bytes.
@@ -479,6 +453,7 @@ pub unsafe extern "C" fn ibuilder_prepare_boot_head(
                     "p": it.path.to_string_lossy(),
                     "o": it.span.map(|(off, _)| off),
                     "s": it.size,
+                    "z": it.span.map(|(_, stored)| stored).filter(|n| *n != it.size),
                 })
             })
             .collect();
@@ -486,6 +461,39 @@ pub unsafe extern "C" fn ibuilder_prepare_boot_head(
             json!({"lines": h.lines, "missing": h.missing, "nothing": h.nothing, "items": items});
         // SAFETY: `buf` is valid for `cap` bytes by contract.
         unsafe { fill(buf, cap, &v.to_string()) }
+    })
+}
+
+/// The Metal source stored as the `len` bytes at `stored` of a library image (`ibuilder_prepare_boot_head`'s `o` and `z`): written to `out`, its length returned. A compressed library keeps its
+/// sources as LZ4 records, which Metal cannot read; bytes that are none are given back as they are. `IBUILDER_E_BAD_ARG` (NULL, or `cap` too small), `IBUILDER_E_IO` (a damaged record).
+///
+/// # Safety
+/// `stored` is valid for `len` bytes and `out` for `cap`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_prepare_source(
+    stored: *const u8,
+    len: usize,
+    out: *mut u8,
+    cap: usize,
+) -> i64 {
+    guard(i64::from(E_PANIC), || {
+        if stored.is_null() || out.is_null() {
+            return i64::from(E_BAD_ARG);
+        }
+        // SAFETY: valid for `len` bytes by contract.
+        let bytes = unsafe { std::slice::from_raw_parts(stored, len) }.to_vec();
+        match prepare::plain_source(bytes) {
+            Ok(text) if text.len() <= cap => {
+                // SAFETY: `out` is valid for `cap` bytes by contract, and the text fits.
+                unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len()) };
+                text.len() as i64
+            }
+            Ok(_) => i64::from(E_BAD_ARG),
+            Err(e) => {
+                set_error(format!("ibuilder_prepare_source: {e}"));
+                i64::from(E_IO)
+            }
+        }
     })
 }
 
@@ -572,5 +580,107 @@ mod tests {
         assert!(live_prep_should_skip(NONE, ok_avail, 2, false, false));
         assert!(live_prep_should_skip(NONE, ok_avail, 0, true, false));
         assert!(live_prep_should_skip(NONE, ok_avail, 0, false, true));
+    }
+
+    #[test]
+    fn replaced_pack_with_same_names_reports_zero_prepared_in_ffi_plan() {
+        use std::ffi::CString;
+        let root = std::env::temp_dir().join(format!(
+            "ibffi-c2-28-2-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let docs = root.join("docs");
+        let shaders = docs.join("shaders/classic_v1");
+        let tid = "0100AAAA00000000";
+        let pack = shaders.join(tid);
+        let game = docs.join("games").join(tid);
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::create_dir_all(&game).unwrap();
+        let img = pack.join("b-cc.img");
+
+        // Build a minimal DMROMFS1 image with one .metal entry.
+        let make_img = |src: &[u8]| -> Vec<u8> {
+            let name = b"0000000000000001.metal";
+            let data_off = 32u64;
+            let idx_off = data_off + src.len() as u64;
+            let idx_sz = 2 * 24 + name.len() as u64;
+            let mut out = Vec::new();
+            out.extend_from_slice(b"DMROMFS1");
+            out.extend_from_slice(&idx_off.to_le_bytes());
+            out.extend_from_slice(&idx_sz.to_le_bytes());
+            out.extend_from_slice(&2u64.to_le_bytes());
+            out.extend_from_slice(src);
+            // root entry
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&1u64.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.push(2); // dir
+            out.push(0);
+            // file entry
+            out.extend_from_slice(&data_off.to_le_bytes());
+            out.extend_from_slice(&(src.len() as u64).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.push(1); // file
+            out.push(0);
+            out.extend_from_slice(name);
+            out
+        };
+
+        std::fs::write(&img, make_img(b"fragment float4 a() { return 1; }")).unwrap();
+        let _ = ibuilder_pipeline::prepare::plan(&docs, &shaders, tid, "cc");
+        let meta = std::fs::metadata(&img).unwrap();
+        let mtime = meta
+            .modified()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            game.join("prepare.pack"),
+            format!("{}\t{mtime}\t0\n", meta.len()),
+        )
+        .unwrap();
+        std::fs::write(
+            game.join("prepare.tsv"),
+            "# prepare chain cc opt size stamp stamp1\n0000000000000001.metal\t0\t10\n",
+        )
+        .unwrap();
+
+        // Replace b-cc.img with different length (same shader name).
+        std::fs::write(
+            &img,
+            make_img(b"fragment float4 a() { return 2; } // changed"),
+        )
+        .unwrap();
+        let c_docs = CString::new(docs.to_string_lossy().into_owned()).unwrap();
+        let c_root = CString::new(shaders.to_string_lossy().into_owned()).unwrap();
+        let c_tid = CString::new(tid).unwrap();
+        let c_chain = CString::new("cc").unwrap();
+        let c_stamp = CString::new("stamp1").unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe {
+            super::ibuilder_prepare_plan(
+                c_docs.as_ptr(),
+                c_root.as_ptr(),
+                c_tid.as_ptr(),
+                c_chain.as_ptr(),
+                c_stamp.as_ptr(),
+                1,
+                buf.as_mut_ptr().cast(),
+                buf.len() as i32,
+            )
+        };
+        assert!(n > 0, "plan rc={n}");
+        let text = std::str::from_utf8(&buf[..n as usize]).unwrap();
+        assert!(
+            text.contains("\"prepared\":0"),
+            "replaced pack must report prepared=0, got: {text}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

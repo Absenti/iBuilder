@@ -430,6 +430,23 @@ pub fn scan(cx: &Ctx<'_>, job: &PkaJob) -> Result<FileResult, String> {
     left_out(cx, &job.file.rel, run(cx, job))
 }
 
+/// [`left_out`] of `run`, except for a file that starts with an NXSD magic: it is read as NXSD first, as `scan_file_in` does
+pub fn left_out_or_nxsd(
+    cx: &Ctx<'_>,
+    file: &FileRef,
+    run: impl FnOnce() -> Res<FileResult>,
+) -> Result<FileResult, String> {
+    if file
+        .loc
+        .open()
+        .and_then(|s| s.read(0, 4))
+        .is_ok_and(|h| h == crate::nxsd::MAGIC)
+    {
+        return crate::scan::scan_file(cx, file);
+    }
+    left_out(cx, &file.rel, run())
+}
+
 /// `scan_file` around a job of its own: a red job is left out with its line (`[RED] <why> (its shaders are left out)`), an unsupported container ends the split
 pub fn left_out(cx: &Ctx<'_>, rel: &str, r: Res<FileResult>) -> Result<FileResult, String> {
     match r {

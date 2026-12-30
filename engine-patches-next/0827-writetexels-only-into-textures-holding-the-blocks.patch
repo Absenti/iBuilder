@@ -1,0 +1,226 @@
+# iBuilderNX (Claude) 2026-12-25: on iPhones before the 15 Pro, and with « Textures réduites », textures a game rewrites in small pieces are no longer corrupted.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index c57d04d..1b86412 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -10939,14 +10939,25 @@ void mtl_wt_stats(uint64_t *blits, uint64_t *bytes) {
+     if (bytes) *bytes = atomic_load_explicit(&g_wt_bytes_total, memory_order_relaxed);
+ }
+ static int wt_subregion_on(void) { static int on = -1; if (on < 0) { const char *e = getenv("DM_NVN_WT_SUBREGION"); on = !e || atoi(e) != 0; } return on; }
++// The staging blits the game's own bytes to the game's own level of pk->tex, so only a host texture holding both may take it: not one that starts at a coarser level (mip_skip), nor one that
++// holds ASTC or decoded texels for the game's BC blocks (GPUs without BC formats). Both keep the storage's way, which writes the storage and uploads the texture from it
+ static int wt_pkg_eligible(const NvPkg *pk, const tex_t *t) {
+     return pk && pk->tex && !pk->tex.parentTexture && !pk->sparse && !pk->ps && !pk->view && !pk->movie_gen
++        && !pk->mip_skip && !(nvn_fmt_bc(t->d.format) && !mtl_fmt_block_bc(pk->tex.pixelFormat))
+         && !(t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))
+         && t->d.samples <= 1 && !rb_packed_shift(t->d.format) && !rgb3_comp_bytes(t->d.format) && !fmt_depth(t->d.format)
+         && (t->d.target == NVN_TEXTURE_TARGET_2D || t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ||
+             t->d.target == NVN_TEXTURE_TARGET_3D || t->d.target == NVN_TEXTURE_TARGET_CUBEMAP ||
+             t->d.target == NVN_TEXTURE_TARGET_CUBEMAP_ARRAY);
+ }
++// Before a texture is uploaded again under DM_NVN_TEX_MIP_SKIP: the new one may skip levels, and a rectangle staged after the upload read the storage would then be dropped, with its bytes in the
++// storage but no page marked written. Closed under g_wt_mu, so a write made meanwhile takes the storage's way; whoever uploads sets wt_ok again from the new texture
++static void wt_close(NvPkg *pk) {
++    if (!nvn_mip_skip_mode()) return;
++    pthread_mutex_lock(&g_wt_mu);
++    atomic_store_explicit(&pk->wt_ok, 0, memory_order_release);
++    pthread_mutex_unlock(&g_wt_mu);
++}
+ static void wt_patch_release(wt_patch_t *p) {
+     if (p->flight && p->slab) atomic_fetch_sub_explicit(&((__bridge NvWtSlab *)p->slab)->in_flight, 1, memory_order_release);
+     if (p->slab) CFRelease(p->slab);
+@@ -11298,6 +11309,7 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
+                 id<MTLTexture> reuse = nil;
+                 if (pk->spare) { uint64_t done = atomic_load(&g_done); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage && own_object_free(pk->spare)) reuse = pk->spare; }
+                 uint64_t st, lg = atomic_load(&g_up_lost_gen); unsigned taken = 0, new_skip = 0;
++                wt_close(pk);
+                 id<MTLTexture> nt = pkg_upload(pk->wt_t, &st, reuse, pk->tex.usage, nil, pk->span, pk->stamp, &taken, &new_skip);
+                 if (nt) {
+                     id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = 0; pk->lost_gen = lg; gsb_lacks_clear(pk);
+@@ -11311,6 +11323,7 @@ static void wt_flush_list(wt_patch_t *list, size_t n) {
+                     bcp_up_follow(pk->wt_t, pk->tex); ua_note_cpu_write(pk->wt_t, pk->tex);
+                     did_up = 1; reup = 1;
+                 }
++                atomic_store_explicit(&pk->wt_ok, wt_pkg_eligible(pk, pk->wt_t), memory_order_release);
+             } else if (!ext) {
+                 pk->seen = now;
+             }
+@@ -11781,6 +11794,7 @@ static void tex_mip_skip_harden(const tex_t *t) {
+     if (!pk->mip_skip || pk->sparse) return;
+     if (atomic_load(&g_sub_thread_set) && !on_sub_thread()) return;
+     uint64_t st = 0; unsigned new_skip = 0;
++    wt_close(pk);
+     id<MTLTexture> nt = pkg_upload(t, &st, nil, pk->tex.usage, nil, NULL, 0, NULL, &new_skip);
+     if (!nt) return;
+     id<MTLTexture> old = pk->tex;
+@@ -11795,6 +11809,8 @@ static void tex_mip_skip_harden(const tex_t *t) {
+     pk->span = nvn_dirty_span(t->mem, t->L.size);
+     pkg_hash_take(pk, t);
+     pkg_edges_take(pk, t);
++    atomic_store_explicit(&pk->wt_stamp, st, memory_order_release);
++    atomic_store_explicit(&pk->wt_ok, wt_pkg_eligible(pk, t), memory_order_release);
+     own_note(t->serial);
+     own_epoch();
+     nvn_mip_skip_record_harden();
+@@ -12211,6 +12227,7 @@ static int lossy_eligible(const tex_t *t, MTLTextureDescriptor *d) {
+             if (pk->spare) { pthread_mutex_lock(&g_mu); uint64_t done = g_done; pthread_mutex_unlock(&g_mu); if (pk->spare_fence <= done && pk->spare.usage == pk->tex.usage) reuse = pk->spare; }
+             if (reuse && !own_object_free(reuse)) reuse = nil;   // serials that took it over (cpu_unc_drop) still draw it
+             uint64_t st, vg = nvn_sparse_gen(), b0 = g_bp_up_bytes, lg = atomic_load(&g_up_lost_gen), c0 = g_up_cpu_count, t0 = bp_now(); unsigned taken = 0, new_skip = 0;
++            wt_close(pk);
+             id<MTLTexture> nt = pkg_upload(t, &st, reuse, pk->tex.usage, whole ? nil : pk->tex, pk->span, pk->stamp, &taken, &new_skip);
+             reup_note(pk, t, taken, g_bp_up_bytes - b0, bp_now() - t0, g_up_cpu_count != c0);
+             if (nt) { id<MTLTexture> old = pk->tex; uint8_t old_skip = pk->mip_skip; pkg_replace_texture(pk, nt); pk->mip_skip = (uint8_t)new_skip; pk->stored = 0; pk->movie_gen = 0; pk->part = taken != 0; if (!taken) { pk->lost_gen = lg; gsb_lacks_clear(pk); }
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 62bdf0f..9c112d1 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -749,9 +749,11 @@ check_t_cpu_storage: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_wt_fallback: $(OBJ_DIR)/t/t_wt_fallback.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_wt_fallback
+-check_t_wt_fallback: t_wt_fallback   # the staging on; the staging off, every write the storage's
++check_t_wt_fallback: t_wt_fallback   # the staging on; the staging off, every write the storage's; textures that do not hold the game's blocks at its levels (no BC formats, a skipped mip)
+ 	MTL_DEBUG_LAYER=1 ./t_wt_fallback 1
+ 	DM_NVN_WT_SUBREGION=0 MTL_DEBUG_LAYER=1 ./t_wt_fallback 0
++	DM_TEST_NO_BC=1 MTL_DEBUG_LAYER=1 ./t_wt_fallback 1
++	DM_NVN_TEX_MIP_SKIP=1 MTL_DEBUG_LAYER=1 ./t_wt_fallback 1
+ t_copy_missing: $(OBJ_DIR)/t/t_copy_missing.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_copy_missing
+diff --git a/dm/gfx/tests/t_wt_fallback.m b/dm/gfx/tests/t_wt_fallback.m
+index 71587e1..6b4edb2 100644
+--- a/dm/gfx/tests/t_wt_fallback.m
++++ b/dm/gfx/tests/t_wt_fallback.m
+@@ -6,6 +6,8 @@
+ // Three shapes: one image, where every re-upload reads the whole texture; an array of 4 layers; and an array whose layers share one host page. RGBA8, R8 and RGBA16F, and
+ // the block-compressed DXT1 and DXT3 (the last two shapes). The writes of the game's own lie in the host pages of the staged rectangles and over them; a rectangle of
+ // 520x520 texels of RGBA8 (1,081,600 bytes) is more than a patch holds (WT_PATCH_MAX) and takes the storage's way.
++// Without BC formats (DM_TEST_NO_BC=1) the texture of a block-compressed one holds ASTC or decoded texels, and under DM_NVN_TEX_MIP_SKIP it starts at a coarser level: the staging can write
++// neither, so the steps of steps_whole compare the texture with a full upload of the same storage instead of the model (the model's block steps are left out without BC formats).
+ // Usage: t_wt_fallback [0|1]   (the value DM_NVN_WT_SUBREGION has in this run; without the argument it is read from it, else 1).
+ #include <err.h>
+ #define nvn_game_fps nvn_game_fps_mtl_default
+@@ -278,6 +280,106 @@ static void steps_shared(int format, const char *label, int on) {
+     report(label, "shared", c0, f0);
+ }
+ 
++// A 2D texture of 1024x1024 and 4 levels over its own pool, filled with bytes of the generator
++static void fx_levels(fx *f, int format, uint8_t gen) {
++    memset(f, 0, sizeof *f);
++    nvn_texdesc d = {.target = NVN_TEXTURE_TARGET_2D, .format = format, .width = 1024, .height = 1024, .depth = 1, .levels = 4, .samples = 1};
++    nvn_texlayout L; nvn_tex_layout(&d, &L);
++    f->len = ((size_t)L.size + 65535) & ~(size_t)65535;
++    f->map = mmap(NULL, f->len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (f->map == MAP_FAILED) err(1, "mmap");
++    for (size_t i = 0; i < f->len; i++) f->map[i] = i % 16 ? (uint8_t)(gen + (i / 16) * 7 + i % 16) : 0x40;   // any 16 bytes are a BC1 or a BC7 block
++    pool_builder_t pb = {.mem = f->map, .size = f->len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&f->pool, (const NVNmemoryPoolBuilder *)&pb), "the pool is initialized");
++    f->owns = 1;
++    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
++    h_nvnTextureBuilderSetTarget(&tb, d.target); h_nvnTextureBuilderSetWidth(&tb, 1024); h_nvnTextureBuilderSetHeight(&tb, 1024); h_nvnTextureBuilderSetDepth(&tb, 1);
++    h_nvnTextureBuilderSetLevels(&tb, 4);
++    h_nvnTextureBuilderSetFormat(&tb, format); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&f->pool, 0);
++    CHECK(h_nvnTextureInitialize(&f->tex, &tb), "the texture is initialized");
++    f->t = (tex_t *)&f->tex;
++    mtl_tex_cpu_written(f->t);
++}
++static void write_level(fx *f, unsigned level, int x, int y, int size, uint8_t gen) {   // nvnTextureWriteTexels of a square of one level
++    int bw, bh, bpb = nvn_fmt_bpb(f->t->d.format, &bw, &bh);
++    size_t n = (size_t)(size / bw) * (size / bh) * bpb;
++    uint8_t *pixels = malloc(n);
++    if (!pixels) errx(1, "out of memory");
++    for (size_t i = 0; i < n; i++) pixels[i] = i % 16 ? (uint8_t)(gen + i % 16) : 0x40;
++    NVNtextureView v; h_nvnTextureViewSetDefaults(&v); h_nvnTextureViewSetLevels(&v, (int)level, 1);
++    NVNcopyRegion r = {x, y, 0, size, size, 1};
++    h_nvnTextureWriteTexels(&f->tex, &v, &r, pixels);
++    free(pixels);
++}
++static NSData *level_bytes(id<MTLTexture> t, NSUInteger level) {
++    static id<MTLCommandQueue> queue; if (!queue) queue = [g_dev newCommandQueue];
++    NSUInteger w = MAX(t.width >> level, 1u), h = MAX(t.height >> level, 1u), blk = mtl_fmt_block(t.pixelFormat) ? 4 : 1;
++    size_t row = (w + blk - 1) / blk * mtl_pf_block_bytes(t.pixelFormat), n = row * ((h + blk - 1) / blk);
++    id<MTLBuffer> out = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [queue commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
++    [be copyFromTexture:t sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:n];
++    [be endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    CHECK(cb.status == MTLCommandBufferStatusCompleted, "the readback completes");
++    return [NSData dataWithBytes:out.contents length:n];
++}
++// The texture against the full upload of a second texture over a copy of the same storage: every level the two hold
++static void as_uploaded(fx *f, int format, const char *label) {
++    id<MTLTexture> image = look(f);
++    fx g; fx_levels(&g, format, 0);
++    if (nvn_mip_skip_is_hardened((uint64_t)(uintptr_t)f->t->mem)) nvn_mip_skip_mark_hardened((uint64_t)(uintptr_t)g.t->mem);   // the same shape as f's
++    dm_guest_write_prepare(g.t->mem, g.t->L.size); memcpy(g.map, f->map, g.t->L.size); mtl_tex_cpu_written(g.t);
++    id<MTLTexture> full = look(&g);
++    int same = image.width == full.width && image.pixelFormat == full.pixelFormat && image.mipmapLevelCount == full.mipmapLevelCount;
++    for (NSUInteger l = 0; same && l < image.mipmapLevelCount; l++) same = [level_bytes(image, l) isEqualToData:level_bytes(full, l)];
++    CHECK(same, label);
++    fx_close(&g);
++}
++static uint64_t staged_writes(void) { uint64_t blits = 0, bytes = 0; mtl_wt_stats(&blits, &bytes); return blits; }
++// Rectangles written into the first two levels of a texture already uploaded
++static void steps_whole(int format, const char *label, int on) {
++    int c0 = checks, f0 = failed;
++    fx f; fx_levels(&f, format, 0x30);
++    id<MTLTexture> image = look(&f);
++    int stageable = on && mtl_fmt_block_bc(image.pixelFormat) && image.width == 1024;   // the texture holds the game's blocks at the game's levels
++    uint64_t b0 = staged_writes();
++    write_level(&f, 0, 64, 64, 64, 0x90);
++    write_level(&f, 1, 128, 128, 64, 0xb0);
++    CHECK(staged_writes() - b0 == (stageable ? 2 : 0), "rectangles are staged only into a texture that holds the game's blocks at the game's levels");
++    as_uploaded(&f, format, "rectangles written into an uploaded texture leave it as a full upload of its storage does");
++    fx_close(&f);
++    report(label, "whole", c0, f0);
++}
++// A texture first uploaded whole is uploaded again with its finest level skipped (DM_NVN_TEX_MIP_SKIP turned on between the two), by the flush of a staged rectangle or by a lookup: a rectangle
++// written after that is not staged into the skipped texture. Then a copy takes it back to full size (tex_mip_skip_harden), and it is staged again
++static void steps_skip(int by_flush, const char *label, int on) {
++    int c0 = checks, f0 = failed, format = NVN_FORMAT_RGBA_DXT1;
++    setenv("DM_NVN_TEX_MIP_SKIP", "0", 1); nvn_mip_skip_teardown();   // no address kept as hardened: a pool mapped here may get one of an earlier step's
++    fx f; fx_levels(&f, format, 0x50);
++    id<MTLTexture> image = look(&f);
++    CHECK(image.width == 1024, "the first upload is whole");
++    setenv("DM_NVN_TEX_MIP_SKIP", "1", 1); nvn_mip_skip_reset_env();
++    if (by_flush) write_level(&f, 0, 64, 64, 64, 0x90);   // staged: the flush before the next look finds the write below and uploads the texture again
++    dm_guest_write_prepare(f.t->mem + 4096, 64); memset(f.map + 4096, 0x40, 64); mtl_tex_cpu_written(f.t);
++    image = look(&f);
++    CHECK(image.width == 512, "the second upload skips the finest level");
++    uint64_t b0 = staged_writes();
++    write_level(&f, 0, 256, 256, 64, 0xb0);
++    write_level(&f, 1, 128, 128, 64, 0xd0);
++    CHECK(staged_writes() == b0, "nothing is staged into a texture that skips a level");
++    as_uploaded(&f, format, "rectangles written into a texture that skips a level leave it as a full upload of its storage does");
++    mtl_sub_begin(); tex_mip_skip_harden(f.t);
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "the texture is made at full size again");
++    image = look(&f);
++    CHECK(image.width == 1024, "the texture is whole again");
++    b0 = staged_writes();
++    write_level(&f, 0, 512, 512, 64, 0x20);
++    CHECK(staged_writes() - b0 == (on && mtl_fmt_block_bc(image.pixelFormat) ? 1 : 0), "a rectangle is staged into the texture made whole again");
++    as_uploaded(&f, format, "a rectangle written into the texture made whole again is there");
++    fx_close(&f);
++    setenv("DM_NVN_TEX_MIP_SKIP", "0", 1); nvn_mip_skip_reset_env();
++    report(label, "skip", c0, f0);
++}
++
+ int main(int argc, char **argv) {
+     const char *e;
+     int on = argc > 1 ? atoi(argv[1]) : (e = getenv("DM_NVN_WT_SUBREGION")) ? atoi(e) : 1;
+@@ -285,7 +387,16 @@ int main(int argc, char **argv) {
+         {NVN_FORMAT_RGBA8, "RGBA8"}, {NVN_FORMAT_R8, "R8"}, {NVN_FORMAT_RGBA16F, "RGBA16F"}, {NVN_FORMAT_RGB_DXT1, "DXT1"}, {NVN_FORMAT_RGBA_DXT3, "DXT3"},
+     };
+     mtl_init();
++    const char *skip = getenv("DM_NVN_TEX_MIP_SKIP");
++    int skipping = skip && atoi(skip) > 0;
++    steps_whole(NVN_FORMAT_RGBA_DXT1, "DXT1", on);
++    steps_whole(NVN_FORMAT_BPTC_UNORM, "BPTC", on);
++    if (!skipping) {
++        steps_skip(1, "flush", on);
++        steps_skip(0, "lookup", on);
++    }
+     for (unsigned i = 0; i < sizeof c / sizeof *c; i++) {
++        if (i >= 3 && no_bc()) continue;
+         if (i < 3) steps(c[i].format, c[i].label, on);
+         steps_array(c[i].format, c[i].label, on);
+         steps_shared(c[i].format, c[i].label, on);

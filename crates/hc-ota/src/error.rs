@@ -64,6 +64,8 @@ pub enum Error {
     },
     /// Même révision mais contenu différent: on ne remplace pas silencieusement.
     SameVersionConflict { path: String, version: u32 },
+    /// Un refus que l'app sait dire dans la langue du joueur: `kind` le nomme ([`Error::kind`]), `reason` est pour le journal.
+    Refused { kind: &'static str, reason: String },
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -83,6 +85,23 @@ impl Error {
     }
     pub fn bad(what: impl Into<String>) -> Self {
         Error::BadField(what.into())
+    }
+    pub fn refused(kind: &'static str, reason: impl Into<String>) -> Self {
+        Error::Refused {
+            kind,
+            reason: reason.into(),
+        }
+    }
+    /// Le refus en un mot, pour l'app qui le traduit: `signature`, `cut`, `version`, `io`, celui de [`Error::Refused`], sinon `bad`
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Error::Refused { kind, .. } => kind,
+            Error::Signature { .. } => "signature",
+            Error::Truncated { .. } => "cut",
+            Error::Version { .. } => "version",
+            Error::Io { .. } => "io",
+            _ => "bad",
+        }
     }
     pub fn sig(reason: impl Into<String>) -> Self {
         Error::Signature {
@@ -141,6 +160,7 @@ impl fmt::Display for Error {
             Error::UnsafePath(p) => write!(f, "chemin de profil refusé: {p:?}"),
             Error::DuplicatePath(p) => write!(f, "chemin de profil en double: {p:?}"),
             Error::BadField(m) => f.write_str(m),
+            Error::Refused { reason, .. } => f.write_str(reason),
             Error::TooLarge { bytes } => write!(f, "pack de {bytes} octets: limite 4 Gio"),
             Error::VersionConflict {
                 path,
@@ -165,6 +185,12 @@ impl std::error::Error for Error {
             Error::Json { source, .. } => Some(source),
             _ => None,
         }
+    }
+}
+
+impl From<hc_core::Error> for Error {
+    fn from(hc_core::Error::Io { what, source }: hc_core::Error) -> Self {
+        Error::Io { what, source }
     }
 }
 

@@ -59,14 +59,3 @@ impl From<io::Error> for PipelineError {
         }
     }
 }
-
-/// Attach a description to an `io::Result`.
-pub trait IoContext<T> {
-    fn ctx(self, what: impl FnOnce() -> String) -> Result<T>;
-}
-
-impl<T> IoContext<T> for io::Result<T> {
-    fn ctx(self, what: impl FnOnce() -> String) -> Result<T> {
-        self.map_err(|e| PipelineError::io(what(), e))
-    }
-}

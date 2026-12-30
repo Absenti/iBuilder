@@ -1,20 +1,20 @@
-//! « Lancer avec le moteur d'origine »: a game built by an earlier version of the app is booted as it is, with the engine it was built with, instead of being rebuilt.
+//! « Lancer avec le moteur d'origine »: a game built by an earlier version of the app is booted as it is, with the engine it was built with, instead of being
+//! rebuilt.
 //!
-//! WHY IT CAN BE.  A built framework (`DmGameProbe.framework`) CONTAINS the host it was grafted onto (docs/HOST-OTA.md §5), and the files it boots from were made by the same
-//! app: the rewrite (`extract/flat`), the RomFS image, `profile.tsv`, and the game's shader library `Documents/shaders/<id>/b-<chain>.img`, of THAT host's chain. A later app
-//! that dlopens it runs the old host on the old files: a consistent set. What the later app brings to the boot is the interface between the app and the host (the symbols the
-//! app resolves, `contracts/hyper_abi.h`): the app resolves every optional symbol through `ibuilder_host_symbol` and does without one the host lacks (`HostSurfaceProbe`), and a
-//! change of the interface itself is `HYPER_ABI_VERSION`, stamped with the build.
+//! WHY IT CAN BE.  A built framework CONTAINS the host it was grafted onto (docs/HOST-OTA.md §5), and its files (`extract/flat`, the RomFS image,
+//! `profile.tsv`, the shader library of THAT host's chain) were made by the same app: a consistent set. The later app only brings the interface with the host:
+//! it does without an optional symbol the host lacks (`HostSurfaceProbe`), and a change of the interface itself is `HYPER_ABI_VERSION`, stamped with the build.
 //!
-//! WHAT IS CHECKED, here and only here (the shelf asks through `ibuilder_framework_previous_engine`, the boot through [`verdict`]: the same function):
-//! * a stamp that names a build (an unstamped framework predates tracking: nobody can say which engine it holds);
+//! WHAT IS CHECKED, here and only here (the shelf and the boot both ask [`verdict`]):
+//! * a stamp that names a build (an unstamped framework: nobody can say which engine it holds);
 //! * not signed for export only (never booted here, see `boot_only`);
-//! * the app/host interface: the stamp's `hyper_abi=` (1 for a stamp written before the line existed) is this app's [`HYPER_ABI_VERSION`];
-//! * the library of the framework's own chain is still in the game's pack: the stamp's `shader_chain=`, or for an older stamp the ONE chain the pack holds (two: which one the
-//!   host reads cannot be told, refused). A game whose split found no shader (`<id>.none`) or a GL / Vulkan layer pack needs no chain.
+//! * the stamp's `hyper_abi=` (1 when the line is absent) is this app's [`HYPER_ABI_VERSION`];
+//! * the library of the framework's own chain is still in the game's pack: the stamp's `shader_chain=`, or for an older stamp the ONE chain the pack holds
+//!   (two: refused), and that engine reads it as it is stored (compressed: `shader_lib_pack=1`). A game whose split found no shader (`<id>.none`) or a GL /
+//!   Vulkan layer pack needs no chain.
 //!
-//! THE BOOT.  `boot_only` boots such a framework with the chain set to the framework's own and `shader_build=0`: no library of another chain is built (the old host would refuse it,
-//! and this app's translator does not make the old chain), and the engine marker names it `previous` so that the OTA engine history does not judge the active engine on it.
+//! THE BOOT.  `boot_only` boots it with the chain set to the framework's own and `shader_build=0` (this app's translator does not make the old chain), and the
+//! engine marker names it `previous`, so the OTA engine history does not judge the active engine on it.
 
 use crate::state::parse_framework_stamp;
 use crate::tsv::map_has_rows;
@@ -116,6 +116,16 @@ pub fn verdict(stamp: Option<&str>, pack: &Path, app_hyper_abi: u32) -> Verdict 
         },
     };
     if !chain.is_empty() && has_map && chains.contains(&chain) {
+        // a build of a later app that ended before the framework, on a drive too full to keep both libraries (`shaders::stage_library`)
+        if !s.reads_packed_library
+            && std::fs::File::open(pack.join(format!("b-{chain}.img")))
+                .is_ok_and(|f| ibuilder_libpack::holds_records(&f))
+        {
+            return Verdict::Refused(
+                "ses shaders ont été refaits compressés, et son moteur ne sait pas les lire : il faut le reconstruire"
+                    .into(),
+            );
+        }
         return Verdict::Bootable { chain };
     }
     // A GL / Vulkan layer library is chain-free: the stamp names the app's chain all the same (every build writes it), and no `b-<chain>.img` is there to find.
@@ -196,6 +206,30 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(v, HYPER_ABI_VERSION);
+    }
+
+    /// A build of 0.2.8 that put its compressed library in place and ended before the framework: the engine of 0.2.7 is still there and finds no shader in it.
+    #[test]
+    fn a_compressed_library_needs_an_engine_that_reads_it() {
+        let d = tmp("packed");
+        let pack = pack_with(&d, &[], true);
+        let src = "fragment float4 main0() { return 1.0; }\n".repeat(300);
+        let rec = ibuilder_libpack::stored("a_b.metal", src.as_bytes(), true).unwrap();
+        let put = |file: &[u8]| {
+            let img = crate::prepare::tests::make_image(&[("a_b.metal", file)]);
+            fs::write(pack.join(format!("b-{NEW}.img")), img).unwrap();
+        };
+        let stamp = format!("app_build=B1\nframework_id=F1\nshader_chain={NEW}\nhyper_abi=1\n");
+        let reads = format!("{stamp}shader_lib_pack=1\n");
+        let ok = Verdict::Bootable { chain: NEW.into() };
+        put(src.as_bytes());
+        assert_eq!(verdict(Some(&stamp), &pack, 1), ok, "a plain one");
+        put(&rec);
+        assert!(matches!(
+            verdict(Some(&stamp), &pack, 1),
+            Verdict::Refused(why) if why.contains("reconstruire")
+        ));
+        assert_eq!(verdict(Some(&reads), &pack, 1), ok);
     }
 
     #[test]

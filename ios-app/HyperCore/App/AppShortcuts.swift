@@ -13,8 +13,7 @@ enum AppActions {
     /// Nothing is presented over the app (no sheet, alert, picker, game): the bare keys (Return, Space) act only then, as
     /// iBuilderRust's `KeysAreFree` did.  The shortcuts with ⌘ do not need it.
     static var keysAreFree: Bool {
-        let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first { $0.activationState == .foregroundActive }
-        return scene?.windows.first { $0.isKeyWindow }?.rootViewController?.presentedViewController == nil
+        return TopPresenter.appScene()?.windows.first { $0.isKeyWindow }?.rootViewController?.presentedViewController == nil
     }
 }
 

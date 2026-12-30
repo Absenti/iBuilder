@@ -1,0 +1,75 @@
+# 1032-nvn-no-pool-promotion-under-g-rmu
+#
+# Found by lot A2 (end of the 1002 part of its report), not an upstream point.
+#
+# Defect. encode_args_slow holds g_rmu while it looks pool addresses up. With no encoder open (a compute dispatch, or a texture bound just before closed it), big_can_drain_now said
+# yes: a storage buffer of unknown length in a chunked pool went big_promote -> big_drop_chunk_textures, which takes g_rmu again (os_unfair_lock ends the process).
+#
+# Change. A per-thread flag set while encode_args_slow holds g_rmu; big_can_drain_now then says no and the whole-pool buffer is made without the drain, as with an encoder open.
+#
+# Test. t_pool_chunks: the process ends ("Trying to recursively lock an os_unfair_lock") without the change.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index c046c8c..b5691a4 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -17812,8 +17812,9 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
+         }
+     }
+ }
++static _Thread_local int t_args_rmu;   // encode_args_slow holds g_rmu: big_promote would take it again (big_drop_chunk_textures), with or without an encoder open
+ static int big_can_drain_now(void) {
+-    return !g_enc && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
++    return !t_args_rmu && !g_enc && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
+ }
+ // Drop every unpinned buffer-backed texture (TARGET_BUFFER / LINEAR) and its cached views whose backing MTLBuffer is in `old_bufs`, so replaced chunk buffers can deallocate instead of staying pinned.
+ // When `gpu_drained` is 1 (GPU is idle after gpu_read_wait / mtl_finish_gpu), also removes those dropped textures from g_deferred and g_res immediately so the caller's res_commit reclaims them before allocating a whole-pool buffer.
+@@ -31897,7 +31898,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
+     uint64_t sbuf_epoch = g_sbuf_epoch;
+     int has_sparse_buf = 0;
+     uint64_t pgen = pool_gen_cur();
+-    os_unfair_lock_lock(&g_rmu);   // The texture / sampler registration tables may be being grown or rewritten by the game thread
++    os_unfair_lock_lock(&g_rmu); t_args_rmu = 1;   // The texture / sampler registration tables may be being grown or rewritten by the game thread
+     for (int i = 0; i < sh->rf.nb; i++) {
+         const nvn_rbind *b = &sh->rf.b[i];
+         int reg = b->reg, aid = b->aid;
+@@ -32383,7 +32384,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
+         }
+     }
+     #undef USE
+-    os_unfair_lock_unlock(&g_rmu);
++    t_args_rmu = 0; os_unfair_lock_unlock(&g_rmu);
+     if (render_binding && (id)g_enc != en) return 0;
+     args_check_addresses(&sh->rf, slots, arg_len, nvn_stage);
+     if (gmem_aid >= 0) gmem_slot_note(slots + gmem_aid, gml_taken ? (__bridge void *)g_gml_last : NULL);   // the arena's own CPU address (no contents message: see ubo_read)
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+index 585ce26..b075c15 100644
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -633,6 +633,26 @@ int main(void) { @autoreleasepool {
+         uint32_t w = 0; memcpy(&w, cm + 100 * MB, 4); CHECK("the capture's write reaches the pool", w == 0x51de0001u);
+         state_reset(); mtl_pool_del(uni); mtl_pool_del(cm); mtl_drain(); munmap(cm, GB); free(uni);
+     }
++    // The same with no encoder open (a compute dispatch, or a texture bound just before closed it): encode_args_slow still holds g_rmu, so the pool must not be promoted through a GPU wait
++    {
++        uint8_t *cm = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (cm == MAP_FAILED) abort();
++        uint64_t cb = (uint64_t)(uintptr_t)cm; mtl_pool_add(cm, GB);
++        @autoreleasepool { (void)look(cb + 64 * MB, 64); }
++        uint64_t *uni = NULL; if (posix_memalign((void **)&uni, getpagesize(), 65536)) abort();
++        memset(uni, 0, 65536); mtl_pool_add(uni, 65536); uni[0] = cb + 100 * MB;
++        NSError *cerr = nil;
++        id<MTLLibrary> clib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; struct A { device uint *p [[id(0)]]; }; kernel void k(constant A& a [[buffer(0)]]) { a.p[0] = 1u; }" options:nil error:&cerr];
++        CHECK("the dispatch that writes an unknown length compiles", clib != nil);
++        NvShader *cs = [NvShader new]; cs->stage = 5; snprintf(cs->key, sizeof cs->key, "4003000000000004"); cs->fn = [clib newFunctionWithName:@"k"];
++        cs->ae = [cs->fn newArgumentEncoderWithBufferIndex:0]; cs->arg_len = cs->ae.encodedLength; cs->rf.nb = 1; cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 0, .aid = 0};
++        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R); S.ubo[5][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)uni, .size = 64};
++        if (!g_cb) { (void)rp_begin(); rp_end(); }   // a command buffer is open, no encoder is
++        CHECK("no encoder is open", !g_enc && !g_tf_enc && !g_side_enc && g_cb);
++        encode_args(nil, cs, 5, 0);
++        CHECK("the pool gets its whole buffer without a promotion under g_rmu", g_big[big_of(cb + 100 * MB)].full > 0);
++        finish(); mtl_drain();
++        state_reset(); mtl_pool_del(uni); mtl_pool_del(cm); mtl_drain(); munmap(cm, GB); free(uni);
++    }
+     // A buffer made while any of its pages is write-protected (nvn_dirty_protect: a packaged texture's upload, an index range) drops every GPU write through it, with no error, even to pages
+     // never protected (issue #1591). Each kind of zero-copy buffer over pool memory, made over a protected page, must still take the GPU's writes
+     {

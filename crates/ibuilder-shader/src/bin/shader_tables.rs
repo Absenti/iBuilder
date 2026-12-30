@@ -39,7 +39,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let f = std::fs::File::open(img_path)?;
     // SAFETY: a read-only map of a finished library; nothing writes to it while the tables are made (the library crate itself is `forbid(unsafe_code)`)
     let map = unsafe { memmap2::Mmap::map(&f)? };
-    let img = Image::open(&map[..]).map_err(|e| format!("{img_path}: {e}"))?;
+    // the app's own library may hold its text compressed: the tables are made from the sources, not from their records
+    let plain = ibuilder_libpack::plain_image(&f)?;
+    let img = Image::open(plain.as_deref().unwrap_or(&map[..]))
+        .map_err(|e| format!("{img_path}: {e}"))?;
     // the header of the tables: the library's chain version (the folder's name: b-<chain>) and its inputs stamp
     let chain = std::path::Path::new(img_path)
         .file_stem()

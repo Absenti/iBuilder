@@ -64,6 +64,7 @@ fn main() {
             .flag("-fobjc-arc")
             .flag("-std=c++17")
             .file("src/gpu_oracle.mm")
+            .file("src/gpu_compare.mm")
             .warnings(false);
         mm.compile("ibuilder_air_oracle");
 

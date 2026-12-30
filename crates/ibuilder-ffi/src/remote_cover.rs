@@ -1,20 +1,15 @@
 //! The cover of a game that is only on a source (« Dans le cloud »), read from the head of the file without downloading it.
 //!
-//! * a `.nup` (Switch 2): the icon is in the package's meta block; no key is needed (`ibuilder-nup`, the same reader as a local file's);
-//! * a `.nsp` / `.xci` (and `.nsz` / `.xcz` when the control NCA is stored plain, which it is in every dump seen): the icon is in the **control NCA**'s RomFS, which
-//!   is AES-CTR encrypted, so `prod.keys` is needed, and only that one NCA (a few hundred KB) is decrypted: the container's table, the 0xC00-byte header of each small
-//!   NCA (to find the control one), the ticket when the NCA has a rights id, then the control section. Nothing else is read.
+//! * a `.nup` (Switch 2): the icon is in the package's meta block; no key is needed;
+//! * a `.nsp` / `.xci` (and `.nsz` / `.xcz` when the control NCA is stored plain): the icon is in the **control NCA**'s RomFS, which is AES-CTR encrypted: with
+//!   `prod.keys`, only that one NCA (a few hundred KB) is decrypted.
 //!
-//! The bytes come through a [`Cached`] reader (aligned 16 KB blocks for the small header reads, direct reads for a big one) with a **byte budget**: past it the read
-//! stops and the answer is [`Outcome::OverBudget`] (the app falls back to the generated cover). The transport is a closure `fetch(offset, len)`: SFTP random reads
-//! ([`ibuilder_sftp::RemoteReader`]) or the LAN protocol's ranged `GET` ([`hc_forge_lan::Client::read_range_with_cancel`]).
+//! The bytes come through a [`Cached`] reader with a **byte budget**: past it the answer is [`Outcome::OverBudget`] (the app falls back to the generated
+//! cover). The transport is a closure `fetch(offset, len)`: SFTP random reads ([`ibuilder_sftp::RemoteReader`]) or the LAN protocol's ranged `GET`
+//! ([`hc_forge_lan::Client::read_range_with_cancel`]).
 //!
-//! The same pass says which title the file is ([`file_title_id`]), from its content meta NCAs: a file name need not carry the id, and an update named without one is not
-//! taken for a second copy of its game.
-//!
-//! Key material is read from `prod.keys` for the call, is never printed, and appears in no result line.
-//!
-//! The C doors are at the end: [`ibuilder_sftp_covers`] and [`ibuilder_lan_covers`] read a batch of games in one session and write `<out_dir>/<key>.jpg`.
+//! The same pass says which title the file is ([`file_title_id`]): a file name need not carry the id. Key material is never printed and appears in no result
+//! line.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::fmt::Write as _;
@@ -29,6 +24,7 @@ use hc_vfs::nca::{self, Content, HEADER_LEN, Header};
 use hc_vfs::{Pfs0, ctr::Ctr, hfs0, romfs, xts::Xts};
 use ibuilder_nup::ReadAt;
 
+use super::sftp::Nas;
 use super::{E_BAD_ARG, E_IO, E_PANIC, cstr, fill, guard, set_error};
 
 /// Header and small reads are served from aligned blocks of this size.
@@ -261,9 +257,9 @@ pub fn read_head(src: Box<dyn ReadAt>, stats: &Stats, ext: &str, keys: Option<&K
     }
 }
 
-/// The title a `.nsp` / `.xci` / `.nsz` / `.xcz` stands for, whatever its name says: the game when it holds one (a SuperXCI also has its update and DLC), else its
-/// update, else the first of its DLC. Read from the headers of its content meta NCAs, which only need `prod.keys`' `header_key`: the same in every `prod.keys`, so keys
-/// too old for the game itself still tell. Without keys, from the ticket's name (see [`title_by_ticket`]). `None` when the file does not say, or holds several games.
+/// The title a `.nsp` / `.xci` / `.nsz` / `.xcz` stands for, whatever its name says: the game when it holds one, else its update, else the first of its DLC.
+/// From the headers of its content meta NCAs, which only need `header_key` (the same in every `prod.keys`, however old); without keys, from the ticket's name
+/// ([`title_by_ticket`]). `None` when the file does not say, or holds several games.
 pub fn file_title_id(src: &dyn ReadAt, keys: Option<&Keys>) -> Option<u64> {
     let all = parts(src).ok()?;
     title_of(src, &all, keys.and_then(header_xts).as_ref())
@@ -411,20 +407,6 @@ fn nca_header(src: &dyn ReadAt, offset: u64, xts: &Xts) -> io::Result<Option<Hea
         context_id: u64::from_le_bytes(raw[0x218..0x220].try_into().unwrap()),
         raw,
     }))
-}
-
-/// The icon the build uses: the American English one, else any `icon_*.dat`, else `/icon.jpg`.
-fn pick_icon(entries: &[romfs::Entry]) -> Option<&romfs::Entry> {
-    let base = |e: &&romfs::Entry| e.path.rsplit('/').next().unwrap_or("").to_ascii_lowercase();
-    entries
-        .iter()
-        .find(|e| base(e) == "icon_americanenglish.dat")
-        .or_else(|| {
-            entries
-                .iter()
-                .find(|e| base(e).starts_with("icon_") && base(e).ends_with(".dat"))
-        })
-        .or_else(|| entries.iter().find(|e| base(e) == "icon.jpg"))
 }
 
 /// Selects the `.tik` entry matching `rights_id` (`<32-hex>.tik`, case-insensitive).
@@ -730,7 +712,7 @@ fn nx_cover_parts(
     let tree = romfs::RomFs::parse(image).map_err(|e| {
         format!("RomFS du control illisible ({e}) : la clé ne correspond sans doute pas")
     })?;
-    let Some(entry) = pick_icon(&tree.entries) else {
+    let Some(entry) = hc_vfs::extract::pick_icon(&tree.entries) else {
         return Ok(Outcome::NoIcon(
             "aucune icône dans la NCA du control".into(),
         ));
@@ -784,178 +766,15 @@ fn clean(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
-/// Reads every item and returns the result text, one line each: `key TAB status TAB bytes TAB requests TAB title id TAB message`, status being `icon` (the JPEG is
-/// Result of fetching only the Program ExeFS from a remote `.nsp`/`.xci` via range reads
-/// (so stages 1-3 can start before the multi-GB RomFS finishes downloading).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteExeFsReport {
-    pub title_id: u64,
-    pub files: Vec<String>,
-    pub bytes_fetched: u64,
-}
-
-/// Downloads only the Program NCA's ExeFS files into `<out_dir>/ExeFS/` using bounded range reads.
-pub fn fetch_remote_exefs(
-    size: u64,
-    _kind: &str,
-    keys: &Keys,
-    out_dir: &Path,
-    budget: u64,
-    fetch: Fetch,
-) -> Result<RemoteExeFsReport, String> {
-    let (rf, stats) = cached(size, budget, fetch);
-    let header_key = keys
-        .get(nca::HEADER_KEY)
-        .and_then(|k| k.as32())
-        .ok_or("prod.keys sans header_key")?;
-    let xts = Xts::new(header_key);
-    let all = parts(&rf)?;
-    let mut saw_program = false;
-    // (rank key, part, header, section) of the best program NCA so far
-    type Best<'p> = ((bool, u8, u8, u64, u64), &'p Part, Header, nca::Section);
-    let mut best: Option<Best> = None;
-    for p in all
-        .iter()
-        .filter(|p| p.name.to_ascii_lowercase().ends_with(".nca"))
-    {
-        if let Ok(Some(h)) = nca_header(&rf, p.offset, &xts)
-            && h.content == Content::Program
-        {
-            saw_program = true;
-            let Some(exefs) = h
-                .sections()
-                .into_iter()
-                .find(|s| s.start_block != 0 && s.is_partition_fs() && s.size() > 0)
-            else {
-                continue;
-            };
-            let key_ok = exefs.encryption == 1
-                || !h.has_rights_id()
-                || find_ticket(&all, &h.rights_id()).is_some();
-            let is_patch = u8::from(
-                h.romfs_section().is_some_and(|s| s.encryption == 4)
-                    || (h.title_id & 0xFFF) == 0x800,
-            );
-            let rank = (
-                key_ok,
-                is_patch,
-                h.proper_generation(),
-                exefs.size(),
-                p.size,
-            );
-            if best.as_ref().is_none_or(|(r, _, _, _)| rank > *r) {
-                best = Some((rank, p, h, exefs));
-            }
-        }
-    }
-    let Some((_, part, h, exefs)) = best else {
-        return Err(if saw_program {
-            "aucune section ExeFS lisible dans la NCA programme".into()
-        } else {
-            "aucune NCA programme dans le conteneur distant".into()
-        });
-    };
-    let upper = exefs.upper_counter(&h);
-    let sec_key = match exefs.encryption {
-        1 => None,
-        3 => {
-            if h.has_rights_id() {
-                let rid = h.rights_id();
-                let tik = find_ticket(&all, &rid).ok_or(
-                    "NCA programme à rights id, sans ticket correspondant dans le fichier",
-                )?;
-                match decrypt_title_key(&rf, tik, keys, h.master_revision(), &rid) {
-                    Ok(k) => Some(k),
-                    Err(TicketError::Personalized) => {
-                        return Err(
-                            "ticket personnalisé : la clé du titre n'est pas lisible hors de la console"
-                                .into(),
-                        );
-                    }
-                    Err(TicketError::Other(msg)) => return Err(msg),
-                }
-            } else {
-                Some(
-                    h.content_key(keys, 2)
-                        .ok_or("clé de contenu ExeFS absente de prod.keys")?,
-                )
-            }
-        }
-        other => {
-            return Err(format!(
-                "chiffrement ExeFS non supporté à distance ({other})"
-            ));
-        }
-    };
-    let read_sec = |rel: u64, len: usize| -> Result<Vec<u8>, String> {
-        let align = 0x10u64;
-        let base = rel - rel % align;
-        let skip = (rel - base) as usize;
-        let span = skip
-            .checked_add(len)
-            .map(|n| n.div_ceil(16) * 16)
-            .filter(|&s| (s as u64) <= budget)
-            .ok_or_else(|| format!("ExeFS lecture trop grande ({len} octets)"))?;
-        let off = part
-            .offset
-            .checked_add(exefs.offset())
-            .and_then(|o| o.checked_add(base))
-            .ok_or("ExeFS décalage hors limites")?;
-        let mut raw = read_exact(&rf, off, span).map_err(|e| io_text(&e))?;
-        if let Some(k) = &sec_key {
-            Ctr::decrypt(k, upper, exefs.offset() + base, &mut raw);
-        }
-        Ok(raw[skip..skip + len].to_vec())
-    };
-    let sniff_len = exefs.size().min(64 * 1024) as usize;
-    let mut window = read_sec(0, sniff_len)?;
-    let at = window
-        .windows(4)
-        .position(|w| w == b"PFS0")
-        .ok_or("en-tête PFS0 ExeFS introuvable")?;
-    let pfs = match Pfs0::parse(&window[at..], exefs.size() - at as u64) {
-        Ok(p) => p,
-        Err(hc_vfs::Error::TooShort(_)) if window.len() < exefs.size().min(MAX_TABLE) as usize => {
-            let full_len = exefs.size().min(MAX_TABLE) as usize;
-            window = read_sec(0, full_len)?;
-            Pfs0::parse(&window[at..], exefs.size() - at as u64).map_err(|e| e.to_string())?
-        }
-        Err(e) => return Err(e.to_string()),
-    };
-    let dest = out_dir.join("ExeFS");
-    std::fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
-    let mut written = Vec::new();
-    for e in &pfs.entries {
-        let name = e.name.trim();
-        if name.is_empty() || name.starts_with('.') || name.contains('/') || name.contains('\\') {
-            continue;
-        }
-        let rel = (at as u64)
-            .checked_add(e.offset)
-            .ok_or("ExeFS décalage d'entrée hors limites")?;
-        let len = usize::try_from(e.size).map_err(|_| "ExeFS taille d'entrée hors limites")?;
-        let data = read_sec(rel, len)?;
-        std::fs::write(dest.join(name), &data).map_err(|err| err.to_string())?;
-        written.push(name.to_string());
-    }
-    Ok(RemoteExeFsReport {
-        title_id: h.title_id,
-        files: written,
-        bytes_fetched: stats.fetched.load(Ordering::Relaxed),
-    })
-}
-
 /// Result returned by a remote batch item opener.
 pub type OpenResult = Result<(Fetch, u64), String>;
 
-/// Run a cover-fetch pass over `items`, returning a TSV log line per item.
-/// `key TAB <status> TAB bytes TAB requests TAB control title id TAB message TAB arch TAB main build TAB file title id`, the last one from [`file_title_id`] (empty when the
-/// file did not say); it is given with any status, the cover having failed included.
-/// `<status>` is `icon` (wrote `<out>/<key>.jpg`), `none`, `keys`, `budget` or `failed`. `open` gives the transport of one item and the file's size as the server has it; an error there is that item's failure.
+/// Runs a cover-fetch pass over `items`: `key TAB <status> TAB bytes TAB requests TAB control title id TAB message TAB arch TAB main build TAB file title id`
+/// each, the last one from [`file_title_id`], given with any status. `<status>` is `icon` (wrote `<out>/<key>.jpg`), `none`, `keys`, `budget` or `failed`.
+/// `open` gives the transport of one item and the file's size as the server has it.
 ///
-/// `cancelled` is looked at before each game and once a game's read has failed: a failure that came with the cancel (the transport stopped mid-read, see
-/// [`until_cancelled`] and [`hc_forge_lan::Client::read_range_with_cancel`]) is not that game's answer, so the pass stops there WITHOUT a line for it (the caller reads
-/// it again later, as a game the cancel came before). The lines and covers of the games finished before the cancel are kept.
+/// `cancelled` is looked at before each game and once a game's read has failed: a failure that came with the cancel is not that game's answer, so the pass
+/// stops WITHOUT a line for it. The lines and covers finished before are kept.
 pub fn run_batch(
     items: &[Item],
     keys: Option<&Keys>,
@@ -1107,13 +926,12 @@ unsafe fn cancel_fn<'a>(cancel: *mut c_int) -> impl Fn() -> bool + 'a {
     move || flag.is_some_and(|f| f.load(Ordering::Relaxed) != 0)
 }
 
-/// Covers of games on a NAS, read in ONE SFTP session (the host key is checked before the password or the key is used, as everywhere in `ibuilder-sftp`).
-/// `items` is `key TAB remote path TAB size TAB ext` per line; `keys_path` is the `prod.keys` file or NULL; each cover found is written to `<out_dir>/<key>.jpg`;
-/// `budget` is the most bytes read per game (0 or less: 4 MiB). `buf` gets the result lines (see [`run_batch`]); the return value is the length the whole text needs,
-/// or `IBUILDER_E_SFTP_HOSTKEY` / `IBUILDER_E_SFTP_AUTH` / `IBUILDER_E_IO` when the session itself could not be opened.
+/// Covers of games on a NAS, read in ONE SFTP session (contract: `ibuilder.h`): `items` is `key TAB remote path TAB size TAB ext` per line, `budget` the most
+/// bytes read per game (0 or less: 4 MiB), `buf` gets [`run_batch`]'s lines.
 ///
 /// # Safety
-/// The strings are NUL-terminated (`passphrase` and `keys_path` may be NULL); `cancel` is NULL or points to an `int` valid for the call; `buf` is NULL or valid for `cap` bytes.
+/// The strings are NUL-terminated (`passphrase` and `keys_path` may be NULL); `cancel` is NULL or points to an `int` valid for the call; `buf` is NULL or valid
+/// for `cap` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibuilder_sftp_covers(
     host: *const c_char,
@@ -1132,37 +950,16 @@ pub unsafe extern "C" fn ibuilder_sftp_covers(
     cap: c_int,
 ) -> c_int {
     guard(E_PANIC, || {
-        // SAFETY: NUL-terminated by contract.
-        let (
-            Some(host),
-            Some(user),
-            Some(kind),
-            Some(secret),
-            Some(pinned),
-            Some(items),
-            Some(out),
-        ) = (
-            unsafe { cstr(host) },
-            unsafe { cstr(user) },
-            unsafe { cstr(auth_kind) },
-            unsafe { crate::cstr_secret(secret) },
-            unsafe { cstr(pinned) },
+        // SAFETY: NULL or NUL-terminated by contract.
+        let (Some(nas), Some(items), Some(out)) = (
+            unsafe { Nas::read(host, port, user, auth_kind, secret, passphrase, pinned) },
             unsafe { cstr(items) },
             unsafe { cstr(out_dir) },
-        )
-        else {
+        ) else {
             return E_BAD_ARG;
         };
         // SAFETY: NULL or NUL-terminated by contract.
-        let (passphrase, keys_path) = unsafe { (crate::cstr_secret(passphrase), cstr(keys_path)) };
-        let Some(port) = u16::try_from(port).ok().filter(|p| *p != 0) else {
-            return E_BAD_ARG;
-        };
-        let auth = match kind.as_str() {
-            "password" => ibuilder_sftp::Auth::password(&secret),
-            "key" => ibuilder_sftp::Auth::key(&secret, passphrase.as_deref()),
-            _ => return E_BAD_ARG,
-        };
+        let keys_path = unsafe { cstr(keys_path) };
         if cap < 0 || (buf.is_null() && cap > 0) {
             return E_BAD_ARG;
         }
@@ -1170,20 +967,13 @@ pub unsafe extern "C" fn ibuilder_sftp_covers(
         let keys = load_keys(keys_path.as_deref());
         // SAFETY: `cancel` is valid for the call by contract.
         let cancelled = unsafe { cancel_fn(cancel) };
-        let login = ibuilder_sftp::Login {
-            host: &host,
-            port,
-            user: &user,
-            auth: &auth,
-            pinned: &pinned,
-        };
         // nothing to connect for when no game needs the transport
         let needs_session = items.iter().any(|i| is_nup(&i.ext) || keys.is_some());
         let conn = if needs_session && !items.is_empty() {
-            match ibuilder_sftp::Connection::open(&login) {
+            match ibuilder_sftp::Connection::open(&nas.login()) {
                 Ok(c) => Some(c),
                 Err(e) => {
-                    set_error(format!("NAS {host} : {e}"));
+                    set_error(format!("NAS {} : {e}", nas.host));
                     return match e {
                         ibuilder_sftp::Error::HostKeyChanged { .. } => super::sftp::E_SFTP_HOSTKEY,
                         ibuilder_sftp::Error::AuthFailed => super::sftp::E_SFTP_AUTH,
@@ -1311,9 +1101,9 @@ pub unsafe extern "C" fn ibuilder_lan_covers(
     })
 }
 
-/// Covers of game files that are in a folder the app can read but that are not copied yet (a share the Files app mounted, an iCloud folder whose file is already on the
-/// device): the same reader over positioned reads of the file itself, so only the head is touched (a network share is not copied to be looked at). `items` is
-/// `key TAB absolute path TAB size TAB ext` per line; results as [`ibuilder_sftp_covers`]. The caller holds any security scope for the call.
+/// Covers of game files in a folder the app can read but that are not copied yet (a share the Files app mounted, an iCloud folder): positioned reads of the
+/// file itself, so only the head is touched. `items` is `key TAB absolute path TAB size TAB ext` per line; results as [`ibuilder_sftp_covers`]. The caller
+/// holds any security scope for the call.
 ///
 /// # Safety
 /// The strings are NUL-terminated (`keys_path` may be NULL); `cancel` is NULL or points to an `int` valid for the call; `buf` is NULL or valid for `cap` bytes.
@@ -1362,9 +1152,8 @@ pub unsafe extern "C" fn ibuilder_local_covers(
     })
 }
 
-/// The title a `.nsp` / `.xci` / `.nsz` / `.xcz` the app can read is, whatever its name says ([`file_title_id`]): a few small reads, never the game itself. `keys_path` is
-/// the `prod.keys` file or NULL (then only the ticket's name tells). 1 and `*title_id` when the file says, 0 when it does not, `IBUILDER_E_IO` when it cannot be read.
-/// The caller holds any security scope for the call.
+/// [`file_title_id`] of a file the app can read. `keys_path` is the `prod.keys` file or NULL (then only the ticket's name tells). 1 and `*title_id` when the
+/// file says, 0 when it does not, `IBUILDER_E_IO` when it cannot be read. The caller holds any security scope for the call.
 ///
 /// # Safety
 /// `path` is NUL-terminated, `keys_path` NUL-terminated or NULL; `title_id` points to a `uint64_t`.

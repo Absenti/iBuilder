@@ -1,0 +1,78 @@
+# 1028-nvn-family-upgrade-copies-the-largest-sibling
+#
+# Point G2-05-2 (iBuilderNX night hunt).
+#
+# Defect. fam_decompress, on an uncompressed resolution family, copied only the sibling it was asked through. Asked through a smaller one, the rest of the larger one's texels were lost.
+#
+# Change. It always copies the largest.
+#
+# Test. t_img_pool case 8: 1 failure of 179 without the change.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 8abb529..3dacea5 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -12738,14 +12738,11 @@ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage
+         [new_list addObject:new_mt];
+     }
+     NSUInteger copy_only = NSNotFound;
+-    if (!o->compressed) {
+-        copy_only = [old_list indexOfObjectIdenticalTo:base];
+-        if (copy_only == NSNotFound) {
+-            NSUInteger best_sz = 0;
+-            for (NSUInteger i = 0; i < old_list.count; i++) {
+-                NSUInteger s = old_list[i].allocatedSize;
+-                if (copy_only == NSNotFound || s > best_sz) { best_sz = s; copy_only = i; }
+-            }
++    if (!o->compressed) {   // the siblings share their bytes: the largest holds them all, the one asked through may be the smallest
++        NSUInteger best_sz = 0;
++        for (NSUInteger i = 0; i < old_list.count; i++) {
++            NSUInteger s = old_list[i].allocatedSize;
++            if (copy_only == NSNotFound || s > best_sz) { best_sz = s; copy_only = i; }
+         }
+     }
+     for (NSUInteger i = 0; i < old_list.count; i++) {
+diff --git a/dm/gfx/tests/t_img_pool.m b/dm/gfx/tests/t_img_pool.m
+index 858787e..7925788 100644
+--- a/dm/gfx/tests/t_img_pool.m
++++ b/dm/gfx/tests/t_img_pool.m
+@@ -916,6 +916,39 @@ int main(void) { @autoreleasepool {
+         P(nvnTextureFinalize)(&dir_hi); P(nvnTextureFinalize)(&dir_lo);
+     }
+ 
++    // 8. An uncompressed resolution family asked through its smaller sibling: the larger sibling's texels are the whole family's content and stay
++    {
++        tex_t hi = *(const tex_t *)&tex3d; hi.d.target = NVN_TEXTURE_TARGET_2D; hi.d.format = NVN_FORMAT_RGBA8; hi.d.width = hi.d.height = 64; hi.d.depth = 1; hi.off = 0x3E0000; hi.serial = nvn_new_serial();
++        tex_t lo = hi; lo.d.width = lo.d.height = 16; lo.serial = nvn_new_serial();
++        MTLTextureDescriptor *hd_ = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
++        hd_.storageMode = MTLStorageModePrivate; hd_.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget; hd_.allowGPUOptimizedContents = NO;
++        MTLTextureDescriptor *ld_ = [hd_ copy]; ld_.width = ld_.height = 16;
++        MTLHeapDescriptor *hp = [MTLHeapDescriptor new]; hp.type = MTLHeapTypePlacement; hp.storageMode = MTLStorageModePrivate; hp.size = [g_dev heapTextureSizeAndAlignWithDescriptor:hd_].size;
++        id<MTLHeap> h = [g_dev newHeapWithDescriptor:hp];
++        NvImageHeap *fo = [NvImageHeap new]; fo->heap = h; fo->compressed = 0; atomic_fetch_add(&g_image_heap_n, 1);
++        id<MTLTexture> mh = [h newTextureWithDescriptor:hd_ offset:0], ml = [h newTextureWithDescriptor:ld_ offset:0];
++        require(mh && ml, "resolution family textures created");
++        objc_setAssociatedObject(mh, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        objc_setAssociatedObject(ml, &g_image_heap_owner_key, fo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++        res_add(mh); res_add(ml); res_commit();
++        tex_put(hi.serial, mh); tex_put(lo.serial, ml);
++        alias_key kh = tex_alias_key(&hi), kl = tex_alias_key(&lo);
++        os_unfair_lock_lock(&g_smu); own_alias_put_locked(&kh, mh, 0); own_alias_put_locked(&kl, ml, 0); os_unfair_lock_unlock(&g_smu);
++        id<MTLCommandQueue> q = [g_dev newCommandQueue];
++        id<MTLBuffer> in = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared], out = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared];
++        for (int i = 0; i < 64 * 64; i++) ((uint32_t *)in.contents)[i] = 0xa0000000u + (uint32_t)i;
++        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
++        [bl copyFromBuffer:in sourceOffset:0 sourceBytesPerRow:64 * 4 sourceBytesPerImage:64 * 64 * 4 sourceSize:MTLSizeMake(64, 64, 1) toTexture:mh destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        mtl_sub_begin(); fam_decompress(&lo, ml, MTLTextureUsageShaderWrite); require(mtl_wait(mtl_sub_commit(), 5000000000ull), "family upgrade completes");
++        id<MTLTexture> nh = tex_made(&hi);
++        require(nh && nh != mh && (nh.usage & MTLTextureUsageShaderWrite), "the larger sibling is upgraded");
++        cb = [q commandBuffer]; bl = [cb blitCommandEncoder];
++        [bl copyFromTexture:nh sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:64 * 4 destinationBytesPerImage:64 * 64 * 4];
++        [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        CHECK(!memcmp(in.contents, out.contents, 64 * 64 * 4), "upgrading through the smaller sibling keeps the larger sibling's texels");
++    }
++
+     P(nvnQueueFinish)(&queue);
+     P(nvnProgramFinalize)(&prog3d); P(nvnProgramFinalize)(&prog2d); P(nvnProgramFinalize)(&progbuf);
+     P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic); P(nvnProgramFinalize)(&prog_atomic_direct);

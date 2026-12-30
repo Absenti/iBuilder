@@ -7,6 +7,8 @@
 
 #[path = "arm32_simd_exec.rs"]
 mod arm32_simd_exec;
+#[path = "arm32_thumb_exec.rs"]
+mod arm32_thumb_exec;
 #[path = "arm32_xlate.rs"]
 mod arm32_xlate;
 #[path = "damaged_module.rs"]
@@ -17,6 +19,8 @@ mod dynamic_match_cuts;
 mod engine_sync_ports;
 #[path = "grizzy.rs"]
 mod grizzy;
+#[path = "katana_wake.rs"]
+mod katana_wake;
 #[path = "layout.rs"]
 mod layout;
 #[path = "oracle.rs"]

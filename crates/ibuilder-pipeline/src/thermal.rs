@@ -76,10 +76,9 @@ struct State {
     paused_s: f64,
 }
 
-/// The gate: Low performance mode caps parallel jobs at 2 (`parallel_cap`); a CRITICAL thermal state starts no new job (stage 3) and
-/// no new module (the rewrite) until the phone is back below it (`wait(3, ..)`: one "cooling down" line per pause and one saying how
-/// long it lasted). Below critical, the build runs at full speed unless the governor (`IBUILDER_ADAPTIVE_THERMAL`) is on: it then caps
-/// the workers and paces the jobs from « fair » (`adaptive_parallel_cap`, `adaptive_pacing_s`). A job already running is never stopped.
+/// The gate: Low performance mode caps parallel jobs at 2 (`parallel_cap`); a CRITICAL thermal state starts no new job and no new
+/// module until the phone is back below it. Below critical, the build runs at full speed unless the governor
+/// (`IBUILDER_ADAPTIVE_THERMAL`) is on (`adaptive_parallel_cap`, from « fair »). A job already running is never stopped.
 pub struct ThermalGate {
     path: PathBuf,
     clock: Arc<dyn Clock>,
@@ -169,11 +168,9 @@ impl ThermalGate {
         self.env_flag("IBUILDER_ADAPTIVE_THERMAL")
     }
 
-    /// True when `IBUILDER_BUILD_GENTLE` is enabled (`1`/`true`/`on`/`yes`) in the build's environment,
-    /// or live gentle mode is enabled in `sys::qos` when `IBUILDER_BUILD_GENTLE_LIVE` is active.
+    /// Gentle mode as it is now (`sys::qos`): the switch of the build screen acts on the build under way. Only a run that follows it (`IBUILDER_BUILD_GENTLE_LIVE`).
     pub fn gentle(&self) -> bool {
-        self.env_flag("IBUILDER_BUILD_GENTLE")
-            || (self.env_flag("IBUILDER_BUILD_GENTLE_LIVE") && crate::sys::qos::gentle_build())
+        self.env_flag("IBUILDER_BUILD_GENTLE_LIVE") && crate::sys::qos::gentle_build()
     }
 
     fn env_flag(&self, key: &str) -> bool {
@@ -205,25 +202,6 @@ impl ThermalGate {
             }
             1 => Some(if low { 2 } else { 3 }),
             _ => Some(1),
-        }
-    }
-
-    /// Progressive inter-job pacing delay (seconds) under adaptive thermal throttling or gentle mode.
-    pub fn adaptive_pacing_s(&self) -> f64 {
-        if self.gentle() {
-            return match self.read().0 {
-                0 => 0.05,
-                1 => 0.15,
-                _ => 0.40,
-            };
-        }
-        if !self.adaptive() {
-            return 0.0;
-        }
-        match self.read().0 {
-            0 => 0.0,
-            1 => 0.05,
-            _ => 0.25,
         }
     }
 
@@ -319,7 +297,11 @@ mod tests {
     }
 
     #[test]
-    fn gentle_mode_caps_workers_paces_and_pauses_at_serious_heat() {
+    fn gentle_mode_caps_workers_pauses_at_serious_heat_and_ends_with_its_switch() {
+        let _guard = crate::sys::qos::GENTLE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::sys::qos::set_gentle_build(true);
         let dir = std::env::temp_dir().join(format!("ibuilder-gentle-test-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let thermal_path = dir.join("gameapp.thermal");
@@ -334,11 +316,13 @@ mod tests {
             clock.clone(),
         ));
         gate_thermal.set_poll(0.0);
-        gate_thermal.set_env(Arc::new(MapEnv::with(&[("IBUILDER_BUILD_GENTLE", "1")])));
+        gate_thermal.set_env(Arc::new(MapEnv::with(&[(
+            "IBUILDER_BUILD_GENTLE_LIVE",
+            "1",
+        )])));
 
         assert!(gate_thermal.gentle());
         assert_eq!(gate_thermal.adaptive_parallel_cap(), Some(1));
-        assert!((gate_thermal.adaptive_pacing_s() - 0.40).abs() < 1e-6);
 
         let mem_gate = ShaderMemoryGate::new(
             Arc::new(FakeMem::new(4096 * 1024 * 1024)),
@@ -350,6 +334,9 @@ mod tests {
         assert_eq!(ran, 42);
         assert_eq!(gate_thermal.pauses(), 1);
         assert_eq!(gate_thermal.read().0, 1);
+
+        crate::sys::qos::set_gentle_build(false);
+        assert_eq!(gate_thermal.adaptive_parallel_cap(), None);
         let _ = fs::remove_dir_all(&dir);
     }
 }

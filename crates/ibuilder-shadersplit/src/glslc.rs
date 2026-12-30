@@ -6,6 +6,7 @@ use crate::ctl::*;
 use crate::error::{Failure, Res};
 use crate::red;
 use crate::scan_types::{Ctx, Shader};
+use crate::source::{Source, find_from};
 use crate::zstd::ZSTD_MAGIC;
 use std::collections::{HashMap, HashSet};
 
@@ -63,12 +64,7 @@ pub fn glslc_section(d: &[u8], h: usize, size: usize) -> Res<Option<Vec<StagePai
     Ok(Some(secs))
 }
 
-/// `glslc_program(d, h, size, label)`: a GLSLC output of several stages, compiled together as one program
-pub fn glslc_program(d: &[u8], h: usize, size: usize, label: &str) -> Res<Vec<Shader>> {
-    glslc_program_at(d, h, size, label, h)
-}
-
-/// [`glslc_program`] labelled with the offset `hl` (a window of a file: `glslc_shaders_window`)
+/// `glslc_program(d, h, size, label)`: a GLSLC output of several stages, compiled together as one program, labelled with the offset `hl` (a window of a file: `glslc_shaders_window`)
 fn glslc_program_at(d: &[u8], h: usize, size: usize, label: &str, hl: usize) -> Res<Vec<Shader>> {
     let secs = glslc_section(d, h, size)?.unwrap_or_default();
     let mut sts = Vec::new();
@@ -304,6 +300,11 @@ pub fn rgxd_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
 pub const TFXO: &[u8] = b".tfxo file\0";
 
 pub fn tfxo_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    contiguous_shaders(d, label, "TFXO")
+}
+
+/// `contiguous_shaders(d, label, tag)`: NVN control sections immediately followed by their code areas
+pub fn contiguous_shaders(d: &[u8], label: &str, tag: &str) -> Res<Vec<Shader>> {
     let mut out = Vec::new();
     for a in find_all(d, &CTL_MAGIC) {
         if a + 0x24 > d.len() {
@@ -331,7 +332,7 @@ pub fn tfxo_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
         if let Some(why) = check(st, ctl, code)? {
             red!("{label}: shader at {a:#x}: {why}");
         }
-        out.push(sh(format!("{label}#TFXO@{a:#x}"), st, ctl, code));
+        out.push(sh(format!("{label}#{tag}@{a:#x}"), st, ctl, code));
     }
     Ok(out)
 }
@@ -1376,20 +1377,25 @@ pub fn retro_main_forms(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>>
     Ok(out)
 }
 
-/// `rfrm_shaders(d, label)`: a Retro Studios RFRM file: a 'PACK' archive or a single form
-pub fn rfrm_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
-    if !eq_at(d, 0x14, b"PACK") {
-        return snvn_shaders(cx, d, label);
+/// `rfrm_shaders(d, label)`: a Retro Studios RFRM file: a 'PACK' archive or a single form. A pack is read by ranges, its directory and then each MTRL resource (the Python maps it:
+/// Metroid Prime 4's packs reach 3.9 GB, more than the app may hold); a single form is read whole
+pub fn rfrm_shaders(cx: &Ctx<'_>, src: &dyn Source, label: &str) -> Res<Vec<Shader>> {
+    let io = |e: std::io::Error| Failure::Red(format!("{label}: {e}"));
+    if src.read(0x14, 4).map_err(io)? != b"PACK" {
+        return snvn_shaders(cx, &src.read_all().map_err(io)?, label);
     }
     let mut out = Vec::new();
-    let a = match find(d, b"ADIR", 0x20) {
-        Some(a) => a,
+    let a = match find_from(src, b"ADIR", 0x20).map_err(io)? {
+        Some(a) => a as usize,
         None => red!("{label}: RFRM PACK without an ADIR chunk"),
     };
-    let (_, _, end, le) = rfrm_chunk(d, a)?;
-    let rd32 = |o: usize| if le { u32le(d, o) } else { u32be(d, o) };
-    let rd64 = |o: usize| if le { u64le(d, o) } else { u64be(d, o) };
-    let n = rd32(a + 0x18)? as usize;
+    // the chunk's header and its entry count, the offsets counted from the chunk
+    let head = src.read(a as u64, 0x1c).map_err(io)?;
+    let (_, _, end, le) = rfrm_chunk(&head, 0)?;
+    let end = a.saturating_add(end);
+    let rd32 = |d: &[u8], o: usize| if le { u32le(d, o) } else { u32be(d, o) };
+    let rd64 = |d: &[u8], o: usize| if le { u64le(d, o) } else { u64be(d, o) };
+    let n = rd32(&head, 0x18)? as usize;
     let size = end.saturating_sub(a + 0x1c).checked_div(n).unwrap_or(36);
     if ![36, 52, 60].contains(&size) || a + 0x1c + n * size != end {
         red!(
@@ -1397,27 +1403,31 @@ pub fn rfrm_shaders(cx: &Ctx<'_>, d: &[u8], label: &str) -> Res<Vec<Shader>> {
             end.saturating_sub(a + 0x1c)
         );
     }
+    let table = src
+        .read((a + 0x1c) as u64, end.saturating_sub(a + 0x1c))
+        .map_err(io)?;
     for i in 0..n {
-        let e = a + 0x1c + size * i;
-        if !eq_at(d, e, b"MTRL") {
+        let e = size * i;
+        if !eq_at(&table, e, b"MTRL") {
             continue;
         }
         let (off, ln) = (
-            rd64(e + if size == 36 { 20 } else { 28 })? as usize,
-            rd64(e + if size == 36 { 28 } else { 36 })? as usize,
+            rd64(&table, e + if size == 36 { 20 } else { 28 })?,
+            rd64(&table, e + if size == 36 { 28 } else { 36 })? as usize,
         );
         let stored = if size == 36 {
             ln
         } else {
-            rd64(e + 44)? as usize
+            rd64(&table, e + 44)? as usize
         };
-        let guid = hex(at(d, e + 4, 16));
+        let guid = hex(at(&table, e + 4, 16));
         if stored != ln {
             red!(
                 "{label}: MTRL resource {guid} is stored compressed ({stored:#x} of {ln:#x} bytes), which this reader does not decode"
             );
         }
-        let r = at(d, off, ln);
+        let resource = src.read(off, ln).map_err(io)?;
+        let r: &[u8] = &resource;
         if !starts(r, RFRM) {
             red!("{label}: MTRL resource {guid} is not an RFRM form");
         }

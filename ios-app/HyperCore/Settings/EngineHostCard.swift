@@ -19,6 +19,8 @@ struct EngineHostCard: View {
     @ObservedObject private var batch = BatchReassembleRunner.shared
     @State private var state: HostStore.State?
     @State private var note = ""
+    /// the built games whose shaders are of another version of the app: re-assembled, they would not start any more
+    @State private var otherChain: Set<String> = []
     @State private var noteIsError = false
     @State private var importing = false
     @State private var working = false
@@ -66,6 +68,7 @@ struct EngineHostCard: View {
                         entryBlock(entry, state: state)
                     }
                     actions(state)
+                        .task(id: library.games.map { "\($0.id)|\($0.built)|\($0.flags)" }) { await readOtherChain() }
                     publishersSection(state)
                     keptControl(state)
                     history(state)
@@ -81,6 +84,7 @@ struct EngineHostCard: View {
                     .fixedSize(horizontal: false, vertical: true)
             })
             .onAppear { refresh() }
+            .onReceive(NotificationCenter.default.publisher(for: TrustedPublishers.changed)) { _ in refresh() }
             .sheet(item: $pendingTrust, onDismiss: abandonParkedPack) { pending in
                 TrustPublisherSheet(assessment: pending.assessment,
                                     onTrust: { name in trustAndInstall(name: name) },
@@ -245,8 +249,9 @@ struct EngineHostCard: View {
 
     private func actions(_ s: HostStore.State) -> some View {
         let builtTargets = BatchReassemblePlanner.plan(games: library.games.map {
-            BatchReassembleTarget(id: $0.id, name: $0.name, built: $0.built)
+            BatchReassembleTarget(id: $0.id, name: $0.name, built: $0.built && !otherChain.contains($0.id.uppercased()))
         })
+        let left = library.games.filter { $0.built && otherChain.contains($0.id.uppercased()) }.count
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Button { importing = true } label: { pill("Installer un moteur…", tint: !busy ? Theme.text : Theme.dim) }
@@ -287,7 +292,11 @@ struct EngineHostCard: View {
                         }
                     } else {
                         Button {
-                            batch.start(targets: builtTargets, chain: chain)
+                            // looked at again: a game may have been built or changed since the card was read
+                            Task {
+                                await readOtherChain()
+                                batch.start(targets: builtTargets.filter { !otherChain.contains($0.id.uppercased()) }, chain: chain)
+                            }
                         } label: {
                             pill("Réassembler tous les jeux (\(builtTargets.count))", tint: (busy || working || downloadingRemotePack) ? Theme.dim : Theme.accent)
                         }
@@ -296,6 +305,13 @@ struct EngineHostCard: View {
                         .accessibilityIdentifier("engine-reassemble-all")
                     }
                 }
+            }
+            if left > 0 {
+                Text(left == 1 ? String(localized: "1 jeu laissé de côté : ses shaders viennent d'une ancienne version. Il se lance avec son propre moteur ; pour le moteur actuel, il faut le reconstruire.")
+                               : String(localized: "\(left) jeux laissés de côté : leurs shaders viennent d'une ancienne version. Ils se lancent avec leur propre moteur ; pour le moteur actuel, il faut les reconstruire."))
+                    .font(.hyper(11)).foregroundStyle(Theme.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("engine-reassemble-left")
             }
             if let summary = batch.summary, !batch.running {
                 Text(summary).font(.hyper(11)).foregroundStyle(batch.lastHadFailures ? Theme.warn : Theme.ok)
@@ -306,6 +322,15 @@ struct EngineHostCard: View {
                     .font(.hyper(10)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    /// Reads which built games keep shaders of another version (off the main thread: one folder listing a game).
+    private func readOtherChain() async {
+        let games = library.games.filter(\.built).map { ($0.id, $0.flags) }
+        let chain = FrameworkCheck.appShaderChain
+        otherChain = await Task.detached(priority: .userInitiated) {
+            Set(games.filter { FrameworkCheck.libraryOfAnotherChain(titleID: $0.0, flags: $0.1, chain: chain) }.map { $0.0.uppercased() })
+        }.value
     }
 
     // MARK: - Trusted publishers
@@ -360,7 +385,8 @@ struct EngineHostCard: View {
                 Text(verbatim: (n == 0 ? String(localized: "Aucun moteur installé ne vient de lui.")
                                 : n == 1 ? String(localized: "Le moteur installé de cet éditeur reste listé mais ne pourra plus être activé tant que tu ne lui refais pas confiance ; s'il est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement.")
                                 : String(localized: "Les \(n) moteurs installés de cet éditeur restent listés mais ne pourront plus être activés tant que tu ne lui refais pas confiance ; si l'un est actif, l'app revient au dernier moteur confirmé d'un éditeur de confiance, sinon à l'intégré, au prochain build ou lancement."))
-                         + " " + String(localized: "Le moteur intégré n'est pas concerné."))
+                         + " " + String(localized: "Le moteur intégré n'est pas concerné.")
+                         + (FormatReaders.state().packs.contains { $0.publisher == p.fingerprint } ? " " + String(localized: "Ses lecteurs de formats ne serviront plus non plus.") : ""))
             }
         }
     }
@@ -393,15 +419,6 @@ struct EngineHostCard: View {
         }
     }
 
-    private func pill(_ text: LocalizedStringKey, tint: Color = Theme.text) -> some View {
-        Text(text)
-            .font(.hyper(11, .semibold))
-            .padding(.horizontal, 10).padding(.vertical, 7)
-            .background(Capsule().fill(Theme.panel))
-            .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
-            .foregroundStyle(tint)
-    }
-
     // MARK: - Actions
 
     private func refresh() {
@@ -413,6 +430,7 @@ struct EngineHostCard: View {
         note = text
         noteIsError = error
         refresh()
+        NotificationCenter.default.post(name: Storage.exportsChanged, object: nil)   // the exported apps are judged against the active engine
     }
 
     private func install(_ url: URL, deleteSource: Bool = false) {
@@ -657,11 +675,11 @@ final class BatchReassembleRunner: ObservableObject {
         running = false
         lastHadFailures = !final.failed.isEmpty
         if final.cancelled {
-            summary = String(localized: "Réassemblage annulé : \(final.succeeded.count) réussi(s), \(final.failed.count) en échec.")
+            summary = String(localized: "Réassemblage annulé. Réussis : \(final.succeeded.count), en échec : \(final.failed.count).")
         } else if final.failed.isEmpty {
-            summary = String(localized: "\(final.succeeded.count) jeu(x) réassemblé(s) avec succès.")
+            summary = final.succeeded.count == 1 ? String(localized: "1 jeu réassemblé avec succès.") : String(localized: "\(final.succeeded.count) jeux réassemblés avec succès.")
         } else {
-            summary = String(localized: "\(final.succeeded.count) réussi(s), \(final.failed.count) en échec.")
+            summary = String(localized: "Réussis : \(final.succeeded.count), en échec : \(final.failed.count).")
         }
         // one notification for the whole batch (a re-assembly is not a build: the queue posts nothing for each game)
         if UIPrefs.notifyOnBuildEnd, let summary {
@@ -757,4 +775,14 @@ private struct RemoteHostPacksSheet: View {
         .interactiveDismissDisabled(downloading)
         .preferredColorScheme(.dark)
     }
+}
+
+/// The capsule label of the settings' buttons.
+@MainActor func pill(_ text: LocalizedStringKey, tint: Color = Theme.text) -> some View {
+    Text(text)
+        .font(.hyper(11, .semibold))
+        .padding(.horizontal, 10).padding(.vertical, 7)
+        .background(Capsule().fill(Theme.panel))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.09)))
+        .foregroundStyle(tint)
 }

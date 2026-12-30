@@ -1,0 +1,961 @@
+# 0952-xlate-nvn-untyped-static-txq-metadata
+#
+# Port upstream 1fb8384b7 (MIT, PR #4313): lower untyped static TXQ slots
+# to per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META,
+# NVN_RB_TEXMETA) instead of guessing 2D.
+#
+# Changes:
+# - C# translator & Ryujinx shader library (Program.cs, IGpuAccessor.cs,
+#   InstEmitAmpereMem.cs, InstEmitTexture.cs, TextureOperation.cs,
+#   TextureDescriptor.cs, BindlessElimination.cs, ResourceManager.cs):
+#   replace ImageTypesOf/TextureTypesOf with ResolveQueries, add
+#   QueryTextureMetadataSlot and TextureOperation.SlotQuerySet, track
+#   TextureDescriptor.AccurateType, split LowerPoolQuery into
+#   LowerMetadataQuery, add GetSlotTextureQueryBinding.
+# - ABI, reflection & NVN Metal backend (dmsh_abi.h, dmsh_reflect.py,
+#   dmsh_build.py, dmsh_chain.py, nvn_refl.h, nvn_refl.m, nvn_mtl.m):
+#   add DMSH_KIND_TEX_META / DMSH_TEX_META_PREFIX / NVN_RB_TEXMETA,
+#   allow CBUF-only patching, add ZA_K(TEXMETA), emit 24-byte arena row
+#   via tex_query_row() in encode_args_slow.
+# - Tests: test_txq_type.py, t_refl.m, t_binding_lists.m, t_args_gen.m.
+#
+# Deviations from upstream:
+# - Deferred dmsh_chain.h, dmsh_chain.lock, and dmsh_xlate_bin/dmsh_xlate
+#   chain bump until end of Lot 2 per project rules.
+# - Skipped docs/ and dm/games/*/README.md to avoid cross-part conflicts.
+# - Adapted args_cbuf_only case in nvn_mtl.m to our ab_cbuf_only layout.
+#
+# Tests (BEFORE -> AFTER):
+# - test_txq_type.py (CHAIN_ANY=1): 5/9 FAIL -> 9/9 OK (xlate sha bde94ddba4a09aff)
+# - t_refl: 287 checks, 2 failed -> 287 checks, 0 failed
+# - t_binding_lists: _Static_assert(NVN_RB_END == 46) compile FAIL -> 25 checks, 0 failed
+# - t_args_gen (MTL_DEBUG_LAYER=1): 83 checks, 8 failed -> 83 checks, 0 failed
+# - Neighboring: test_dmsh_ampere_mem.py + test_dmsh_cs_lmem.py = 121/121 OK
+
+diff --git a/dm/gfx/nvn/dmsh_abi.h b/dm/gfx/nvn/dmsh_abi.h
+--- a/dm/gfx/nvn/dmsh_abi.h
++++ b/dm/gfx/nvn/dmsh_abi.h
+@@ -131,7 +131,9 @@
+ #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
+ #define DMSH_KIND_TEX_QUERY "tex_query"  // registered texture view metadata, indexed by the 20-bit texture ID of a dynamic TXQ
+ #define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
+-#define DMSH_TEX_QUERY_WORDS 6           // u32 bound, then per ID: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
++#define DMSH_KIND_TEX_META "tex_meta"    // registered texture view metadata for one c[2] texture/image slot of an untyped static TXQ
++#define DMSH_TEX_META_PREFIX "nvn_texq_"
++#define DMSH_TEX_QUERY_WORDS 6           // u32 bound (tex_query only), then per ID or slot: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
+ #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
+ #define DMSH_KIND_IMG_POOL "img_pool"    // the image pool, indexed by the handle's image ID (an image handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
+ #define DMSH_KIND_TEX_HTAB "tex_htab"    // a table the host builds of the handles in uniform slot reg from byte off, element k = the handle at off + 8k (nvn_mtl.m htab_gpu), laid out as a pool: elem = the element type
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -30948,7 +30948,7 @@ static int args_cbuf_only(__unsafe_unretained NvShader *sh) {
+     int ok = 1, cb = 0;
+     for (int i = 0; i < sh->rf.nb && ok; i++) switch (sh->rf.b[i].kind) {
+         case NVN_RB_CBUF: cb = 1; break;
+-        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_TEX: case NVN_RB_IMG: case NVN_RB_SBUFP: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMGP: case NVN_RB_TEXQUERY: case NVN_RB_SUPPORT: case NVN_RB_C1:
++        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_TEX: case NVN_RB_IMG: case NVN_RB_SBUFP: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMGP: case NVN_RB_TEXQUERY: case NVN_RB_TEXMETA: case NVN_RB_SUPPORT: case NVN_RB_C1:
+         case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_BORDER: case NVN_RB_GEOMETRY: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN: break;   // TBIAS/SBLEN: SBUFU/SBUFQ/UBOP are already rejected above, so SBLEN depends only on SBUFP bindings; TEXP/SAMPP/IMGP/TEXQUERY follow pool bases (args_dirty_all) and g_psnap_gen (checked before this)
+         default: ok = 0;
+     }
+@@ -31007,7 +31007,7 @@ static int encode_args_(__unsafe_unretained id<MTLCommandEncoder> en, __unsafe_u
+ #define ZA_K(k) (1ull << NVN_RB_##k)
+ static const uint64_t ZA_ADDR_KINDS = ZA_K(CBUF) | ZA_K(SBUFP) | ZA_K(SUPPORT) | ZA_K(C1) | ZA_K(DRV0) | ZA_K(DRV2) | ZA_K(UBOP) | ZA_K(SBUFU) | ZA_K(GEOMETRY) | ZA_K(TEXP) | ZA_K(SAMPP) | ZA_K(IMGP) | ZA_K(TEXH) |
+                                       ZA_K(SAMPH) | ZA_K(BORDER) | ZA_K(PUSH) | ZA_K(GMEM) | ZA_K(GMEML) | ZA_K(CBSIZE) | ZA_K(SBUFQ) | ZA_K(TBIAS) | ZA_K(SBLEN) |
+-                                      ZA_K(RT_PARAMETERS) | ZA_K(RT_ERRORS) | ZA_K(RT_INSTANCE_SBT) | ZA_K(RT_BANK0) | ZA_K(RT_BANK3) | ZA_K(TEXQUERY);   // binding kinds whose slot holds a GPU address
++                                      ZA_K(RT_PARAMETERS) | ZA_K(RT_ERRORS) | ZA_K(RT_INSTANCE_SBT) | ZA_K(RT_BANK0) | ZA_K(RT_BANK3) | ZA_K(TEXQUERY) | ZA_K(TEXMETA);   // binding kinds whose slot holds a GPU address
+ #undef ZA_K
+ static void args_check_addresses(const nvn_refl *rf, const uint64_t *slots, size_t arg_len, int nvn_stage) {
+     for (int i = 0; i < rf->nb; i++) { const nvn_rbind *b = &rf->b[i];
+@@ -31487,6 +31487,16 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
+             slots[aid] = table.gpuAddress;
+             USE(table, MTLResourceUsageRead);
+             if (bl) PD("B %llu st%d texture query table base %d", g_stat_pass, nvn_stage, S.tex_base);
++        } else if (b->kind == NVN_RB_TEXMETA) {
++            int tid = bound_tex_id(bound_tex(nvn_stage, reg));
++            uint32_t row[DMSH_TEX_QUERY_WORDS] = {0};
++            if (tid >= 0 && tid < g_ntreg) tex_query_row(&g_treg[tid], row);
++            __unsafe_unretained id<MTLBuffer> mb;
++            arena_at at = arena_take_u(sizeof row, &mb);
++            memcpy(at.cpu, row, sizeof row);
++            slots[aid] = at.gpu;
++            USE(mb, MTLResourceUsageRead);
++            if (bl) PD("B %llu st%d texmeta reg%d tid=%d %ux%ux%u l=%u s=%u m=%u", g_stat_pass, nvn_stage, reg, tid, row[0], row[1], row[2], row[3], row[4], row[5]);
+         } else if (b->kind == NVN_RB_IMGP) {   // the image pool, indexed by the image ID the shader loads (see img_pool_gpu)
+             __unsafe_unretained id<MTLBuffer> pb = nil;
+             img_pool_note_bound(nvn_stage);
+diff --git a/dm/gfx/nvn/nvn_refl.h b/dm/gfx/nvn/nvn_refl.h
+--- a/dm/gfx/nvn/nvn_refl.h
++++ b/dm/gfx/nvn/nvn_refl.h
+@@ -11,7 +11,7 @@
+ 
+ enum { NVN_RB_CBUF = 1, NVN_RB_SAMP, NVN_RB_TEX, NVN_RB_IMG, NVN_RB_TBUF,
+        NVN_RB_SBUFP, NVN_RB_SUPPORT, NVN_RB_C1, NVN_RB_DRV0, NVN_RB_DRV2, NVN_RB_SAMPT, NVN_RB_UBOP, NVN_RB_TEXU, NVN_RB_SAMPU, NVN_RB_SAMPI, NVN_RB_SBUFU, NVN_RB_TEXD, NVN_RB_SAMPD, NVN_RB_TEXA, NVN_RB_SAMPA, NVN_RB_GEOMETRY, NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_BORDER, NVN_RB_PUSH, NVN_RB_GMEM, NVN_RB_GMEML, NVN_RB_IMGU, NVN_RB_TBUFU, NVN_RB_CBSIZE, NVN_RB_SBUFQ, NVN_RB_TBIAS, NVN_RB_SBLEN,
+-       NVN_RB_RT_SCENE, NVN_RB_RT_PARAMETERS, NVN_RB_RT_ERRORS, NVN_RB_RT_INSTANCE_SBT, NVN_RB_RT_BANK0, NVN_RB_RT_BANK3, NVN_RB_IMGP, NVN_RB_TEXQUERY, NVN_RB_IMGQ, NVN_RB_AS,
++       NVN_RB_RT_SCENE, NVN_RB_RT_PARAMETERS, NVN_RB_RT_ERRORS, NVN_RB_RT_INSTANCE_SBT, NVN_RB_RT_BANK0, NVN_RB_RT_BANK3, NVN_RB_IMGP, NVN_RB_TEXQUERY, NVN_RB_IMGQ, NVN_RB_AS, NVN_RB_TEXMETA,
+        NVN_RB_END };   // one past the last kind: dm/gfx/tests/t_binding_lists.m stops building when a kind is added, until the per-draw binding lists (sh_lists_make) decide on it
+ // IMGP: the image pool as one array indexed by the handle's image ID, for an image handle traced to no slot (dmsh_reflect.py pool_arrays, nvn_mtl.m img_pool_gpu)
+ // IMGU / TBUFU: an image / a buffer texture whose handle the game keeps in uniform slot reg at byte off, as TEXU (Unreal Engine 5.4 on the Switch 2 keeps every image in c[3]). Read at encode time
+diff --git a/dm/gfx/nvn/nvn_refl.m b/dm/gfx/nvn/nvn_refl.m
+--- a/dm/gfx/nvn/nvn_refl.m
++++ b/dm/gfx/nvn/nvn_refl.m
+@@ -73,6 +73,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
+             // The pools, indexed by the handle's IDs (nvn_refl.h TEXP / SAMPP): which texture is read is known only when the GPU runs the draw
+             else if ([k isEqualToString:@DMSH_KIND_TEX_POOL]) { r->kind = NVN_RB_TEXP; dummy_kind(b[@"elem"], &r->dtt, &r->dpf); r->f1d = [b[@"fetch1d"] boolValue]; o->bindless = o->pool = o->tex_pool = 1; }
+             else if ([k isEqualToString:@DMSH_KIND_TEX_QUERY]) r->kind = NVN_RB_TEXQUERY;
++            else if ([k isEqualToString:@DMSH_KIND_TEX_META]) { if (reg < 0 || reg >= DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS) FAIL("B binding %s: texture metadata slot %d out of range", nm.UTF8String, reg); r->kind = NVN_RB_TEXMETA; }
+             else if ([k isEqualToString:@DMSH_KIND_SAMP_POOL]) { r->kind = NVN_RB_SAMPP; o->bindless = o->pool = 1; }
+             else if ([k isEqualToString:@DMSH_KIND_IMG_POOL]) { NSString *el_p = b[@"elem"]; r->kind = NVN_RB_IMGP; dummy_kind(el_p, &r->dtt, &r->dpf);
+                 r->img_rd = [el_p isKindOfClass:[NSString class]] && [el_p containsString:@"access::read_write"];
+@@ -181,7 +182,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
+             if (bb) { int bit = [bb intValue]; if (bit < 0 || bit >= DMSH_BORDER_SAMPLERS || (r->kind != NVN_RB_SAMP && r->kind != NVN_RB_SAMPT && r->kind != NVN_RB_SAMPU && r->kind != NVN_RB_SAMPI) || r->n)
+                     FAIL("B binding %s: border colour twin %d of a binding that is not one sampler", nm.UTF8String, bit);
+                 r->bw = (uint8_t)(bit + 1); }
+-            if ((r->kind == NVN_RB_CBUF || r->kind == NVN_RB_SAMP || r->kind == NVN_RB_SAMPT || r->kind == NVN_RB_TEX || r->kind == NVN_RB_IMG || r->kind == NVN_RB_TBUF || r->kind == NVN_RB_SBUFP || r->kind == NVN_RB_UBOP || r->kind == NVN_RB_SBUFU || r->kind == NVN_RB_TEXU || r->kind == NVN_RB_SAMPU || r->kind == NVN_RB_SAMPI || r->kind == NVN_RB_IMGU || r->kind == NVN_RB_TBUFU || r->kind == NVN_RB_TEXH || r->kind == NVN_RB_SAMPH) && reg < 0)
++            if ((r->kind == NVN_RB_CBUF || r->kind == NVN_RB_SAMP || r->kind == NVN_RB_SAMPT || r->kind == NVN_RB_TEX || r->kind == NVN_RB_IMG || r->kind == NVN_RB_TBUF || r->kind == NVN_RB_SBUFP || r->kind == NVN_RB_UBOP || r->kind == NVN_RB_SBUFU || r->kind == NVN_RB_TEXU || r->kind == NVN_RB_SAMPU || r->kind == NVN_RB_SAMPI || r->kind == NVN_RB_IMGU || r->kind == NVN_RB_TBUFU || r->kind == NVN_RB_TEXH || r->kind == NVN_RB_SAMPH || r->kind == NVN_RB_TEXMETA) && reg < 0)
+                 FAIL("B binding %s has no resolved slot number", [b[@"msl_name"] UTF8String]);
+             o->nb++;
+         }
+diff --git a/dm/gfx/tests/t_args_gen.m b/dm/gfx/tests/t_args_gen.m
+--- a/dm/gfx/tests/t_args_gen.m
++++ b/dm/gfx/tests/t_args_gen.m
+@@ -206,8 +206,8 @@ int main(void) { @autoreleasepool {
+         id<MTLComputePipelineState> pvp2 = [g_dev newComputePipelineStateWithFunction:vp2->fn error:&e];
+         CHECK(pvp && pvp2, "bindless-pool pipelines");
+ 
+-        // Verify SAMPP, IMGP, and TEXQUERY are also accepted by args_cbuf_only while TEXH/TEXU remain rejected
+-        static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY};
++        // Verify SAMPP, IMGP, TEXQUERY, and TEXMETA are also accepted by args_cbuf_only while TEXH/TEXU remain rejected
++        static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY, NVN_RB_TEXMETA};
+         for (size_t k = 0; k < sizeof ok_kinds / sizeof ok_kinds[0]; k++) {
+             NvShader *s = [NvShader new]; s->rf.nb = 2;
+             s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+@@ -336,5 +336,77 @@ int main(void) { @autoreleasepool {
+         g_c1_full_valid = saved_c1_valid;
+         g_c1_full = saved_c1_full;
+     }
++
++    // Per-slot descriptor metadata (NVN_RB_TEXMETA): GPU reads the 6-word row for a 3D separate texture slot and an image slot,
++    // preserves the metadata across UBO-only patches, and refreshes on texture re-bind and descriptor re-registration (g_reg_gen).
++    {
++        id<MTLLibrary> libm = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++            "struct Meta { uint data[6]; };\n"
++            "struct ArgsM { device uint *out [[id(0)]]; constant uint *cb0 [[id(1)]]; const device Meta *m131 [[id(2)]]; const device Meta *m32 [[id(3)]]; };\n"
++            "kernel void km(constant ArgsM &a [[buffer(0)]]) {\n"
++            "    uint base = a.cb0[0] * 12u;\n"
++            "    for (uint i = 0; i < 6; i++) { a.out[base + i] = a.m131->data[i]; a.out[base + 6 + i] = a.m32->data[i]; }\n"
++            "}\n" options:nil error:&error];
++        CHECK(libm != nil, "texmeta shader compiles");
++        NvShader *sm = [NvShader new]; sm->stage = 2; sm->fn = [libm newFunctionWithName:@"km"]; sm->rf.nb = 4;
++        snprintf(sm->key, sizeof sm->key, "72000000000000fa_m");
++        sm->ae = [sm->fn newArgumentEncoderWithBufferIndex:0]; sm->arg_len = sm->ae.encodedLength;
++        sm->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
++        sm->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
++        sm->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 131, .aid = 2};
++        sm->rf.b[3] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 32, .aid = 3};
++        id<MTLComputePipelineState> psm = [g_dev newComputePipelineStateWithFunction:sm->fn error:&e];
++        CHECK(psm != nil, "texmeta pipeline");
++
++        tex_t vol = {.d = {.target = NVN_TEXTURE_TARGET_3D, .width = 256, .height = 256, .depth = 32, .levels = 4}};
++        tex_t img0 = {.d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .width = 64, .height = 48, .depth = 6, .levels = 2}, .L = {.layers = 6}};
++        mtl_reg_tex(920, &vol, NULL);
++        mtl_reg_tex(921, &img0, NULL);
++
++        uint32_t *outm = (uint32_t *)(data + 4096);
++        memset(outm, 0xff, 48 * sizeof(uint32_t));
++        uint32_t *c0 = (uint32_t *)(data + 8192), *c1 = (uint32_t *)(data + 8448), *c2 = (uint32_t *)(data + 8704), *c3 = (uint32_t *)(data + 8960);
++        c0[0] = 0; c1[0] = 1; c2[0] = 2; c3[0] = 3;
++
++        mtl_sub_begin(); state_reset();
++        id<MTL4ComputeCommandEncoder> enm = enc_c_begin(); args_dirty_all();
++        p_bind_buf bs = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)outm, .size = 256};
++        state_op(OP_BIND_SSBO, &bs);
++        p_bind_buf bu = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c0, .size = 256};
++        state_op(OP_BIND_UBO, &bu);
++        S.tex[2][131] = 920; S.img[2][0] = 921; args_dirty(2);
++        uint64_t em0 = enc_n(), pm0 = patch_n();
++        #define RUNM() do { CHECK(encode_args((id<MTLCommandEncoder>)enm, sm, 2, 0), "texmeta encoded"); enc_c_pso(enm, psm); enc_c_dispatch(enm, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); } while (0)
++        RUNM();   // slot 0: full encode, vol 256x256x32 l=4 + img0 64x48x6 l=2
++        CHECK(enc_n() == em0 + 1, "texmeta initial full encode");
++        // UBO-only change patches CBUF while preserving both 24-byte metadata pointers
++        bu.addr = (uint64_t)(uintptr_t)c1; state_op(OP_BIND_UBO, &bu);
++        RUNM();   // slot 1: CBUF-only patch, same dimensions
++        CHECK(enc_n() == em0 + 1 && patch_n() == pm0 + 1, "texmeta uses CBUF-only patch when only UBO changes");
++        // Re-registering tid 920 with a base_level=1 view bumps g_reg_gen -> full encode refreshes dimensions to 128x128x16 l=2
++        view_t mv = {.set_levels = 1, .base_level = 1, .nlevels = 2};
++        mtl_reg_tex(920, &vol, &mv);
++        bu.addr = (uint64_t)(uintptr_t)c2; state_op(OP_BIND_UBO, &bu);
++        RUNM();   // slot 2: full encode after g_reg_gen bump
++        CHECK(enc_n() == em0 + 2 && patch_n() == pm0 + 1, "texmeta re-encodes after texture re-registration");
++        // Unbinding slot 131 zeroes its metadata while keeping image slot 0 intact
++        S.tex[2][131] = 0; args_dirty(2);
++        bu.addr = (uint64_t)(uintptr_t)c3; state_op(OP_BIND_UBO, &bu);
++        RUNM();   // slot 3: full encode with unbound slot 131
++        CHECK(enc_n() == em0 + 3, "texmeta re-encodes after texture unbind");
++        #undef RUNM
++        enc_c_end(enm);
++        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "texmeta GPU submission completed"); mtl_drain();
++        const uint32_t w_vol0[6] = {256, 256, 32, 4, 1, 7};
++        const uint32_t w_vol1[6] = {128, 128, 16, 2, 1, 7};
++        const uint32_t w_img0[6] = {64, 48, 6, 2, 1, 3};
++        const uint32_t w_zero[6] = {0, 0, 0, 0, 0, 0};
++        CHECK(!memcmp(outm + 0, w_vol0, sizeof w_vol0) && !memcmp(outm + 6, w_img0, sizeof w_img0), "texmeta slot 0 reads 3D texture and 2D-array image metadata");
++        CHECK(!memcmp(outm + 12, w_vol0, sizeof w_vol0) && !memcmp(outm + 18, w_img0, sizeof w_img0), "texmeta slot 1 preserves metadata across CBUF-only patch");
++        CHECK(!memcmp(outm + 24, w_vol1, sizeof w_vol1) && !memcmp(outm + 30, w_img0, sizeof w_img0), "texmeta slot 2 reflects re-registered mip view");
++        CHECK(!memcmp(outm + 36, w_zero, sizeof w_zero) && !memcmp(outm + 42, w_img0, sizeof w_img0), "texmeta slot 3 zeroes unbound slot while keeping image slot 0");
++        mtl_reg_tex(920, NULL, NULL);
++        mtl_reg_tex(921, NULL, NULL);
++    }
+     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_binding_lists.m b/dm/gfx/tests/t_binding_lists.m
+--- a/dm/gfx/tests/t_binding_lists.m
++++ b/dm/gfx/tests/t_binding_lists.m
+@@ -14,8 +14,8 @@ void svc_thread_dump(void) {}
+ static int checks, failed;
+ #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
+ enum { KINDS = NVN_RB_END - 1 };   // the last kind of nvn_refl.h's enum
+-// NVN_RB_TEXQUERY reads descriptor metadata only and NVN_RB_AS binds an acceleration structure, so neither resource walk includes them.
+-_Static_assert(NVN_RB_END == 46, "a binding kind was added to nvn_refl.h: decide below whether the per-draw walks act on it, then raise this");
++// NVN_RB_TEXQUERY and NVN_RB_TEXMETA read descriptor metadata only and NVN_RB_AS binds an acceleration structure, so neither resource walk includes them.
++_Static_assert(NVN_RB_END == 47, "a binding kind was added to nvn_refl.h: decide below whether the per-draw walks act on it, then raise this");
+ // The kinds the walks act on, written out from their code: ubd_conflict_textures' switch (fb_depth_rule and fb_prepare take TEX, IMG and TEXU of them)
+ static int is_tex(int k) {
+     return k == NVN_RB_TEX || k == NVN_RB_TBUF || k == NVN_RB_TEXU || k == NVN_RB_TBUFU || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGQ || k == NVN_RB_TEXD || k == NVN_RB_TEXA
+diff --git a/dm/gfx/tests/t_refl.m b/dm/gfx/tests/t_refl.m
+--- a/dm/gfx/tests/t_refl.m
++++ b/dm/gfx/tests/t_refl.m
+@@ -125,6 +125,18 @@ int main(void) { @autoreleasepool {
+         check("stored image: 3D texture type", MTLTextureType3D, r.b[1].dtt);
+         check("stored image: no atomic flag", 0, r.b[1].atom);
+     }
++    {   // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META): valid c[2] slot accepted, out-of-range rejected
++        NSDictionary *ok = @{@"route": @"B", @"bindings": @[
++            @{@"kind": @DMSH_KIND_TEX_META, @"reg": @131, @"arg_id": @0, @"msl_name": @"nvn_texq_131", @"msl_type": @"const device nvn_texq_131*"}]};
++        check("tex_meta: conversion succeeds", 0, nvn_refl_from_json(ok, &r, err, sizeof err));
++        check("tex_meta: kind", NVN_RB_TEXMETA, r.b[0].kind);
++        check("tex_meta: reg", 131, r.b[0].reg);
++        for (NSNumber *badReg in @[@(-1), @(DMSH_SEPTEX_SLOT0 + DMSH_C2_SEP_SLOTS)]) {
++            NSDictionary *bad = @{@"route": @"B", @"bindings": @[
++                @{@"kind": @DMSH_KIND_TEX_META, @"reg": badReg, @"arg_id": @0, @"msl_name": @"nvn_texq_bad", @"msl_type": @"const device nvn_texq_bad*"}]};
++            check("tex_meta: out-of-range slot rejected", 1, nvn_refl_from_json(bad, &r, err, sizeof err) != 0);
++        }
++    }
+     {   // readable-tile calls (dmsh_fetch.py): one at an interpolated output, one projective, one at the pixel position times c[6].xy (frag_pos, Splatoon Raiders' ink stamps)
+         NSDictionary *j = @{@"route": @"B", @"stage": @"ps", @"bindings": @[], @"fetch": @{@"calls": @[@{@"fc": @0, @"tex_reg": @1, @"varying_locn": @3},
+             @{@"fc": @1, @"tex_reg": @2, @"varying_locn": @4, @"proj": @1}, @{@"fc": @2, @"tex_reg": @3, @"frag_pos": @[@[@0, @6, @0], @[@0, @6, @1]]}]}};
+diff --git a/dm/gfx/tools/dmsh_build.py b/dm/gfx/tools/dmsh_build.py
+--- a/dm/gfx/tools/dmsh_build.py
++++ b/dm/gfx/tools/dmsh_build.py
+@@ -1497,7 +1497,7 @@ for e, n in collections.Counter(u for x in ok for u in x['drv_unfillable']).most
+ f1 = [b for x in ok for b in x['bindings'] if b.get('fetch1d')]
+ print(f'1D integer fetches read as 2D rows of 16384 texels (a texture buffer there is bound as rows, nvn_mtl.m tbuf_as_2d): {len(f1)} bindings in {sum(any(b.get("fetch1d") for b in x["bindings"]) for x in ok)} shaders, '
+       f'{sum(1 for b in f1 if b.get("fetch1d_size"))} of them also size-queried')
+-SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO, abi.KIND_AS}
++SLOTK = {abi.KIND_CBUF, abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_TEX, abi.KIND_IMG, abi.KIND_TBUF, abi.KIND_SBUF, abi.KIND_UBO_PTR, abi.KIND_SBUF_UBO, abi.KIND_TEX_UBO, abi.KIND_SAMP_UBO, abi.KIND_SAMP_ID, abi.KIND_IMG_UBO, abi.KIND_TBUF_UBO, abi.KIND_AS, abi.KIND_TEX_META}
+ noreg = [x for x in ok if any(b['kind'] in SLOTK and b.get('reg') is None for b in x['bindings'])]
+ unk = [x for x in ok if any(b['kind'] == abi.KIND_UNKNOWN for b in x['bindings'])]
+ print(f'shaders with a binding whose slot was not decoded {len(noreg)}, with an unrecognized binding kind {len(unk)} (loading them at run time prints [RED] lines)')
+diff --git a/dm/gfx/tools/dmsh_chain.py b/dm/gfx/tools/dmsh_chain.py
+--- a/dm/gfx/tools/dmsh_chain.py
++++ b/dm/gfx/tools/dmsh_chain.py
+@@ -21,7 +21,7 @@ FILES = ['tools/dmsh_chain.py', 'tools/dmsh_build.py', 'tools/dmsh_atomic.py', '
+ # This target-specific lowering lives in the vendored translator. Include its
+ # sources as well as the rebuilt translator's fingerprint; no old shader cache can bypass it.
+ FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
+-    'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitSurface.cs', 'IntermediateRepresentation/TextureFlags.cs',
++    'Instructions/InstEmitMemory.cs', 'Instructions/InstEmitSurface.cs', 'Instructions/InstEmitTexture.cs', 'IntermediateRepresentation/TextureFlags.cs', 'IntermediateRepresentation/TextureOperation.cs',
+     'Translation/TranslationFlags.cs', 'Translation/HostCapabilities.cs', 'Translation/ResourceManager.cs',
+     'Translation/Transforms/GeometryToCompute.cs', 'Translation/ResourceReservations.cs', 'Translation/TranslatorContext.cs', 'Translation/Translator.cs', 'Translation/EmitterContext.cs', 'Translation/ShaderDefinitions.cs', 'CodeGen/Spirv/Instructions.cs',
+     'StructuredIr/ShaderProperties.cs', 'StructuredIr/AstOperand.cs', 'StructuredIr/AstOptimizer.cs', 'StructuredIr/StructuredProgram.cs', 'StructuredIr/FirstStoreHoist.cs',
+diff --git a/dm/gfx/tools/dmsh_reflect.py b/dm/gfx/tools/dmsh_reflect.py
+--- a/dm/gfx/tools/dmsh_reflect.py
++++ b/dm/gfx/tools/dmsh_reflect.py
+@@ -584,6 +584,7 @@ def reflect(key, stage, msl, res):
+                 if any(msl.startswith('.atomic_', pool_index_end(msl, a.end(), nm)) for a in accesses):
+                     e.update(atomic=True, rw=True)
+         elif nm == abi.TEX_QUERY_MEMBER: e.update(kind=abi.KIND_TEX_QUERY)
++        elif nm.startswith(abi.TEX_META_PREFIX) and nm[len(abi.TEX_META_PREFIX):].isdigit(): e.update(kind=abi.KIND_TEX_META, reg=int(nm[len(abi.TEX_META_PREFIX):]))
+         elif nm == 'support_buffer': e.update(kind=abi.KIND_SUPPORT)
+         elif c := re.fullmatch(r'[a-z]+_c(\d+)', nm):
+             n = int(c.group(1))
+diff --git a/dm/gfx/tools/dmsh_xlate/Program.cs b/dm/gfx/tools/dmsh_xlate/Program.cs
+--- a/dm/gfx/tools/dmsh_xlate/Program.cs
++++ b/dm/gfx/tools/dmsh_xlate/Program.cs
+@@ -36,37 +36,77 @@ static partial class SwshXlate
+     {
+         readonly byte[] _code; readonly JsonObject _job; int _binding = 1; public readonly List<string> Notes = new();
+         readonly byte[] _c1;
+-        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; }
++        public Accessor(byte[] code, JsonObject job, Dictionary<int, SamplerType> imageTypes = null, Dictionary<int, SamplerType> textureTypes = null, HashSet<int> metaQuerySlots = null) { if (job["rt"] != null) _binding = RayTracingProgram.ReservedBindings; else if (job["geometry_topology"] != null) _binding = 40; _code = code; _job = job; _c1 = job["c1"] is JsonNode h ? Convert.FromHexString((string)h) : Array.Empty<byte>(); _imageTypes = imageTypes; _textureTypes = textureTypes; _metaQuerySlots = metaQuerySlots; }
+         public bool QueryRawGlobalMemory() => _job["rt"] != null;
+         public bool QueryHostSupportsImageLoadFormatted() => _job["rt"] == null;
+         // A texture query on an image handle (TXQ on c2 0x120 + 8 r: Unreal's GetDimensions on the RWTexture3D a compute shader writes) asks the type of that handle, which a table built
+         // without the game's PC shaders does not answer, and the 2D default took a 3D image's depth from its width. The shader's own surface instructions give the image's type: the
+-        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by c2 handle (ImageTypesOf)
++        // first translation records that a query went unanswered (ImageQueryGuessed), and Main translates again with the types of the images it found, by image slot (ImageTypesOf).
++        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders), by texture slot (Slot).
++        // When a static TXQ's c[2] slot has neither an explicit answer nor a single non-query shape in the shader (e.g. Ace Combat 7's query-only cloud volume slot 131, or a slot sampled
++        // with mixed shapes), guessing 2D produces invalid SPIR-V for Z queries and fails Metal's texture-type check at runtime. Those slots go into _metaQuerySlots and lower on pass 2 to
++        // per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META), which the host fills from tex_query_row().
+         readonly Dictionary<int, SamplerType> _imageTypes; public bool ImageQueryGuessed;
+-        public Dictionary<int, SamplerType> ImageTypesOf(ShaderProgram p)
+-        {
+-            var types = new Dictionary<int, SamplerType>();
+-            foreach (var im in p.Info.Images) if (im.CbufSlot == (_job["rt"] != null ? 3 : 2) || im.CbufSlot < 0) types[im.HandleIndex] = im.Type & (SamplerType.Mask | SamplerType.Array);
+-            return types;
+-        }
+-        // The same for a texture (Princess Peach: Showtime!'s size query on a volume it also samples, 1,463 of its shaders). A handle ORs a texture word and a sampler word, and the query's has
+-        // another sampler word than the sample's, so Ryujinx's merge by handle (MergeTextureMeta) keeps them apart and the query gets its own binding, typed 2D, of a 3D texture: a binding Metal
+-        // does not define. So the types go by texture slot, as the answer table does (Slot). A binding whose handle a query guessed counts only when it is not the guess: then an instruction typed
+-        // it, through that merge. A slot two instructions give different types is left out. Only a slot a query guessed and another instruction types otherwise is returned, as nothing else would change
+         readonly Dictionary<int, SamplerType> _textureTypes; readonly HashSet<int> _guessedHandles = new();
+-        public Dictionary<int, SamplerType> TextureTypesOf(ShaderProgram p)
++        readonly HashSet<int> _metaQuerySlots; readonly HashSet<int> _queriedSlots = new();
++        public void ResolveQueries(ShaderProgram p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots)
+         {
+-            var types = new Dictionary<int, SamplerType>(); var mixed = new HashSet<int>();
++            var imgBySlot = new Dictionary<int, SamplerType>(); var mixedImg = new HashSet<int>();
++            foreach (var im in p.Info.Images)
++            {
++                if (im.ArrayLength != 1) continue;
++                int islot = Slot(im.HandleIndex, im.CbufSlot, true);
++                if (islot < 0) continue;
++                SamplerType ity = im.Type & (SamplerType.Mask | SamplerType.Array);
++                if (imgBySlot.TryGetValue(islot, out SamplerType seen) && seen != ity) mixedImg.Add(islot); else imgBySlot[islot] = ity;
++            }
++            var accTex = new Dictionary<int, SamplerType>(); var mixedTex = new HashSet<int>();
+             foreach (var t in p.Info.Textures)
+             {
+-                if (t.ArrayLength != 1) continue;
+-                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
++                if (t.ArrayLength != 1 || !t.AccurateType) continue;
+                 int slot = Slot(t.HandleIndex, t.CbufSlot, false);
+-                if (slot < 0 || (ty == SamplerType.Texture2D && _guessedHandles.Contains(t.HandleIndex))) continue;
+-                if (types.TryGetValue(slot, out SamplerType seen) && seen != ty) mixed.Add(slot); else types[slot] = ty;
++                if (slot < 0) continue;
++                SamplerType ty = t.Type & (SamplerType.Mask | SamplerType.Array | SamplerType.Multisample);
++                if (accTex.TryGetValue(slot, out SamplerType seen) && seen != ty) mixedTex.Add(slot); else accTex[slot] = ty;
++            }
++            var imgOut = new Dictionary<int, SamplerType>();
++            var texOut = new Dictionary<int, SamplerType>();
++            var metaOut = new HashSet<int>();
++            var guessedSlots = new HashSet<int>(_queriedSlots);
++            foreach (int h in _guessedHandles)
++            {
++                int s = Slot(h, -1, false);
++                if (s >= 0) guessedSlots.Add(s);
++            }
++            foreach (int slot in guessedSlots)
++            {
++                if (slot >= 32 && slot < 32 + ImgSlots)
++                {
++                    int islot = slot - 32;
++                    if (imgBySlot.TryGetValue(islot, out SamplerType ity) && !mixedImg.Contains(islot))
++                        imgOut[islot] = ity;
++                    else if (_queriedSlots.Contains(slot))
++                        metaOut.Add(slot);
++                }
++                else
++                {
++                    if (accTex.TryGetValue(slot, out SamplerType ty) && !mixedTex.Contains(slot))
++                    {
++                        if (ty != SamplerType.Texture2D) texOut[slot] = ty;
++                    }
++                    else if (_queriedSlots.Contains(slot))
++                    {
++                        metaOut.Add(slot);
++                    }
++                }
+             }
+-            var guessed = new HashSet<int>(_guessedHandles.Select(h => Slot(h, -1, false)));
+-            return types.Where(kv => !mixed.Contains(kv.Key) && guessed.Contains(kv.Key) && kv.Value != SamplerType.Texture2D).ToDictionary(kv => kv.Key, kv => kv.Value);
++            if (ImageQueryGuessed && _job["rt"] != null)
++            {
++                foreach (var kv in imgBySlot) if (!mixedImg.Contains(kv.Key)) imgOut[kv.Key] = kv.Value;
++            }
++            imageTypes = imgOut.Count > 0 ? imgOut : null;
++            textureTypes = texOut.Count > 0 ? texOut : null;
++            metaQuerySlots = metaOut.Count > 0 ? metaOut : null;
+         }
+         // c1 constant segment (the 0x100 bytes before the control segment in the shader package): the jump table of indirect jump BRX lives here (LDC c[1]); without it the translator cannot resolve jump targets and control flow goes wrong (particle shaders loop forever)
+         public int QueryConstantBuffer1Size() => _c1.Length;
+@@ -112,13 +152,31 @@ static partial class SwshXlate
+             }
+             return -1;
+         }
++        public int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
++        {
++            if (_job["rt"] != null) return -1;
++            int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
++            if ((slot >= 0 && Get("tex", slot) != null) || (islot >= 0 && Get("img", islot) != null)) return -1;
++            if (slot < 0 || (slot >= 32 + ImgSlots && slot < SepTexSlot0)) return -1;
++            if (_metaQuerySlots != null)
++            {
++                if (_metaQuerySlots.Contains(slot))
++                {
++                    Notes.Add($"texture handle {handle:X} is slot {slot}: query lowered to per-slot descriptor metadata (nvn_texq_{slot})");
++                    return slot;
++                }
++                return -1;
++            }
++            _queriedSlots.Add(slot);
++            return -1;
++        }
+         public SamplerType QuerySamplerType(int handle, int cbufSlot = -1)
+         {
+             int slot = Slot(handle, cbufSlot, false), islot = Slot(handle, cbufSlot, true);
+             string t = (slot >= 0 ? Get("tex", slot) : null) ?? (islot >= 0 ? Get("img", islot) : null);
+-            if (t == null && islot >= 0 && cbufSlot < 0)
++            if (t == null && islot >= 0)
+             {
+-                if (_imageTypes != null && _imageTypes.TryGetValue(handle, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
++                if (_imageTypes != null && _imageTypes.TryGetValue(islot, out SamplerType it)) { Notes.Add($"texture handle {handle:X} is image slot {islot}: type {it} from the shader's image instructions"); return it; }
+                 ImageQueryGuessed = true;
+             }
+             if (t == null && slot >= 0 && islot < 0)
+@@ -233,25 +291,23 @@ static partial class SwshXlate
+                 var ctx = Context(acc);
+                 bool geometry = job["geometry_topology"] != null;
+                 ShaderProgram p = ctx.Translate(geometry);
+-                Dictionary<int, SamplerType> imageTypes = null, textureTypes = null;
+-                if (acc.ImageQueryGuessed && (imageTypes = acc.ImageTypesOf(p)).Count == 0) imageTypes = null;   // a query on an image handle went unanswered: again with the images' types (see Accessor)
+-                if ((textureTypes = acc.TextureTypesOf(p)).Count == 0) textureTypes = null;   // and on a texture word: again with the types its other instructions gave it
+-                if (imageTypes != null || textureTypes != null)
++                acc.ResolveQueries(p, out Dictionary<int, SamplerType> imageTypes, out Dictionary<int, SamplerType> textureTypes, out HashSet<int> metaQuerySlots);
++                if (imageTypes != null || textureTypes != null || metaQuerySlots != null)
+                 {
+-                    acc = new Accessor(code, job, imageTypes, textureTypes);
++                    acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
+                     ctx = Context(acc);
+                     p = ctx.Translate(geometry);
+                 }
+                 if (UsesFloat64(p.BinaryCode))   // Tears of the Kingdom 1.4.3: 30 shaders used double and failed in the Metal compiler
+                 {
+-                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes);
++                    job["softfloat64"] = true; acc = new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots);
+                     ctx = Context(acc);
+                     p = ctx.Translate(geometry); acc.Notes.Add("FP64 lowered to FP32 (DoubleToFloat)");
+                 }
+                 if (geometry)
+                 {
+                     // A fresh context: translation mutates the decoded program.
+-                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
++                    var reader = Translator.CreateContext(0, new Accessor(code, job, imageTypes, textureTypes, metaQuerySlots), new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags));
+                     File.WriteAllBytes(Path.Combine(outDir, key + ".reader.spv"), reader.GenerateVertexPassthroughForCompute().BinaryCode);
+                 }
+                 File.WriteAllBytes(Path.Combine(outDir, key + ".spv"), VertexCounterLowering.Apply(code, (string)job["stage"], p.BinaryCode, acc.Notes));
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IGpuAccessor.cs
+@@ -478,6 +478,17 @@ namespace Ryujinx.Graphics.Shader
+             return SamplerType.Texture2D;
+         }
+ 
++        /// <summary>
++        /// nxnative: when a static TXQ handle has no known texture shape (neither answered by the host nor
++        /// uniquely typed by another instruction in the shader), returns the NVN c[2] texture/image slot
++        /// (combined 0..31, image 32..39, separate 128..255) to lower the query to per-slot descriptor
++        /// metadata (nvn_texq_&lt;slot&gt;), or -1 to keep a typed texture binding.
++        /// </summary>
++        int QueryTextureMetadataSlot(int handle, int cbufSlot = -1)
++        {
++            return -1;
++        }
++
+         /// <summary>
+         /// nxnative: a 1D integer-coordinate fetch (TLD / TLDS 1D) of the bound texture handle was translated as a 2D read at (x &amp; 0x3FFF, x &gt;&gt; 14),
+         /// because the texture type query did not say it is a texture buffer.
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitAmpereMem.cs
+@@ -1286,7 +1286,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             bool inUniform = x.Opcode == 0xf6f;
+             bool bindless = x.Opcode == 0x370 || inUniform;
+             (int handle, int cbufSlot) = bindless ? (0, TextureOperation.DefaultCbufSlot) : ATexHandle(context, x);
+-            SamplerType type = bindless ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle);
++            int metaSlot = bindless ? -1 : context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(handle, cbufSlot);
++            SamplerType type = bindless || metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(handle, cbufSlot);
+             TextureFlags flags = bindless ? TextureFlags.Bindless : TextureFlags.None;
+ 
+             int count = BitOperations.PopCount((uint)mask);
+@@ -1305,7 +1306,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+ 
+             if (query == 0)
+             {
+-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
++                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
+                     Instruction.TextureQuerySize, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
+                 int r = 0;
+ 
+@@ -1319,7 +1320,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+             else if (query == 1)
+             {
+-                SetBindingPair setAndBinding = bindless ? default : context.ResourceManager.GetTextureOrImageBinding(
++                SetBindingPair setAndBinding = bindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
+                     Instruction.TextureQuerySamples, type, TextureFormat.Unknown, TextureFlags.None, cbufSlot, handle);
+                 int r = 0;
+ 
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitTexture.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitTexture.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitTexture.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Instructions/InstEmitTexture.cs
+@@ -1121,6 +1121,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+ 
+             SamplerType type;
++            int metaSlot = -1;
+ 
+             if (isBindless)
+             {
+@@ -1135,7 +1136,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             }
+             else
+             {
+-                type = context.TranslatorContext.GpuAccessor.QuerySamplerType(imm);
++                metaSlot = context.TranslatorContext.GpuAccessor.QueryTextureMetadataSlot(imm);
++                type = metaSlot >= 0 ? SamplerType.Texture2D : context.TranslatorContext.GpuAccessor.QuerySamplerType(imm);
+             }
+ 
+             TextureFlags flags = isBindless ? TextureFlags.Bindless : TextureFlags.None;
+@@ -1144,7 +1146,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+             switch (query)
+             {
+                 case TexQuery.TexHeaderDimension:
+-                    setAndBinding = isBindless ? default : context.ResourceManager.GetTextureOrImageBinding(
++                    setAndBinding = isBindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
+                         Instruction.TextureQuerySize,
+                         type,
+                         TextureFormat.Unknown,
+@@ -1170,7 +1172,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
+                     break;
+ 
+                 case TexQuery.TexHeaderTextureType:
+-                    setAndBinding = isBindless ? default : context.ResourceManager.GetTextureOrImageBinding(
++                    setAndBinding = isBindless ? default : metaSlot >= 0 ? new SetBindingPair(TextureOperation.SlotQuerySet, metaSlot) : context.ResourceManager.GetTextureOrImageBinding(
+                         Instruction.TextureQuerySamples,
+                         type,
+                         TextureFormat.Unknown,
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/TextureOperation.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/TextureOperation.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/TextureOperation.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/IntermediateRepresentation/TextureOperation.cs
+@@ -3,6 +3,7 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
+     class TextureOperation : Operation
+     {
+         public const int DefaultCbufSlot = -1;
++        public const int SlotQuerySet = -2;   // nxnative: sentinel Set for non-bindless TXQ lowered to per-slot descriptor metadata (Binding holds the NVN c[2] slot)
+ 
+         public SamplerType Type { get; set; }
+         public TextureFormat Format { get; set; }
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/TextureDescriptor.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/TextureDescriptor.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/TextureDescriptor.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/TextureDescriptor.cs
+@@ -24,6 +24,9 @@ namespace Ryujinx.Graphics.Shader
+         // nxnative: true when every access through this non-pooled fallback array is proven to read only c[2] table slots < 32
+         public readonly bool C2SlotArray;
+ 
++        // nxnative: true when at least one non-query instruction (sample/fetch/image op) gave this binding an accurate type
++        public readonly bool AccurateType;
++
+         public TextureDescriptor(
+             int set,
+             int binding,
+@@ -35,7 +38,8 @@ namespace Ryujinx.Graphics.Shader
+             bool separate,
+             TextureUsageFlags flags,
+             int bufferBias = -1,
+-            bool c2SlotArray = false)
++            bool c2SlotArray = false,
++            bool accurateType = false)
+         {
+             Set = set;
+             Binding = binding;
+@@ -48,6 +52,7 @@ namespace Ryujinx.Graphics.Shader
+             Flags = flags;
+             BufferBias = bufferBias;
+             C2SlotArray = c2SlotArray;
++            AccurateType = accurateType;
+         }
+     }
+ }
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs
+@@ -38,10 +38,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+                 if ((texOp.Flags & TextureFlags.Bindless) == 0)
+                 {
++                    if (texOp.Set == TextureOperation.SlotQuerySet &&
++                        texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
++                    {
++                        LowerMetadataQuery(block, node, texOp, OperandHelper.Const(resourceManager.GetSlotTextureQueryBinding(texOp.Binding)), handle: null, lodSourceIndex: 0);
++                    }
++
+                     continue;
+                 }
+ 
+-                if (TryConvertBindless(block, resourceManager, gpuAccessor, texOp))
++                if (TryConvertBindless(block, node, resourceManager, gpuAccessor, texOp))
+                 {
+                     continue;
+                 }
+@@ -53,7 +59,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                     continue;
+                 }
+ 
+-                bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
++                bool converted = table == TableHandle.Set && TryConvertBindless(block, node, resourceManager, gpuAccessor, texOp);
+                 if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
+                 {
+                     // Dynamic 32-bit atomics use the same descriptor IDs as the other image operations. Preserve the instruction's signed type, if known.
+@@ -234,7 +240,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 TextureOperation read = new(texOp.Inst, texOp.Type, texOp.Format, texOp.Flags, texOp.Set, texOp.Binding, texOp.Index, results[index], sources);
+                 LinkedListNode<INode> readNode = block.Operations.AddBefore(node, read);
+ 
+-                if (!TryConvertBindless(block, resourceManager, gpuAccessor, read))
++                if (!TryConvertBindless(block, readNode, resourceManager, gpuAccessor, read))
+                 {
+                     for (int destIndex = 0; destIndex < results[index].Length; destIndex++)
+                     {
+@@ -640,17 +646,29 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             return true;
+         }
+ 
+-        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target.
+-        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has one zero row after the last ID.
++        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target,
++        // and a static query-only slot with no other instruction has no shape in the shader.
++        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has six u32 words per row:
++        // pool mode (handle != null) reads row min(id, buf[0]) at 1 + index * 6; per-slot mode reads words 0..5.
+         private static void LowerPoolQuery(
+             BasicBlock block,
+             ResourceManager resourceManager,
+             TextureOperation query,
+             LinkedListNode<INode> node,
+             Operand handle)
++        {
++            LowerMetadataQuery(block, node, query, OperandHelper.Const(resourceManager.GetTextureQueryBinding()), handle, lodSourceIndex: 1);
++        }
++
++        private static void LowerMetadataQuery(
++            BasicBlock block,
++            LinkedListNode<INode> node,
++            TextureOperation query,
++            Operand binding,
++            Operand handle,
++            int lodSourceIndex)
+         {
+             Operand Const(int value) => OperandHelper.Const(value);
+-            Operand binding = Const(resourceManager.GetTextureQueryBinding());
+ 
+             Operand Emit(Instruction inst, params Operand[] args)
+             {
+@@ -666,10 +684,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 return dest;
+             }
+ 
+-            Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
+-            Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
+-            Operand row = Emit(Instruction.Multiply, index, Const(6));
+-            Operand At(int field) => Read(Emit(Instruction.Add, row, Const(1 + field)));
++            Operand row = null;
++            if (handle != null)
++            {
++                Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
++                Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
++                row = Emit(Instruction.Multiply, index, Const(6));
++            }
++
++            Operand At(int field) => row != null ? Read(Emit(Instruction.Add, row, Const(1 + field))) : Read(Const(field));
+ 
+             Operand result;
+             if (query.Inst == Instruction.TextureQuerySamples)
+@@ -682,7 +705,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+             }
+             else
+             {
+-                Operand lod = query.GetSource(1);
++                Operand lod = query.GetSource(lodSourceIndex);
+                 Operand dimension = At(query.Index);
+                 Operand mipped = Emit(Instruction.BitwiseAnd, At(5), Const(1 << query.Index));
+                 Operand shift = Emit(Instruction.ConditionalSelect, Emit(Instruction.CompareNotEqual, mipped, Const(0)),
+@@ -768,7 +791,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 ? OperandHelper.Cbuf(Constants.NxFirstUniformSlot + slot, offset.Value) : source;
+         }
+ 
+-        private static bool TryConvertBindless(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
++        private static bool TryConvertBindless(BasicBlock block, LinkedListNode<INode> node, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp)
+         {
+             if (texOp.Inst == Instruction.TextureSample || texOp.Inst.IsTextureQuery())
+             {
+@@ -796,6 +819,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 if (bindlessHandle.Type == OperandType.ConstantBuffer)
+                 {
+                     SetHandle(
++                        block,
++                        node,
+                         resourceManager,
+                         gpuAccessor,
+                         texOp,
+@@ -910,6 +935,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 if (handleType == TextureHandleType.SeparateConstantSamplerHandle)
+                 {
+                     SetHandle(
++                        block,
++                        node,
+                         resourceManager,
+                         gpuAccessor,
+                         texOp,
+@@ -923,6 +950,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+                 else if (src1.Type == OperandType.ConstantBuffer)
+                 {
+                     SetHandle(
++                        block,
++                        node,
+                         resourceManager,
+                         gpuAccessor,
+                         texOp,
+@@ -958,7 +987,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+ 
+                     bool rewriteSamplerType = texOp.Type == SamplerType.TextureBuffer;
+ 
+-                    SetHandle(resourceManager, gpuAccessor, texOp, cbufOffset, cbufSlot, rewriteSamplerType, isImage: true);
++                    SetHandle(block, node, resourceManager, gpuAccessor, texOp, cbufOffset, cbufSlot, rewriteSamplerType, isImage: true);
+ 
+                     return true;
+                 }
+@@ -1098,6 +1127,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+         }
+ 
+         private static void SetHandle(
++            BasicBlock block,
++            LinkedListNode<INode> node,
+             ResourceManager resourceManager,
+             IGpuAccessor gpuAccessor,
+             TextureOperation texOp,
+@@ -1108,6 +1139,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
+         {
+             if (rewriteSamplerType)
+             {
++                if (texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
++                {
++                    int metaSlot = gpuAccessor.QueryTextureMetadataSlot(cbufOffset, cbufSlot);
++                    if (metaSlot >= 0)
++                    {
++                        LowerMetadataQuery(block, node, texOp, OperandHelper.Const(resourceManager.GetSlotTextureQueryBinding(metaSlot)), handle: null, lodSourceIndex: 1);
++                        return;
++                    }
++                }
++
+                 SamplerType newType = gpuAccessor.QuerySamplerType(cbufOffset, cbufSlot);
+ 
+                 if (texOp.Inst.IsTextureQuery())
+diff --git a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+--- a/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
++++ b/dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/ResourceManager.cs
+@@ -455,6 +455,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+         // nxnative: the shader's raw pointer sources (GlobalToStorage.FindPointerSite), by (storage buffer cb slot, cb word, byte offset of the pointer word); the value is the site number
+         public readonly Dictionary<(int, int, int), int> PointerSites = new();
+ 
++        private readonly Dictionary<int, int> _slotTextureQueryBindings = new();
++
+         public int GetTextureQueryBinding()
+         {
+             if (_textureQueryBinding < 0)
+@@ -467,6 +469,20 @@ namespace Ryujinx.Graphics.Shader.Translation
+             return _textureQueryBinding;
+         }
+ 
++        // nxnative: per-slot descriptor metadata (DMSH_TEX_QUERY_WORDS) for an untyped static TXQ on c[2] slot (combined 0..31, image 32..39, separate 128..255)
++        public int GetSlotTextureQueryBinding(int slot)
++        {
++            if (!_slotTextureQueryBindings.TryGetValue(slot, out int bindingNumber))
++            {
++                SetBindingPair binding = _gpuAccessor.CreateStorageBufferBinding(0);
++                AddNewStorageBuffer(binding.SetIndex, binding.Binding, $"nvn_texq_{slot.ToString(CultureInfo.InvariantCulture)}");
++                bindingNumber = binding.Binding;
++                _slotTextureQueryBindings.Add(slot, bindingNumber);
++            }
++
++            return bindingNumber;
++        }
++
+         // nxnative: private state array for Ampere TTU inline RayQuery (48 u32 words: inputs, flags, candidate tracking, outputs).
+         public int GetTtuStateMemoryId()
+         {
+@@ -1028,7 +1044,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+                     info.ArrayLength,
+                     info.Separate,
+                     meta.UsageFlags,
+-                    bufferBias?.Invoke(meta) ?? -1));
++                    bufferBias?.Invoke(meta) ?? -1,
++                    accurateType: meta.AccurateType));
+             }
+ 
+             if (hasAnyArray && includeArrays)
+@@ -1051,7 +1068,8 @@ namespace Ryujinx.Graphics.Shader.Translation
+                         info.Separate,
+                         meta.UsageFlags,
+                         bufferBias?.Invoke(meta) ?? -1,   // nxnative: an array of buffer textures' first entry in the offset table
+-                        c2SlotArray?.Invoke(meta) ?? false));
++                        c2SlotArray?.Invoke(meta) ?? false,
++                        meta.AccurateType));
+                 }
+             }
+ 
+diff --git a/dm/tools/tests/test_txq_type.py b/dm/tools/tests/test_txq_type.py
+--- a/dm/tools/tests/test_txq_type.py
++++ b/dm/tools/tests/test_txq_type.py
+@@ -1,6 +1,9 @@
+-"""A size query takes its texture's type from the shader's other instructions on that texture (dmsh_xlate Accessor.TextureTypesOf), using synthetic shaders only.
++"""A size query takes its texture's type from the shader's other instructions on that texture (dmsh_xlate Accessor.ResolveQueries),
++or lowers to per-slot descriptor metadata (nvn_texq_<slot>, DMSH_KIND_TEX_META) when no explicit fact and no single non-query
++instruction types the slot, using synthetic shaders only.
+ 
+ The handle of a bindless TXQ and of a TEX OR the same texture word in c[2] with different sampler words, so they are two bindings of one texture slot, as in Princess Peach: Showtime!.
++A query-only slot (such as ACE COMBAT 7's trueSKY coarse raytrace TXQ Z on separate slot 131) or a mixed-shape slot lowers to nvn_texq_<slot>.
+ Needs the translator:
+   DMSH_TEST_XLATE=$PWD/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate python3 -m unittest discover -s dm/tools/tests -p test_txq_type.py -v
+ No game inputs are used.
+@@ -11,14 +14,19 @@ from pathlib import Path
+ import re
+ import struct
+ import subprocess
++import sys
+ import tempfile
+ import unittest
+ 
+ ROOT = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(ROOT / 'dm/gfx/tools'))
++import dmsh_chain
++import dmsh_reflect
+ TABLE = (ROOT / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Decoders/InstTable.cs').read_text()
+ TEXTURE_2D, TEXTURE_3D, TEXTURE_CUBE, ARRAY = 3, 4, 5, 1 << 8   # SamplerType
+ DIM_2D, DIM_2D_ARRAY, DIM_3D, DIM_CUBE = 2, 3, 4, 6             # TexDim
+-SLOT_128, SLOT_129 = 0x168, 0x170                               # c[2] offsets of separate textures
++SLOT_IMG_0 = 0x120                                              # c[2] offset of image slot 0 (slot 32 in tex_slot_h)
++SLOT_128, SLOT_129, SLOT_131 = 0x168, 0x170, 0x180              # c[2] offsets of separate textures
+ SAMPLER_1, SAMPLER_6 = 0x570, 0x598                             # and of separate samplers
+ 
+ 
+@@ -44,6 +52,10 @@ def query(rd, texture, sampler=SAMPLER_6):                      # TXQ.B Rd, widt
+     return handle(4, texture, sampler) + [mov(5, 0), base('TxqB') | (1 << 31) | (1 << 22) | (7 << 16) | (4 << 8) | rd]
+ 
+ 
++def txq(rd, c2_byte_offset, wmask=1, tq=1, lod_reg=5):          # Non-bindless TXQ Rd, R<lod_reg>, tq=<tq>, wmask=<wmask>, tidb=<word>
++    return [mov(lod_reg, 0), base('Txq') | ((c2_byte_offset // 4) << 36) | (wmask << 31) | (tq << 22) | (7 << 16) | (lod_reg << 8) | rd]
++
++
+ def sample(rd, texture, dim, sampler=SAMPLER_1):                # TEX.B.LZ Rd, red, coordinates in R0.., handle in R6
+     return handle(6, texture, sampler) + [base('TexB') | (1 << 37) | (1 << 31) | (dim << 28) | (6 << 20) | (7 << 16) | (0 << 8) | rd]
+ 
+@@ -65,51 +77,92 @@ def shader(*parts):
+ 
+ @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+ class QueryType(unittest.TestCase):
+-    def translate(self, code, tex=None):
+-        """The texture bindings as (type, c[2] sampler word's offset), and the translator's notes"""
++    def translate_full(self, code, tex=None, img=None):
++        """Returns (textures_map, notes, msl, reflected_bindings)."""
+         with tempfile.TemporaryDirectory(prefix='txq_type_') as d:
+             work = Path(d); (work / 'k.bin').write_bytes(code)
+-            job = dict(key='k', stage='cs', code=str(work / 'k.bin'), tex=tex or {}, img={'0': dict(type='2d', fmt='R32Uint')}, local=[1, 1, 1], debug=True)
++            job = dict(key='k', stage='cs', code=str(work / 'k.bin'), tex=tex or {}, img=img if img is not None else {'0': dict(type='2d', fmt='R32Uint')}, local=[1, 1, 1], debug=True)
+             (work / 'jobs.json').write_text(json.dumps([job]))
+             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+             res = json.loads((work / 'k.res.json').read_text())
+-            return {((t['handle'] & 0x3fff) * 4, ((t['handle'] >> 14) & 0x3fff) * 4): t['type'] & (0xff | ARRAY) for t in res['textures']}, res['notes']
++            sc = subprocess.run([dmsh_chain.SPIRV_CROSS, str(work / 'k.spv'), *dmsh_chain.CROSS_MSL], capture_output=True, text=True)
++            self.assertEqual(sc.returncode, 0, sc.stdout + sc.stderr)
++            msl = sc.stdout
++            binds = dmsh_reflect.reflect('k', 'cs', msl, res)
++            textures = {((t['handle'] & 0x3fff) * 4, ((t['handle'] >> 14) & 0x3fff) * 4): t['type'] & (0xff | ARRAY) for t in res['textures']}
++            return textures, res['notes'], msl, binds
++
++    def translate(self, code, tex=None):
++        """The texture bindings as (type, c[2] sampler word's offset), and the translator's notes"""
++        textures, notes, _, _ = self.translate_full(code, tex=tex)
++        return textures, notes
+ 
+     def test_query_takes_the_type_of_the_sample(self):
+         for dim, want in ((DIM_3D, TEXTURE_3D), (DIM_CUBE, TEXTURE_CUBE), (DIM_2D_ARRAY, TEXTURE_2D | ARRAY)):
+             with self.subTest(dim=dim):
+-                textures, notes = self.translate(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, dim), keep(9)))
++                textures, notes, _, binds = self.translate_full(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, dim), keep(9)))
+                 self.assertEqual(textures, {(SLOT_128, SAMPLER_6): want, (SLOT_128, SAMPLER_1): want})
+                 self.assertTrue(any("from the shader's other instructions" in n for n in notes), notes)
++                self.assertFalse(any(b['kind'] == 'tex_meta' for b in binds), binds)
+ 
+     def test_the_order_of_the_instructions_does_not_matter(self):
+         textures, _ = self.translate(shader(sample(9, SLOT_128, DIM_3D), keep(9), query(8, SLOT_128), keep(8)))
+         self.assertEqual(textures, {(SLOT_128, SAMPLER_6): TEXTURE_3D, (SLOT_128, SAMPLER_1): TEXTURE_3D})
+ 
+-    def test_a_query_with_nothing_else_on_its_slot_stays_2d(self):
+-        textures, notes = self.translate(shader(query(8, SLOT_128), keep(8)))
+-        self.assertEqual(textures, {(SLOT_128, SAMPLER_6): TEXTURE_2D})
+-        self.assertTrue(any('using 2D' in n for n in notes), notes)
++    def test_a_query_with_nothing_else_on_its_slot_uses_per_slot_metadata(self):
++        textures, notes, msl, binds = self.translate_full(shader(query(8, SLOT_128), keep(8)))
++        self.assertEqual(textures, {})
++        self.assertTrue(any('per-slot descriptor metadata (nvn_texq_128)' in n for n in notes), notes)
++        self.assertEqual([(b['kind'], b['reg'], b['msl_name']) for b in binds if b['kind'] == 'tex_meta'], [('tex_meta', 128, 'nvn_texq_128')])
++        self.assertNotIn('nvn_texture_query', msl)
+ 
+-    def test_a_sample_of_another_slot_gives_no_type(self):
+-        textures, _ = self.translate(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_129, DIM_3D), keep(9)))
+-        self.assertEqual(textures, {(SLOT_128, SAMPLER_6): TEXTURE_2D, (SLOT_129, SAMPLER_1): TEXTURE_3D})
++    def test_a_sample_of_another_slot_lowers_the_query_only_slot_to_metadata(self):
++        textures, _, _, binds = self.translate_full(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_129, DIM_3D), keep(9)))
++        self.assertEqual(textures, {(SLOT_129, SAMPLER_1): TEXTURE_3D})
++        self.assertEqual([(b['kind'], b['reg']) for b in binds if b['kind'] == 'tex_meta'], [('tex_meta', 128)])
+ 
+     def test_a_2d_sample_changes_nothing(self):
+-        textures, notes = self.translate(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_2D), keep(9)))
++        textures, notes, _, binds = self.translate_full(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_2D), keep(9)))
+         self.assertEqual(textures, {(SLOT_128, SAMPLER_6): TEXTURE_2D, (SLOT_128, SAMPLER_1): TEXTURE_2D})
+         self.assertFalse(any('other instructions' in n for n in notes), notes)
++        self.assertFalse(any(b['kind'] == 'tex_meta' for b in binds), binds)
+ 
+-    def test_two_shapes_on_one_slot_keep_the_guess(self):
+-        textures, notes = self.translate(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_3D), keep(9), sample(9, SLOT_128, DIM_CUBE, SAMPLER_6 + 8), keep(9)))
+-        self.assertEqual(textures[(SLOT_128, SAMPLER_6)], TEXTURE_2D)
++    def test_two_shapes_on_one_slot_lower_the_query_to_metadata(self):
++        textures, notes, _, binds = self.translate_full(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_3D), keep(9), sample(9, SLOT_128, DIM_CUBE, SAMPLER_6 + 8), keep(9)))
++        self.assertNotIn((SLOT_128, SAMPLER_6), textures)
++        self.assertEqual(textures[(SLOT_128, SAMPLER_1)], TEXTURE_3D)
++        self.assertEqual(textures[(SLOT_128, SAMPLER_6 + 8)], TEXTURE_CUBE)
+         self.assertFalse(any('other instructions' in n for n in notes), notes)
++        self.assertEqual([(b['kind'], b['reg']) for b in binds if b['kind'] == 'tex_meta'], [('tex_meta', 128)])
+ 
+     def test_the_answer_table_comes_first(self):
+-        textures, notes = self.translate(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_3D), keep(9)), tex={'128': 'cube'})
++        textures, notes, _, binds = self.translate_full(shader(query(8, SLOT_128), keep(8), sample(9, SLOT_128, DIM_3D), keep(9)), tex={'128': 'cube'})
+         self.assertEqual(textures[(SLOT_128, SAMPLER_6)], TEXTURE_CUBE)
+         self.assertFalse(any('other instructions' in n for n in notes), notes)
++        self.assertFalse(any(b['kind'] == 'tex_meta' for b in binds), binds)
++
++    def test_non_bindless_txq_depth_and_samples_use_per_slot_metadata(self):
++        # Exact ACE COMBAT 7 pattern: non-bindless TXQ Z (wmask=0x4) on separate texture slot 131 (c[2][0x180]) with no other use of slot 131.
++        textures, notes, msl, binds = self.translate_full(shader(txq(8, SLOT_131, wmask=4, tq=1), keep(8)))
++        self.assertEqual(textures, {})
++        self.assertEqual([(b['kind'], b['reg'], b['msl_name']) for b in binds if b['kind'] == 'tex_meta'], [('tex_meta', 131, 'nvn_texq_131')])
++        self.assertIn('nvn_texq_131)._m0[2]', msl)   # depth word (Z)
++        self.assertIn('nvn_texq_131)._m0[3]', msl)   # mip levels word
++        self.assertIn('nvn_texq_131)._m0[5]', msl)   # mipmapped coordinate mask word
++        self.assertNotIn('cp_t_', msl)
++        # Sample-count query (TexHeaderTextureType = 2, wmask=4) reads word 4.
++        _, _, msl_s, binds_s = self.translate_full(shader(txq(8, SLOT_131, wmask=4, tq=2), keep(8)))
++        self.assertEqual([(b['kind'], b['reg']) for b in binds_s if b['kind'] == 'tex_meta'], [('tex_meta', 131)])
++        self.assertIn('nvn_texq_131)._m0[4]', msl_s)
++
++    def test_query_only_image_slot_uses_per_slot_metadata(self):
++        # Image slot 0 (c[2][0x120] -> slot 32 in tex_slot_h) with no image instruction and no img fact lowers to nvn_texq_32.
++        # Keep the result alive using image slot 1 (0x128 -> c[2] word 0x4a) so image slot 0 itself stays query-only.
++        keep_img1 = base('Suatom') | (0x4a << 36) | (3 << 33) | (8 << 20) | (7 << 16) | 255
++        textures, _, _, binds = self.translate_full(shader(txq(8, SLOT_IMG_0, wmask=4, tq=1), keep_img1), img={'1': dict(type='2d', fmt='R32Uint')})
++        self.assertEqual(textures, {})
++        self.assertEqual([(b['kind'], b['reg'], b['msl_name']) for b in binds if b['kind'] == 'tex_meta'], [('tex_meta', 32, 'nvn_texq_32')])
+ 
+ 
+ if __name__ == '__main__':

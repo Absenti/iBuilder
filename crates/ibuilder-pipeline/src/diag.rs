@@ -1,22 +1,20 @@
 //! Hidden diagnostics of the Rust chain: `Documents/.diag/pipeline-<session>.jsonl`, and the host's cheap diagnostic switches turned on for a game.
 //!
-//! The app's own side (`GameAppDiag.cs`, `app/patches/0050-hidden-diagnostics.patch`) writes `events-<session>.tsv` (lifecycle, memory warnings, thermal, every UI log line with its time),
-//! `samples-<session>.tsv` (memory every 5 s) and `previous-run.txt` (how the last launch ended); this module writes what only the chain knows, one JSON object per line:
+//! One JSON object per line, each with `t` (seconds since the chain started) and `ts` (UTC):
 //!
-//! * `chain`        the process, the config (secrets left out), the device (`hw.machine`, `kern.osversion`, memory), the bundle;
-//! * `stage_begin` / `stage_end`   every stage of the chain with its seconds, its outcome and the memory when it began and ended;
+//! * `chain`        the process, the config (secrets left out), the device, the bundle;
+//! * `stage_begin` / `stage_end`   every stage with its seconds, its outcome and the memory;
 //! * `stage`        the `stage k/5: text` line the UI shows, when the step changes (and every 30 s of one long step);
-//! * `mem`          every `[mem:tag]` line the build prints, as numbers (resident, peak, footprint, available, free disk);
-//! * `log`          the log lines that say something went wrong (`[RED]`, `FAILED`, `REFUSED`, `warning`, `error`) with their time;
-//! * `env`          the environment the game is started with (the diagnostic switches below, the paths);
+//! * `mem`          every `[mem:tag]` line the build prints, as numbers;
+//! * `log`          the log lines that say something went wrong (`[RED]`, `FAILED`, `REFUSED`, `warning`, `error`);
+//! * `env`          the environment the game is started with;
 //! * `boot_begin` / `boot_end`   the hand-over to the host and what came back.
 //!
-//! Every line carries `t` (seconds since the chain started) and `ts` (UTC). Nothing here changes what the chain does: a failure to write is swallowed. The session id is the one the app wrote in
-//! `.diag/session.live` (so the two sides' files pair up); without the app (the CLI, the tests) the chain makes its own.
+//! A failure to write is swallowed. The session id is the one the app wrote in `.diag/session.live`, so the two sides' files pair up; without the app the chain
+//! makes its own.
 //!
-//! [`host_env`] sets, for a game about to boot and only where nothing set them already (a harness, `Documents/env.txt`), the host's CHEAP diagnostic switches (`dm/tools/env_switches.py` lists
-//! them): the boot's timing breakdown, a per-second memory accounting file, the draws that waited for their pipeline, the dropped frames' timing, a thread dump when no frame is presented
-//! for a while, the open file descriptors, the command recording's usage. `diag_host=0` in `gameapp.config` leaves all of them off.
+//! [`host_env`] sets the host's CHEAP diagnostic switches (`dm/tools/env_switches.py` lists them) for a game about to boot, only where nothing set them
+//! already. `diag_host=0` in `gameapp.config` leaves all of them off.
 
 use crate::ctx::Ctx;
 use crate::memory::MemInfo;
@@ -175,17 +173,13 @@ pub fn start(ctx: &Ctx) {
             "crate": env!("CARGO_PKG_VERSION"),
             "bundle": ctx.bundle.display().to_string(),
             "config": redacted_config(&ctx.cfg),
-            "mem": mem_json(&m),
+            "mem": mem_value(&m),
         }),
     );
 }
 
 /// The memory numbers as a JSON object (what the events carry under `mem`).
 pub fn mem_value(m: &MemInfo) -> Value {
-    mem_json(m)
-}
-
-fn mem_json(m: &MemInfo) -> Value {
     let mib = |n: u64| (n as f64 / 1_048_576.0 * 10.0).round() / 10.0;
     json!({"resident_mib": mib(m.resident), "peak_mib": mib(m.peak), "footprint_mib": mib(m.footprint), "available_mib": mib(m.available), "free_gib": ((m.free as f64 / 1_073_741_824.0) * 100.0).round() / 100.0})
 }
@@ -229,16 +223,15 @@ pub fn event(kind: &str, fields: Value) {
 
 /// A `[mem:tag]` line as numbers.
 pub fn mem_event(tag: &str, m: &MemInfo) {
-    let mut v = mem_json(m);
+    let mut v = mem_value(m);
     if let Value::Object(o) = &mut v {
         o.insert("tag".into(), json!(tag));
     }
     event("mem", v);
 }
 
-/// A log line that says something went wrong, with its time (the UI log has the line; this has when, and where it falls among the stages and the memory). Every line of the chain comes
-/// here (`Ctx::log`): the words are looked for first, and only a line that has one takes the process-wide lock (`event`, which writes nothing when there is no file): it took the lock for
-/// every line, to see whether there was a file (review r4 §6.3).
+/// A log line that says something went wrong, with its time. Every line of the chain comes here (`Ctx::log`): the words are looked for first, and only a line
+/// that has one takes the process-wide lock (`event`).
 pub fn log_line(line: &str) {
     if [
         "[RED]",

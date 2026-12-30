@@ -1,10 +1,34 @@
-//! Saber Interactive Switch shader caches (`shadercachenx.sdc`, `common_nx64_*.sdc`, nxnative 100a5f2; `nx64_*.sdc` and index entries with hash suffixes, nxnative 4a226034).
+//! Saber Interactive's shader caches: Switch (`shadercachenx.sdc`, `common_nx64_*.sdc`, nxnative 100a5f2; `nx64_*.sdc` and index entries with hash suffixes, nxnative 4a226034) and
+//! Switch 2 (`shadercacheounce.sdc`, `common_ounce64_*.sdc`, `ounce64_*.sdc` with NVN2 control sections: SnowRunner, nxnative a868b5c0).
 
 use crate::bytes::{field_ok, find_all, span, u32le, u64le};
-use crate::ctl::{CTL_MAGIC, check, glslc_stage};
+use crate::ctl::{CTL_MAGIC, NVN2_KEY_CTL, check, glslc_stage, nvn2_ctl, nvn2_stage};
 use crate::error::{Failure, Res};
 use crate::red;
 use crate::scan_types::Shader;
+
+/// The two layouts of a cache
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Combined,
+    Indexed,
+}
+
+/// `saber_sdc_kind(name)`: the layout a ZIP member's name says; None for a file that is no shader cache
+pub fn saber_sdc_kind(name: &str) -> Option<Kind> {
+    let base = name.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+    if matches!(base.as_str(), "shadercachenx.sdc" | "shadercacheounce.sdc") {
+        return Some(Kind::Combined);
+    }
+    let indexed = ["common_nx64_", "nx64_", "common_ounce64_", "ounce64_"];
+    (base.ends_with(".sdc") && indexed.iter().any(|p| base.starts_with(p))).then_some(Kind::Indexed)
+}
+
+/// Is this ZIP member a Switch 2 cache, which no version before `record::READERS` had `zip-late-ounce` read?
+pub fn is_switch2(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    saber_sdc_kind(base).is_some() && base.to_ascii_lowercase().contains("ounce")
+}
 
 /// The cache's blocks, decoded: at most `cap` bytes over all of them (`MAX_DECODED`; the tests use a small one)
 fn saber_sdc_blocks(
@@ -109,9 +133,10 @@ fn saber_sdc_blocks(
     Ok(out)
 }
 
-/// `saber_sdc_shaders(d, label, combined)`: byte-packed NVN stages preceded by 4 u64s `(0x20, nctl, ncode, pcode)`.
-pub fn saber_sdc_shaders(d: &[u8], label: &str, combined: bool) -> Res<Vec<Shader>> {
+/// `saber_sdc_shaders(d, label, combined)`: byte-packed NVN / NVN2 stages preceded by 4 u64s `(0x20, nctl, ncode, pcode)`.
+pub fn saber_sdc_shaders(d: &[u8], label: &str, kind: Kind) -> Res<Vec<Shader>> {
     let mut out = Vec::new();
+    let combined = kind == Kind::Combined;
     for (block, body) in saber_sdc_blocks(d, label, combined, crate::inflate::MAX_DECODED)? {
         let mut end = 0usize;
         for c in find_all(&body, &CTL_MAGIC) {
@@ -124,15 +149,24 @@ pub fn saber_sdc_shaders(d: &[u8], label: &str, combined: bool) -> Res<Vec<Shade
             }
             let where_str = format!("{label}#SDC@{block:#x}:{:#x}", c - 0x20);
             field_ok(&body, c - 0x18, 24, &where_str)?;
-            let nctl = u64le(&body, c - 0x18)? as usize;
-            let ncode = u64le(&body, c - 0x10)? as usize;
-            let pcode = u64le(&body, c - 0x08)? as usize;
-            if nctl < 0x754 || (pcode as u64) != 0x20u64 + (nctl as u64) || ncode == 0 {
+            let (nctl, ncode, pcode) = (
+                u64le(&body, c - 0x18)?,
+                u64le(&body, c - 0x10)?,
+                u64le(&body, c - 0x08)?,
+            );
+            let nvn2 = nvn2_ctl(&body[c..]);
+            let min = if nvn2 { NVN2_KEY_CTL as u64 } else { 0x754 };
+            if nctl < min || pcode.checked_sub(0x20) != Some(nctl) || ncode == 0 {
                 red!("{where_str}: invalid shader record lengths");
             }
+            let (nctl, ncode) = (nctl as usize, ncode as usize);
             let ctl = span(&body, c, nctl, &where_str)?;
             let code = span(&body, c + nctl, ncode, &where_str)?;
-            let st = glslc_stage(ctl, code)?;
+            let st = if nvn2 {
+                nvn2_stage(ctl, code)
+            } else {
+                glslc_stage(ctl, code)?
+            };
             let why = match st {
                 Some(s) => check(s, ctl, code)?,
                 None => Some("unknown stage"),
@@ -241,6 +275,70 @@ mod tests {
         bad[32..36].copy_from_slice(&100u32.to_le_bytes());
         let e = red(saber_sdc_blocks(&bad, "/c.sdc", false, 1 << 20));
         assert!(e.contains("invalid shader cache block 0"), "{e}");
+    }
+
+    /// nxnative a868b5c0: the names of both consoles, with either separator
+    #[test]
+    fn a_cache_is_known_by_its_name() {
+        for (name, kind) in [
+            (
+                r"[project]\prebuild\shadercachenx.sdc",
+                Some(Kind::Combined),
+            ),
+            ("a/ShaderCacheOunce.sdc", Some(Kind::Combined)),
+            (r"a\common_nx64_ui.sdc", Some(Kind::Indexed)),
+            ("nx64_glt.sdc", Some(Kind::Indexed)),
+            (
+                r"[project]\ounce64\common_ounce64_ui.sdc",
+                Some(Kind::Indexed),
+            ),
+            ("ounce64_glt.SDC", Some(Kind::Indexed)),
+            ("common_ounce64_ui.pct", None),
+            ("shadercacheounce.sdc/a.txt", None),
+            ("other.sdc", None),
+            ("", None),
+        ] {
+            assert_eq!(saber_sdc_kind(name), kind, "{name}");
+        }
+    }
+
+    /// The records of a Switch 2 cache have NVN2 control sections, shorter than any of the Switch's; lengths that lie are refused, whatever they are
+    #[test]
+    fn nvn2_records_are_read_and_their_lengths_checked() {
+        use crate::bethesda::testkit::nvn2;
+        use crate::ctl::St;
+        let record = |seed: u64, st: St| {
+            let (ctl, code) = nvn2(seed, st, 0xe0, 0x80);
+            let mut d = Vec::new();
+            for v in [0x20, ctl.len(), code.len(), 0x20 + ctl.len()] {
+                d.extend_from_slice(&(v as u64).to_le_bytes());
+            }
+            [d, ctl, code].concat()
+        };
+        let body = [b"index".to_vec(), record(1, St::Vs), record(3, St::Ps)].concat();
+        let got = saber_sdc_shaders(&cache(&[&body, &record(5, St::Cs)]), "/c", Kind::Indexed);
+        let st: Vec<St> = got.unwrap().iter().map(|s| s.st).collect();
+        assert_eq!(st, [St::Vs, St::Ps, St::Cs]);
+        for (at, v) in [
+            (8, 0x47u64),
+            (8, u64::MAX),
+            (8, u64::MAX - 0x1f),
+            (16, 0),
+            (16, u64::MAX),
+            (24, 0),
+            (24, 0x101),
+        ] {
+            let mut bad = record(1, St::Vs);
+            bad[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            let r = saber_sdc_shaders(&cache(&[&bad]), "/c", Kind::Indexed);
+            assert!(matches!(r, Err(Failure::Red(_))), "+{at:#x}: {v:#x}");
+        }
+        // the block ends inside the record
+        let whole = record(1, St::Vs);
+        for n in 0..whole.len() {
+            let r = saber_sdc_shaders(&cache(&[&whole[..n]]), "/c", Kind::Indexed);
+            assert!(r.is_err(), "{n} bytes");
+        }
     }
 
     /// A combined cache declares its size: over the cap, it is refused before it is decoded

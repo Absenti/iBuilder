@@ -1,0 +1,346 @@
+# 1033-nvn-a-60-hz-screen-keeps-60-fps-on-the-120-hz-link
+#
+# Ours. The app asks for the 120 Hz display link (mode 2) once, at the first frame of a 60 or 120 fps game on a 120 Hz iPhone, and the acquire then waits two of its ticks per 1/60 s. On a TV
+# at 60 Hz, or once Low Power Mode is on, the link ticks at 60: two ticks are 33.3 ms, so a 60 fps game ran at 30 (in slow motion where it counts frames), and a 30 fps one with frame
+# generation at 15. Nothing brought the mode back: link_sync corrected it for 30, 40 and 120 fps only.
+#
+# 1. link_sync takes the 60 Hz link where the screen runs under 120 Hz, whatever the rate asked for and with frame generation too. A screen of unknown rate (0) and DM_PRESENT_LINK keep
+#    what they had. The rate read is the screen's own (front_screen_capable_fps, the same as front_screen_max_fps on iOS): a Mac's 120 Hz screen that front_screen_match holds at 60 for a movie
+#    still goes back to 120.
+# 2. iOS can also slow the link and leave the screen's rate at 120 (a hot phone, Accessibility's Limit Frame Rate). The callback now measures the link, on the 120 Hz mode only: the second
+#    smallest of the last 16 gaps between targetPresentationTimestamps, after 8 of them. From 1/75 s the link counts as a 60 Hz one (mtl_link_rate, mtl_link_wait_tick, mtl_link_ready_tick,
+#    mtl_link_wait_vsync), and under 1/100 s as a 120 Hz one again; 80 Hz, which ProMotion runs at times, changes nothing by itself. The link stays in mode 2, so that its return shows. A new measure
+#    starts when the game resumes, on another screen and in another mode. 120 fps is held at 60 meanwhile (high_cap_tick), and 40 at 30 (fps40_refused), for which link_sync keeps asking for
+#    120 Hz (g_link_wait_120): on the 30 Hz link of a 30 fps cap the measure would start again, and the game go from one rate to the other for as long as the phone is slow.
+#
+# On a 120 Hz screen 30, 40, 60 and 120 fps wait for the ticks they waited for before (the test's table is the same without this patch).
+#
+# Tests BEFORE -> AFTER: t_link_ticks (screen_links: link_sync, the callback and the acquire on a simulated screen) 21 of 229 checks fail -> 0: 60 fps on a 60 Hz screen 33.33 -> 16.67 ms a frame,
+# 30 fps with frame generation 66.67 -> 33.33; on a link slowed in silence the same, 120 fps 33.33 -> 16.67, 40 fps 66.67 -> 33.33. t_present_rescue, t_link_latch_cb: as before.
+# Not run on an iPhone: a real TV, Low Power Mode, and whether iOS slows the link in silence.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -3912,8 +3912,8 @@ static int fstep_hz(void) { return fps_high() || fstep_t120() ? 120 : 60; }   //
+ static void high_cap_tick(void) {
+     static int win = -1, link_env = -1;
+     if (win < 0) { win = mtl_display_hz() != 0; link_env = getenv("DM_PRESENT_LINK") != NULL; }
+-    int ok = !win || front_screen_max_fps() >= 120, movie = dm_movie_hz(), cap = ok && !movie && !thermal_capped() ? 120 : 60;
+-    static int was; if (cap != was) { LOG("[nvn] 120 fps: cap %d → %d fps (%s)", was, cap, cap == 120 ? "the screen shows it" : !ok ? "the screen is below 120 Hz" : movie ? "movie playing" : "thermal state serious"); was = cap; }
++    int ok = !win || front_screen_max_fps() >= 120, slow = mtl_link_slowed(0), movie = dm_movie_hz(), cap = ok && !slow && !movie && !thermal_capped() ? 120 : 60;
++    static int was; if (cap != was) { LOG("[nvn] 120 fps: cap %d → %d fps (%s)", was, cap, cap == 120 ? "the screen shows it" : !ok ? "the screen is below 120 Hz" : slow ? "the display link ticks at 60 Hz" : movie ? "movie playing" : "thermal state serious"); was = cap; }
+     atomic_store(&g_high_cap, cap);
+     if (!link_env) mtl_link_mode_set(ok ? 2 : 1);
+ }
+@@ -3930,6 +3930,7 @@ static const char *fps40_refused(void) {
+     int hz = front_screen_capable_fps();
+     if (hz <= 0) hz = mtl_display_hz();
+     if (hz < 120 || hz % 120) return "the screen does not run at a multiple of 120 Hz";
++    if (mtl_link_slowed(1)) return "the display link ticks at 60 Hz";
+     return NULL;
+ }
+ static int fps_step_cap(void) {
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -45659,6 +45659,7 @@ static void slow_screen_note(int slow, int rate) {
+ }
+ static struct timespec link_deadline(uint64_t ns);
+ static int link_update_stale(CAMetalDisplayLinkUpdate *update);
++static void link_gap_note(double shown);
+ @implementation NvMetalDisplayLinkDelegate
+ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
+     (void)link;
+@@ -45671,6 +45672,7 @@ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayL
+         MLOG("display link recovered: stalled %.0f ms (%.0f ms of it active), fallback dropped %llu frames (stall #%llu)", (t - g_stall_t0) / 1e6, (t - (g_stall_t0 > since ? g_stall_t0 : since)) / 1e6, (unsigned long long)g_stall_drop, (unsigned long long)g_stall_n); g_stall_t0 = 0; }
+     pthread_mutex_unlock(&g_pq_mu);
+     double vp = g_link_vperiod, tick_time = update.targetPresentationTimestamp;
++    link_gap_note(tick_time);
+     if (vp > 0) {   // virtual ticks: only the refresh nearest each slot of a steady clock at the wanted rate counts (link_range)
+         static double next, vp_was;
+         if (vp != vp_was || tick_time > next + vp) { next = tick_time; vp_was = vp; }   // the first callback, a new rate, or after a stall: the clock starts again here
+@@ -45924,6 +45926,27 @@ void mtl_set_present_cap_fps(int fps) {
+ static _Atomic int g_test_link_hold;   // DM_TEST_LINK_STALL: a link made during the stall (tried again after a rescue) starts paused, silent from its start as one that never calls back
+ static int g_link_mode = 1;   // Current mode of the display link object: 1 / 2 same as g_dm_present_link, 3 = power-saving mode 30 Hz
+ static uint64_t link_probe_ns(void) { return g_link_mode == 3 ? 2 * LINK_PROBE_NS : LINK_PROBE_NS; }   // 4 refreshes at 60 Hz (~67 ms) or 30 Hz (~134 ms); 67 ms floor at 120 Hz
++// iOS can run the 120 Hz link at 60 while the screen still says 120 (a hot phone, Accessibility's Limit Frame Rate): two of its ticks a vsync are then 30 fps. The second smallest of its last
++// 16 gaps is what it really gives (a skipped tick only lengthens a gap, and one alone can come short): slow from 1/75 s, fast again under 1/100 s; under 8 gaps, or on a screen of unknown
++// rate, the mode's own rate counts. The link stays in mode 2, so that its return shows
++static _Atomic unsigned g_link_gaps = 1, g_link_slow;   // the measure under way (a new one when the game resumes, on another screen and in another mode), and the one that found the link slow
++static _Atomic int g_link_wait_120;   // 40 fps is given up only for that (hle_nvn.c fps40_refused)
++static int link_slowed(void) { return atomic_load(&g_link_slow) == atomic_load(&g_link_gaps); }
++int mtl_link_slowed(int wait) { int s = link_slowed(); if (s && wait) atomic_store(&g_link_wait_120, 1); return s; }
++static void link_gap_note(double shown) {   // the display link's thread, with each update's targetPresentationTimestamp
++    static double gap[16], last; static unsigned n, run, nlog;
++    const unsigned r = atomic_load(&g_link_gaps);
++    if (run != r) { run = r; n = 0; last = 0; }
++    const double g = last > 0 ? shown - last : 0; last = shown;
++    if (g_link_mode != 2 || g < 1.0 / 240 || front_screen_max_fps() <= 0) return;
++    gap[n++ % 16] = g;
++    if (n < 8) return;
++    double a = 1, b = 1; for (unsigned i = 0; i < 16 && i < n; i++) if (gap[i] < a) { b = a; a = gap[i]; } else if (gap[i] < b) b = gap[i];
++    const int was = link_slowed(), slow = b >= (was ? 1.0 / 100 : 1.0 / 75);
++    if (slow == was) return;
++    atomic_store(&g_link_slow, slow ? r : 0);
++    if (nlog++ < 20) MLOG("display link: asked for 120 Hz, ticks come every %.1f ms: counted as a %d Hz link (frame %llu)", b * 1e3, slow ? 60 : 120, (unsigned long long)atomic_load(&g_cur_frame));
++}
+ static pthread_t g_link_th;
+ static int g_link_th_valid;
+ static int g_link_applied, g_link_vrr_was, g_link_gvrr_was, g_link_hz_was, g_link_waited;
+@@ -45980,10 +46003,12 @@ static void link_sync(void) {   // Called every frame by the game's present thre
+     if (g_rescue_mode || cov) want = 0;
+     if (!want) { g_link_probe_pending = 0; g_link_probe_at = 0; }
+     pthread_mutex_unlock(&g_pq_mu);
+-    int tgt = mtl_fps_target();
++    atomic_store(&g_link_wait_120, 0);
++    int tgt = mtl_fps_target();   // at 40 fps it asks fps40_refused
+     int vrr120 = link_vrr_120();
+     if (!g_present_link_env && want && tgt == 30 && !vrr120 && link_30hz() && !fg_on()) want = 3;   // 30 Hz power-saving mode when the link rate is automatic (not with frame generation, which shows a frame on every 60 Hz tick)
+-    if (!g_present_link_env && want && (tgt == 40 || tgt == 120)) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
++    if (!g_present_link_env && want && (tgt == 40 || tgt == 120 || atomic_load(&g_link_wait_120))) want = 2;   // 3 ticks at 40 fps, 1 at native 120 fps
++    if (!g_present_link_env && want == 2 && front_screen_capable_fps() > 0 && front_screen_capable_fps() < 120) want = 1;   // a TV, Low Power Mode: two ticks a vsync would be 30 fps there (0: not known)
+     if (want) front_screen_match(want == 3 ? 30 : want == 2 ? 120 : 60);   // the game's rate: a variable-refresh screen goes to a fixed-rate mode at a multiple where it has one
+     int vrr_keep_link = want == 1 && vrr120 && (fg_on() || mtl_vrr_fps() > 0);
+     int vrr_no_link = want == 1 && vrr120 && !vrr_keep_link;
+@@ -46014,12 +46039,12 @@ static void link_sync(void) {   // Called every frame by the game's present thre
+         pthread_cond_broadcast(&g_pq_cv);
+     }
+     pthread_mutex_unlock(&g_pq_mu);
+-    if (lk && hz != g_link_hz_was) { g_link_hz_was = hz; if (want && want == g_link_applied) { lk.preferredFrameRateRange = link_range(want); MLOG("display link: the screen runs at %d Hz now, range set again (frame %llu)", hz, (unsigned long long)atomic_load(&g_cur_frame)); } }
++    if (lk && hz != g_link_hz_was) { g_link_hz_was = hz; atomic_fetch_add(&g_link_gaps, 1); if (want && want == g_link_applied) { lk.preferredFrameRateRange = link_range(want); MLOG("display link: the screen runs at %d Hz now, range set again (frame %llu)", hz, (unsigned long long)atomic_load(&g_cur_frame)); } }
+     int lat = link_latency();   // fullscreen, screen or refresh mode changed: a link created since took the current policy
+     if (lk && lk.preferredFrameLatency != lat) { lk.preferredFrameLatency = lat; MLOG("display link: frame latency %d (%s; frame %llu)", lat, link_latency_why(), (unsigned long long)atomic_load(&g_cur_frame)); }
+     // Rescue can ask for mode 0 after link_main has attached the layer but before an enqueue has applied the link's first mode, so applied is still 0 while a link owns the layer. Mode 0 with a link present still has to invalidate it, or the layer is never handed back.
+     if (want == g_link_applied && (want || !lk)) return;
+-    g_link_mode = want;
++    g_link_mode = want; atomic_fetch_add(&g_link_gaps, 1);
+     pthread_mutex_lock(&g_pq_mu);
+     if (!g_link_started) {
+         if (!want) { g_link_applied = 0; pthread_mutex_unlock(&g_pq_mu); return; }
+@@ -46089,7 +46114,7 @@ static void present_drop_for_suspend(void) {
+ }
+ static _Atomic int g_fga_resumed;   // nvn_fga.inc
+ void mtl_set_present_suspended(int on) {
+-    if (!on && atomic_load(&g_present_suspended)) atomic_store(&g_present_resume_bits, dbl_bits(CACurrentMediaTime()));
++    if (!on && atomic_load(&g_present_suspended)) { atomic_store(&g_present_resume_bits, dbl_bits(CACurrentMediaTime())); atomic_fetch_add(&g_link_gaps, 1); }
+     int was = atomic_exchange(&g_present_suspended, on != 0);
+     if (on) { gpu_keep_wake(); dr_suspend(); } else if (was) atomic_store(&g_fga_resumed, 1);
+ }
+@@ -46999,11 +47024,11 @@ int mtl_link_wait_tick(int vsyncs, uint64_t timeout_ns) {
+     // ran at double speed while they produced interval-2 frames every 60 Hz tick (iPhone log: Link sprinting with B, the interval flapping 1 ↔ 2)
+     if (vsyncs < 1) vsyncs = 1;
+     if (link_screen_slow(60 / vsyncs)) return 0;
+-    return mtl_link_wait_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (g_link_mode == 2 ? 2 : 1), timeout_ns);
++    return mtl_link_wait_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (mtl_link_rate() == 120 ? 2 : 1), timeout_ns);
+ }
+ // The display link's rate: 120 Hz (DM_PRESENT_LINK=2), 60, or 30 in power-saving mode
+ void mtl_link_mode_set(int mode) { pthread_mutex_lock(&g_pq_mu); g_dm_present_link = mode; pthread_mutex_unlock(&g_pq_mu); }   // 120 fps follows the screen: link_sync applies it
+-int mtl_link_rate(void) { return g_link_mode == 3 ? 30 : g_link_mode == 2 ? 120 : 60; }
++int mtl_link_rate(void) { return g_link_mode == 3 ? 30 : g_link_mode == 2 && !link_slowed() ? 120 : 60; }
+ // The same wait counted in the display link's own ticks: one per frame for a frame rate as high as the link's (present_interval display at DM_PRESENT_HZ=120 on a 120 Hz link)
+ // The absolute time (CLOCK_REALTIME, as pthread_cond_timedwait takes it) ns nanoseconds from now
+ static struct timespec link_deadline(uint64_t ns) {
+@@ -47025,7 +47050,7 @@ int mtl_link_ready_tick(int vsyncs) {
+     if (!mtl_link_active()) return 1;
+     if (vsyncs < 1) vsyncs = 1;
+     if (link_screen_slow(60 / vsyncs)) return 1;
+-    return mtl_link_ready_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (g_link_mode == 2 ? 2 : 1));
++    return mtl_link_ready_ticks(g_link_mode == 3 ? (vsyncs + 1) / 2 : vsyncs * (mtl_link_rate() == 120 ? 2 : 1));
+ }
+ int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) {
+     if (!mtl_link_active()) return 0;
+@@ -47072,7 +47097,7 @@ int mtl_link_wait_ticks(int ticks, uint64_t timeout_ns) {
+ int mtl_link_wait_vsync(uint64_t *seen, uint64_t timeout_ns) {
+     int hz = nvn_vsync_hz();
+     if (!mtl_link_active() || g_link_mode == 3 || link_screen_slow(hz)) return 0;
+-    const uint64_t step = g_link_mode == 2 && hz != 120 ? 2 : 1;   // a 120 Hz link: every tick at 120 fps, every other one otherwise
++    const uint64_t step = mtl_link_rate() == 120 && hz != 120 ? 2 : 1;   // a 120 Hz link: every tick at 120 fps, every other one otherwise
+     pthread_mutex_lock(&g_link_mu);
+     if (*seen > g_link_tick_n || g_link_tick_n > *seen + 4 * step) *seen = g_link_tick_n;   // first call, or far behind (a stall): from the current tick on, no burst
+     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -359,6 +359,7 @@ int mtl_link_ready_tick(int vsyncs);   // non-blocking readiness check matching
+ int mtl_link_ready_ticks(int ticks);   // the same in the display link's own ticks
+ uint64_t mtl_link_drain_take_ns(void);   // nanoseconds those waits spent letting standing frames out of the present queue since the last call (nvn_link_drain.h)
+ int mtl_link_rate(void);   // the display link's rate: 120, 60 or 30 Hz
++int mtl_link_slowed(int wait);   // whether the 120 Hz link is found to tick at 60 Hz; wait: the caller gives up a rate only for that, so link_sync goes on asking for 120
+ int mtl_link_screen_slow(int rate);   // 1 when the display's refresh rate is at most half of `rate` (e.g. a 30 Hz AirPlay TV for a 60 fps game): host clock paces, presentation shows the newest frame
+ void mtl_link_mode_set(int mode);   // the display link's pacing mode (DM_PRESENT_LINK's values), applied at the next present
+ double mtl_presented_time(uint64_t n);
+diff --git a/dm/gfx/tests/t_link_ticks.m b/dm/gfx/tests/t_link_ticks.m
+--- a/dm/gfx/tests/t_link_ticks.m
++++ b/dm/gfx/tests/t_link_ticks.m
+@@ -39,6 +39,7 @@ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
+ #define mach_absolute_time test_mach_time   // sleep_until_ns
+ #define mach_wait_until test_mach_wait_until
+ #define g_ft g_ft_hle
++#define g_link_hz_was g_link_hz_was_hle   // each of the two files has its own: the screen's rate link_sync saw last, and the game's rate link_wait saw last
+ // The profile's fps_max, 120 here (hle_profile.c reads it; the compiled game's is most often 60)
+ __attribute__((constructor)) static void test_fps_max_120(void) { setenv("DM_PROF_FPS_MAX", "120", 1); }
+ #include "../nvn/hle_nvn.c"
+@@ -46,6 +47,7 @@ static int test_clock_gettime(clockid_t clock, struct timespec *t) {
+ #undef mach_absolute_time
+ static void test_fps_max(int v) { ((struct dm_profile *)dm_profile())->fps_max = v; }
+ #undef g_ft
++#undef g_link_hz_was
+ int test_screen_hz, test_capable_hz, test_low_power;   // t_link_ticks_screen.c: the screen's current / native rate (0 = not known) and Low Power Mode
+ static void *test_layer;   // a window only while the 40 fps screen check runs (fps40_refused); the acquires below run without one
+ void *front_metal_layer(void) { return test_layer; }
+@@ -80,6 +82,7 @@ static kern_return_t test_mach_wait_until(uint64_t ticks) {
+     silent_until(test_now + (ticks + 1) * tb.numer / tb.denom, NULL);   // past the time asked for by up to a tick of the clock, as a real sleep is
+     return KERN_SUCCESS;
+ }
++static int screen_real, screen_wait(uint64_t end, pthread_mutex_t *held);   // the cases on a screen (screen_links)
+ // Only the OS wait is replaced: the production wait loop, timeout calculation,
+ // tick history and acquire conversion all run. No other thread advances time.
+ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *deadline) {
+@@ -87,7 +90,9 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
+     if (!present && (cond != &g_link_cv || mutex != &g_link_mu)) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
+     test_waits++;
+     if (test_spurious) { test_spurious--; return 0; }
+-    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_refresh ? test_refresh - test_now % test_refresh : test_tick_delay ? test_tick_delay : 2000000ull;
++    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec;
++    if (screen_real) return screen_wait(end, mutex);
++    uint64_t delay = test_refresh ? test_refresh - test_now % test_refresh : test_tick_delay ? test_tick_delay : 2000000ull;
+     if (test_silent) return silent_until(end, mutex) ? 0 : ETIMEDOUT;
+     if (test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
+     test_now += delay; g_link_tick_n++;
+@@ -241,6 +246,117 @@ static void silent_sync_wait(void) {
+     h_nvnSyncFinalize(&s); h_nvnWindowFinalize((NVNwindow *)&silent_win);
+     test_silent = 0; g_link_owns_layer = 0; g_link_dropped = 0; g_stall_t0 = 0; g_rescue_mode = 0; g_pq_in = g_pq_read = g_pq_done = 0; g_pq_inflight = 0;
+ }
++// The whole chain on a screen: link_sync picks the link's mode, the production callback comes at the refreshes the system really gives the link (screen_real, whatever rate the screen is said
++// to have), measures them and ticks, and the real acquire waits for those ticks. The frames take no time of their own: the ticks are all there is between two of them
++@interface ScreenLink : NSObject
++@property CAFrameRateRange preferredFrameRateRange;
++@property float preferredFrameLatency;
++@property BOOL paused;
++@end
++@implementation ScreenLink
++@end
++static int screen_real;   // Hz; 0: the other cases, which count their own ticks
++static void screen_update(uint64_t shown) {
++    LinkUpdate *u = [LinkUpdate new]; u.targetTimestamp = u.targetPresentationTimestamp = shown / 1e9;
++    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_link needsUpdate:(id)u];
++}
++static int screen_wait(uint64_t end, pthread_mutex_t *held) {
++    const uint64_t period = 1000000000ull / (uint64_t)MIN(screen_real, (int)g_link.preferredFrameRateRange.preferred), t = test_now - test_now % period + period;
++    if (t > end) { test_now = end; return ETIMEDOUT; }
++    test_now = t;
++    pthread_mutex_unlock(held); screen_update(t + 16666667ull); pthread_mutex_lock(held);
++    return 0;
++}
++// The game's rate and the link's mode as the app sets them (PerfLog.swift: 2 for a target of 60 or 120 when the game starts on a 120 Hz screen, else the engine's 1)
++static void screen_game(int fps, int link, int framegen) {
++    static _Alignas(8) float state[32]; const uint32_t unit = 120; char t[8]; snprintf(t, sizeof t, "%d", fps); setenv("DM_FPS_TARGET", t, 1);
++    memset(state, 0, sizeof state); state[0] = fps; memcpy((uint8_t *)state + FSTEP_UNIT_OFF, &unit, 4);
++    dm_fps_state = fps == 40 ? (uint8_t *)state : NULL; g_present_cap = -1; g_fps_high = -1; memset(&g_fs, 0, sizeof g_fs); atomic_store(&g_fs_k, 0);
++    nvn_present_config(fstep_hz(), 0); g_dm_present_link = link; g_fg_mode = framegen;
++}
++static void screen_frames(win_t *win, int n) { while (n-- > 0) { int idx; h_nvnQueuePresentTexture(NULL, (NVNwindow *)win, -1); link_sync(); h_nvnWindowAcquireTexture((NVNwindow *)win, NULL, &idx); } }
++static void screen_is(int said, int real) { test_screen_hz = said; screen_real = real; }
++// 120 frames: the ms and the link ticks one takes, and the link's mode
++static void screen_paces(win_t *win, double want_ms, double want_ticks, int want_mode, const char *label) {
++    uint64_t t0 = test_now, n0 = g_link_tick_n; screen_frames(win, 120);
++    double ms = (test_now - t0) / 120e6, ticks = (g_link_tick_n - n0) / 120.;
++    int ok = fabs(ms - want_ms) < 0.02 && fabs(ticks - want_ticks) < 0.02 && g_link_mode == want_mode;
++    // Frame generation shows the generated frame and then the game's own within a frame's hold, which the callback counts in ticks of this length: as many as the acquire waits
++    if (fg_on()) ok &= (int)floor((want_ms / 1e3 + 1e-4) / nvn_link_tick_period(mtl_link_rate(), g_link_vperiod, front_screen_max_fps(), 0)) == (int)want_ticks;
++    printf("  %-88s %6.2f ms, %.2f ticks, link mode %d%s\n", label, ms, ticks, g_link_mode, ok ? "" : "   <- wrong"); CHECK(ok, label);
++}
++static void screen_links(void) {
++    int dummy; test_layer = &dummy; id link0 = g_link; const int mode0 = g_link_mode, drain0 = g_link_drain_on, latch0 = g_link_latch_on;
++    ScreenLink *link = [ScreenLink new]; g_link = (id)link; g_link_started = 1; g_link_applied = 0; g_link_drain_on = LINK_DRAIN_ONLY; g_link_latch_on = 0;   // as on an iPhone
++    win_t win = {.interval = 1};
++    static const struct { int said, real, fps, link, framegen; double ms, ticks; int mode; const char *label; } cases[] = {
++        // What a 120 Hz screen has always had
++        {120, 120, 30, 1, 0, 33.33, 1, 3, "120 Hz screen: 30 fps, one tick of the 30 Hz link"},
++        {120, 120, 30, 2, 0, 33.33, 1, 3, "  the same with a 120 Hz link asked for"},
++        {120, 120, 40, 1, 0, 25.00, 3, 2, "  40 fps, three ticks"},
++        {120, 120, 60, 2, 0, 16.67, 2, 2, "  60 fps, two ticks"},
++        {120, 120, 60, 1, 0, 16.67, 1, 1, "  60 fps on the 60 Hz link, one tick"},
++        {120, 120, 120, 2, 0, 8.33, 1, 2, "  120 fps, one tick"},
++        {120, 120, 30, 2, 1, 33.33, 4, 2, "  30 fps with frame generation, four ticks"},
++        {120, 80, 60, 2, 0, 25.00, 2, 2, "  60 fps while ProMotion runs at 80 Hz, still two ticks"},
++        {240, 120, 60, 2, 0, 16.67, 2, 2, "240 Hz screen: 60 fps, two ticks"},
++        {144, 144, 60, 2, 0, 16.67, 2, 2, "144 Hz screen, virtual ticks: 60 fps, two ticks"},
++        // A TV, or Low Power Mode, with the 120 Hz link asked for when the game started
++        {60, 60, 60, 2, 0, 16.67, 1, 1, "60 Hz screen: 60 fps, one tick"},
++        {60, 60, 30, 2, 1, 33.33, 2, 1, "  30 fps with frame generation, two ticks: the generated frame and its own"},
++        {60, 60, 30, 2, 0, 33.33, 1, 3, "  30 fps, one tick of the 30 Hz link"},
++        {60, 60, 40, 1, 0, 33.33, 1, 3, "  40 fps is held at 30"},
++        {60, 60, 120, 2, 0, 16.67, 1, 1, "  120 fps is held at 60"},
++        // Nothing is known of the screen: as before
++        {0, 120, 60, 2, 0, 16.67, 2, 2, "unknown screen: 60 fps, two ticks"},
++        {0, 120, 30, 2, 1, 33.33, 4, 2, "  30 fps with frame generation, four ticks"},
++        {0, 60, 60, 2, 0, 33.33, 2, 2, "  60 fps on ticks at 60 Hz, two ticks still"},
++    };
++    printf("the display link on a screen:\n");
++    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++        screen_is(cases[i].said, cases[i].real); screen_game(cases[i].fps, cases[i].link, cases[i].framegen); screen_frames(&win, 40);
++        screen_paces(&win, cases[i].ms, cases[i].ticks, cases[i].mode, cases[i].label);
++    }
++    // A TV plugged in, or Low Power Mode turned on, while the game runs, and the end of it: followed within two frames
++    screen_is(120, 120); screen_game(60, 2, 0); screen_frames(&win, 40); screen_is(60, 60); screen_frames(&win, 2); screen_paces(&win, 16.67, 1, 1, "120 Hz screen left for a 60 Hz one: one tick");
++    screen_is(120, 120); screen_frames(&win, 2); screen_paces(&win, 16.67, 2, 2, "  back on the 120 Hz screen: two ticks");
++    // iOS slows the link to 60 Hz and says nothing (a hot phone, Limit Frame Rate): followed within half a second, and back
++    static const struct { int fps, framegen; double ms, ticks, slow_ms, slow_ticks; const char *slow, *back; } silent[] = {
++        {60, 0, 16.67, 2, 16.67, 1, "slowed in silence: 60 fps, one tick", "  back at 120 Hz: two ticks"},
++        {30, 1, 33.33, 4, 33.33, 2, "slowed in silence: 30 fps with frame generation, two ticks", "  back at 120 Hz: four ticks"},
++        {120, 0, 8.33, 1, 16.67, 1, "slowed in silence: 120 fps is held at 60", "  back at 120 Hz: 120 fps"},
++        {40, 0, 25.00, 3, 33.33, 2, "slowed in silence: 40 fps is held at 30, on the 120 Hz link still", "  back at 120 Hz: 40 fps"},
++    };
++    for (unsigned i = 0; i < sizeof silent / sizeof silent[0]; i++) {
++        screen_is(120, 120); screen_game(silent[i].fps, silent[i].fps == 40 ? 1 : 2, silent[i].framegen); screen_frames(&win, 40);
++        screen_real = 60; uint64_t t0 = test_now; while (test_now - t0 < 500000000ull) screen_frames(&win, 1);
++        CHECK(mtl_link_rate() == 60, "slowed in silence: the link counts as a 60 Hz one"); screen_paces(&win, silent[i].slow_ms, silent[i].slow_ticks, 2, silent[i].slow);
++        screen_real = 120; t0 = test_now; while (test_now - t0 < 200000000ull) screen_frames(&win, 1);
++        CHECK(mtl_link_rate() == 120, "  and as a 120 Hz one again"); screen_paces(&win, silent[i].ms, silent[i].ticks, 2, silent[i].back);
++    }
++    // 40 fps held at 30 by the phone's heat while the link is slow: the 30 Hz link, as without it
++    screen_is(120, 60); screen_game(40, 1, 0); screen_frames(&win, 60); CHECK(g_link_mode == 2, "40 fps on a slowed link asks for 120 Hz still");
++    pthread_mutex_lock(&g_heat_mu); g_heat.cap = 1; pthread_mutex_unlock(&g_heat_mu); screen_frames(&win, 3); CHECK(g_link_mode == 3, "  and for 30 Hz once the heat caps the game at 30");
++    pthread_mutex_lock(&g_heat_mu); g_heat.cap = 0; pthread_mutex_unlock(&g_heat_mu);
++    // A Mac's 120 Hz screen that front_screen_match holds at 60 Hz: the link asks for the rate the screen goes back to
++    screen_is(60, 60); test_capable_hz = 120; screen_game(40, 1, 0); screen_frames(&win, 2); CHECK(g_link_mode == 2, "a 120 Hz screen held at 60 Hz for a while keeps the 120 Hz link"); test_capable_hz = 0;
++    // The measure itself: 8 gaps first, one short gap changes nothing, and what the gaps say is forgotten on resume and on another screen
++    const uint64_t g60 = 16666667ull, g120 = 8333333ull; uint64_t t = test_now;
++    screen_is(120, 120); screen_game(60, 2, 0); g_link_applied = 0; link_sync(); t += 1000000000ull; screen_update(t);
++    for (int i = 0; i < 7; i++) screen_update(t += g60);
++    CHECK(mtl_link_rate() == 120, "7 gaps at 60 Hz: not enough to say"); screen_update(t += g60); CHECK(mtl_link_rate() == 60, "  the 8th says it");
++    screen_update(t); for (int i = 0; i < 4; i++) screen_update(t += g60);
++    CHECK(mtl_link_rate() == 60, "an update twice for one refresh changes nothing"); screen_update(t += g120); CHECK(mtl_link_rate() == 60, "nor does one short gap");
++    screen_update(t += g120); CHECK(mtl_link_rate() == 120, "two gaps at 120 Hz: the link is back");
++    screen_real = 60; screen_frames(&win, 40); CHECK(mtl_link_rate() == 60, "slowed again"); uint64_t seen = g_link_tick_n, n = seen;
++    CHECK(mtl_link_wait_vsync(&seen, 1000000000ull) && g_link_tick_n == n + 1, "  the game's vsync event comes at each tick"); mtl_link_wait_ticks(1, 1000000000ull);
++    CHECK(!mtl_link_ready_tick(1), "  a poll right after a tick waits"); screen_update(test_now + 2 * g60); CHECK(mtl_link_ready_tick(1), "  for one tick");
++    mtl_set_present_suspended(1); mtl_set_present_suspended(0); CHECK(mtl_link_rate() == 120, "back from the background: measured anew");
++    t = test_now + 1000000000ull; for (int i = 0; i < 9; i++) screen_update(t += g60);
++    CHECK(mtl_link_rate() == 60, "slowed there too"); screen_is(240, 120); link_sync(); CHECK(mtl_link_rate() == 120, "another screen: measured anew");
++    g_link = link0; g_link_started = 0; g_link_applied = 0; g_link_mode = mode0; g_link_drain_on = drain0; g_link_latch_on = latch0; g_dm_present_link = 2; g_fg_mode = 0; screen_is(0, 0); test_layer = NULL; dm_fps_state = NULL;
++    setenv("DM_FPS_TARGET", "0", 1); g_present_cap = -1; g_fps_high = -1; atomic_store(&g_fs_k, 0); atomic_store(&g_present_resume_bits, 0);
++}
+ // The frame step with present snapshots judges a frame by when the screen showed it, 8 presents later. Those times go by Metal's present number, which counts on when the game
+ // makes its window again, while the window's own count starts over. The real acquire, present and frame step run here against a 60 Hz screen: only the refreshes and the times
+ // the drawables were shown are the test's. A present of image -1 records the frame without giving the GPU a picture
+@@ -575,6 +691,7 @@ int main(int argc, char **argv) { @autoreleasepool {
+     acquire_lateness();
+     deferred_acquire_sync();
+     silent_sync_wait();
++    screen_links();
+     pid_t pid; int st = 1; extern char **environ;   // the snapshot and hold-off cases in processes of their own (mtl_snap_on and fstep_hold are decided once)
+     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "snap", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the snapshot cases pass");
+     CHECK(!posix_spawn(&pid, argv[0], NULL, NULL, (char *[]){argv[0], "hold-off", NULL}, environ) && waitpid(pid, &st, 0) == pid && WIFEXITED(st) && !WEXITSTATUS(st), "the hold-off at 120 fps cases pass");
+diff --git a/dm/gfx/tests/t_link_ticks_screen.c b/dm/gfx/tests/t_link_ticks_screen.c
+--- a/dm/gfx/tests/t_link_ticks_screen.c
++++ b/dm/gfx/tests/t_link_ticks_screen.c
+@@ -4,3 +4,6 @@ extern int test_screen_hz, test_capable_hz, test_low_power;
+ int front_screen_max_fps(void) { return test_screen_hz; }
+ int front_screen_capable_fps(void) { return test_capable_hz > 0 ? test_capable_hz : test_screen_hz; }
+ int dm_low_power_now(void) { return test_low_power; }
++// nvn_mtl.m's own default is renamed where a test includes hle_nvn.c beside it (nvn_game_fps_mtl_default): link_sync there follows the game's real target, as in the app
++int nvn_game_fps(void);
++int nvn_game_fps_mtl_default(void) { return nvn_game_fps(); }

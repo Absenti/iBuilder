@@ -20,12 +20,6 @@ enum DrawNothing {
     static var playTitle: String { String(localized: "Ce jeu ne dessinera rien") }
     static var playAnyway: String { String(localized: "Jouer quand même (son et manettes)") }
 
-    static var chainID: String {
-        guard let url = Bundle.main.url(forResource: "HyperBuild", withExtension: "plist"),
-              let d = NSDictionary(contentsOf: url) as? [String: String] else { return "" }
-        return d["shader_chain"] ?? ""
-    }
-
     static func full(provisional: Bool) -> String { text + (provisional ? " " + provisionalNote : "") }
 
     /// `flags`: the game's flag word (which cache profile its build used); nil looks at every profile.
@@ -43,7 +37,7 @@ enum DrawNothing {
                 (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             }
         }
-        let chain = chainID
+        let chain = FrameworkCheck.appShaderChain
         for cache in caches {
             let none = [tid, tid.lowercased()].contains { fm.fileExists(atPath: cache.appendingPathComponent($0 + ".none").path) }
             guard none else { continue }
@@ -63,6 +57,13 @@ enum DrawNothing {
         return (false, false)
     }
 
+    /// The game's library misses most of what the game is known to draw with (`TooFewShaders`), or nil.  `flags` as for `check`.
+    static func tooFew(titleID: String, flags: UInt32) -> TooFewShaders? {
+        guard !ExportedGame.isPlayer else { return nil }
+        let pack = Engine.documents.appendingPathComponent("shaders").appendingPathComponent(Engine.cacheDir(word: flags)).appendingPathComponent(titleID.uppercased())
+        return (try? String(contentsOf: pack.appendingPathComponent("pack.txt"), encoding: .utf8)).flatMap(TooFewShaders.init(packText:))
+    }
+
     private static func acceptedKey(_ titleID: String) -> String { "draw_nothing_accepted_" + titleID.uppercased() }
 
     static func accepted(_ titleID: String) -> Bool { UserDefaults.standard.bool(forKey: acceptedKey(titleID)) }
@@ -70,9 +71,10 @@ enum DrawNothing {
     /// The play guard: `proceed` runs at once for a game that will draw, else after the person said « Jouer quand même »; any other answer is `cancelled`.
     static func guardPlay(_ game: GameEntry, cancelled: @escaping () -> Void = {}, proceed: @escaping () -> Void) {
         let c = check(titleID: game.id, flags: game.flags)
+        if !c.unsupported, let few = tooFew(titleID: game.id, flags: game.flags) { guardFew(game, few, cancelled: cancelled, proceed: proceed); return }
         guard c.unsupported, !accepted(game.id) else { proceed(); return }
         RunJournal.app("jeu \(game.name) : aucun shader, alerte « ne dessinera rien » avant de jouer")
-        let shown = TopPresenter.alert(
+        TopPresenter.alertBehindDismissal(
             title: playTitle, message: full(provisional: c.provisional),
             actions: [
                 .init(title: playAnyway) {
@@ -81,8 +83,21 @@ enum DrawNothing {
                 },
                 .init(title: String(localized: "Partager le log")) { cancelled(); shareLogs() },
                 .init(title: String(localized: "Annuler"), kind: .cancel) { cancelled() },
-            ], id: "draw-nothing-alert")
-        if !shown { proceed() }   // nothing to present on: never block a game on an alert that cannot show
+            ], id: "draw-nothing-alert", otherwise: proceed)   // nothing to present on: never block a game on an alert that cannot show
+    }
+
+    /// The same for a game whose build found far fewer shaders than it uses: asked again when a later build finds another number.
+    private static func guardFew(_ game: GameEntry, _ few: TooFewShaders, cancelled: @escaping () -> Void, proceed: @escaping () -> Void) {
+        let key = "few_shaders_accepted_\(game.id.uppercased())_\(few.found)"
+        guard !UserDefaults.standard.bool(forKey: key) else { proceed(); return }
+        RunJournal.app("jeu \(game.name) : \(few.found) shaders trouvés pour au moins \(few.known) connus, alerte avant de jouer")
+        TopPresenter.alertBehindDismissal(
+            title: TooFewShaders.title, message: few.text,
+            actions: [
+                .init(title: String(localized: "Jouer quand même")) { UserDefaults.standard.set(true, forKey: key); proceed() },
+                .init(title: String(localized: "Partager le log")) { cancelled(); shareLogs() },
+                .init(title: String(localized: "Annuler"), kind: .cancel) { cancelled() },
+            ], id: "few-shaders-alert", otherwise: proceed)
     }
 
     /// The chain's logs as files (the last 512 KiB of each, so the share sheet does not carry megabytes).

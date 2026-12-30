@@ -1,29 +1,26 @@
-//! Newer start-time tables for a game the app already knows (docs/UPSTREAM-PROFILES.md "Newer tables for a bundled game"), and the list of
-//! the games the engine knows.
+//! Newer start-time tables for a game the app already knows (docs/UPSTREAM-PROFILES.md "Newer tables for a bundled game"), and the list of the
+//! games the engine knows.
 //!
-//! `upstream.rs` looks a game up only when NO bundled table knows it. The engine's repository, though, adds seed rows (`pso_manifest.tsv`)
-//! and seen shaders (`shader_seen.tsv`) to games the app bundles every few hours. This module compares the folder of such a game with the
-//! bundle's by content hash and keeps the newer start-time tables in `Documents/profiles-refresh/<id>/`, where `shaderpack::top_up_pack`
-//! puts them beside the shader map. It never asks more than the freshness rule below allows, and it never writes anywhere but that folder.
+//! The engine's repository adds seed rows and seen shaders to games the app bundles every few hours. This module compares such a folder with the
+//! bundle's by content hash and keeps the newer start-time tables in `Documents/profiles-refresh/<id>/`, the only folder it writes
+//! (`shaderpack::top_up_pack` puts them beside the shader map).
 //!
 //! The freshness rule, from the cheapest question to the dearest (every step that finds nothing new stops there):
 //!  1. at most one pass a day (`REFRESH_INTERVAL_SECS`, per game and for the index; a manual pass may ask again);
-//!  2. ONE request for the commit `main` is at: the same commit as the index of the last pass = nothing changed anywhere, nothing else is asked;
-//!  3. ONE request for `dm/games` at that commit: it names every game folder with its git TREE SHA, so a game whose tree is the one its
-//!     record holds is skipped without a request (the folder has not changed since it was compared);
-//!  4. for a game whose tree changed (or that was never compared): its listing, and each refreshable file's git BLOB SHA against the one
-//!     the bundle (or the upstream cache) holds, and against the one already refreshed: only a file that differs from both is downloaded;
+//!  2. ONE request for the commit `main` is at: the last pass's = nothing changed anywhere;
+//!  3. ONE request for `dm/games` at that commit: a game whose git TREE SHA is the one its record holds is skipped;
+//!  4. for the others: the listing, and each refreshable file's git BLOB SHA: only a file that differs from the bundle's and from the one
+//!     already refreshed is downloaded;
 //!  5. every download is checked against the listing's size and blob SHA-1 before it is kept.
 //!
-//! No network code lives here: every request goes through the caller's [`Fetcher`] (the app's `URLSession`, in tests a closure). The caller
-//! decides when it is allowed to ask (not during a build or a game, not on a metered or Low Data connection): that is the app's, not this
-//! crate's, to know.
+//! Every request goes through the caller's [`Fetcher`], and the caller decides when it is allowed to ask.
 use crate::upstream::{
-    Fetcher, MAX_FILE_BYTES, MAX_TOTAL_BYTES, Miss, Part, REPO, Upstream, git_blob_sha1_file,
-    http_miss, install_whole, is_commit, is_safe_ref, is_title_id, now_unix, sweep_parts,
-    table_keys, temp_tag,
+    Fetcher, MAX_FILE_BYTES, MAX_LISTING_BYTES, MAX_SHA_BYTES, MAX_TOTAL_BYTES, Miss, Part, REPO,
+    Upstream, git_blob_sha1_file, http_miss, install_whole, is_commit, is_safe_ref, is_title_id,
+    now_unix, sweep_parts, table_keys, temp_tag,
 };
 use ibuilder_pipeline::refresh::{FileRec, PROFILES_REFRESH, REFRESHABLE, Record};
+use ibuilder_pipeline::seedstore::Index as Lists;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -37,8 +34,6 @@ pub const MAX_REFRESH_FILE_BYTES: u64 = MAX_FILE_BYTES;
 pub const MAX_REFRESH_GAME_BYTES: u64 = MAX_TOTAL_BYTES;
 /// The listing of `dm/games` (1,895 folders on 2026-12-22, about 500 KB of JSON): 4 MiB leaves room for eight times that.
 const MAX_INDEX_LISTING_BYTES: u64 = 4 << 20;
-const MAX_LISTING_BYTES: u64 = 1 << 20;
-const MAX_SHA_BYTES: u64 = 4096;
 const MAX_CHAIN_HEADER_BYTES: u64 = 64 << 10;
 const MAX_GAME_TSV_BYTES: u64 = 1 << 20;
 /// Where the engine's shader chain id is defined (`#define DMSH_CHAIN "<12 hex>"`).
@@ -47,10 +42,10 @@ pub const CHAIN_HEADER_PATH: &str = "dm/gfx/nvn/dmsh_chain.h";
 pub const INDEX: &str = "index.tsv";
 /// `Documents/profiles-refresh/titles.tsv`: the names of games the app has no table for (display only, never read by a stage).
 pub const TITLES: &str = "titles.tsv";
+/// Its name for a game whose `game.tsv` is there and says none (an empty one: there is no `game.tsv`)
+const NAMELESS: &str = "-";
 /// Games one pass looks at the network for (each is one listing request; the unauthenticated API allows 60 an hour).
 pub const DEFAULT_MAX_GAMES: usize = 24;
-/// Titles one pass fetches for the list of compatible games (`raw.githubusercontent.com`, not the rate-limited API).
-pub const DEFAULT_MAX_TITLES: usize = 60;
 
 /// `Documents/profiles-refresh`, beside the cache.
 pub fn refresh_root(up: &Upstream) -> PathBuf {
@@ -188,11 +183,11 @@ impl Net<'_> {
     }
 }
 
-/// The index: the one in `Documents/profiles-refresh` when it is under a day old (and no `force`), else ask for the commit, and only when the
-/// commit is not the index's, for the listing and the chain header. `(index, whether a request was made)`.
+/// The index: the one in `Documents/profiles-refresh` when it is under a day old (and no `force`), else ask for the commit, and only when the commit is not the
+/// index's, for the listing and the chain header. `(index, whether a request was made)`.
 ///
-/// The listing is the git trees API's, walked down to `dm/games`: the contents API gives the first 1,000 entries of a folder and says nothing of the rest, so nearly half of the games
-/// (Tears of the Kingdom) were never looked at and reported up to date (C-5.3). An index of exactly that many games was cut so, and is asked again.
+/// The listing is the git trees API's, walked down to `dm/games`: the contents API gives the first 1,000 entries of a folder and says nothing of the rest. An
+/// index of exactly that many games was cut so, and is asked again.
 fn ensure_index(
     up: &Upstream,
     net: &mut Net,
@@ -497,6 +492,26 @@ impl Outcome {
     }
 }
 
+/// The git blob SHA-1 of the app's own copy of `name`: the bundle's; for a seed list the app does not carry, what its index says of the one it downloads (the same list
+/// upstream is nothing newer, on this device or not); else the upstream cache's.
+fn baseline_blob(
+    bundle_games: &Path,
+    cache_root: &Path,
+    lists: &Lists,
+    id: &str,
+    name: &str,
+) -> Option<String> {
+    let of = |p: PathBuf| git_blob_sha1_file(&p).ok().map(|(_, h)| h);
+    let is_list = name == ibuilder_pipeline::seedlist::SEED_GZ;
+    if is_list
+        && !bundle_games.join(id).join(name).is_file()
+        && let Some(e) = lists.get(id)
+    {
+        return Some(e.blob.clone());
+    }
+    baseline_path(bundle_games, cache_root, id, name).and_then(of)
+}
+
 /// Where the app's own copy of `name` is: the bundle's, else the upstream cache's (the folders a refresh is compared with).
 fn baseline_path(bundle_games: &Path, cache_root: &Path, id: &str, name: &str) -> Option<PathBuf> {
     [bundle_games.join(id), cache_root.join(id)]
@@ -586,6 +601,7 @@ fn refresh_game(
     }
     let mut notes: Vec<String> = Vec::new();
     let mut plan: Vec<(FileRec, bool)> = Vec::new(); // (file, must be downloaded)
+    let lists = Lists::read(bundle_games);
     for name in REFRESHABLE {
         let Some((size, blob)) = upstream_files.get(name) else {
             continue;
@@ -597,8 +613,7 @@ fn refresh_game(
             continue;
         }
         // the same bytes as the app's own: nothing newer
-        let base = baseline_path(bundle_games, &up.cache_root, id, name)
-            .and_then(|p| git_blob_sha1_file(&p).ok().map(|(_, h)| h));
+        let base = baseline_blob(bundle_games, &up.cache_root, &lists, id, name);
         if base.as_deref() == Some(blob.as_str()) {
             continue;
         }
@@ -736,7 +751,7 @@ pub struct PassOptions {
     pub max_titles: usize,
     /// only the index (and the titles), no game
     pub index_only: bool,
-    /// the shader chain of this app's host (e.g. `bfe61e92d46e`); empty = unknown
+    /// the shader chain of this app's host (e.g. `e2490ba328fe`); empty = unknown
     pub own_chain: String,
     pub now: u64,
 }
@@ -999,11 +1014,12 @@ fn fetch_titles(
         );
         match net.get(&url, "*/*", MAX_GAME_TSV_BYTES) {
             Ok(200) => {
-                if let Some(n) = game_name(&String::from_utf8_lossy(&net.body())) {
-                    titles.insert(id.clone(), (tree.clone(), n));
-                    got += 1;
-                    changed = true;
-                }
+                // no usable name is remembered too: else the folder is asked again at every pass and takes the place of others
+                let n = game_name(&String::from_utf8_lossy(&net.body()));
+                got += usize::from(n.is_some());
+                let n = n.unwrap_or_else(|| NAMELESS.into());
+                titles.insert(id.clone(), (tree.clone(), n));
+                changed = true;
             }
             Ok(404) => {
                 // a folder without a game.tsv: no title, asked again when the folder changes
@@ -1045,11 +1061,32 @@ fn text_of(p: &Path) -> Option<String> {
     fs::read_to_string(p).ok()
 }
 
+/// The numbers a version label starts with, for comparing: `1.1.3` > `1.1.1`, `1.0.0a` and `1.0` equal `1.0.0`.
+fn version_numbers(label: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for part in label.trim_start_matches(['v', 'V']).split('.') {
+        let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
+        let Ok(n) = part[..part.len() - rest.len()].parse() else {
+            break;
+        };
+        out.push(n);
+        if !rest.is_empty() {
+            break;
+        }
+    }
+    while out.last() == Some(&0) {
+        out.pop();
+    }
+    out
+}
+
 /// Picks the highest human-readable game version from a table's `build` rows (C2-C-3.29),
 /// ignoring placeholder labels (`?`, `v0`, `v655360`, or `key=val` tokens).
 fn highest_build_version(builds: Option<&Vec<String>>) -> Option<String> {
     let builds = builds?;
-    let mut best: Option<(u64, usize, String)> = None;
+    // (version numbers, package, row), label
+    type Rank = (Vec<u64>, u64, usize);
+    let mut best: Option<(Rank, String)> = None;
     for (idx, row) in builds.iter().enumerate() {
         let mut cols = row.split('\t');
         let patch_col = cols.next().unwrap_or("").trim();
@@ -1067,15 +1104,12 @@ fn highest_build_version(builds: Option<&Vec<String>>) -> Option<String> {
             .strip_prefix('v')
             .and_then(|d| d.parse::<u64>().ok())
             .unwrap_or(0);
-        let candidate = (patch_num, idx, ver_col.to_string());
-        if best
-            .as_ref()
-            .is_none_or(|b| (candidate.0, candidate.1) >= (b.0, b.1))
-        {
-            best = Some(candidate);
+        let rank = (version_numbers(ver_col), patch_num, idx);
+        if best.as_ref().is_none_or(|b| rank >= b.0) {
+            best = Some((rank, ver_col.to_string()));
         }
     }
-    best.map(|(_, _, v)| v)
+    best.map(|(_, v)| v)
 }
 
 fn first_note(game_tsv: &str) -> Option<String> {
@@ -1158,6 +1192,7 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
     let root = docs.join(PROFILES_REFRESH);
     let idx = Index::read(&root).unwrap_or_default();
     let titles = read_titles(&root);
+    let lists = Lists::read(bundle_games);
     let mut ids: BTreeSet<String> = idx.games.keys().cloned().collect();
     for base in [bundle_games, cache.as_path(), packs.as_path()] {
         if let Ok(rd) = fs::read_dir(base) {
@@ -1211,19 +1246,21 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
             c.push(cache.join(&id).join(name));
             c.into_iter().find(|p| p.is_file())
         };
-        // the seed list the host reads: the first folder (refreshed, bundle, cache) holding one, its `.gz` first in that folder only (a `.gz`
-        // looked for in every folder first counted the bundle's old list over a refreshed plain one)
-        let pick_seed = || -> Option<PathBuf> {
+        // the rows of the seed list the host reads: the first folder (refreshed, bundle, cache) holding one, its `.gz` first in that folder only (a `.gz`
+        // looked for in every folder first counted the bundle's old list over a refreshed plain one). The app's index speaks for a list it downloads
+        let seed_rows = || -> u64 {
             use ibuilder_pipeline::seedlist::{SEED_GZ, SEED_TSV, has_seed, seed_in};
-            let mut c: Vec<PathBuf> = Vec::new();
-            if let Some(r) = &rec
-                && (r.file(SEED_GZ).is_some() || r.file(SEED_TSV).is_some())
-            {
-                c.push(root.join(&id));
-            }
-            c.push(bundle_games.join(&id));
-            c.push(cache.join(&id));
-            c.into_iter().find(|d| has_seed(d)).map(|d| seed_in(&d))
+            let refreshed = rec
+                .as_ref()
+                .is_some_and(|r| r.file(SEED_GZ).is_some() || r.file(SEED_TSV).is_some())
+                .then(|| root.join(&id));
+            let count = |d: PathBuf| has_seed(&d).then(|| count_rows(&seed_in(&d)));
+            refreshed
+                .and_then(count)
+                .or_else(|| count(bundle_games.join(&id)))
+                .or_else(|| lists.get(&id).map(|e| e.rows))
+                .or_else(|| count(cache.join(&id)))
+                .unwrap_or(0)
         };
         let status_in_readme = table.as_deref().is_some_and(|t| {
             t.lines().any(|l| {
@@ -1238,7 +1275,9 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
             ProfileState::Bundled
         } else if cached || asked.is_some_and(|(_, n)| !n.is_empty()) {
             ProfileState::Online
-        } else if asked.is_some() || ibuilder_pipeline::seedlist::has_seed(&bundle_games.join(&id))
+        } else if asked.is_some()
+            || lists.get(&id).is_some()
+            || ibuilder_pipeline::seedlist::has_seed(&bundle_games.join(&id))
         {
             ProfileState::None
         } else {
@@ -1249,7 +1288,7 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
                 titles
                     .get(&id)
                     .map(|(_, n)| n.clone())
-                    .filter(|n| !n.is_empty())
+                    .filter(|n| !n.is_empty() && n != NAMELESS)
             }),
             bundled,
             online: idx.games.contains_key(&id) || cached,
@@ -1258,7 +1297,7 @@ pub fn games_list(docs: &Path, bundle_games: &Path) -> GamesList {
             version,
             fps_target: one("fps_target"),
             seed_rows: if bundled || cached {
-                Some(pick_seed().map(|p| count_rows(&p)).unwrap_or(0))
+                Some(seed_rows())
             } else {
                 None
             },
@@ -1407,6 +1446,23 @@ mod tests {
             "v0\t?\tmain=bbb".to_string(),
         ];
         assert_eq!(highest_build_version(Some(&only_placeholders)), None);
+    }
+
+    #[test]
+    fn highest_build_version_compares_versions_before_packages() {
+        let of = |rows: &[&str]| {
+            highest_build_version(Some(&rows.iter().map(|r| r.to_string()).collect()))
+        };
+        // Ocarina of Time: the 1.1.3 base NUP is package v0
+        let oot = ["v131072\t1.1.1\tmain=a", "v0\t1.1.3\tmain=b"];
+        assert_eq!(of(&oot).as_deref(), Some("1.1.3"));
+        let numbers = ["v0\t1.10.0\tmain=a", "v65536\t1.9.0\tmain=b"];
+        assert_eq!(of(&numbers).as_deref(), Some("1.10.0"));
+        // equal numbers: the order as it was (the package, then the row)
+        let equal = ["v65536\t1.0.0a\tmain=a", "v0\t1.0.0\tmain=b"];
+        assert_eq!(of(&equal).as_deref(), Some("1.0.0a"));
+        let equal = ["v0\t1.0.0\tmain=a", "v0\t1.0\tmain=b"];
+        assert_eq!(of(&equal).as_deref(), Some("1.0"));
     }
 
     #[test]

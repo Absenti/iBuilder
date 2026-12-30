@@ -1,16 +1,10 @@
-//! `ncafiles <container> <prod.keys>`: for each NCA, decrypt its first section and list what its
-//! filesystem holds — the first end-to-end proof that keys, key area, CTR counter, the section
-//! table and the IVFC hash layers agree.
+//! `ncafiles <container> <prod.keys>`: for each NCA, decrypts its first section and lists what its
+//! filesystem holds.
 //!
-//! A PartitionFS section is sniffed (`PFS0`); a RomFS one is **located**, never scanned: its header
-//! carries no magic, but the fs-header's RomFS superblock starts with `IVFC` and its level table
-//! gives the image's logical offset inside the section.  The tables are then read on demand, so a
-//! multi-gigabyte section costs a few kilobytes of I/O instead of a full read.
-//!
-//! A PartitionFS section (the ExeFS) is also **verified**: its fs-header's `HierarchicalSha256`
-//! master hash is recomputed over the hash table and every data block is checked against it
-//! (`hc_vfs::hierarchical_sha256`).  A section encrypted `AesCtrSkipLayerHash` /
-//! `AesCtrExSkipLayerHash` (FW 14.0.0+) is named and not read.
+//! A RomFS header carries no magic: the image is located through the fs-header's `IVFC` superblock
+//! and its tables are read on demand. A PartitionFS section (the ExeFS) is also verified
+//! (`hc_vfs::hierarchical_sha256`). A section encrypted `AesCtrSkipLayerHash` /
+//! `AesCtrExSkipLayerHash` is named and not read.
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 

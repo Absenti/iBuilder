@@ -3,27 +3,17 @@
 //! `dmsh_rt.parse_module`), CIVBSF revisions 0x1118 / 0x1218, bnd2 versions 2 / 3, Phyre's programs (`phyre_shaders`, `scan_blob`'s RYHP fall-through), Unravel TWO's KIT archives (`kit.py`),
 //! and the games whose split ends in an error (a malformed KIT index, `main`'s `uniq_keys`). The games that succeed are split by `tests/games.rs`.
 
+use crate::common::{sha, with_cx, zmsg};
 use ibuilder_shadersplit::archive::{b64decode, bnd2_resources, bnd2_shaders};
 use ibuilder_shadersplit::ctl::*;
 use ibuilder_shadersplit::kit;
 use ibuilder_shadersplit::nvn::{bnsh_shaders, civbsf_shaders, phyre_shaders};
 use ibuilder_shadersplit::scan::scan_blob;
-use ibuilder_shadersplit::scan_types::{Ctx, Shader};
-use ibuilder_shadersplit::split::FileIndex;
-use ibuilder_shadersplit::unity::Trees;
+use ibuilder_shadersplit::scan_types::Shader;
 use ibuilder_shadersplit::{Failure, NoGate, Ruzstd, SplitOptions, split};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-
-fn sha(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
-}
 
 fn d64(v: &Value) -> Vec<u8> {
     b64decode(v.as_str().unwrap().as_bytes()).unwrap()
@@ -66,13 +56,6 @@ fn found_json(f: &[Shader]) -> Value {
     )
 }
 
-/// This Mac's zlib (Apple's 1.2.12) words an invalid code met by its fast path as one message; upstream's and zlib's slow path give two
-fn zmsg(s: &str) -> String {
-    s.replace("invalid literal/length/distance code", "invalid code")
-        .replace("invalid literal/length code", "invalid code")
-        .replace("invalid distance code", "invalid code")
-}
-
 /// `{"ok": v}` against a Rust result: the same value, or (Python raised) an error; a `red()` text must be the same text
 fn outcome(py: &Value, rust: Result<Value, String>, what: &str, bad: &mut Vec<String>) {
     match (py.get("ok"), rust) {
@@ -95,29 +78,6 @@ fn outcome(py: &Value, rust: Result<Value, String>, what: &str, bad: &mut Vec<St
             }
         }
     }
-}
-
-fn run_cx<T>(f: impl FnOnce(&Ctx<'_>) -> T) -> T {
-    let rules = KeyRules::default();
-    let (trees, dicts, files, log) = (
-        Trees::new(),
-        HashMap::new(),
-        FileIndex::empty(),
-        |_: &str| {},
-    );
-    let cx = Ctx {
-        rules: &rules,
-        zstd: &Ruzstd,
-        common: None,
-        borrowed: &trees,
-        zdicts: &dicts,
-        log: &log,
-        files: &files,
-        oodle: None,
-        bahs_var: RefCell::new(HashMap::new()),
-        target_nvn2: None,
-    };
-    f(&cx)
 }
 
 fn e2s(e: Failure) -> String {
@@ -282,7 +242,7 @@ fn the_rebased_engine_is_the_ports() {
                     &format!("fn_phyre {i}"),
                     &mut bad,
                 );
-                let r = run_cx(|cx| {
+                let r = with_cx(|cx| {
                     let mut found = Vec::new();
                     scan_blob(cx, &d, "/t", &mut found, 0, None).map(|_| found_json(&found))
                 });

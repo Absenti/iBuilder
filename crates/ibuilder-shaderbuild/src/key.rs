@@ -108,9 +108,9 @@ impl DigestBase {
         part(&mut h, "bf", if bf_want { b"1" } else { b"0" });
         if mesh_vs {
             // Only hashed when true so non-mesh cache entries keep their existing digests;
-            // b"2" keeps mesh_vs entries (which carry `_b.meshsrc` alongside `_b.metallib` for mesh
-            // composition) distinct from both non-mesh `.metallib`-only entries and older b"1" entries.
-            part(&mut h, "mesh_vs", b"2");
+            // b"3" keeps mesh_vs entries (which carry the shader's own source as `_b.meshsrc` for mesh
+            // composition) distinct from both non-mesh entries and older ones, whose `_b.meshsrc` was the unit.
+            part(&mut h, "mesh_vs", b"3");
         }
         hex_of(&h.finalize())
     }

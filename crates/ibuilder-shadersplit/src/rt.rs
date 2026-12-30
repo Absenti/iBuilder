@@ -158,9 +158,12 @@ fn resource(r: &mut Rd<'_>) -> R<()> {
     Ok(())
 }
 
-/// `_inner`: the entries' region names
-fn inner(metadata: &[u8], start: u64, size: u64) -> R<Vec<Vec<String>>> {
+/// `_inner`: the entries' region names. `versioned`: a u32 tag of 2 comes before the fingerprint
+fn inner(metadata: &[u8], start: u64, size: u64, versioned: bool) -> R<Vec<Vec<String>>> {
     let mut r = Rd::new(metadata, start, size)?;
+    if versioned {
+        require(r.u32()? == 2, "unknown inner metadata version")?;
+    }
     r.take(16)?; // fingerprint
     r.vector(1)?;
     r.align(8)?;
@@ -245,7 +248,17 @@ pub fn parse_module(metadata: &[u8], code: &[u8]) -> Result<(), String> {
         "misaligned inner metadata",
     )?;
     require(h[4] > 0, "invalid outer region count")?;
-    require(0 < h[11] && h[11] <= h[4], "invalid outer entry count")?;
+    // an older RTCore (Switch 2 SDK 19: Persona 3 Reload) writes no table of region selectors: the fields after h[7] come one word earlier and h[13] is padding
+    let has_selectors = 0 < h[11] && h[11] <= h[4] && h[8] >= h[3] && h[12] >= h[3];
+    let (reloc_count, reloc_offset, entry_count, entry_counts_offset) = if has_selectors {
+        (h[9], h[10], h[11], h[12])
+    } else {
+        require(
+            0 < h[10] && h[10] <= h[4] && h[11] >= h[3] && h[13] == 0,
+            "invalid outer entry count",
+        )?;
+        (h[8], h[9], h[10], h[11])
+    };
     let words = |offset: u32, count: u32, label: &str| -> R<Vec<u32>> {
         require(offset.is_multiple_of(4), &format!("misaligned {label}"))?;
         let n = metadata.len() as u64;
@@ -261,8 +274,10 @@ pub fn parse_module(metadata: &[u8], code: &[u8]) -> Result<(), String> {
     let starts = words(h[5], h[4], "region starts")?;
     let sizes = words(h[6], h[4], "region sizes")?;
     let names = words(h[7], h[4], "region names")?;
-    let _selectors = words(h[8], h[4], "region selectors")?;
-    let entry_counts = words(h[12], h[11], "entry region counts")?;
+    if has_selectors {
+        words(h[8], h[4], "region selectors")?;
+    }
+    let entry_counts = words(entry_counts_offset, entry_count, "entry region counts")?;
     require(
         entry_counts.iter().all(|&c| c != 0)
             && entry_counts.iter().map(|&c| c as u64).sum::<u64>() == h[4] as u64,
@@ -292,9 +307,14 @@ pub fn parse_module(metadata: &[u8], code: &[u8]) -> Result<(), String> {
             .map_err(|_| "invalid UTF-8 region name".to_string())?;
         regions.push((offset, size, name.to_string()));
     }
-    let entries = inner(metadata, h[3] as u64, h[2] as u64)?;
+    let tag = metadata.get(h[3] as usize..h[3] as usize + 4);
+    let entries = match inner(metadata, h[3] as u64, h[2] as u64, false) {
+        // some RTCore serializers prefix the same 16-byte fingerprint with a u32 tag (Stellar Blade)
+        Err(_) if tag == Some(&[2, 0, 0, 0][..]) => inner(metadata, h[3] as u64, h[2] as u64, true),
+        r => r,
+    }?;
     require(
-        entries.len() as u64 == h[11] as u64,
+        entries.len() as u64 == entry_count as u64,
         "inner/outer entry count mismatch",
     )?;
     require(
@@ -308,9 +328,17 @@ pub fn parse_module(metadata: &[u8], code: &[u8]) -> Result<(), String> {
         entries.iter().flatten().eq(regions.iter().map(|r| &r.2)),
         "inner/outer region names disagree",
     )?;
-    let raw = span(metadata, h[10] as u64, h[9] as u64 * 40, "relocation table")?;
-    require(h[10].is_multiple_of(8), "misaligned relocation table")?;
-    for i in 0..h[9] as usize {
+    let raw = span(
+        metadata,
+        reloc_offset as u64,
+        reloc_count as u64 * 40,
+        "relocation table",
+    )?;
+    require(
+        reloc_offset.is_multiple_of(8),
+        "misaligned relocation table",
+    )?;
+    for i in 0..reloc_count as usize {
         let b = &raw[40 * i..40 * i + 40];
         let patch_offset = u64::from_le_bytes(b[0..8].try_into().unwrap());
         let kind = i32::from_le_bytes(b[24..28].try_into().unwrap());

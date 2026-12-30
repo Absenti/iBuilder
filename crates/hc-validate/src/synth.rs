@@ -1,14 +1,8 @@
-//! Scènes synthétiques **déterministes** : elles servent au `--selftest` et aux tests.
-//!
-//! Aucun aléa système : un petit générateur `xorshift64` amorcé par une graine fixe produit le
-//! même tampon sur toutes les machines et toutes les versions de la bibliothèque standard. C'est
-//! ce qui permet d'affirmer des valeurs de fenêtre et de `net_bad` exactes, pas seulement des
-//! ordres de grandeur.
-//!
-//! La scène de base porte les trois traits qu'un vrai rendu a et qu'un dégradé seul n'a pas :
-//! un dégradé lent (banding), des **occlusions** à bord franc (l'endroit où un défaut de tuile se
-//! voit), et un **bruit fixe** déterministe (la texture que le contrôle local doit apprendre à
-//! ignorer sans pour autant effacer un vrai défaut).
+//! Scènes synthétiques **déterministes** (`xorshift64`, graine fixe) pour le `--selftest` et les
+//! tests: les valeurs de fenêtre et de `net_bad` affirmées sont exactes. La scène de base porte les
+//! trois traits d'un vrai rendu: un dégradé lent (banding), des **occlusions** à bord franc (où un
+//! défaut de tuile se voit), et un **bruit fixe** (que le contrôle local doit ignorer sans effacer
+//! un vrai défaut).
 
 use crate::image::{Image, ImageError};
 
@@ -180,27 +174,6 @@ pub fn sparse_noise(img: &Image, amplitude: i32, period: u32, seed: u64) -> Imag
                 ],
             );
         }
-    }
-    out
-}
-
-/// Ajoute `delta` à un ensemble de pixels isolés (test de P3 : outliers dispersés, pas d'amas).
-pub fn scatter_delta(img: &Image, positions: &[(u32, u32)], delta: i32) -> Image {
-    let mut out = img.clone();
-    for &(x, y) in positions {
-        if x >= img.w || y >= img.h {
-            continue;
-        }
-        let p = img.pixel(x, y);
-        out.set_pixel(
-            x,
-            y,
-            [
-                clamp_u8(p[0] as i32 + delta),
-                clamp_u8(p[1] as i32 + delta),
-                clamp_u8(p[2] as i32 + delta),
-            ],
-        );
     }
     out
 }

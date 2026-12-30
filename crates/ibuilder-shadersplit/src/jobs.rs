@@ -7,7 +7,9 @@ use crate::bytes::*;
 use crate::ctl::*;
 use crate::error::{Failure, Res, SplitError};
 use crate::glslc::glslc_shaders;
-use crate::scan::{FileRef, finish, scan_blob};
+use crate::oodle::OodleDecoder;
+use crate::saber::saber_sdc_kind;
+use crate::scan::{FileRef, Gather, finish, scan_blob};
 use crate::scan_types::{Ctx, FileResult, Shader};
 use crate::source::Source;
 use crate::unity::Trees;
@@ -218,6 +220,18 @@ pub struct ZipEntry {
     pub header_offset: u64,
 }
 
+/// The ZIP compression method of Oodle streams (OodleLZ without a header, version 6.4 archives)
+pub const OODLE_METHOD: u16 = 15;
+
+/// A texture, sound or film by its name: such a member of an Oodle archive is not decoded (nearly the whole of Kingdom Come: Deliverance; upstream decodes them, to find nothing).
+/// CryEngine cuts a texture in `<name>.dds`, `<name>.dds.1` ...
+fn is_media(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let ext = base.rfind('.').map_or("", |i| &base[i..]);
+    let base = base.to_ascii_lowercase();
+    crate::scan::is_non_shader_media_ext(ext) || base.ends_with(".dds") || base.contains(".dds.")
+}
+
 /// `zipfile.ZipFile(source).infolist()`: the central directory of a classic zip (a prefix before the archive is allowed, as `zipfile` does)
 pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
     let len = src.len();
@@ -363,11 +377,13 @@ pub fn zip_entries(src: &dyn Source) -> Result<Vec<ZipEntry>, String> {
 
 /// `zip_member(z, name, viper=False)`: the data of the last entry of this name (`getinfo`), checked against its CRC.
 /// For `ZIP_STORED` (method 0) when `!viper`, reads `e.size` bytes (matching Python `zipfile.read`, including Saber's alignment-padded stored members).
+/// `oodle`: for method 15, what Kingdom Come: Deliverance's CryEngine paks compress with (nxnative 734849b4).
 pub fn zip_member_viper(
     src: &dyn Source,
     entries: &[ZipEntry],
     name: &str,
     viper: bool,
+    oodle: Option<&dyn OodleDecoder>,
 ) -> Res<Vec<u8>> {
     let e = match entries.iter().rev().find(|e| e.name == name) {
         Some(e) => e,
@@ -400,7 +416,9 @@ pub fn zip_member_viper(
     } else {
         lname.iter().map(|&b| b as char).collect()
     };
-    if lname != e.name && lname.replace('\\', "/") != e.name.replace('\\', "/") {
+    // CryEngine's paks: backslashes in the member's own header, and in one of Kingdom Come's another case
+    let same = |n: &str| n.replace('\\', "/").to_lowercase();
+    if lname != e.name && same(&lname) != same(&e.name) {
         red!(
             "BadZipFile: File name in directory '{}' and header '{lname}' differ.",
             e.name
@@ -418,19 +436,30 @@ pub fn zip_member_viper(
         .map_err(|x| Failure::Red(format!("OSError: {x}")))?;
     let data = match e.method {
         0 => raw,
+        // CryEngine marks empty placeholders in .pak ZIPs as Deflate or Oodle without storing a stream.
+        8 | OODLE_METHOD if e.csize == 0 && e.size == 0 => Vec::new(),
         8 => {
-            if e.csize == 0 && e.size == 0 {
-                // CryEngine marks empty placeholders in .pak ZIPs as Deflate without storing a stream.
-                Vec::new()
-            } else {
-                let z = crate::inflate::run(&raw, crate::inflate::Wrap::Raw, None)
-                    .map_err(|x| Failure::Red(format!("zlib.error: {x}")))?;
-                if !z.eof {
-                    red!(
-                        "EOFError: Compressed file ended before the end-of-stream marker was reached"
-                    );
-                }
-                z.out
+            let z = crate::inflate::run(&raw, crate::inflate::Wrap::Raw, None)
+                .map_err(|x| Failure::Red(format!("zlib.error: {x}")))?;
+            if !z.eof {
+                red!("EOFError: Compressed file ended before the end-of-stream marker was reached");
+            }
+            z.out
+        }
+        OODLE_METHOD => {
+            if e.size > crate::inflate::MAX_DECODED as u64 {
+                red!(
+                    "{name}: {}",
+                    crate::inflate::cap_error(crate::inflate::MAX_DECODED)
+                );
+            }
+            match oodle {
+                Some(dec) => dec
+                    .decode(&raw, e.size as usize, false)
+                    .map_err(|x| Failure::Red(format!("{name} Oodle: {x}")))?,
+                None => unsupported!(
+                    "Oodle (zip member {name}, method {OODLE_METHOD}): requires an Oodle decoder"
+                ),
             }
         }
         12 => {
@@ -465,7 +494,7 @@ pub fn zip_member_viper(
 
 /// `zip_member(z, name)` with `viper = false` (compat wrapper for tests).
 pub fn zip_member(src: &dyn Source, entries: &[ZipEntry], name: &str) -> Res<Vec<u8>> {
-    zip_member_viper(src, entries, name, false)
+    zip_member_viper(src, entries, name, false, None)
 }
 
 /// `viper_zip_member(z, info)`: a member of Star Fox's data.zip the central directory calls stored at another size than its file size: a chain of 64 KB chunks, each a u32 length and an
@@ -553,6 +582,8 @@ fn viper_zip_member(src: &dyn Source, e: &ZipEntry) -> Res<Vec<u8>> {
 
 pub const KPKA: &[u8] = b"KPKA";
 const KPKA_BLOCKS: u16 = 0x20;
+const KPKA_HASH_TABLE: u16 = 0x40;
+const KPKA_KNOWN_FEATURES: u16 = KPKA_BLOCKS | KPKA_HASH_TABLE;
 const KPKA_IN_BLOCKS: i64 = 0x1000000;
 
 /// `(path hash, offset, stored length, length, attributes)`
@@ -572,9 +603,9 @@ pub fn kpka_entries(src: &dyn Source) -> Result<Option<Vec<KEntry>>, String> {
         u16::from_le_bytes([h[6], h[7]]),
         u32::from_le_bytes(h[8..12].try_into().unwrap()) as usize,
     );
-    if ver != 4 || feat & !KPKA_BLOCKS != 0 {
+    if ver != 4 || feat & !KPKA_KNOWN_FEATURES != 0 {
         return Err(format!(
-            "PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, or with a block table (0x20), is known"
+            "PAK version {ver}, features {feat:#x}: only version 4 with a plain entry table, a block table (0x20), or a 0x40 hash table is known"
         ));
     }
     let t = src.read(16, 0x30 * n).map_err(|e| e.to_string())?;
@@ -606,11 +637,26 @@ pub type KpkaBlocks = (u64, Vec<(u64, u64)>);
 pub fn kpka_blocks(src: &dyn Source) -> Res<Option<KpkaBlocks>> {
     let io = |e: std::io::Error| Failure::Red(format!("OSError: {e}"));
     let h = src.read(0, 16).map_err(io)?;
-    if h.len() < 16 || &h[..4] != KPKA || u16::from_le_bytes([h[6], h[7]]) & KPKA_BLOCKS == 0 {
+    if h.len() < 16 || &h[..4] != KPKA {
+        return Ok(None);
+    }
+    let feat = u16::from_le_bytes([h[6], h[7]]);
+    if feat & KPKA_BLOCKS == 0 {
         return Ok(None);
     }
     let n = u32::from_le_bytes(h[8..12].try_into().unwrap()) as u64;
-    let b = src.read(16 + 0x30 * n, 8).map_err(io)?;
+    let mut off = 16u64 + 0x30 * n;
+    if feat & KPKA_HASH_TABLE != 0 {
+        let ht = src.read(off, 8).map_err(io)?;
+        if ht.len() < 8 {
+            return Err(short("kpka hash table"));
+        }
+        let cnt = u32::from_le_bytes(ht[..4].try_into().unwrap()) as u64;
+        off = off
+            .checked_add(8 + cnt * 16)
+            .ok_or_else(|| short("kpka hash table"))?;
+    }
+    let b = src.read(off, 8).map_err(io)?;
     if b.len() < 8 {
         return Err(short("kpka blocks"));
     }
@@ -618,8 +664,9 @@ pub fn kpka_blocks(src: &dyn Source) -> Res<Option<KpkaBlocks>> {
         u32::from_le_bytes(b[..4].try_into().unwrap()) as u64,
         u32::from_le_bytes(b[4..8].try_into().unwrap()) as usize,
     );
-    let t = src.read(16 + 0x30 * n + 8, 8 * nb).map_err(io)?;
-    if t.len() < 8 * nb {
+    let table_bytes = nb.checked_mul(8).ok_or_else(|| short("kpka blocks"))?;
+    let t = src.read(off + 8, table_bytes).map_err(io)?;
+    if t.len() < table_bytes {
         return Err(short("kpka blocks"));
     }
     Ok(Some((
@@ -698,8 +745,14 @@ fn kpka_data(
         out.truncate(want);
         return Ok(out);
     }
+    // a peek reads the entry's first compressed block at most (128 KiB in zstd): the PAKs hold the whole game (65 GB in Street Fighter 6), and an entry may be a whole film
+    let want = match head.filter(|&h| h != 0) {
+        Some(h) if attr & 0xf == 0 => h,
+        Some(h) => h + (128 << 10) + 64,
+        None => usize::MAX,
+    };
     let raw = src
-        .read(off.max(0) as u64, csz.max(0) as usize)
+        .read(off.max(0) as u64, (csz.max(0) as usize).min(want))
         .map_err(io)?;
     match attr & 0xf {
         0 => Ok(match head {
@@ -721,11 +774,13 @@ fn kpka_data(
 
 const SDF_STAGES: [St; 6] = [St::Vs, St::Hs, St::Ds, St::Gs, St::Ps, St::Cs];
 /// (first entry, entry length, the stage record's lengths at, its control section at)
-const SDF_LAYOUTS: [(usize, usize, usize, usize); 4] = [
+type SdfLayout = (usize, usize, usize, usize);
+const SDF_LAYOUTS: [SdfLayout; 5] = [
     (0x10, 0x108, 0, 8),
     (0x10, 0x110, 8, 0x58),
     (0x18, 0x110, 8, 0x58),
     (0x18, 0x110, 8, 0x60),
+    (0x10, 0x108, 8, 0x58), // Street Fighter 6 (nxnative 76392a5ea)
 ];
 
 fn sdf_stage_matches(st: St, ctl: &[u8], code: &[u8]) -> bool {
@@ -737,65 +792,79 @@ fn sdf_stage_matches(st: St, ctl: &[u8], code: &[u8]) -> bool {
     }
 }
 
-fn sdf_layout(d: &[u8], n: usize, label: &str) -> Res<(usize, usize, usize, usize)> {
-    let fits = |lay: &(usize, usize, usize, usize), check_stage: bool| -> bool {
+fn sdf_layout(d: &[u8], n: usize, label: &str) -> Res<SdfLayout> {
+    // the number of stage records the layout finds, 0 when the file's offsets do not fit it
+    let fits = |lay: &SdfLayout, check_stage: bool| -> usize {
         let (base, size, lens, at) = *lay;
         let Some(end) = size.checked_mul(n).and_then(|s| base.checked_add(s)) else {
-            return false;
+            return 0;
         };
         if end > d.len() {
-            return false;
+            return 0;
         }
-        let mut any_off = false;
+        let mut found = 0;
         for i in 0..n {
             for (k, &st) in SDF_STAGES.iter().enumerate() {
                 let Ok(o_u64) = u64le(d, base + size * i + 0x10 + 8 * k) else {
-                    return false;
+                    return 0;
                 };
                 if o_u64 == 0 {
                     continue;
                 }
                 let Ok(o) = usize::try_from(o_u64) else {
-                    return false;
+                    return 0;
                 };
-                any_off = true;
+                found += 1;
                 if o < end || o.saturating_add(at + 4) > d.len() || !eq_at(d, o + at, &CTL_MAGIC) {
-                    return false;
+                    return 0;
                 }
                 if check_stage {
                     if o.saturating_add(lens + 8) > d.len() {
-                        return false;
+                        return 0;
                     }
                     let (Ok(nctl), Ok(ncode)) = (u32le(d, o + lens), u32le(d, o + lens + 4)) else {
-                        return false;
+                        return 0;
                     };
                     let (nctl, ncode) = (nctl as usize, ncode as usize);
                     let Some(ctl_start) = o.checked_add(at) else {
-                        return false;
+                        return 0;
                     };
                     let Some(code_start) = ctl_start.checked_add(nctl) else {
-                        return false;
+                        return 0;
                     };
                     let Some(code_end) = code_start.checked_add(ncode) else {
-                        return false;
+                        return 0;
                     };
                     if code_end > d.len() {
-                        return false;
+                        return 0;
                     }
                     let (ctl, code) = (&d[ctl_start..code_start], &d[code_start..code_end]);
                     if !sdf_stage_matches(st, ctl, code) {
-                        return false;
+                        return 0;
                     }
                 }
             }
         }
-        any_off
+        found
     };
-    let lay: Vec<_> = SDF_LAYOUTS.iter().filter(|l| fits(l, false)).collect();
+    let lay: Vec<_> = SDF_LAYOUTS.iter().filter(|l| fits(l, false) != 0).collect();
     if lay.len() > 1 {
-        let narrowed: Vec<_> = lay.iter().copied().filter(|l| fits(l, true)).collect();
-        if narrowed.len() == 1 {
-            return Ok(*narrowed[0]);
+        let narrowed: Vec<_> = lay.iter().map(|l| (fits(l, true), *l)).collect();
+        let most = narrowed.iter().map(|x| x.0).max().unwrap_or(0);
+        // Kunitsu-Gami's layout and Street Fighter 6's differ by the entry's length alone. They read a file of one entry alike (upstream takes the longest entry). In a file of two, the wrong
+        // one may find the second entry empty, where upstream refuses the file: the layout that finds the most records is the file's
+        let best: Vec<&SdfLayout> = narrowed
+            .iter()
+            .filter(|x| x.0 == most && most != 0)
+            .map(|x| x.1)
+            .collect();
+        let alike = best
+            .iter()
+            .all(|l| (l.0, l.2, l.3) == (best[0].0, best[0].2, best[0].3));
+        if let Some(l) = best.iter().max_by_key(|l| l.1)
+            && (best.len() == 1 || (n == 1 && alike))
+        {
+            return Ok(**l);
         }
     }
     if lay.len() != 1 {
@@ -810,17 +879,26 @@ fn sdf_layout(d: &[u8], n: usize, label: &str) -> Res<(usize, usize, usize, usiz
 
 /// `sdf_shaders(d, label)`: RE Engine shader definition ('SDF\0')
 pub fn sdf_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
+    let mut out = Vec::new();
+    sdf_each(d, label, &mut |s| {
+        out.push(s);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// [`sdf_shaders`], one shader at a time: a definition names the same stage record in many of its variations
+fn sdf_each(d: &[u8], label: &str, out: &mut dyn FnMut(Shader) -> Res<()>) -> Res<()> {
     field_ok(d, 4, 4, &format!("{label} SDF header"))?;
     let (ver, n) = (u16le(d, 4)?, u16le(d, 6)? as usize);
-    let mut out = Vec::new();
     if ver == 0 && n == 0 {
-        return Ok(out); // an empty definition: 16 bytes, version 0, no entries
+        return Ok(()); // an empty definition: 16 bytes, version 0, no entries
     }
     if ver != 1 {
         red!("{label}: SDF version {ver}");
     }
     if n == 0 {
-        return Ok(out);
+        return Ok(());
     }
     let (base, size, lens, at) = sdf_layout(d, n, label)?;
     for i in 0..n {
@@ -862,10 +940,10 @@ pub fn sdf_shaders(d: &[u8], label: &str) -> Res<Vec<Shader>> {
             if let Some(w) = why {
                 red!("{label} SDF entry {i} {}: {w}", st.short());
             }
-            out.push(Shader::new(format!("{label}#SDF#var{i}"), st, ctl, code));
+            out(Shader::new(format!("{label}#SDF#var{i}"), st, ctl, code))?;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// `ocio_shaders(d, label)`: RE Engine's OpenColorIO pipelines ('OCIO'): stage records found by scanning for NVN2 control sections whose record header names their length
@@ -1556,6 +1634,17 @@ pub fn plan_env(
             )),
         }
     }
+    // Saber's games keep every shader in .sdc caches; their other .pak ZIPs hold tens of gigabytes of textures and geometry (68 GB in SnowRunner for Switch 2), not to be read for nothing
+    // (nxnative a868b5c0)
+    if zs
+        .iter()
+        .any(|z| z.1.iter().any(|e| saber_sdc_kind(&e.name).is_some()))
+    {
+        for (f, es) in &mut zs {
+            taken.insert(key(f));
+            es.retain(|e| e.name.to_lowercase().ends_with(".sdc"));
+        }
+    }
     if !zs.is_empty() {
         let total: u64 = zs.iter().flat_map(|z| z.1.iter().map(|e| e.size)).sum();
         let step = total as f64 / PARTS as f64;
@@ -1682,29 +1771,7 @@ pub fn plan_env(
 
 /// `scan_file(args)` of a special job: an unreadable member ends the job, not the split; an unsupported one ends the split
 pub fn scan_special(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, String> {
-    match run(cx, job) {
-        Ok(r) => Ok(r),
-        Err(Failure::Unsupported(m)) => Err(m),
-        Err(e) => {
-            let rel = job.file().rel.clone();
-            let msg = e.to_string();
-            let why = if msg
-                .trim_start_matches('/')
-                .starts_with(rel.trim_start_matches('/'))
-            {
-                msg
-            } else {
-                format!("{rel}: {msg}")
-            };
-            cx.print(&format!("[RED] {why} (its shaders are left out)"));
-            Ok(FileResult {
-                rel,
-                uniq: vec![],
-                pairs: vec![],
-                extra: crate::scan_types::Extra::Unreadable { why, count: 1 },
-            })
-        }
-    }
+    crate::falcom::left_out(cx, &job.file().rel, run(cx, job))
 }
 
 /// the result of one special job (`scan_file_in` with a job tag): the shaders of its members, as one file's result named after the archive
@@ -1754,23 +1821,13 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
             let mut out = Vec::new();
             for e in ents {
                 let nm = &e.name;
-                let d = zip_member_viper(&src, std::slice::from_ref(e), nm, viper)?;
+                if e.method == OODLE_METHOD && is_media(nm) {
+                    continue;
+                }
+                let d = zip_member_viper(&src, std::slice::from_ref(e), nm, viper, cx.oodle)?;
                 let label = format!("/{}/{nm}", f.rel);
-                let base = nm
-                    .replace('\\', "/")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(nm)
-                    .to_ascii_lowercase();
-                if base == "shadercachenx.sdc"
-                    || ((base.starts_with("common_nx64_") || base.starts_with("nx64_"))
-                        && base.ends_with(".sdc"))
-                {
-                    out.extend(crate::saber::saber_sdc_shaders(
-                        &d,
-                        &label,
-                        base == "shadercachenx.sdc",
-                    )?);
+                if let Some(kind) = saber_sdc_kind(nm) {
+                    out.extend(crate::saber::saber_sdc_shaders(&d, &label, kind)?);
                     continue;
                 }
                 let n = out.len();
@@ -1787,7 +1844,7 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                 .open()
                 .map_err(|e| Failure::Red(format!("OSError: {e}")))?;
             let blocks = kpka_blocks(&src)?;
-            let mut out = Vec::new();
+            let mut out = Gather::new(cx);
             for e in ents {
                 if e.3 < 0x10 {
                     continue;
@@ -1795,19 +1852,16 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
                 let h = kpka_data(cx, &src, e, Some(4), &blocks)?;
                 let label = format!("/{}#{:016x}", f.rel, e.0);
                 if h == b"SDF\0" {
-                    out.extend(sdf_shaders(
-                        &kpka_data(cx, &src, e, None, &blocks)?,
-                        &label,
-                    )?);
+                    let d = kpka_data(cx, &src, e, None, &blocks)?;
+                    sdf_each(&d, &label, &mut |s| out.push(s))?;
                 } else if h == b"OCIO" {
-                    out.extend(ocio_shaders(
-                        cx,
-                        &kpka_data(cx, &src, e, None, &blocks)?,
-                        &label,
-                    )?);
+                    let d = kpka_data(cx, &src, e, None, &blocks)?;
+                    for s in ocio_shaders(cx, &d, &label)? {
+                        out.push(s)?;
+                    }
                 }
             }
-            (f, out)
+            return Ok(out.finish(&f.rel));
         }
         Special::Bdt(f, ents) => {
             let src = f
@@ -1924,7 +1978,7 @@ pub fn run(cx: &Ctx<'_>, job: &Special) -> Result<FileResult, Failure> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bethesda::testkit::nvn2;
     use std::io::Write;
@@ -1935,43 +1989,117 @@ mod tests {
         z.finish().unwrap()
     }
 
-    #[test]
-    fn sdf_fourth_layout_kunitsu_gami_nvn2() {
-        // Layout (0x10, 0x110, 8, 0x58): 1 entry starting at +0x10, 0x110 bytes, stage record header 0x58 with lengths at +8
-        let (vs_ctl, vs_code) = nvn2(301, St::Vs, 0x100, 0x80);
-        let (ps_ctl, ps_code) = nvn2(302, St::Ps, 0x100, 0x80);
-        let mut d = vec![0u8; 0x10 + 0x110];
-        d[0..4].copy_from_slice(b"SDF\0");
-        d[4..6].copy_from_slice(&1u16.to_le_bytes()); // version 1
-        d[6..8].copy_from_slice(&1u16.to_le_bytes()); // 1 entry
+    type Program = (Vec<u8>, Vec<u8>);
 
-        let vs_off = d.len();
-        d.extend_from_slice(&[0u8; 8]); // hash
-        d.extend_from_slice(&(vs_ctl.len() as u32).to_le_bytes());
-        d.extend_from_slice(&(vs_code.len() as u32).to_le_bytes());
-        d.extend_from_slice(&[0u8; 0x58 - 16]);
-        d.extend_from_slice(&vs_ctl);
-        d.extend_from_slice(&vs_code);
-
-        let ps_off = d.len();
-        d.extend_from_slice(&[0u8; 8]);
-        d.extend_from_slice(&(ps_ctl.len() as u32).to_le_bytes());
-        d.extend_from_slice(&(ps_code.len() as u32).to_le_bytes());
-        d.extend_from_slice(&[0u8; 0x58 - 16]);
-        d.extend_from_slice(&ps_ctl);
-        d.extend_from_slice(&ps_code);
-
-        // Entry 0 at +0x10: stage offsets at +0x10 + 0x10 = +0x20 (slot 0 = VS, slot 4 = PS)
-        d[0x20..0x28].copy_from_slice(&(vs_off as u64).to_le_bytes());
-        d[0x20 + 4 * 8..0x20 + 5 * 8].copy_from_slice(&(ps_off as u64).to_le_bytes());
-
-        let got = sdf_shaders(&d, "/kg.sdf").unwrap();
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].st, St::Vs);
-        assert_eq!(got[1].st, St::Ps);
+    /// An SDF file of this layout: its entries' stages (slot, program), each record with its lengths and its control section where the layout has them (`test_kpka.py`'s `sdf`)
+    fn sdf(lay: SdfLayout, entries: &[Vec<(usize, Program)>]) -> Vec<u8> {
+        let (base, size, lens, at) = lay;
+        let mut d = b"SDF\0\x01\0".to_vec();
+        d.extend((entries.len() as u16).to_le_bytes());
+        d.resize(base + size * entries.len(), 0);
+        for (i, stages) in entries.iter().enumerate() {
+            for (slot, (ctl, code)) in stages {
+                let (o, off) = (base + size * i + 0x10 + 8 * slot, d.len() as u64);
+                d[o..o + 8].copy_from_slice(&off.to_le_bytes());
+                d.resize(d.len() + lens, 0);
+                d.extend((ctl.len() as u32).to_le_bytes());
+                d.extend((code.len() as u32).to_le_bytes());
+                d.resize(off as usize + at, 0);
+                d.extend(ctl);
+                d.extend(code);
+            }
+        }
+        d
     }
 
-    fn make_cgsb(ctl: &[u8], code: &[u8]) -> Vec<u8> {
+    #[test]
+    fn every_sdf_layout_is_read() {
+        let p = |seed, st| nvn2(seed, st, 0x100, 0x80);
+        for (k, lay) in SDF_LAYOUTS.into_iter().enumerate() {
+            let one = sdf(lay, &[vec![(0, p(301, St::Vs)), (4, p(303, St::Ps))]]);
+            let got = sdf_shaders(&one, "/x.sdf").unwrap();
+            let st: Vec<St> = got.iter().map(|s| s.st).collect();
+            assert_eq!(st, [St::Vs, St::Ps], "layout {k}");
+            // (Street Fighter 6's layout and Kunitsu-Gami's both read a file of one entry of the second: the second is taken)
+            assert_eq!(sdf_layout(&one, 1, "x").unwrap(), lay, "layout {k}");
+            let cs = vec![(5, p(305, St::Cs))];
+            assert_eq!(
+                sdf_layout(&sdf(lay, std::slice::from_ref(&cs)), 1, "x").unwrap(),
+                lay,
+                "layout {k}"
+            );
+            // two entries of a compute program each: the second is empty for the layout whose entries are 8 bytes shorter
+            let two = sdf(lay, &[cs, vec![(5, p(307, St::Cs))]]);
+            assert_eq!(sdf_layout(&two, 2, "x").unwrap(), lay, "layout {k}");
+            assert_eq!(sdf_shaders(&two, "/x.sdf").unwrap().len(), 2, "layout {k}");
+            // cut anywhere: refused, never a panic nor a shader that is not whole
+            for n in 0..two.len() {
+                let got = sdf_shaders(&two[..n], "x").unwrap_or_default();
+                assert!(got.len() < 2, "layout {k}, {n} bytes");
+                assert!(got.iter().all(|s| s.code.len() == 0x80), "layout {k}, {n}");
+            }
+        }
+    }
+
+    fn with_cx(f: impl FnOnce(&Ctx<'_>)) {
+        let (rules, trees, dicts, files) = (
+            KeyRules::default(),
+            Trees::new(),
+            Default::default(),
+            crate::split::FileIndex::empty(),
+        );
+        f(&Ctx {
+            rules: &rules,
+            zstd: &crate::zstd::Ruzstd,
+            common: None,
+            borrowed: &trees,
+            zdicts: &dicts,
+            log: &|_| {},
+            files: &files,
+            oodle: None,
+            bahs_var: Default::default(),
+            target_nvn2: None,
+        });
+    }
+
+    /// a source that counts what is read of it
+    struct Counted<'a>(&'a [u8], std::sync::atomic::AtomicUsize);
+    impl Source for Counted<'_> {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = crate::source::MemSource(self.0).read_at(off, buf)?;
+            self.1.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    /// The first bytes of an entry cost its first block, not the entry (a film, in a PAK of 65 GB)
+    #[test]
+    fn a_pak_entry_is_not_read_whole_for_its_first_bytes() {
+        let big: Vec<u8> = crate::bethesda::testkit::lcg(5, 3 << 20);
+        let deflate = {
+            let mut z = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(&big).unwrap();
+            z.finish().unwrap()
+        };
+        let zstd = zstd::bulk::compress(&big, 1).unwrap();
+        with_cx(|cx| {
+            for (attr, d) in [(0, &big), (1, &deflate), (2, &zstd)] {
+                let src = Counted(d, Default::default());
+                let n = d.len() as i64;
+                let e: KEntry = (1, 0, n, big.len() as i64, attr);
+                let head = kpka_data(cx, &src, &e, Some(4), &None).unwrap();
+                assert_eq!(head, big[..4], "compression {attr}");
+                let read = src.1.load(std::sync::atomic::Ordering::Relaxed);
+                assert!(read < 200 << 10, "compression {attr}: {read} bytes");
+                assert_eq!(kpka_data(cx, &src, &e, None, &None).unwrap(), big);
+            }
+        });
+    }
+
+    pub(crate) fn make_cgsb(ctl: &[u8], code: &[u8]) -> Vec<u8> {
         let nvn_off = 0x18usize;
         let code_off = nvn_off + 0x50;
         let ctl_off = code_off + code.len();
@@ -1989,7 +2117,7 @@ mod tests {
         d
     }
 
-    fn make_bnd4(entries: &[(&str, &[u8])], unicode: bool) -> Vec<u8> {
+    pub(crate) fn make_bnd4(entries: &[(&str, &[u8])], unicode: bool) -> Vec<u8> {
         let hdr_sz = 0x40usize;
         let ent_sz = 0x24usize;
         let mut names_blob = Vec::new();
@@ -2035,7 +2163,7 @@ mod tests {
         out
     }
 
-    fn make_dcx_dflt(raw: &[u8]) -> Vec<u8> {
+    pub(crate) fn make_dcx_dflt(raw: &[u8]) -> Vec<u8> {
         let z = zlib(raw);
         let mut d = vec![0u8; 0x4c];
         d[0..4].copy_from_slice(b"DCX\0");
@@ -2371,5 +2499,124 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(plan.taken.contains(&(0, "textures.fdata".to_string())));
         assert!(plan.jobs.is_empty());
+    }
+
+    #[test]
+    fn kpka_block_table_after_hash_table() {
+        // Feature 0x60 = KPKA_BLOCKS | KPKA_HASH_TABLE (RE Engine Switch 2 PAKs, e.g. Dragon's Dogma 2 / RE Requiem)
+        let bl = 0x100usize;
+        let mut big: Vec<u8> = (0u8..=255).collect();
+        big.extend_from_slice(&b"tail".repeat(16));
+        let b0 = &big[..bl];
+        let mut b1 = big[bl..].to_vec();
+        b1.resize(bl, 0);
+
+        let n = 1usize;
+        let mut hash_table = Vec::new();
+        hash_table.extend_from_slice(&2u32.to_le_bytes());
+        hash_table.extend_from_slice(&0u32.to_le_bytes());
+        for _ in 0..2 {
+            hash_table.extend_from_slice(&0xaaau64.to_le_bytes());
+            hash_table.extend_from_slice(&0xaaau64.to_le_bytes());
+        }
+        let table_end = 16 + 0x30 * n;
+        let blocks_at = table_end + hash_table.len() + 8;
+        let data_at = blocks_at + 16;
+        let b0_off = data_at as u64;
+        let b1_off = b0_off + b0.len() as u64;
+
+        let mut pak = Vec::new();
+        pak.extend_from_slice(KPKA);
+        pak.extend_from_slice(&[4, 2]);
+        pak.extend_from_slice(&(KPKA_BLOCKS | KPKA_HASH_TABLE).to_le_bytes());
+        pak.extend_from_slice(&(n as u32).to_le_bytes());
+        pak.extend_from_slice(&0u32.to_le_bytes());
+        // One 0x30-byte entry stored in blocks
+        pak.extend_from_slice(&0x2222u64.to_le_bytes());
+        pak.extend_from_slice(&0i64.to_le_bytes());
+        pak.extend_from_slice(&((b0.len() + b1.len()) as i64).to_le_bytes());
+        pak.extend_from_slice(&(big.len() as i64).to_le_bytes());
+        pak.extend_from_slice(&KPKA_IN_BLOCKS.to_le_bytes());
+        pak.extend_from_slice(&0i64.to_le_bytes());
+        pak.extend_from_slice(&hash_table);
+        pak.extend_from_slice(&(bl as u32).to_le_bytes());
+        pak.extend_from_slice(&2u32.to_le_bytes());
+        pak.extend_from_slice(&(b0_off | ((b0.len() as u64) << 42)).to_le_bytes());
+        pak.extend_from_slice(&(b1_off | ((b1.len() as u64) << 42)).to_le_bytes());
+        pak.extend_from_slice(b0);
+        pak.extend_from_slice(&b1);
+
+        let src = crate::source::MemSource(&pak);
+        let es = kpka_entries(&src).unwrap().unwrap();
+        assert_eq!(es.len(), 1);
+        assert_eq!(es[0].0, 0x2222);
+        let bt = kpka_blocks(&src).unwrap().unwrap();
+        assert_eq!(
+            bt,
+            (
+                bl as u64,
+                vec![(b0_off, b0.len() as u64), (b1_off, b1.len() as u64)]
+            )
+        );
+        let rules = KeyRules::default();
+        let zstd = crate::zstd::Ruzstd;
+        let borrowed = Trees::new();
+        let zdicts = std::collections::HashMap::new();
+        let files = crate::split::FileIndex::empty();
+        let log = |_: &str| {};
+        let cx = Ctx {
+            rules: &rules,
+            zstd: &zstd,
+            common: None,
+            borrowed: &borrowed,
+            zdicts: &zdicts,
+            log: &log,
+            files: &files,
+            oodle: None,
+            bahs_var: std::cell::RefCell::new(std::collections::HashMap::new()),
+            target_nvn2: None,
+        };
+        assert_eq!(
+            kpka_data(&cx, &src, &es[0], None, &Some(bt.clone())).unwrap(),
+            big
+        );
+        assert_eq!(
+            kpka_data(&cx, &src, &es[0], Some(4), &Some(bt)).unwrap(),
+            &big[..4]
+        );
+    }
+
+    #[test]
+    fn kpka_hash_table_without_blocks_unknown_and_truncated() {
+        // Feature 0x40 alone: entries accepted, no block table.
+        let mut pak40 = Vec::new();
+        pak40.extend_from_slice(KPKA);
+        pak40.extend_from_slice(&[4, 2]);
+        pak40.extend_from_slice(&KPKA_HASH_TABLE.to_le_bytes());
+        pak40.extend_from_slice(&0u32.to_le_bytes());
+        pak40.extend_from_slice(&0u32.to_le_bytes());
+        let src40 = crate::source::MemSource(&pak40);
+        assert_eq!(kpka_entries(&src40).unwrap().unwrap().len(), 0);
+        assert_eq!(kpka_blocks(&src40).unwrap(), None);
+
+        // Unknown feature 0x8 is still rejected.
+        let mut pak8 = Vec::new();
+        pak8.extend_from_slice(KPKA);
+        pak8.extend_from_slice(&[4, 0]);
+        pak8.extend_from_slice(&0x8u16.to_le_bytes());
+        pak8.extend_from_slice(&0u32.to_le_bytes());
+        pak8.extend_from_slice(&0u32.to_le_bytes());
+        let err = kpka_entries(&crate::source::MemSource(&pak8)).unwrap_err();
+        assert!(err.contains("features 0x8"), "{err}");
+
+        // Feature 0x60 with truncated hash table fails cleanly instead of panicking.
+        let mut pak60 = Vec::new();
+        pak60.extend_from_slice(KPKA);
+        pak60.extend_from_slice(&[4, 2]);
+        pak60.extend_from_slice(&(KPKA_BLOCKS | KPKA_HASH_TABLE).to_le_bytes());
+        pak60.extend_from_slice(&0u32.to_le_bytes());
+        pak60.extend_from_slice(&0u32.to_le_bytes());
+        pak60.extend_from_slice(&[0u8; 4]);
+        assert!(kpka_blocks(&crate::source::MemSource(&pak60)).is_err());
     }
 }

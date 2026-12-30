@@ -1,0 +1,206 @@
+# 0932-nvn-lazy-shaderwrite-looks-at-changed-ids-and-texu-memo
+#
+# Review of 0921-0926 against be4196e54, 35a2ca5a4 + 5df832123, fade932db, a0a47373d,
+# 4e4d06cd1 + 07046fe0f and 2d7e4d5e3. 0921, 0923, 0924 and 0925 carry every line of
+# the parts taken. Two of the adaptations needed a correction:
+#
+# - 0922: image_prepare_shader looked at every registered texture ID, under g_rmu, at
+#   each rebuild (at least one per submission and image pool class), where upstream takes
+#   the changed ones. A Switch 2 pool holds tens of thousands of IDs. Now only the IDs
+#   registered, or whose storage changed, since the last look; all of them the first
+#   time, when the notes are gone, or after a texture got the format-view usage.
+# - 0926: the draw_samples_rt memo was not dropped by predicted global-memory stores
+#   (gml_take). Seen only with DM_NVN_UB_SNAP=0: with snapshots on, ubd_dirty_ranges
+#   already drops it.
+#
+# New state (g_nvn2_sw_scans, g_pfv_adds, img_prep_ent.lz_*) is reset at teardown.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_img_pool 175 checks, 1 failed (counter added); t_rt_continue_texu with
+#   DM_NVN_UB_SNAP=0 110 checks, 1 failed.
+# - AFTER: t_img_pool 175/0 (ENC 0 / 1), 109/0 (DM_NVN_LAZY_SW=0); t_rt_continue_texu
+#   110/0 (ENC 0 / 1, DM_NVN_UB_SNAP=0), 104/0 (DM_NVN_RT_TEXU=0).
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -7997,6 +7997,7 @@ static void pkg_share_put(const tex_t *t, NvPkg *pk) {
+ static inline int sparse_checked(const NvPkg *pk) { return pk->sub == g_sub_serial && pk->own == nvn_dirty_own_writes(); }
+ static uint64_t g_pkg_uploads, g_pkg_reuploads, g_pkg_miss, g_pkg_edge_skips;
+ static uint64_t g_pfv_upgrades;
++static uint64_t g_pfv_adds;   // textures remade with the format-view usage they lacked (image_prepare_shader)
+ // DM_NVN_DIRTYCHECK=1 (diagnostic, compared against ground truth): fully hash the pool content on every use; changed but not detected by dirty-page tracking = a missed detection
+ static int dirtycheck(void) { static int v = -1; if (v < 0) v = getenv("DM_NVN_DIRTYCHECK") != NULL; return v; }
+ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 1469598103934665603ull; for (uint64_t i = 0; i < n; i++) h = (h ^ m[i]) * 1099511628211ull; return h; }
+@@ -8522,6 +8523,7 @@ static inline void tex_lsize(const tex_t *t, unsigned l, uint32_t *w, uint32_t *
+         tu_upgrade(base, upgraded);
+         defer_obj_release(base);
+     }
++    if (!(base.usage & MTLTextureUsagePixelFormatView) && (upgraded.usage & MTLTextureUsagePixelFormatView)) g_pfv_adds++;
+     MLOG("texture upgraded to allow %s ser=%llu base format %lu → view format %lu (upgrades=%llu)", add & MTLTextureUsageShaderWrite ? "image writes" : add & MTLTextureUsageRenderTarget ? "render-target use" : "format views", t->serial, (unsigned long)base.pixelFormat, (unsigned long)view_pf, ++g_pfv_upgrades);
+     return upgraded_view ? upgraded_view : upgraded;
+ }
+@@ -12542,6 +12544,7 @@ static void fam_prepare_write(id<MTLTexture> t, int full) {
+ // once to an uncompressed heap while preserving the currently valid sibling's pixels. All other resolution families keep lossless compression.
+ // Also used to add usage (such as MTLTextureUsageShaderWrite) to every single-sample sibling while keeping offset-0 heap aliasing intact.
+ static void fam_decompress(const tex_t *t, id<MTLTexture> base0, MTLTextureUsage add_usage) {
++    if (add_usage & MTLTextureUsagePixelFormatView) g_pfv_adds++;
+     if (!t || !t->pool || !base0) return;
+     id<MTLTexture> base = base0;
+     while (base.parentTexture) base = base.parentTexture;
+@@ -29366,12 +29369,14 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
+ typedef struct {
+     int valid, dtt, dpf, atom, base;
+     uint64_t rg, sg, sub;
++    uint64_t lz_rg, lz_sg, lz_pfv; int lz_ok;   // DM_NVN_LAZY_SW: the registration and storage generations (and g_pfv_adds) up to which every ID was looked at for this class
+     int *bcp_ids, nbcp, bcp_cap;
+ } img_prep_ent;
+ static img_prep_ent g_iprep[IMG_POOLS]; static int g_iprep_next;
+ static int *g_img_prep_ids; static int g_img_prep_cap;
+ static int *g_img_decomp_ids; static int g_img_decomp_cap;
+ static int *g_img_upgrade_ids; static int g_img_upgrade_cap;
++static uint64_t g_nvn2_sw_scans;   // DM_NVN_LAZY_SW: rebuilds that looked at every registered ID
+ static inline id<MTLTexture> nvn2_sw_treg_base(const treg_t *r) {
+     id<MTLTexture> mt = tex_made(&r->t);
+     if (!mt && r->view && r->view_ser == treg_ep()) mt = (__bridge id<MTLTexture>)r->view;
+@@ -29547,7 +29552,7 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                 continue;
+             }
+             img_pool_explicit_ids();
+-            if (!pe) { pe = &g_iprep[g_iprep_next++ % IMG_POOLS]; pe->valid = 1; }
++            if (!pe) { pe = &g_iprep[g_iprep_next++ % IMG_POOLS]; pe->valid = 1; pe->lz_ok = 0; }
+             pe->dtt = b->dtt; pe->dpf = b->dpf; pe->atom = b->atom; pe->base = S.tex_base; pe->nbcp = 0;
+             for (int k = 0; k < g_ipool_img_nids; k++) {
+                 int tid = g_ipool_img_ids[k];
+@@ -29566,14 +29571,29 @@ static void image_prepare_shader(NvShader *sh, int st) {
+                 }
+             }
+             if (lazy_check && !latched_now) {
+-                img_pool_ids();
+-                for (int k = 0; k < g_ipool_nids; k++) {
+-                    int tid = g_ipool_ids[k];
+-                    if (tid < S.tex_base || tid >= g_ntreg) continue;
+-                    if (!nvn2_sw_treg_needs_upgrade(&g_treg[tid], b)) continue;
+-                    if (nupgrade == g_img_upgrade_cap) { g_img_upgrade_cap = g_img_upgrade_cap ? g_img_upgrade_cap * 2 : 32; g_img_upgrade_ids = realloc_or_die(g_img_upgrade_ids, (size_t)g_img_upgrade_cap * sizeof *g_img_upgrade_ids, "nvn2 lazy sw rebuild upgrade"); }
+-                    g_img_upgrade_ids[nupgrade++] = tid;
++                // Only the IDs registered, or whose storage changed, since the last look (this rebuild runs at least once per submission, and a Switch 2 pool holds tens of
++                // thousands of IDs). A storage generation without a note (own_epoch: a texture upgraded, dropped or lost) gives no ID a texture that lacks the usage: skipped.
++                // All of them the first time, when the notes are gone from their rings, and after a texture got the format-view usage, which lets a class take it
++                #define LAZY_SW_TAKE(x) do { int tid_ = (x); if (tid_ >= S.tex_base && tid_ < g_ntreg && nvn2_sw_treg_needs_upgrade(&g_treg[tid_], b)) { \
++                    if (nupgrade == g_img_upgrade_cap) { g_img_upgrade_cap = g_img_upgrade_cap ? g_img_upgrade_cap * 2 : 32; g_img_upgrade_ids = realloc_or_die(g_img_upgrade_ids, (size_t)g_img_upgrade_cap * sizeof *g_img_upgrade_ids, "nvn2 lazy sw rebuild upgrade"); } \
++                    g_img_upgrade_ids[nupgrade++] = tid_; } } while (0)
++                int known = pe->lz_ok && pe->lz_pfv == g_pfv_adds && rg - pe->lz_rg < REG_LOG && sg - pe->lz_sg < SER_LOG;
++                for (uint64_t g = pe->lz_rg + 1; known && g <= rg; g++) {
++                    int nid_, nsamp; known = reg_read(g, &nid_, &nsamp);
++                    if (known && nsamp == 0) LAZY_SW_TAKE(nid_);
+                 }
++                for (uint64_t g = pe->lz_sg + 1; known && g <= sg; g++) {
++                    uint64_t serial = 0;
++                    if (own_note_at(g, &serial) && serial) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k; k = g_treg[k - 1].next) LAZY_SW_TAKE(k - 1);
++                }
++                if (atomic_load(&g_ser_gen) - pe->lz_sg >= SER_LOG) known = 0;   // notes read above may have been overwritten meanwhile
++                if (!known) {
++                    g_nvn2_sw_scans++;
++                    nupgrade = 0; img_pool_ids();
++                    for (int k = 0; k < g_ipool_nids; k++) LAZY_SW_TAKE(g_ipool_ids[k]);
++                }
++                #undef LAZY_SW_TAKE
++                pe->lz_ok = 1; pe->lz_rg = rg; pe->lz_sg = sg; pe->lz_pfv = g_pfv_adds;
+             }
+             int ndecomp = 0;
+             if (dm_sdk_ounce() && !b->atom && atomic_load_explicit(&g_image_heap_comp_n, memory_order_relaxed) &&
+@@ -30069,7 +30089,7 @@ static uint64_t gml_take(id<MTLBuffer> map) {
+     int shadow = 0;
+     if (predict && n > 0) {
+         uint64_t key = g_gml_snap_key;
+-        g_sbw_gen++;
++        g_sbw_gen++; g_ubo_rc_gen++;
+         if (g_rc_reports.n && (g_gml_rc_sub != g_sub_serial || g_gml_rc_key != key || g_gml_rc_cgen != g_rc_change_gen)) {
+             rc_gpu_write_ranges(g_gml_snap_lo, g_gml_snap_hi, n);
+             g_gml_rc_sub = g_sub_serial; g_gml_rc_key = key; g_gml_rc_cgen = g_rc_change_gen;
+@@ -46163,7 +46183,7 @@ static void mtl_bump_teardown(void) {
+     }
+     free(g_img_decomp_ids); g_img_decomp_ids = NULL; g_img_decomp_cap = 0;
+     free(g_img_upgrade_ids); g_img_upgrade_ids = NULL; g_img_upgrade_cap = 0;
+-    atomic_store(&g_nvn2_sw_latched_mask, 0); atomic_store(&g_nvn2_sw_unlatched_made, 0);
++    atomic_store(&g_nvn2_sw_latched_mask, 0); atomic_store(&g_nvn2_sw_unlatched_made, 0); g_nvn2_sw_scans = 0; g_pfv_adds = 0;
+     g_bc_alias_tail_n = 0;
+     g_tso_sgen = UINT64_MAX;
+     memset(g_tso_ser, 0, sizeof g_tso_ser);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -155,6 +155,7 @@ check_t_rt_continue_texu: t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_rt_continue_texu
+ 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_RT_TEXU=0 ./t_rt_continue_texu
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_UB_SNAP=0 ./t_rt_continue_texu
+ t_rt_sub_depth: $(OBJ_DIR)/t/t_rt_sub_depth.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ .PHONY: check_t_rt_sub_depth
+diff --git a/dm/gfx/tests/t_img_pool.m b/dm/gfx/tests/t_img_pool.m
+--- a/dm/gfx/tests/t_img_pool.m
++++ b/dm/gfx/tests/t_img_pool.m
+@@ -855,6 +855,40 @@ int main(void) { @autoreleasepool {
+         CHECK((tex_made((const tex_t *)&lz_post_alias).usage & MTLTextureUsageShaderWrite) != 0, "post-latch alias over pre-latch storage resolves to upgraded writable texture");
+         CHECK(memory[READBACK_OFF + 0x9000] == 255, "GPU store lands on first dispatch for post-latch alias of pre-latch storage");
+ 
++        // 7c'. (iBuilderNX 0932) A later submission looks at the IDs registered or whose storage changed since the last one, not at the whole pool:
++        // a texture without ShaderWrite registered after the latch, then one put in its place, are upgraded all the same.
++        {
++            NVNtexture lz_late = {0};
++            NVNtextureBuilder tb = {0};
++            P(nvnTextureBuilderSetDefaults)(&tb); P(nvnTextureBuilderSetDevice)(&tb, &device);
++            P(nvnTextureBuilderSetTarget)(&tb, NVN_TEXTURE_TARGET_2D);
++            P(nvnTextureBuilderSetSize2D)(&tb, 4, 4);
++            P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_R8);
++            P(nvnTextureBuilderSetStorage)(&tb, &pool, 0x1AA000);
++            require(P(nvnTextureInitialize)(&lz_late, &tb), "late 2D/FLOAT texture initializes");
++            MTLTextureDescriptor *ld = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm width:4 height:4 mipmapped:NO];
++            ld.storageMode = MTLStorageModePrivate; ld.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
++            uint64_t scans = 0;
++            for (int k = 0; k < 4; k++) {   // 0: nothing new; 1: registered; 2: nothing new; 3: other storage
++                if (k == 1 || k == 3) { id<MTLTexture> plain = [g_dev newTextureWithDescriptor:ld]; res_add(plain); tex_put(((const tex_t *)&lz_late)->serial, plain); }
++                if (k == 1) P(nvnTexturePoolRegisterTexture)(&textures, 353, &lz_late, NULL);
++                P(nvnCommandBufferBeginRecording)(&command);
++                P(nvnCommandBufferSetTexturePool)(&command, &textures);
++                P(nvnCommandBufferBindProgram)(&command, &prog_r8, NVN_SHADER_STAGE_COMPUTE_BIT);
++                P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
++                P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
++                submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
++                if (!k) scans = g_nvn2_sw_scans;
++                else {
++                    id<MTLTexture> now = tex_made((const tex_t *)&lz_late);
++                    CHECK(now && (now.usage & MTLTextureUsageShaderWrite), k == 1 ? "a texture registered after the latch is upgraded" : k == 2 ? "and stays so" : "one put in its place is upgraded too");
++                }
++            }
++            CHECK(scans && g_nvn2_sw_scans == scans, "no later submission looks at every registered ID");
++            P(nvnTexturePoolRegisterTexture)(&textures, 353, NULL, NULL);
++            P(nvnTextureFinalize)(&lz_late);
++        }
++
+         // 7d. Atomic latch isolation and RGB9E5Float cross-class matching.
+         atomic_store_explicit(&g_nvn2_sw_latched_mask, 0, memory_order_release);
+         int bit_2du_atom = nvn2_sw_class_bit(MTLTextureType2D, NVN_DPF_UINT, 1);
+diff --git a/dm/gfx/tests/t_rt_continue_texu.m b/dm/gfx/tests/t_rt_continue_texu.m
+--- a/dm/gfx/tests/t_rt_continue_texu.m
++++ b/dm/gfx/tests/t_rt_continue_texu.m
+@@ -221,6 +221,18 @@ static void test_direct_guards(tex_t *rt_tex, tex_t *other_tex, void *pool_rt, v
+         memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
+         g_ubo_rc_gen++;
+         CHECK(draw_samples_rt(pr) == 1, "memo invalidates on g_ubo_rc_gen bump");
++        // The raw global-memory stores of a draw are predicted as writes of whole pools (gml_take): the handle may be another from then on.
++        memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
++        g_ubo_rc_gen++;
++        CHECK(draw_samples_rt(pr) == 0, "memo warm again: disjoint SBUFU");
++        uint64_t ubo_lo = (uint64_t)(uintptr_t)pool_ubo;
++        pthread_mutex_lock(&g_gml_mu);
++        g_gml_n = 0; g_gml_over = 0; gml_insert_locked(ubo_lo, ubo_lo + 64, g_sub_serial); g_gml_stable = GML_STABLE; g_gml_gen++;
++        pthread_mutex_unlock(&g_gml_mu);
++        gml_take([g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]);
++        memcpy((uint8_t *)pool_ubo + 8, &rt_addr, 8);
++        CHECK(draw_samples_rt(pr) == 1, "memo invalidates on predicted global-memory stores");
++        pend_reset(); g_gml_on = 0; g_gml_n = g_gml_stable = 0; g_gml_gen++;
+         // Memoization also invalidates on g_prog_ser_gen (program table change)
+         memcpy((uint8_t *)pool_ubo + 8, &buf_addr, 8);
+         g_ubo_rc_gen++;

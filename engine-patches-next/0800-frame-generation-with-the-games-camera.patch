@@ -1,0 +1,1513 @@
+# iBuilderNX (Claude) 2026-12-24: DM_FRAMEGEN_ENGINE=camera (off by default), frame generation that places every pixel by the game's own camera matrix and depth buffer, the HUD kept apart; the motion search makes the picture wherever they do not explain it
+diff --git a/dm/gfx/msl/fgcam.metal b/dm/gfx/msl/fgcam.metal
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/msl/fgcam.metal
+@@ -0,0 +1,190 @@
++// Frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera, nvn_fgcam.inc; what decides is nvn_fgcam.h).
++//   fgc_depth, fgc_depth_ms   the scene's depth at about a quarter of its pixels (the nearest of each four), the way up and round the others take it (a nearer surface has more)
++//   fgc_score                 over a grid of points: does the camera explain the change between the two pictures better than no motion does?
++//   fgc_clear, fgc_splat      the depth of the wanted instant: each point of both depths goes where the camera puts it then, the nearest one keeps the place
++//   fgc_close, fgc_fill       that depth without the cracks between its points
++//   fgc_warp                  the picture: each pixel follows its surface into both pictures; where neither shows that surface, or they disagree along the way (what moves on its own, shadows,
++//                             reflections), the motion search's blocks take over; the HUD on top
++//   fgc_blocks                the same without the camera: fga.metal's fga_warp on the pictures without the HUD, and the HUD on top
++// The two pictures are the game's without its HUD (what a game draws over its finished scene stays still while the scene moves under it), and `shown` is this present's as the game shows it.
++//
++// The idea of the depth of the wanted instant, held by the nearest surface with an atomic maximum, and of taking each of the two pictures only where its own depth shows the same surface, is that
++// of project and resolve in metalfx-multi-frame-generation (https://github.com/elixss/metalfx-multi-frame-generation, MIT, (c) 2026 elixss); none of its code is here. That project has the motion
++// from the game, here it follows from the depth and the two cameras.
++#include <metal_stdlib>
++using namespace metal;
++
++constexpr sampler fc_lin(filter::linear, address::clamp_to_edge, coord::normalized);
++constexpr sampler fc_near(filter::nearest, address::clamp_to_edge, coord::normalized);
++
++struct Pair { float4x4 a2m, b2m, m2a, m2b, a2b, b2a; float t, zeps, zrel, zoff, lo, hi, elo, ehi; };   // nvn_fgcam.h fgc_pair: picture space (x, y from the top, turned round depth) to picture space
++struct Depth { float4 rect; float scale, bias; uint flip, wide; };   // where the scene is in the depth texture (0 to 1), how the depth is turned round, the picture the other way up, two samples side by side
++struct Score { uint flip_a, flip_b, n, pad; float2 size; float2 pad2; };   // each reading: whether its depths are the other way up from the pictures (bit = reading), and the picture's size in pixels
++
++// An output pixel stands for four of the scene's: the nearest of them, so that a thin thing (a post, a cable, a leaf) keeps its place. Its own pixels are the ones the eye follows
++static inline float2 fc_place(uint2 g, uint2 os, uint2 ds, constant Depth &d, thread float2 &o) {
++    float2 uv = (float2(g) + 0.5f) / float2(os); if (d.flip) uv.y = 1 - uv.y;
++    float2 full = float2(ds) * float2(d.wide ? 2 : 1, 1); o = 0.25f * d.rect.zw * full / float2(os); return (d.rect.xy + uv * d.rect.zw) * full;
++}
++kernel void fgc_depth(depth2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], constant Depth &d [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
++    uint2 os = uint2(dst.get_width(), dst.get_height()), ds = uint2(src.get_width(), src.get_height()); if (any(g >= os)) return;
++    float2 o, p = fc_place(g, os, ds, d, o); float z = 0;
++    for (int i = 0; i < 4; i++) z = max(z, src.read(uint2(clamp(p + o * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1), float2(0), float2(ds) - 1))) * d.scale + d.bias);
++    dst.write(float4(z), g);
++}
++kernel void fgc_depth_ms(depth2d_ms<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], constant Depth &d [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
++    uint2 os = uint2(dst.get_width(), dst.get_height()), ds = uint2(src.get_width(), src.get_height()); if (any(g >= os)) return;
++    float2 o, p = fc_place(g, os, ds, d, o), full = float2(ds) * float2(d.wide ? 2 : 1, 1); float z = 0;
++    for (int i = 0; i < 4; i++) { uint2 q = uint2(clamp(p + o * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1), float2(0), full - 1)); uint n = 0; if (d.wide) { n = q.x & 1; q.x >>= 1; } z = max(z, src.read(q, n) * d.scale + d.bias); }
++    dst.write(float4(z), g);
++}
++
++static inline bool fc_same(float a, float b, constant Pair &c) { return fabs(a - b) <= max(c.zeps, c.zrel * (max(a, b) + c.zoff)); }   // two depths of one surface
++static inline bool fc_in(float2 uv) { return all(uv >= 0) && all(uv < 1); }
++
++// tally: eight counts for each reading (nvn_fgcam.h fgc_tally). ya, yb: the two pictures' luma; hud: this present as shown and without its HUD
++kernel void fgc_score(texture2d<float> ya [[texture(0)]], texture2d<float> yb [[texture(1)]], texture2d<float> da [[texture(2)]], texture2d<float> db [[texture(3)]], texture2d<float> shown [[texture(4)]], texture2d<float> pic [[texture(5)]],
++                      device atomic_uint *tally [[buffer(0)]], constant Pair *c [[buffer(1)]], constant Score &s [[buffer(2)]], uint2 g [[thread_position_in_grid]], uint2 gs [[threads_per_grid]]) {
++    float2 uv = (float2(g) + 0.5f) / float2(gs), px = 0.75f / float2(yb.get_width(), yb.get_height()); float3 h = fabs(shown.sample(fc_near, uv).rgb - pic.sample(fc_near, uv).rgb); bool hud = max(h.x, max(h.y, h.z)) > 0.1f;
++    float b0 = yb.sample(fc_lin, uv + px).r, b1 = yb.sample(fc_lin, uv - px).r, still = 0.5f * (fabs(ya.sample(fc_lin, uv + px).r - b0) + fabs(ya.sample(fc_lin, uv - px).r - b1));
++    if (hud) atomic_fetch_add_explicit(tally + 7, 1, memory_order_relaxed);   // the first reading's holds it for all
++    for (uint i = 0; i < s.n; i++) {
++        device atomic_uint *t = tally + 8 * i;
++        bool fa = s.flip_a >> i & 1, fb = s.flip_b >> i & 1; float z = db.sample(fc_near, fb ? float2(uv.x, 1 - uv.y) : uv).r;
++        float4 q = c[i].b2a * float4(uv, z, 1); if (!(q.w > 0)) continue;
++        float2 u = q.xy / q.w; if (!fc_in(u)) continue;
++        if (!fc_same(da.sample(fc_near, fa ? float2(u.x, 1 - u.y) : u).r, q.z / q.w, c[i])) { atomic_fetch_add_explicit(t + 1, 1, memory_order_relaxed); continue; }
++        float cam = 0.5f * (fabs(ya.sample(fc_lin, u + px).r - b0) + fabs(ya.sample(fc_lin, u - px).r - b1));
++        atomic_fetch_add_explicit(t, 1, memory_order_relaxed); atomic_fetch_add_explicit(t + 2, uint(min(cam, 0.25f) * 4080), memory_order_relaxed); atomic_fetch_add_explicit(t + 3, uint(min(still, 0.25f) * 4080), memory_order_relaxed);
++        atomic_fetch_add_explicit(t + 4, uint(min(length((u - uv) * s.size), 256.0f) * 16), memory_order_relaxed);
++        if (cam + 3.0f / 255 < still) atomic_fetch_add_explicit(t + 5, 1, memory_order_relaxed); else if (still + 3.0f / 255 < cam && !(still < 3.0f / 255 && fc_same(da.sample(fc_near, fa ? float2(uv.x, 1 - uv.y) : uv).r, z, c[i]))) atomic_fetch_add_explicit(t + 6, 1, memory_order_relaxed);   // (what moves with the camera speaks against nothing)
++    }
++}
++
++// ---------- The depth of the wanted instant ----------
++kernel void fgc_clear(device uint *own [[buffer(0)]], uint i [[thread_position_in_grid]]) { own[i] = 0; }
++// The lowest bit marks a point of a thing that moves on its own (another car, a character, the player's car that stays where it is while the road goes by, the shadow it throws): it goes where
++// the motion search (pk) takes it, and the picture is made with the search's motion there. The camera's motion and the search's are both looked at in the other picture:
++//   - they agree, or the camera leads behind something nearer or out of the picture: the camera's;
++//   - the camera leads to something farther though nothing hides the point: it is a thing of its own;
++//   - the surface could be there both ways: whichever finds the more alike picture, the camera's when neither is clearly better (a plain wall fits everywhere)
++static inline float fc_diff(texture2d<float> y, texture2d<float> yo, float2 a, float2 b, float2 o) { return 0.5f * (fabs(y.sample(fc_lin, a + o).r - yo.sample(fc_lin, b + o).r) + fabs(y.sample(fc_lin, a - o).r - yo.sample(fc_lin, b - o).r)); }
++kernel void fgc_splat(texture2d<float> d [[texture(0)]], texture2d<float> other [[texture(1)]], texture2d<float> y [[texture(2)]], texture2d<float> yo [[texture(3)]], texture2d<float> pk [[texture(4)]], device atomic_uint *own [[buffer(0)]],
++                      constant Pair &c [[buffer(1)]], constant uint &side [[buffer(2)]], uint2 g [[thread_position_in_grid]]) {
++    uint2 sz = uint2(d.get_width(), d.get_height()); if (any(g >= sz)) return;
++    float z = d.read(g).r; float2 fs = float2(sz), uv = (float2(g) + 0.5f) / fs; float4 p = float4(uv, z, 1), o = (side ? c.b2a : c.a2b) * p; float2 u = o.xy / o.w; bool in = o.w > 0 && fc_in(u);
++    float to = side ? 1 - c.t : -c.t, all = side ? 1 : -1; float2 v = pk.sample(fc_near, uv).xy; v = pk.sample(fc_near, uv + to * v).xy; float2 us = uv + all * v; bool own_way = false; float zs = z;   // pk is the wanted instant's: once more from where the point lands
++    if (!in || length((u - us) * fs) > 1.0f) {
++        zs = other.sample(fc_near, us).r; float oz = o.z / o.w, seen = in ? other.sample(fc_near, u).r : 0, tol = max(c.zeps, c.zrel * (z + c.zoff)); float2 e = 1.5f / fs;
++        bool ins = fc_in(us) && fabs(zs - z) <= 4 * tol, behind = in && seen < oz - 2 * tol, same = in && !behind && seen <= oz + tol;
++        if (behind) behind = max(max(other.sample(fc_near, u + float2(e.x, 0)).r, other.sample(fc_near, u - float2(e.x, 0)).r), max(other.sample(fc_near, u + float2(0, e.y)).r, other.sample(fc_near, u - float2(0, e.y)).r)) < oz - 2 * tol;
++        float2 px = 0.75f / float2(y.get_width(), y.get_height());
++        if (behind) own_way = true;
++        else if (ins && same) {
++            float e0 = fc_diff(y, yo, uv, us, px), e1 = fc_diff(y, yo, uv, u, px); own_way = e0 + 0.012f < e1;
++            if (fabs(e0 - e1) <= 0.012f) {   // a plain spot fits both: what surrounds it on the same surface decides
++                float n = 1; for (int i = 0; i < 12; i++) { float r = i < 4 ? 6.0f : i < 8 ? 14.0f : 26.0f; float2 o = r * px * (i & 1 ? float2(1, -1) : float2(1, 1)) * (i & 2 ? 1.0f : -1.0f); if (i >= 4 && i < 8) o = r * px * (i & 1 ? float2(1, 0) : float2(0, 1)) * (i & 2 ? 1.4f : -1.4f);
++                    if (!fc_same(d.sample(fc_near, uv + o).r, z, c)) continue;
++                    n++; e0 += min(fabs(y.sample(fc_lin, uv + o).r - yo.sample(fc_lin, us + o).r), 0.1f); e1 += min(fabs(y.sample(fc_lin, uv + o).r - yo.sample(fc_lin, u + o).r), 0.1f); }
++                own_way = e0 + 0.005f * n < e1;
++            }
++        }
++        else if (ins) {   // out of the other picture, or hidden in it: is what the search found there a part of the still world? Then the camera leads it back to this picture's same surface
++            float4 k = (side ? c.a2b : c.b2a) * float4(us, zs, 1); float2 w = k.xy / k.w;
++            bool still = k.w > 0 && fc_in(w) && fc_same(d.sample(fc_near, w).r, k.z / k.w, c) && fc_diff(y, yo, w, us, px) < min(0.05f, fc_diff(y, yo, uv, us, px) + 0.012f);
++            if (!still) {
++                own_way = !in;
++                if (in) { float l = y.sample(fc_lin, uv).r, r = 0; for (int i = 0; i < 4; i++) r = max(r, fabs(y.sample(fc_lin, uv + 3.0f * px * float2(i & 1 ? 1 : -1, i & 2 ? 1 : -1)).r - l)); own_way = r > 0.03f && fc_diff(y, yo, uv, us, px) < 0.4f * r; }
++            }
++        }
++    }
++    float2 m; float zm;
++    if (own_way) { m = uv + to * v; zm = fabs(zs - z) <= 4 * max(c.zeps, c.zrel * (z + c.zoff)) ? mix(z, zs, fabs(to)) : z; } else { float4 q = (side ? c.b2m : c.a2m) * p; if (!(q.w > 0)) return; m = q.xy / q.w; zm = q.z / q.w; }
++    if (!fc_in(m)) return;
++    uint2 at = uint2(m * fs); atomic_fetch_max_explicit(own + at.y * sz.x + at.x, (as_type<uint>(max(zm, 1e-12f)) & ~1u) | uint(own_way), memory_order_relaxed);
++}
++// A pixel nobody owns takes the farthest of its owned neighbours; one that lies behind most of its neighbours was a crack between two points of a nearer surface
++kernel void fgc_close(device const uint *own [[buffer(0)]], texture2d<float, access::write> out [[texture(0)]], uint2 g [[thread_position_in_grid]]) {
++    int2 sz = int2(out.get_width(), out.get_height()); if (any(int2(g) >= sz)) return;
++    float z = as_type<float>(own[g.y * uint(sz.x) + g.x]), z0 = z, lo = 1e9f, sum = 0; int n = 0, near = 0; uint fl = 0;
++    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { if (!x && !y) continue;
++        int2 q = clamp(int2(g) + int2(x, y), int2(0), sz - 1); float v = as_type<float>(own[q.y * sz.x + q.x]); if (v <= 0) continue;
++        n++; lo = min(lo, v); if (v > z * 1.2f + 1e-7f) { near++; sum += v; fl += as_type<uint>(v) & 1u; } }
++    if (z <= 0) z = n >= 3 ? (near >= 6 ? sum / near : lo) : 0; else if (near >= 6) z = sum / near;
++    if (z != z0 && near >= 6) z = as_type<float>((as_type<uint>(z) & ~1u) | (2 * fl > uint(near) ? 1u : 0u));
++    out.write(float4(z), g);
++}
++// Then the holes a little larger. A point that stands alone among neighbours of another depth is noise (two halves of a pixel that chose differently) and takes their middle one; one that goes its
++// own way does so with most of its surface around it, or not at all
++kernel void fgc_fill(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]], constant Pair &c [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {
++    int2 sz = int2(out.get_width(), out.get_height()); if (any(int2(g) >= sz)) return;
++    float z = in.read(g).r, v[8]; int n = 0, like = 0, own = 0, k = 0;
++    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { if (!x && !y) continue; float q = in.read(uint2(clamp(int2(g) + int2(x, y), int2(0), sz - 1))).r; if (q <= 0) continue; v[n++] = q; own += as_type<uint>(q) & 1u; if (z > 0 && fabs(q - z) <= 2 * max(c.zeps, c.zrel * (max(q, z) + c.zoff))) { like++; k += as_type<uint>(q) & 1u; } }
++    if (z > 0 && like <= 1 && n >= 6) {
++        for (int i = 1; i < n; i++) { float q = v[i]; int j = i - 1; while (j >= 0 && v[j] > q) { v[j + 1] = v[j]; j--; } v[j + 1] = q; }
++        z = as_type<float>((as_type<uint>(v[n / 2]) & ~1u) | (2 * own > n ? 1u : 0u));
++    } else if (z > 0 && like >= 3) { uint f = as_type<uint>(z) & 1u; if (f ? 4 * k < like : 4 * k > 3 * like) z = as_type<float>(as_type<uint>(z) ^ 1u); }
++    else if (z <= 0) { float lo = 1e9f; int m = 0; for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) { float q = in.read(uint2(clamp(int2(g) + int2(x, y), int2(0), sz - 1))).r; if (q > 0) { m++; lo = min(lo, q); } } if (m >= 5) z = lo; }
++    out.write(float4(z), g);
++}
++
++// ---------- The picture ----------
++// What the game drew over its scene: where that hides the scene it is this present's pixel, as it is; where it only tints it (a shade, a glow, a fade) the tint goes over the new pixel
++static inline half3 fc_hud(half3 c, half3 shown, half3 pic) {
++    half3 d = shown - pic, a = fabs(d); half m = max(a.x, max(a.y, a.z));
++    return m <= 1.5h / 255 ? c : mix(saturate(c + d), shown, smoothstep(0.05h, 0.2h, m));
++}
++// The best of the search's four nearest motions, and how well its two ends agree
++static half3 fc_search(texture2d<half> a, texture2d<half> b, texture2d<float> pk, texture2d<half> ya, texture2d<half> yb, float2 uv, float t, thread half &err) {
++    int2 mz = int2(pk.get_width(), pk.get_height()), m0 = int2(floor(uv * float2(mz) - 0.5f)); float2 lpx = 1.0f / float2(ya.get_width(), ya.get_height()), h = 0, v0 = 0; half best = 1000;
++    for (int i = 0; i < 4; i++) {
++        float2 v = pk.read(uint2(clamp(m0 + int2(i & 1, i >> 1), int2(0), mz - 1))).xy; if (i && all(fabs(v - v0) < 0.4f * lpx)) continue; if (!i) v0 = v;
++        half e = 0; for (int k = 0; k < 4; k++) { float2 o = float2(k & 1 ? 0.75f : -0.75f, k & 2 ? 0.75f : -0.75f) * lpx; e += fabs(ya.sample(fc_lin, uv + t * v + o).r - yb.sample(fc_lin, uv - (1 - t) * v + o).r); }
++        if (e < best) { best = e; h = v; }
++    }
++    err = best * 0.25h; return mix(a.sample(fc_lin, uv + t * h).rgb, b.sample(fc_lin, uv - (1 - t) * h).rgb, half(t));
++}
++kernel void fgc_warp(texture2d<half> a [[texture(0)]], texture2d<half> b [[texture(1)]], texture2d<float> da [[texture(2)]], texture2d<float> db [[texture(3)]], texture2d<float> dm [[texture(4)]],
++                     texture2d<float> pk [[texture(5)]], texture2d<half> ya [[texture(6)]], texture2d<half> yb [[texture(7)]], texture2d<half> shown [[texture(8)]], texture2d<half, access::write> dst [[texture(9)]],
++                     constant Pair &c [[buffer(0)]], uint2 g [[thread_position_in_grid]]) {
++    if (g.x >= dst.get_width() || g.y >= dst.get_height()) return;
++    half4 hp = shown.read(g); half3 own = b.read(g).rgb;
++    if (any(fabs(hp.rgb - own) > 0.2h)) { dst.write(hp, g); return; }
++    float2 px1 = 1 / float2(dst.get_width(), dst.get_height()), uv = (float2(g) + 0.5f) * px1; float z = dm.sample(fc_near, uv).r; bool va = false, vb = false, self = as_type<uint>(z) & 1u; float2 ua = uv, ub = uv;
++    if (z > 0 && !self) {
++        float4 p = float4(uv, z, 1), qa = c.m2a * p, qb = c.m2b * p; ua = qa.xy / qa.w; ub = qb.xy / qb.w;
++        va = qa.w > 0 && fc_in(ua) && fc_same(da.sample(fc_near, ua).r, qa.z / qa.w, c); vb = qb.w > 0 && fc_in(ub) && fc_same(db.sample(fc_near, ub).r, qb.z / qb.w, c);
++    }
++    half3 col = 0; half e = 1, eb = 0; const half3 L = half3(0.299h, 0.587h, 0.114h);
++    if (va && vb) {   // the mean of both, with this present's fine detail
++        float2 o = 0.75f * px1; half3 a1 = a.sample(fc_lin, ua + o).rgb, a2 = a.sample(fc_lin, ua - o).rgb, am = a.sample(fc_lin, ua).rgb, b1 = b.sample(fc_lin, ub + o).rgb, b2 = b.sample(fc_lin, ub - o).rgb, bm = b.sample(fc_lin, ub).rgb;
++        e = 0.3333h * (fabs(dot(a1 - b1, L)) + fabs(dot(a2 - b2, L)) + fabs(dot(am - bm, L))); half3 la = 0.3333h * (a1 + a2 + am), lb = 0.3333h * (b1 + b2 + bm); col = max(mix(la, lb, half(c.t)) + 1.25h * (bm - lb), 0.0h);
++        if (e <= half(c.lo)) { dst.write(half4(fc_hud(col, hp.rgb, own), hp.a), g); return; }
++    } else if (va || vb) {   // seen in one picture only: hidden, or outside, in the other
++        col = va ? a.sample(fc_lin, ua).rgb : b.sample(fc_lin, ub).rgb; dst.write(half4(fc_hud(col, hp.rgb, own), hp.a), g); return; }
++    half3 f = fc_search(a, b, pk, ya, yb, uv, c.t, eb); half w = va && vb ? smoothstep(half(c.lo), half(c.hi), e - eb) : 1;   // shadows, reflections, transparent things: the camera's two ends do not look alike
++    dst.write(half4(fc_hud(mix(col, f, w), hp.rgb, own), hp.a), g);
++}
++
++static half4 fc_cr(texture2d<half> t, float2 uv) {   // Catmull-Rom, as fga.metal's fga_cr
++    float2 sz = float2(t.get_width(), t.get_height()), p = uv * sz - 0.5f, tc = floor(p) + 0.5f, f = p - floor(p);
++    float2 w0 = f * (-0.5f + f * (1.0f - 0.5f * f)), w1 = 1.0f + f * f * (-2.5f + 1.5f * f), w2 = f * (0.5f + f * (2.0f - 1.5f * f)), w3 = f * f * (-0.5f + 0.5f * f);
++    float2 w12 = w1 + w2, o12 = w2 / w12, t0 = (tc - 1.0f) / sz, t3 = (tc + 2.0f) / sz, t12 = (tc + o12) / sz; half4 r = 0;
++    r += t.sample(fc_lin, float2(t0.x, t0.y)) * half(w0.x * w0.y) + t.sample(fc_lin, float2(t12.x, t0.y)) * half(w12.x * w0.y) + t.sample(fc_lin, float2(t3.x, t0.y)) * half(w3.x * w0.y);
++    r += t.sample(fc_lin, float2(t0.x, t12.y)) * half(w0.x * w12.y) + t.sample(fc_lin, float2(t12.x, t12.y)) * half(w12.x * w12.y) + t.sample(fc_lin, float2(t3.x, t12.y)) * half(w3.x * w12.y);
++    r += t.sample(fc_lin, float2(t0.x, t3.y)) * half(w0.x * w3.y) + t.sample(fc_lin, float2(t12.x, t3.y)) * half(w12.x * w3.y) + t.sample(fc_lin, float2(t3.x, t3.y)) * half(w3.x * w3.y);
++    return max(r, 0.0h);
++}
++kernel void fgc_blocks(texture2d<half> a [[texture(0)]], texture2d<half> b [[texture(1)]], texture2d<float> ms [[texture(2)]], texture2d<float> age [[texture(3)]], texture2d<half, access::write> dst [[texture(4)]],
++                       texture2d<half> y0 [[texture(5)]], texture2d<half> y1 [[texture(6)]], texture2d<half> shown [[texture(7)]], uint2 g [[thread_position_in_grid]]) {   // fga_warp's own rules (y0: this present)
++    uint2 ds = uint2(dst.get_width(), dst.get_height()); if (any(g >= ds)) return;
++    half4 hp = shown.read(g); if (age.read(g).r > 5.5f / 255.0f) { dst.write(hp, g); return; }
++    float2 px1 = 1.0f / float2(ds), uv = (float2(g) + 0.5f) * px1, lpx = 1.0f / float2(y0.get_width(), y0.get_height()), v[4]; int2 mz = int2(ms.get_width(), ms.get_height()), m0 = int2(floor(uv * float2(mz) - 0.5f)); bool one = true;
++    for (int i = 0; i < 4; i++) { v[i] = ms.read(uint2(clamp(m0 + int2(i & 1, i >> 1), int2(0), mz - 1))).xy; float2 d = fabs(v[i] - v[0]) / lpx; one = one && max(d.x, d.y) < 0.3f; }
++    float2 h = 0.5f * v[0];
++    if (!one) { half best = 1000; for (int i = 0; i < 4; i++) { float2 hh = 0.5f * v[i]; half e = 0;
++        for (int k = 0; k < 5; k++) { float2 o = float2(k == 1 ? -1 : k == 2 ? 1 : 0, k == 3 ? -1 : k == 4 ? 1 : 0) * lpx; e += fabs(y1.sample(fc_lin, uv + hh + o).r - y0.sample(fc_lin, uv - hh + o).r); } if (e < best) { best = e; h = hh; } } }
++    float2 d1 = px1 * 0.75f, d2 = float2(d1.x, -d1.y); half4 cb = fc_cr(b, uv - h);
++    half4 la = 0.25h * (a.sample(fc_lin, uv + h + d1) + a.sample(fc_lin, uv + h - d1) + a.sample(fc_lin, uv + h + d2) + a.sample(fc_lin, uv + h - d2)), lb = 0.25h * (b.sample(fc_lin, uv - h + d1) + b.sample(fc_lin, uv - h - d1) + b.sample(fc_lin, uv - h + d2) + b.sample(fc_lin, uv - h - d2));
++    dst.write(half4(fc_hud(max(0.5h * (la + lb) + (cb - lb), 0.0h).rgb, hp.rgb, b.read(g).rgb), hp.a), g);
++}
+diff --git a/dm/gfx/nvn/nvn_fga.inc b/dm/gfx/nvn/nvn_fga.inc
+--- a/dm/gfx/nvn/nvn_fga.inc
++++ b/dm/gfx/nvn/nvn_fga.inc
+@@ -6,6 +6,8 @@
+ //   ane    the low latency interpolator (VTLowLatencyFrameInterpolationConfiguration), a model on the Neural Engine that gives the whole picture. The GPU only converts, but the picture
+ //          is a 420v one of at most 1280x720 (larger does not start, or leaves the Neural Engine) and softer than the game's own, so the screen alternates between the two.
+ //   auto   media where it starts, else ane for pictures it takes at their size, else fgwarp.metal
++//   camera media where it starts, else fgwarp.metal; and where the game's own camera and depth explain the motion, they make the picture and the search only what moves on its own
++//          (nvn_fgcam.inc, engine-patches-next/0800)
+ // docs/reference/frame-rate.md has the measurements. The snapshot ring, the presents' order and the display link's rules stay DM_FRAMEGEN's:
+ //   - snap_take's command buffer also writes the snapshot as a 420v picture (fga_to420) into an IOSurface of this file's own ring. Nothing else is added on the game's threads.
+ //   - when that command buffer has run (g_snap_ev), fga_job on the queue "dm.nvn.fg-off-gpu" compares the picture with the one before (the same: nothing to make; a cut: nothing between
+@@ -23,22 +25,24 @@
+ #import <VideoToolbox/VTFrameProcessor_LowLatencyFrameInterpolation.h>
+ #endif
+ 
+-enum { FG_ENGINE_GPU, FG_ENGINE_MEDIA, FG_ENGINE_ANE, FG_ENGINE_AUTO };
++enum { FG_ENGINE_GPU, FG_ENGINE_MEDIA, FG_ENGINE_ANE, FG_ENGINE_AUTO, FG_ENGINE_CAMERA };
+ static int g_fg_engine = -1;
+-// DM_FRAMEGEN_ENGINE: gpu (unset), media, ane or auto; *bad (when given) set for a value that is none of them
++// DM_FRAMEGEN_ENGINE: gpu (unset), media, ane, auto or camera; *bad (when given) set for a value that is none of them
+ static int fg_engine_parse(const char *e, int *bad) {
+-    static const char *const name[] = {"gpu", "media", "ane", "auto"};
++    static const char *const name[] = {"gpu", "media", "ane", "auto", "camera"};
+     int v = !e || !*e ? FG_ENGINE_GPU : -1;
+-    for (int i = 0; i < 4 && v < 0; i++) if (!strcmp(e, name[i])) v = i;
++    for (int i = 0; i < 5 && v < 0; i++) if (!strcmp(e, name[i])) v = i;
+     if (bad) *bad = v < 0;
+     return v < 0 ? FG_ENGINE_GPU : v;
+ }
+ static int fg_engine(void) {
+     if (g_fg_engine >= 0) return g_fg_engine;
+     const char *e = getenv("DM_FRAMEGEN_ENGINE"); int bad = 0, v = fg_engine_parse(e, &bad);
+-    if (bad) MLOG("[RED] DM_FRAMEGEN_ENGINE=%s: gpu, media, ane or auto; keeping gpu", e);
++    if (bad) MLOG("[RED] DM_FRAMEGEN_ENGINE=%s: gpu, media, ane, auto or camera; keeping gpu", e);
+     return g_fg_engine = v;
+ }
++static int fg_engine_auto(void) { int e = fg_engine(); return e == FG_ENGINE_AUTO || e == FG_ENGINE_CAMERA; }   // the GPU's search takes over where no maker starts
++@class NvFgcJob;
+ 
+ enum { FGA_IN = 4, FGA_END = 64, FGA_TRIAL = 6, FGA_SIG_W = 64, FGA_SIG_H = 36, FGA_BINS = 32, FGA_MAX_PIXELS = 1280 * 720, FGA_FAIL_MAX = 3, FGA_SETTLE = 30, FGA_LATE_MAX = 5, FGA_WARM = 8, FGA_EASE = 60 };
+ #define FGA_SLOW_MS 20.0              // the quickest of the start's trial pictures: slower than this is never in time at 30 frames a second
+@@ -58,6 +62,7 @@ typedef struct fga_ses {
+     _Atomic int dead;                      // it fails and is to be replaced (fga_job; g_fga_resumed)
+     _Atomic int busy[FGA_IN];              // jobs that read the picture: its next writer passes instead of waiting
+     uint64_t seq[FGA_IN]; int last;        // the present each picture is of, and the newest (the thread that takes the snapshots)
++    uint8_t hudless[FGA_IN];               // the picture is the one without the HUD (camera)
+     uint64_t sig_seq[FGA_IN]; uint8_t sig[FGA_IN][FGA_SIG_W * FGA_SIG_H]; uint16_t bins[FGA_IN][FGA_BINS];   // samples and histogram of its luma (fga_job's queue)
+ } fga_ses;
+ // What finds the motion. run: between pictures prev and cur (fga_job's queue, blocking); 0 with why written when it fails. A test puts its own functions here
+@@ -185,7 +190,7 @@ static os_unfair_lock g_fga_lk = OS_UNFAIR_LOCK_INIT;
+ static int g_fga_said; static NSUInteger g_fga_want[2]; static int g_fga_want_n;   // the size the last presents asked for, and how many in a row
+ static id<MTLComputePipelineState> g_fga_ps[5]; static id<MTL4ArgumentTable> g_fga_args; static id<MTLCommandQueue> g_fga_cq; static MTLSharedEventListener *g_fga_listener;
+ typedef struct { int k, pk; uint64_t take, take_before; } fga_slots;   // the ring slots of a job, and how many copies they had when it was made
+-static struct { fga_ses *s; int cur, prev; fga_slots at; uint64_t job, seq; __strong id<MTLTexture> tex, before, gen; } g_fga_pend;   // from fga_encode to fga_kick (one thread)
++static struct { fga_ses *s; int cur, prev; fga_slots at; uint64_t job, seq; __strong id<MTLTexture> tex, before, gen; __strong NvFgcJob *cam; } g_fga_pend;   // from fga_encode to fga_kick (one thread)
+ // Counted for the log and the tests. ms, gpu and lead are the last 600 pictures' (lead: how long before the tick that showed it the picture was ready)
+ static struct { uint64_t made, same, cuts, failed, late, waits, back; float ms[600], gpu[600], lead[600]; int n, nlead; double in_gpu; } g_fga_st;
+ // iOS may end the sessions of an app in the background, and the system's media process may restart: such a session answers every request with an error from then on, and only a new one works.
+@@ -215,7 +220,7 @@ static void fga_ses_drop(fga_ses *s) {
+ static int fga_paused(void) { return now_ns() < atomic_load(&g_fga_pause_until); }
+ // No maker starts here: the GPU's engine for the rest of the run (auto), or nobody
+ static void fga_give_up(const char *why) {
+-    int gpu = fg_engine() == FG_ENGINE_AUTO, on = FGA_ON;
++    int gpu = fg_engine_auto(), on = FGA_ON;
+     if (atomic_compare_exchange_strong(&g_fga_state, &on, gpu ? FGA_TO_GPU : FGA_TO_NONE))
+         MLOG("frame generation (DM_FRAMEGEN_ENGINE): %s; %s", why, gpu ? "the GPU makes the pictures" : "frames are shown as the game draws them");
+ }
+@@ -358,6 +363,8 @@ static fga_ses *fga_session(NSUInteger w, NSUInteger h) {
+     return g_fga;
+ }
+ 
++#include "nvn_fgcam.inc"   // camera: the game's own camera and depth
++
+ // ---------- The snapshot's side (the thread that takes the snapshots) ----------
+ static int fga_fmt(MTLPixelFormat f) {   // 8 and 10 bit formats: 420v holds 0 to 1, a float swapchain can hold more
+     return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm;
+@@ -365,7 +372,7 @@ static int fga_fmt(MTLPixelFormat f) {   // 8 and 10 bit formats: 420v holds 0 t
+ // After the copy into ring slot k (pk: the slot before): its 420v picture, and the job fga_kick starts. Returns 0 when the GPU is to make the picture (fgwarp.metal), 1 otherwise, with or
+ // without a job
+ static int fga_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+-    int state = atomic_load(&g_fga_state), is_auto = fg_engine() == FG_ENGINE_AUTO; if (state != FGA_ON) return state == FGA_TO_NONE;
++    int state = atomic_load(&g_fga_state), is_auto = fg_engine_auto(); if (state != FGA_ON) return state == FGA_TO_NONE;
+     if (!(period > 0.025)) return 1;   // one tick: nothing to show between two presents
+     id<MTLTexture> col = g_snap[k].tex; int fmt = fga_fmt(col.pixelFormat), big = fga_too_big(col.width, col.height);
+     if (!fmt || big) {
+@@ -377,6 +384,7 @@ static int fga_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+     if (press) {
+         fga_pause("the system is short of memory");
+         if (g_fga) { fga_ses_retire(g_fga); g_fga = NULL; }   // its memory goes back; a later present asks for a new session
++        if (g_fgc_watch) fgc_drop();
+     }
+     if (fga_paused()) return 1;
+     fga_ses *s = fga_session(col.width, col.height); if (!s) return 1;
+@@ -387,23 +395,30 @@ static int fga_encode(id<MTL4CommandBuffer> cb, int k, int pk, double period) {
+         return 1;
+     }
+     if (p >= 0 && (s->seq[p] != seq - 1 || g_snap[pk].seq != seq - 1 || seq < 2)) p = -1;
++    // camera: the search looks at the pictures without the HUD while both presents have one. When that begins or ends, the picture before is made once more, of the same kind as this one
++    const int has = g_fgc_watch && fgc_has(k, pk), cam = has && !atomic_load(&g_fgc_menu); int again = -1;
++    if (p >= 0 && s->hudless[p] != cam) { int n = (i + 1) % FGA_IN; if (atomic_load(&s->busy[n])) p = -1; else { again = p = i; i = n; s->seq[p] = seq - 1; s->hudless[p] = (uint8_t)cam; } }
+     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+     [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit | MTLStageDispatch visibilityOptions:resource_vis()];
+     if (g_fg_heap) { [ce copyFromBuffer:g_fg_tsbuf sourceOffset:0 toBuffer:g_fg_tsbuf destinationOffset:4 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k]; }
+     [ce setComputePipelineState:g_fga_ps[0]];
+-    [g_fga_args setTexture:col.gpuResourceID atIndex:0]; [g_fga_args setTexture:s->iy[i].gpuResourceID atIndex:1]; [g_fga_args setTexture:s->ic[i].gpuResourceID atIndex:2];
+-    [ce setArgumentTable:g_fga_args];
+-    [ce dispatchThreads:MTLSizeMake(s->ic[i].width, s->ic[i].height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    for (int q = again >= 0 ? again : i;; q = i) {
++        id<MTLTexture> from = q == i ? cam ? g_fgc_s[k].pic : col : cam ? g_fgc_s[pk].pic : g_snap[pk].tex;
++        [g_fga_args setTexture:from.gpuResourceID atIndex:0]; [g_fga_args setTexture:s->iy[q].gpuResourceID atIndex:1]; [g_fga_args setTexture:s->ic[q].gpuResourceID atIndex:2];
++        [ce setArgumentTable:g_fga_args];
++        [ce dispatchThreads:MTLSizeMake(s->ic[q].width, s->ic[q].height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++        if (q == i) break;
++    }
+     if (g_fg_heap) {
+         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionNone];
+         [ce copyFromBuffer:g_fg_tsbuf sourceOffset:4 toBuffer:g_fg_tsbuf destinationOffset:0 size:4]; [ce writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_fg_heap atIndex:2 * k + 1];
+     }
+     [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+     [ce endEncoding];
+-    s->seq[i] = seq; s->last = i;
++    s->seq[i] = seq; s->last = i; s->hudless[i] = (uint8_t)cam;
+     id<MTLTexture> gen = p >= 0 ? fg_gen_tex(k) : nil; if (!gen) return 1;
+     atomic_fetch_add(&s->busy[i], 1); atomic_fetch_add(&s->busy[p], 1); atomic_fetch_add(&s->ref, 1);
+-    g_fga_pend.s = s; g_fga_pend.cur = i; g_fga_pend.prev = p; g_fga_pend.job = ++g_fga_job; g_fga_pend.seq = seq; g_fga_pend.tex = col; g_fga_pend.before = g_snap[pk].tex; g_fga_pend.gen = gen;
++    g_fga_pend.s = s; g_fga_pend.cur = i; g_fga_pend.prev = p; g_fga_pend.job = ++g_fga_job; g_fga_pend.seq = seq; g_fga_pend.tex = col; g_fga_pend.before = g_snap[pk].tex; g_fga_pend.gen = gen; g_fga_pend.cam = has ? fgc_job_make(k, pk) : nil; if (has) g_fga_pend.cam->menu = !cam;
+     g_fga_pend.at = (fga_slots){k, pk, atomic_load(&g_snap[k].take), atomic_load(&g_snap[pk].take)};
+     g_snap[k].gen_ok = 1; g_snap[k].job = g_fga_job;
+     return 1;
+@@ -470,17 +485,17 @@ static int fga_hold(fga_slots at) {
+     if (atomic_load(&g_snap[at.k].take) == at.take && atomic_load(&g_snap[at.pk].take) == at.take_before) return 1;
+     fga_let_go(at); return 0;
+ }
+-static void fga_job(fga_ses *s, int c, int p, fga_slots at, uint64_t job, uint64_t seq, id<MTLTexture> cur, id<MTLTexture> before, id<MTLTexture> gen) {
++static void fga_job(fga_ses *s, int c, int p, fga_slots at, uint64_t job, uint64_t seq, id<MTLTexture> cur, id<MTLTexture> before, id<MTLTexture> gen, NvFgcJob *cam) {
+     int ok = 0;
+     if (fga_wanted(job)) {
+         int what = fga_compare(s, c, p, seq);
+         if (what == FGA_SAME) g_fga_st.same++;
+-        else if (what == FGA_CUT) g_fga_st.cuts++;
++        else if (what == FGA_CUT) { g_fga_st.cuts++; if (cam) fgc_count(fgc_step(&g_fgc_j.st, FGC_CUT), 0); }
+         else {
+             char why[200] = "the GPU's part failed"; uint64_t t0 = now_ns(); double gpu = 0;
+             ok = s->mk->run(s, c, p, seq, why, sizeof why); uint64_t t1 = now_ns();
+             // The maker took its time: the present may have gone without the picture, the app to the background, where iOS refuses the GPU, or the game to its end. Not a failure
+-            if (ok && fga_wanted(job) && fga_hold(at)) { ok = fga_draw(s, c, p, cur, before, gen, &gpu); fga_let_go(at); } else if (ok) { ok = 0; why[0] = 0; }
++            if (ok && fga_wanted(job) && fga_hold(at)) { ok = cam && !cam->menu ? fgc_make(s, c, p, cam, gen, &gpu) : fga_draw(s, c, p, cur, before, gen, &gpu); if (cam && cam->menu) fgc_menu(s, c, p, cam, gpu); fga_let_go(at); } else if (ok) { ok = 0; why[0] = 0; }
+             if (ok) {
+                 g_fga_fails = 0; atomic_store(&g_fga_worked, 1); atomic_store(&g_fga_resumed, 0); int n = g_fga_st.n; g_fga_st.ms[n] = (float)((t1 - t0) / 1e6); g_fga_st.gpu[n] = (float)(gpu * 1e3); g_fga_st.n = (n + 1) % 600;
+                 if (!(++g_fga_st.made % 600)) fga_log(s);
+@@ -499,10 +514,10 @@ static void fga_job(fga_ses *s, int c, int p, fga_slots at, uint64_t job, uint64
+ // The snapshot's command buffer is committed, or will be by the encode thread; g_snap_ev reaches v when it has run
+ static void fga_kick(uint64_t v) {
+     fga_ses *s = g_fga_pend.s; if (!s) return;
+-    int c = g_fga_pend.cur, p = g_fga_pend.prev; fga_slots at = g_fga_pend.at; uint64_t job = g_fga_pend.job, seq = g_fga_pend.seq; id<MTLTexture> cur = g_fga_pend.tex, before = g_fga_pend.before, gen = g_fga_pend.gen;
+-    g_fga_pend.s = NULL; g_fga_pend.tex = g_fga_pend.before = nil; g_fga_pend.gen = nil;
++    int c = g_fga_pend.cur, p = g_fga_pend.prev; fga_slots at = g_fga_pend.at; uint64_t job = g_fga_pend.job, seq = g_fga_pend.seq; id<MTLTexture> cur = g_fga_pend.tex, before = g_fga_pend.before, gen = g_fga_pend.gen; NvFgcJob *cam = g_fga_pend.cam;
++    g_fga_pend.s = NULL; g_fga_pend.tex = g_fga_pend.before = nil; g_fga_pend.gen = nil; g_fga_pend.cam = nil;
+     atomic_fetch_add(&g_fga_inflight, 1);
+-    [g_snap_ev notifyListener:g_fga_listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t val) { (void)ev; (void)val; @autoreleasepool { fga_job(s, c, p, at, job, seq, cur, before, gen); } }];
++    [g_snap_ev notifyListener:g_fga_listener atValue:v block:^(id<MTLSharedEvent> ev, uint64_t val) { (void)ev; (void)val; @autoreleasepool { fga_job(s, c, p, at, job, seq, cur, before, gen, cam); } }];
+ }
+ 
+ // ---------- The display link's side (its thread, under g_pq_mu) ----------
+@@ -549,7 +564,7 @@ static void fga_teardown(void) {   // behind bg_group's wait, snap_drain and the
+     fga_ses *a = g_fga, *b = g_fga_new; g_fga = NULL; g_fga_new = NULL;
+     dispatch_async(fga_queue(0), ^{ fga_ses_drop(a); fga_ses_drop(b); });
+     for (int i = 0; i < 5; i++) g_fga_ps[i] = nil;
+-    g_fga_args = nil; g_fga_cq = nil; g_fga_listener = nil; g_fg_engine = -1;
++    fgc_teardown(); g_fga_args = nil; g_fga_cq = nil; g_fga_listener = nil; g_fg_engine = -1;
+     atomic_store(&g_fga_state, FGA_ON); atomic_store(&g_fga_setting, 0); atomic_store(&g_fga_pause_until, 0); atomic_store(&g_fga_only_whole, 0); g_fga_said = 0; g_fga_fails = 0; g_fga_pause_ns = FGA_PAUSE_NS; g_fga_pauses = 0; g_fga_want_n = 0;
+     atomic_store(&g_fga_resumed, 0); atomic_store(&g_fga_worked, 0);
+     memset(&g_fga_st, 0, sizeof g_fga_st); g_fga_bits = 0; g_fga_wait_job = 0; g_fga_waited = 0; g_fga_lead_n = 0;
+diff --git a/dm/gfx/nvn/nvn_fgcam.h b/dm/gfx/nvn/nvn_fgcam.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_fgcam.h
+@@ -0,0 +1,256 @@
++// The decisions of frame generation with the game's own camera (DM_FRAMEGEN_ENGINE=camera, engine-patches-next/0800; the Metal side is nvn_fgcam.inc and msl/fgcam.metal), without Metal, so
++// that dm/gfx/tests/t_fgcam.c runs them alone.
++//
++// The other engines look for the motion between two pictures in the pictures themselves. A 3D game knows it: every point of its scene is where the camera's matrix puts it, and the depth
++// buffer says which point each pixel shows. With both, a pixel of the one picture can be followed to its place in the other, and to the place it has halfway between them, however fast the
++// camera moves and however plain the wall it shows. What moves on its own (a character, another car) is still searched for.
++//
++//   - fgc_persp says whether sixteen floats of a vertex shader's uniform buffer are a camera's world to clip matrix; fgc_scan finds those in a buffer. No game is named: a perspective
++//     projection has a shape of its own (its x, y and w rows stand at right angles, its z row lies along w).
++//   - fgc_watch counts, over a frame's draws, which value a found place holds most: a screen split in two shows as two of them.
++//   - fgc_mid builds the camera halfway between two, fgc_pair the matrices the shaders need, in picture coordinates.
++//   - fgc_hud finds where in the frame the HUD starts, from how the last frame ended.
++//   - fgc_judge and fgc_step decide, picture by picture, whether the camera is used: the GPU counts over a grid of points whether the camera explains the change between the two pictures
++//     better than no motion does, and one that does not is never used, whatever the reason (another camera's matrix, a depth that is not the scene's, a cut).
++#ifndef DM_NVN_FGCAM_H
++#define DM_NVN_FGCAM_H
++#include <math.h>
++#include <stdint.h>
++#include <string.h>
++
++typedef struct { double m[4][4]; } fgc_m4;   // rows: out[i] = sum of m[i][j] * (x, y, z, 1)[j]
++
++static inline double fgc_dot3(const double *a, const double *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; }
++static inline fgc_m4 fgc_mul(const fgc_m4 *a, const fgc_m4 *b) { fgc_m4 o; for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double s = 0; for (int k = 0; k < 4; k++) s += a->m[i][k] * b->m[k][j]; o.m[i][j] = s; } return o; }
++static inline int fgc_inv(const fgc_m4 *a, fgc_m4 *o) {   // Gauss-Jordan with row pivots; 0 when there is no inverse
++    double w[4][8];
++    for (int i = 0; i < 4; i++) for (int j = 0; j < 8; j++) w[i][j] = j < 4 ? a->m[i][j] : i == j - 4;
++    for (int c = 0; c < 4; c++) {
++        int p = c; for (int i = c + 1; i < 4; i++) if (fabs(w[i][c]) > fabs(w[p][c])) p = i;
++        if (!(fabs(w[p][c]) > 1e-300)) return 0;
++        if (p != c) for (int j = 0; j < 8; j++) { double t = w[c][j]; w[c][j] = w[p][j]; w[p][j] = t; }
++        double q = 1 / w[c][c]; for (int j = 0; j < 8; j++) w[c][j] *= q;
++        for (int i = 0; i < 4; i++) if (i != c && w[i][c] != 0) { double f = w[i][c]; for (int j = 0; j < 8; j++) w[i][j] -= f * w[c][j]; }
++    }
++    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { o->m[i][j] = w[i][j + 4]; if (!isfinite(o->m[i][j])) return 0; }
++    return 1;
++}
++
++// ---------- The matrix ----------
++// Sixteen floats as a perspective world to clip matrix (cols: stored column by column). The x, y and w rows of one point along the camera's right, up and forward: at right angles, but for the
++// fraction of a pixel an antialiasing jitter moves them by. The z row lies along w (depth depends on the distance alone) and does not equal a multiple of it (a near plane). An orthographic
++// matrix (a shadow's, a menu's) has no w row, an object's own transform no such z row
++static inline int fgc_persp(const float v[16], int cols, fgc_m4 *o) {
++    fgc_m4 t; const double *x = t.m[0], *y = t.m[1], *z = t.m[2], *w = t.m[3];
++    const float *lw = cols ? NULL : v + 12;   // the w row first: nearly every other sixteen floats fail there
++    double w0 = cols ? v[3] : lw[0], w1 = cols ? v[7] : lw[1], w2 = cols ? v[11] : lw[2], ww = w0 * w0 + w1 * w1 + w2 * w2;
++    if (!(ww > 1e-8) || !(ww < 1e8)) return 0;
++    for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) { double f = cols ? v[4 * j + i] : v[4 * i + j]; if (!(fabs(f) < 1e8)) return 0; t.m[i][j] = f; }
++    double xx = fgc_dot3(x, x), yy = fgc_dot3(y, y), zz = fgc_dot3(z, z);
++    if (!(xx > 1e-8) || !(yy > 1e-8) || xx > yy * 4.5 || xx < yy * 0.06) return 0;   // from half as wide as high (a screen split in two) to four times as wide
++    if (fabs(fgc_dot3(x, y)) > 0.02 * sqrt(xx * yy) || fabs(fgc_dot3(y, w)) > 0.04 * sqrt(yy * ww) || fabs(fgc_dot3(x, w)) > 0.04 * sqrt(xx * ww)) return 0;
++    double a = fgc_dot3(z, w) / ww, b = z[3] - a * w[3];
++    if (zz > 1e-12 * ww && fabs(fgc_dot3(z, w)) < 0.999 * sqrt(zz * ww)) return 0;
++    if (!(fabs(a) < 10) || !(fabs(b) > 1e-7 * (1 + fabs(z[3]))) || xx > 400 * ww || xx < 0.0025 * ww) return 0;   // a view between 6 and 175 degrees wide
++    if (o) *o = t;
++    return 1;
++}
++
++// The position of the camera in the world (where x, y and w are all 0), its axes, and the projection between them and clip space
++typedef struct { double c[3], R[3][3], K[4][3], k[4]; } fgc_cam;
++static inline int fgc_split(const fgc_m4 *m, fgc_cam *o) {
++    const double *x = m->m[0], *y = m->m[1], *w = m->m[3]; double n = sqrt(fgc_dot3(w, w)); if (!(n > 0)) return 0;
++    double f[3], u[3], r[3]; for (int i = 0; i < 3; i++) f[i] = w[i] / n;
++    double d = fgc_dot3(y, f); for (int i = 0; i < 3; i++) u[i] = y[i] - d * f[i];
++    n = sqrt(fgc_dot3(u, u)); if (!(n > 0)) return 0;
++    for (int i = 0; i < 3; i++) u[i] /= n;
++    r[0] = u[1] * f[2] - u[2] * f[1]; r[1] = u[2] * f[0] - u[0] * f[2]; r[2] = u[0] * f[1] - u[1] * f[0];
++    fgc_m4 s = {{{x[0], x[1], x[2], 0}, {y[0], y[1], y[2], 0}, {w[0], w[1], w[2], 0}, {0, 0, 0, 1}}}, si; if (!fgc_inv(&s, &si)) return 0;
++    for (int i = 0; i < 3; i++) o->c[i] = -(si.m[i][0] * x[3] + si.m[i][1] * y[3] + si.m[i][2] * w[3]);
++    memcpy(o->R[0], r, sizeof r); memcpy(o->R[1], u, sizeof u); memcpy(o->R[2], f, sizeof f);
++    for (int i = 0; i < 4; i++) { for (int j = 0; j < 3; j++) o->K[i][j] = fgc_dot3(m->m[i], o->R[j]); o->k[i] = m->m[i][3] + fgc_dot3(m->m[i], o->c); }
++    return 1;
++}
++static inline fgc_m4 fgc_join(const fgc_cam *c) {
++    fgc_m4 o; for (int i = 0; i < 4; i++) { for (int j = 0; j < 3; j++) o.m[i][j] = c->K[i][0] * c->R[0][j] + c->K[i][1] * c->R[1][j] + c->K[i][2] * c->R[2][j]; o.m[i][3] = c->k[i] - fgc_dot3(o.m[i], c->c); }
++    return o;
++}
++static inline double fgc_turn(const fgc_cam *a, const fgc_cam *b) {   // the angle between the two, in radians
++    double t = 0; for (int i = 0; i < 3; i++) t += fgc_dot3(a->R[i], b->R[i]); t = (t - 1) / 2; return acos(t < -1 ? -1 : t > 1 ? 1 : t);
++}
++// The camera at t between a (0) and b (1): on the line between them, turned by the same part of the way about one axis
++static inline fgc_cam fgc_mid(const fgc_cam *a, const fgc_cam *b, double t) {
++    fgc_cam o; double d[3][3]; for (int i = 0; i < 3; i++) { o.c[i] = a->c[i] + (b->c[i] - a->c[i]) * t; for (int j = 0; j < 3; j++) d[i][j] = b->R[0][i] * a->R[0][j] + b->R[1][i] * a->R[1][j] + b->R[2][i] * a->R[2][j]; }   // world space: d turns a's axes into b's
++    double an = fgc_turn(a, b), q[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
++    if (an > 1e-9 && an < 3.1) {
++        double s = 2 * sin(an), x = (d[2][1] - d[1][2]) / s, y = (d[0][2] - d[2][0]) / s, z = (d[1][0] - d[0][1]) / s, S = sin(an * t), C = 1 - cos(an * t), X[3][3] = {{0, -z, y}, {z, 0, -x}, {-y, x, 0}};
++        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) q[i][j] += S * X[i][j] + C * (X[i][0] * X[0][j] + X[i][1] * X[1][j] + X[i][2] * X[2][j]);
++    }
++    for (int r = 0; r < 3; r++) for (int i = 0; i < 3; i++) o.R[r][i] = q[i][0] * a->R[r][0] + q[i][1] * a->R[r][1] + q[i][2] * a->R[r][2];
++    for (int i = 0; i < 4; i++) { o.k[i] = a->k[i] + (b->k[i] - a->k[i]) * t; for (int j = 0; j < 3; j++) o.K[i][j] = a->K[i][j] + (b->K[i][j] - a->K[i][j]) * t; }
++    return o;
++}
++
++// ---------- From clip space to the picture ----------
++// How the draws' clip space reaches the depth texture: the viewport's direction (ll: rows from the bottom, NVN's default window origin), its depth range, and the device's depth mode (zero: near
++// at 0, else at -w). flip: the picture shown is the other way up from the depth texture
++typedef struct { int ll, zero, flip; float dr[2]; } fgc_view;
++// Picture space: x and y 0 to 1 over the picture, from the top; z the stored depth, turned round where near is 0 so that a nearer surface always has more. A and B: z = A + B / distance
++static inline int fgc_picture(const fgc_m4 *m, const fgc_view *v, fgc_m4 *o, double *A, double *B, int *rev) {
++    fgc_m4 t; const double *w = m->m[3]; double ww = fgc_dot3(w, w), s = (v->ll != 0) != (v->flip != 0) ? 0.5 : -0.5, r0 = v->dr[0], r1 = (double)v->dr[1] - v->dr[0];
++    for (int j = 0; j < 4; j++) { t.m[0][j] = 0.5 * m->m[0][j] + 0.5 * w[j]; t.m[1][j] = s * m->m[1][j] + 0.5 * w[j]; double z = v->zero ? m->m[2][j] : 0.5 * m->m[2][j] + 0.5 * w[j]; t.m[2][j] = r0 * w[j] + r1 * z; t.m[3][j] = w[j]; }
++    double a = fgc_dot3(t.m[2], w) / ww, b = t.m[2][3] - a * w[3]; int r = b > 0; if (!(fabs(b) > 0)) return 0;
++    if (!r) { for (int j = 0; j < 4; j++) t.m[2][j] = t.m[3][j] - t.m[2][j]; a = 1 - a; b = -b; }
++    *o = t; if (A) *A = a; if (B) *B = b; if (rev) *rev = r;
++    return 1;
++}
++
++enum { FGC_REASONS = 12 };
++typedef enum {   // why a picture was made without the camera (FGC_OK: with it)
++    FGC_OK, FGC_NO_SCENE, FGC_NO_MATRIX, FGC_SEVERAL, FGC_NO_DEPTH, FGC_NO_HUDLESS, FGC_CUT, FGC_STILL, FGC_MISFIT, FGC_MENU, FGC_AGAIN, FGC_FIRST
++} fgc_why;
++static inline const char *fgc_why_text(int w) {
++    static const char *const t[FGC_REASONS] = {"camera", "no 3D scene", "no camera matrix found", "several cameras", "no depth to keep", "no picture without the HUD", "a cut", "a still camera", "the camera does not explain the picture",
++                                               "a picture that is mostly HUD", "waiting for steady pictures", "no picture before"};
++    return w >= 0 && w < FGC_REASONS ? t[w] : "?";
++}
++
++// What the shaders take (msl/fgcam.metal Pair): picture space of the present before (a), of this one (b) and of the wanted instant (m) into one another, column by column
++typedef struct { float a2m[16], b2m[16], m2a[16], m2b[16], a2b[16], b2a[16]; float t, zeps, zrel, zoff, lo, hi, elo, ehi; } fgc_pair;
++static inline void fgc_put(float o[16], const fgc_m4 *m) { for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) o[4 * c + r] = (float)m->m[r][c]; }
++// 0 (FGC_OK) and the matrices for two presents' cameras, or why there are none. w, h: the picture's size, for the jitter
++static inline int fgc_pair_make(const fgc_m4 *a, const fgc_view *va, const fgc_m4 *b, const fgc_view *vb, double t, double w, double h, fgc_pair *o) {
++    fgc_cam ca, cb; if (!fgc_split(a, &ca) || !fgc_split(b, &cb)) return FGC_NO_MATRIX;
++    if (fgc_turn(&ca, &cb) > 0.5) return FGC_CUT;   // 29 degrees in a frame of 30 a second
++    for (int i = 0; i < 2; i++) { double d = fabs(cb.K[i][i]) / fmax(fabs(ca.K[i][i]), 1e-12); if (d < 0.8 || d > 1.25) return FGC_CUT; }   // another lens
++    // Temporal antialiasing moves the projection by a part of a pixel, another one each frame, and takes it out again of the picture it makes. A shift that stays is the game's
++    for (int i = 0; i < 2; i++) { double n = ca.K[3][2], ja = ca.K[i][2] / n, jb = cb.K[i][2] / cb.K[3][2], lim = 5 / (i ? h : w); if (fabs(ja) < lim && fabs(jb) < lim) ca.K[i][2] = cb.K[i][2] = 0; }
++    double at[3]; memcpy(at, ca.c, sizeof at);   // about the first camera: a position far from the world's origin would cost the matrices their precision
++    for (int i = 0; i < 3; i++) { ca.c[i] -= at[i]; cb.c[i] -= at[i]; }
++    fgc_cam cm = fgc_mid(&ca, &cb, t); fgc_m4 ma = fgc_join(&ca), mb = fgc_join(&cb), mm = fgc_join(&cm), na, nb, nm, ia, ib, im; double A, B; int ra, rb, rm;
++    if (!fgc_picture(&ma, va, &na, NULL, NULL, &ra) || !fgc_picture(&mb, vb, &nb, &A, &B, &rb) || !fgc_picture(&mm, vb, &nm, NULL, NULL, &rm) || ra != rb || rb != rm) return FGC_NO_MATRIX;
++    if (!fgc_inv(&na, &ia) || !fgc_inv(&nb, &ib) || !fgc_inv(&nm, &im)) return FGC_NO_MATRIX;
++    fgc_m4 x; x = fgc_mul(&nm, &ia); fgc_put(o->a2m, &x); x = fgc_mul(&nm, &ib); fgc_put(o->b2m, &x); x = fgc_mul(&na, &im); fgc_put(o->m2a, &x); x = fgc_mul(&nb, &im); fgc_put(o->m2b, &x);
++    x = fgc_mul(&nb, &ia); fgc_put(o->a2b, &x); x = fgc_mul(&na, &ib); fgc_put(o->b2a, &x);
++    // Two depths are one surface's when their distances differ by at most zrel: z - A goes as 1 / distance. zeps: what the turned round depth is rounded to, and distances no game draws
++    o->t = (float)t; o->zrel = 0.04f; o->zoff = (float)-A; o->zeps = (float)fmax(B * 2e-7, rb ? 0 : 1.2e-7); o->lo = 0.02f; o->hi = 0.08f; o->elo = 0.01f; o->ehi = 0.05f;
++    return FGC_OK;
++}
++
++// ---------- Where the matrix is ----------
++enum { FGC_KEYS = 6, FGC_VALS = 6, FGC_SCAN = 1024 };   // places followed at a time, values of one counted a frame, bytes of a uniform buffer looked through
++typedef struct { uint16_t off; uint8_t slot, cols; } fgc_key;   // a vertex uniform buffer, a byte offset in it, and the way the matrix is stored
++typedef struct { float v[16]; uint32_t n; uint64_t depth; float vp[4]; } fgc_val;
++typedef struct { fgc_key k; fgc_val val[FGC_VALS]; int nval, last; uint32_t n, other; } fgc_watch;   // what one place held over a frame's draws
++static inline int fgc_key_same(fgc_key a, fgc_key b) { return a.off == b.off && a.slot == b.slot && a.cols == b.cols; }
++// Every camera matrix in the first bytes of a uniform buffer, added to the table with the draws that had it (hits). Returns how many it holds now
++static inline int fgc_scan(const uint8_t *p, size_t bytes, int slot, fgc_key *k, uint32_t *hits, int n, int max) {
++    if (bytes > FGC_SCAN) bytes = FGC_SCAN;
++    for (size_t o = 0; o + 64 <= bytes; o += 16) for (int c = 0; c < 2; c++) {
++        float v[16]; memcpy(v, p + o, sizeof v); fgc_m4 m; if (!fgc_persp(v, c, &m)) continue;
++        if (m.m[0][3] == 0 && m.m[1][3] == 0 && m.m[3][3] == 0 && (m.m[3][0] == 0) + (m.m[3][1] == 0) + (m.m[3][2] == 0) == 2) continue;   // the projection alone, without the view: it never moves
++        if (o + 80 <= bytes) { memcpy(v, p + o + 16, sizeof v); if (fgc_persp(v, c, NULL)) continue; }   // the last column of the matrix before and the first three of this one pass too when the camera looks along an axis (a game seen from the side): the right one is the later
++        fgc_key q = {(uint16_t)o, (uint8_t)slot, (uint8_t)c}; int i = 0; while (i < n && !fgc_key_same(k[i], q)) i++;
++        if (i == n) { if (n == max) continue; k[n] = q; hits[n++] = 0; }
++        hits[i]++;
++    }
++    return n;
++}
++typedef struct { fgc_key k; fgc_m4 m; } fgc_read;   // one reading of the camera: a place, and what it holds
++// Beside this frame's matrix many games keep others that explain the pictures nearly as well some of the time and must not be taken for it. The last frame's (for motion blur, or an antialiasing
++// over time) is as good while the camera keeps its speed: a place that holds what another one held the frame before, and not what it held itself. The one without the camera's position (the sky's,
++// or for positions counted from the camera) is as good while the camera only turns: it has no translation, and another one of this frame is the same with one.
++// r: this frame's reading; now: this frame's nn; before: the last frame's nb
++static inline int fgc_other(const fgc_read *r, const fgc_read *now, int nn, const fgc_read *before, int nb) {
++    int late = 0, bare = r->m.m[0][3] == 0 && r->m.m[1][3] == 0 && r->m.m[3][3] == 0;
++    for (int q = 0; q < nn && bare; q++) { const double (*x)[4] = r->m.m, (*y)[4] = now[q].m.m; int eq = 1; for (int j = 0; j < 3; j++) eq &= x[0][j] == y[0][j] && x[1][j] == y[1][j] && x[3][j] == y[3][j]; if (eq && (y[0][3] != 0 || y[1][3] != 0 || y[3][3] != 0)) return 1; }
++    for (int q = 0; q < nb; q++) { int eq = !memcmp(&r->m, &before[q].m, sizeof r->m); if (!fgc_key_same(r->k, before[q].k)) late |= eq; else if (eq) return 0; }
++    return late;
++}
++static inline void fgc_note(fgc_watch *w, const float v[16], uint64_t depth, const float vp[4]) {   // one draw: the value it has there, the depth target and the viewport it draws into
++    w->n++;
++    if (w->nval && w->val[w->last].depth == depth && !memcmp(w->val[w->last].v, v, 64) && !memcmp(w->val[w->last].vp, vp, 16)) { w->val[w->last].n++; return; }
++    for (int i = 0; i < w->nval; i++) if (w->val[i].depth == depth && !memcmp(w->val[i].v, v, 64) && !memcmp(w->val[i].vp, vp, 16)) { w->val[i].n++; w->last = i; return; }
++    if (w->nval == FGC_VALS) { w->other++; return; }
++    fgc_val *q = &w->val[w->last = w->nval++]; memcpy(q->v, v, 64); memcpy(q->vp, vp, 16); q->n = 1; q->depth = depth;
++}
++// The frame's camera: the value most draws had. several: another one, that stands elsewhere or looks another way, drew at least a sixth as much into the same depth (a split screen).
++// The same camera with another lens is a weapon in the hand. Returns -1 when no value stands out: a matrix for each object, of no use here.
++// last: the cameras of the frame before (nl). Shaders lay their uniforms out each in its own way, and where one has this frame's matrix another can have the last frame's: a value that was the
++// camera a frame ago, beside another one of enough draws, is neither this frame's camera nor a second one
++static inline int fgc_main(const fgc_watch *w, const fgc_read *last, int nl, int *several) {
++    fgc_m4 m[FGC_VALS]; int ok[FGC_VALS], old[FGC_VALS], b = -1, fresh = 0; uint32_t n = w->n, most = 0; *several = 0;
++    for (int i = 0; i < w->nval; i++) { ok[i] = fgc_persp(w->val[i].v, w->k.cols, &m[i]); old[i] = 0; for (int q = 0; ok[i] && q < nl; q++) old[i] |= !memcmp(&m[i], &last[q].m, sizeof m[i]); if (w->val[i].n > most) most = w->val[i].n; }
++    for (int i = 0; i < w->nval; i++) fresh |= ok[i] && !old[i] && w->val[i].n * 6 >= most;
++    for (int i = 0; i < w->nval; i++) if (fresh && old[i]) n -= w->val[i].n; else if (b < 0 || w->val[i].n > w->val[b].n) b = i;
++    fgc_cam c, d; if (b < 0 || w->val[b].n * 3 < n || !ok[b] || !fgc_split(&m[b], &c)) return -1;
++    for (int i = 0; i < w->nval; i++) {
++        const fgc_val *q = &w->val[i]; if (i == b || (fresh && old[i]) || q->depth != w->val[b].depth || q->n * 6 < w->val[b].n) continue;
++        if (memcmp(q->vp, w->val[b].vp, 16)) { *several = 1; continue; }
++        if (!ok[i] || !fgc_split(&m[i], &d)) continue;
++        double s = 0; for (int j = 0; j < 3; j++) s += (c.c[j] - d.c[j]) * (c.c[j] - d.c[j]);
++        if (fgc_turn(&c, &d) > 0.02 || sqrt(s) > 0.02 * (1 + sqrt(fgc_dot3(c.c, c.c)))) *several = 1;
++    }
++    return b;
++}
++
++// ---------- The picture without the HUD ----------
++// A game draws its finished scene into the window's texture with one draw over all of it (the tone map, an antialiasing pass, an enlargement) or draws the scene there itself, then the HUD on
++// top: those are the runs of draws that are not the scene's, after one that is. The picture before the last run is the one without the HUD. Which run is the last is only known at the end of
++// the frame, so it is taken from the frame before; a frame that turns out to end otherwise has no such picture
++typedef struct { int draws, bases, in, runs, cut, want; } fgc_hud;   // of this frame: draws into the window, the scene's among them, whether a run is open, runs so far, the run before which the picture was kept; want: the run to keep it before
++enum { FGC_HUD_NONE, FGC_HUD_KEPT, FGC_HUD_FREE };   // at the frame's end: no picture without the HUD, the one kept, the window's own (nothing was drawn over the scene)
++static inline int fgc_hud_draw(fgc_hud *h, int scene) {   // 1: keep the picture now, before this draw
++    h->draws++;
++    if (scene) { h->bases++; h->in = 0; return 0; }
++    if (h->in) return 0;
++    h->in = 1; if (++h->runs != h->want || !h->bases) return 0;
++    h->cut = h->runs; return 1;
++}
++static inline int fgc_hud_end(fgc_hud *h) {
++    int last = h->in ? h->runs : 0, r = !h->bases ? FGC_HUD_NONE : !last ? FGC_HUD_FREE : h->cut == last ? FGC_HUD_KEPT : FGC_HUD_NONE;
++    *h = (fgc_hud){.want = last}; return r;
++}
++
++// ---------- Whether the camera is used ----------
++// What the GPU counted over the grid (msl/fgcam.metal fgc_score): points whose surface is seen in both pictures, points where the depths disagree, the difference between the two pictures along
++// the camera's motion and at the same place (in 1/16 of a level of 255), how far the camera moves the points (1/16 pixel), and at how many points the one or the other fits clearly better
++typedef struct { uint32_t seen, hidden, cam, same, moved, win, lose, hud; } fgc_tally;
++enum { FGC_GX = 160, FGC_GY = 90 };
++static inline double fgc_moved(const fgc_tally *t) { return t->seen ? t->moved / 16.0 / t->seen : 0; }
++// Most of the picture is what the game draws over its scene: a full screen menu, a title picture with the scene still running unseen behind it. The pictures as shown are the ones to look at then
++static inline int fgc_covered(uint32_t hud, int was) { return hud * 10 > FGC_GX * FGC_GY * (was ? 5u : 6u); }
++// on: the camera made the last picture. It is kept a little more easily than it is taken, so that a scene near a limit does not go to and fro
++static inline int fgc_judge(const fgc_tally *t, int on) {
++    const uint32_t all = FGC_GX * FGC_GY;
++    if (t->seen * 100 < all * (on ? 25u : 35u)) return FGC_MISFIT;
++    if (fgc_moved(t) < (on ? 0.25 : 0.5)) return FGC_STILL;
++    if (t->cam < t->same * (on ? 0.95 : 0.85) && t->win * 10 >= t->lose * (on ? 14u : 20u)) return FGC_OK;
++    if (t->cam + t->same < all) return FGC_STILL;   // two plain pictures: nothing to tell by, and nothing to gain
++    return FGC_MISFIT;
++}
++// Of several ways to read the camera (another place in the uniforms, the picture the other way up), the one that explains the change best, or -1
++static inline int fgc_best(const fgc_tally *t, int n) {
++    int b = -1; double q = 0;
++    for (int i = 0; i < n; i++) if (fgc_judge(&t[i], 0) == FGC_OK) { double s = (double)t[i].cam / (t[i].same + 1.0) - 0.2 * t[i].seen / (FGC_GX * FGC_GY); if (b < 0 || s < q) { b = i; q = s; } }
++    return b;
++}
++// A reading that explains a good part of the change is the camera's for good; one that only does better than nothing is used for that picture, and the others are still looked at with the next
++static inline int fgc_sure(const fgc_tally *t) { return t->cam < t->same * 0.65 && t->win >= t->lose * 4; }
++// The camera and the search take turns only on long terms: after a picture the camera cannot make, it comes back when `need` good ones have followed one another, and one that leaves again
++// soon after must wait twice as long each time. A cut, a menu and a camera that stops are the game's own doing and cost no more than the first four pictures: there nobody sees the turn (a camera
++// that stops: the two ways make the same picture then), and a game seen from the side stops and starts every few seconds
++enum { FGC_NEED = 4, FGC_NEED_MAX = 120, FGC_SETTLED = 300 };
++typedef struct { int on, good, need, held; uint32_t turns; } fgc_state;   // held: pictures since the last turn
++static inline int fgc_step(fgc_state *s, int why) {   // -> the reason that counts for this picture: FGC_OK when the camera makes it
++    if (!s->need) s->need = FGC_NEED;
++    if (s->held < 1 << 20) s->held++;
++    if (why != FGC_OK) {
++        if (s->on) { s->on = 0; s->turns++; if (why == FGC_CUT || why == FGC_STILL || why == FGC_MENU) s->need = FGC_NEED; else s->need = s->held < FGC_SETTLED ? (2 * s->need > FGC_NEED_MAX ? FGC_NEED_MAX : 2 * s->need) : FGC_NEED; s->held = 0; }
++        s->good = 0; return why;
++    }
++    if (s->on) { if (s->held >= FGC_SETTLED) s->need = FGC_NEED; return FGC_OK; }
++    if (++s->good < s->need) return FGC_AGAIN;
++    s->on = 1; s->turns++; s->held = 0; return FGC_OK;
++}
++#endif
+diff --git a/dm/gfx/nvn/nvn_fgcam.inc b/dm/gfx/nvn/nvn_fgcam.inc
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_fgcam.inc
+@@ -0,0 +1,366 @@
++// ---------- Frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera, engine-patches-next/0800) ----------
++// The Metal side of nvn_fgcam.h, which says what it is for; the shaders are msl/fgcam.metal. The sessions, the queues, the order of the presents and every rule about lateness stay nvn_fga.inc's:
++// this engine is its `auto` (the media engine's motion search where it starts, else the GPU's), whose pictures the camera makes where it can.
++//
++//   - fgc_draw, before each draw of a target of the window's order of size (the replay thread): the camera's matrix in the draw's vertex uniforms, the depth target it draws into, and where in the
++//     window's own draws the HUD begins. Once the place of the matrix is known only its 64 bytes are looked at, and only when the binding changed.
++//   - the picture without the HUD: a copy of the window's texture before the HUD's first draw (fgc_keep: the pass is cut there), or, for a game that puts a HUD drawn into a texture of its own over
++//     the scene in its last draw, that draw made once more with the texture replaced by the colour it was cleared to (fgc_hide, fgc_hidden). A HUD drawn over the scene in another texture, which the
++//     last draw then takes: a copy of that texture before the HUD (fgc_keep_mix) in its place.
++//   - fgc_frame, as the present is replayed: what the frame gave. fgc_slot, in the snapshot's command buffer: both kept in the ring slot, the depth at about a quarter of its pixels.
++//   - fgc_make, on nvn_fga.inc's queue once the search has its vectors: the GPU counts whether the camera explains the two pictures (fgc_score), the rules decide (fgc_judge, fgc_step), and the
++//     picture is drawn with the camera or with the search's vectors alone, in both cases from the pictures without the HUD, so that going from one to the other shows nowhere but in the motion.
++//
++// Included by nvn_fga.inc, behind its sessions. With any other engine g_fgc_watch stays 0 and nothing here runs: the frame's passes, copies and draws are those of an engine without it.
++#include "nvn_fgcam.h"
++enum { FGC_RTS = 32, FGC_WINS = 4, FGC_HYPS = 12, FGC_DEPTHS = 4, FGC_LOOKS = 24 };   // targets followed a frame; textures the game presents; readings tried at a time; depth targets; draws searched a frame
++typedef struct { const void *pool; int64_t off; uint32_t w, h; int draws, scene, over, fx, clear; float cc[4]; fgc_hud hud; } fgc_rt;   // a colour target of this frame: draws with a depth test, blended ones without, ones that sample a target of this frame; the colour it was cleared to; its own scene and HUD (fgc_hud)
++// The window's draw (its number among the scene's) and the fragment texture slot that bring the HUD. on 1: a texture that holds nothing else, cleared to cc; 2: the scene's picture with the HUD
++// drawn into it (pool, off), whose own HUD starts at its run `want`
++typedef struct { int on, base, reg, want; uint32_t w, h; float cc[4]; const void *pool; int64_t off; } fgc_comp;
++typedef struct { int why, n, pic; fgc_read r[FGC_KEYS]; fgc_view view; uint64_t ser; float rect[4]; int saved, lock; } fgc_rec;   // what a frame gave. pic: FGC_HUD_*; saved: its depth is already in g_fgc.kept_z
++static struct {   // the replay thread's
++    const void *win_pool[FGC_WINS]; int64_t win_off[FGC_WINS]; uint32_t ww, wh; int win_at;
++    fgc_key found[FGC_KEYS]; uint32_t hits[FGC_KEYS]; int nkey, looks, nfound; uint32_t lock; int gone;   // found, hits: the last look's; w: the places followed
++    fgc_watch w[FGC_KEYS]; uint64_t u_addr[FGC_KEYS], u_sub[FGC_KEYS], u_dser[FGC_KEYS]; int u_upd[FGC_KEYS];
++    fgc_rt rt[FGC_RTS]; int nrt; fgc_hud hud; fgc_comp comp, cand; int hid, kept, kept_mix, live, scene;
++    struct { uint64_t ser; const void *pool; int64_t off; fgc_view view; } z[FGC_DEPTHS]; int nz;   // the depth targets the camera's draws used, and how those reach them
++    uint64_t dser, saved; const void *dpool; int64_t doff;   // the scene's depth target
++    __strong id<MTLTexture> kept_pic, kept_z, blank, mix;   // mix: the texture that is to hold scene and HUD, before its HUD
++    float blank_cc[4]; fgc_rec next; uint64_t frames; fgc_read last[FGC_KEYS]; int nlast;   // last: the cameras of the frame before
++} g_fgc;
++static struct { __strong id<MTLTexture> clean, depth, pic; fgc_rec r; uint64_t seq; int flip, rev; } g_fgc_s[SNAP_MAX];   // beside each snapshot: its picture without the HUD (pic: that, or the snapshot itself), its depth and its camera
++static _Atomic int g_fgc_menu;                      // the HUD covers the scene (fgc_covered): the search makes the pictures as they are shown, the job queue looks whether that has ended
++static _Atomic uint32_t g_fgc_lock;                 // the reading that has proved right (FGC_L), 0: none yet; written by the job queue
++#define FGC_L(k, flip) (0x80000000u | (uint32_t)(k).off | (uint32_t)(k).slot << 16 | (uint32_t)(k).cols << 24 | (uint32_t)(flip) << 25)
++static id<MTLComputePipelineState> g_fgc_ps[9]; static id<MTL4ArgumentTable> g_fgc_args[2]; static id<MTLBuffer> g_fgc_par[SNAP_MAX + 4]; static int g_fgc_ok = -1;
++enum { FGC_P_DEPTH, FGC_P_DEPTH_MS, FGC_P_SCORE, FGC_P_CLEAR, FGC_P_SPLAT, FGC_P_CLOSE, FGC_P_FILL, FGC_P_WARP, FGC_P_BLOCKS };
++typedef struct { float rect[4], scale, bias; uint32_t flip, wide; } fgc_zin;   // msl/fgcam.metal Depth
++typedef struct { uint32_t flip_a, flip_b, n, pad; float size[2], pad2[2]; } fgc_sin;   // Score
++
++static int fgc_init(void) {
++    if (g_fgc_ok >= 0) return g_fgc_ok;
++    static const char *const fn[9] = {"fgc_depth", "fgc_depth_ms", "fgc_score", "fgc_clear", "fgc_splat", "fgc_close", "fgc_fill", "fgc_warp", "fgc_blocks"}; NSError *e = nil; id<MTLLibrary> lib = host_lib("fgcam", &e); int ok = lib != nil;
++    for (int i = 0; i < 9 && ok; i++) { id<MTLFunction> f = [lib newFunctionWithName:@(fn[i])]; g_fgc_ps[i] = f ? [g_dev newComputePipelineStateWithFunction:f error:&e] : nil; ok = g_fgc_ps[i] != nil; }
++    MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new]; d.maxTextureBindCount = 2; d.maxBufferBindCount = 1;
++    for (int i = 0; i < 2 && ok; i++) { g_fgc_args[i] = [g_dev newArgumentTableWithDescriptor:d error:&e]; ok = g_fgc_args[i] != nil; }
++    for (int i = 0; i < SNAP_MAX + 4 && ok; i++) { g_fgc_par[i] = [g_dev newBufferWithLength:sizeof(fgc_zin) options:MTLResourceStorageModeShared]; ok = g_fgc_par[i] != nil; if (ok) snap_res_add(g_fgc_par[i]); }
++    if (!ok) MLOG("[RED] frame generation: the camera's shaders cannot be made (%s): the motion search makes the pictures", e.localizedDescription.UTF8String);
++    return g_fgc_ok = ok;
++}
++
++// ---------- The frame's draws (the replay thread) ----------
++static inline int fgc_big(uint32_t w, uint32_t h) { return w * 3 >= g_fgc.ww && h * 3 >= g_fgc.wh; }
++static int fgc_mem(uint64_t a, void *out, size_t n) {   // guest memory as the draw will read it; 0 when only the GPU knows
++    if (!nvn_host_readable(a, n)) return 0;
++    if (g_nubd && ubd_hits(a, a + n)) { if (!ubd_covers(a, a + n)) return 0; ubd_read(a, n, out); return 1; }   // an inline update deferred in this pass
++    if (pend_hits(a, n)) { uint64_t g; const uint8_t *c; if (!ubp_get(a, a + n, &g, &c)) return 0; ubc_wait(g_ubp_ready); memcpy(out, c, n); return 1; }   // an inline update queued in this submission
++    // Memory still holds the bytes from before an inline update of a submission the GPU has not finished
++    const uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire); if (gw_live_in(g_gwx, GW_BITS, a, a + n) || hw_live(a, a + n)) return 0;
++    memcpy(out, (const void *)(uintptr_t)a, n); um_overlay(a, a + n, out, done); return 1;
++}
++static void fgc_follow(const fgc_key *k, const uint32_t *hits, int n, uint32_t least) {   // the places to watch from now on
++    int m = 0; for (int i = 0; i < n && m < FGC_KEYS; i++) if (hits[i] >= least) { g_fgc.w[m] = (fgc_watch){.k = k[i]}; g_fgc.u_addr[m] = 0; m++; }
++    g_fgc.nkey = m;
++}
++static void fgc_search_draw(void) {   // a scene's draw while no place has proved right: every camera matrix its uniforms hold
++    g_fgc.looks++; uint8_t b[FGC_SCAN];
++    for (int s = 0; s < 14; s++) { const p_bind_buf *u = &S.ubo[0][s]; uint64_t n = MIN(u->size, FGC_SCAN) & ~15ull; if (!u->addr || n < 64 || !fgc_mem(u->addr, b, (size_t)n)) continue;
++        g_fgc.nfound = fgc_scan(b, (size_t)n, s, g_fgc.found, g_fgc.hits, g_fgc.nfound, FGC_KEYS); }
++}
++static void fgc_depth_note(const tex_t *d) {
++    int i = 0; while (i < g_fgc.nz && g_fgc.z[i].ser != d->serial) i++;
++    if (i == FGC_DEPTHS) return;
++    if (i == g_fgc.nz) { g_fgc.z[i].ser = d->serial; g_fgc.z[i].pool = d->pool; g_fgc.z[i].off = d->off; g_fgc.nz++; }
++    g_fgc.z[i].view = (fgc_view){.ll = vp_origin_ll(), .zero = atomic_load(&g_depth_zero), .dr = {S.dr[0], S.dr[1]}};
++}
++static inline int fgc_most(const fgc_watch *w) { for (int i = 0; i < w->nval; i++) if (w->val[i].n > w->val[w->last].n) return 0; return 1; }   // the last draw had the camera most draws of the frame had so far
++static inline int fgc_updates(void) { return g_npend + (g_nubd << 20); }   // moves with every inline update: some games write each frame's camera over the last one's in the middle of the frame, at one address (Asterix & Obelix: Mission Babylon)
++static int fgc_scene(void) {   // a draw with a depth test into a colour target of the window's order of size: 1 when it has the scene's camera (a HUD can have one of its own)
++    int hit = 0; const int upd = fgc_updates(); const uint64_t ds = R.rt.depth->serial; g_fgc.scene++;
++    for (int i = 0; i < g_fgc.nkey; i++) {
++        fgc_watch *w = &g_fgc.w[i]; const p_bind_buf *u = &S.ubo[0][w->k.slot];
++        if (!u->addr || u->size < (uint64_t)w->k.off + 64) continue;
++        if (u->addr == g_fgc.u_addr[i] && g_fgc.u_sub[i] == g_sub_serial && g_fgc.u_upd[i] == upd && g_fgc.u_dser[i] == ds && w->nval && !memcmp(w->val[w->last].vp, S.vp[0], 16)) { w->n++; w->val[w->last].n++; hit |= fgc_most(w); continue; }   // the binding of the draw before
++        float v[20]; const int next = u->size >= (uint64_t)w->k.off + 80; if (!fgc_mem(u->addr + w->k.off, v, next ? 80 : 64) || !fgc_persp(v, w->k.cols, NULL) || (next && fgc_persp(v + 4, w->k.cols, NULL))) continue;   // the last: fgc_scan's rule, for a shader whose matrix stands one column further
++        fgc_note(w, v, ds, S.vp[0]); fgc_depth_note(R.rt.depth); hit |= fgc_most(w); g_fgc.u_addr[i] = u->addr; g_fgc.u_sub[i] = g_sub_serial; g_fgc.u_upd[i] = upd; g_fgc.u_dser[i] = ds;
++    }
++    if (!g_fgc.lock && g_fgc.looks < FGC_LOOKS && !(g_fgc.frames & 7) && !(g_fgc.scene & 15)) fgc_search_draw();   // one draw in sixteen of one frame in eight
++    return hit;
++}
++static fgc_rt *fgc_target(const tex_t *t) {   // t's entry among the frame's targets, NULL when the table is full
++    static int last; if (last < g_fgc.nrt && g_fgc.rt[last].pool == t->pool && g_fgc.rt[last].off == t->off) return &g_fgc.rt[last];
++    for (int i = 0; i < g_fgc.nrt; i++) if (g_fgc.rt[i].pool == t->pool && g_fgc.rt[i].off == t->off) return &g_fgc.rt[last = i];
++    if (g_fgc.nrt == FGC_RTS) return NULL;
++    last = g_fgc.nrt;
++    fgc_rt *r = &g_fgc.rt[g_fgc.nrt++]; *r = (fgc_rt){.pool = t->pool, .off = t->off, .w = t->d.width, .h = t->d.height, .clear = R.clear_c[0] != 0};
++    if (r->clear) { r->cc[0] = (float)R.cc[0].red; r->cc[1] = (float)R.cc[0].green; r->cc[2] = (float)R.cc[0].blue; r->cc[3] = (float)R.cc[0].alpha; }
++    return r;
++}
++static int fgc_samples(__unsafe_unretained NvProg *pr, const fgc_rt *own, fgc_rt **at, int *reg, int max) {   // the frame's own targets the draw's pixel shader samples through a slot
++    __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil; int n = 0; if (!fs) return 0;
++    os_unfair_lock_lock(&g_rmu);
++    for (int i = 0; i < fs->rf.nb && n < max; i++) { const nvn_rbind *b = &fs->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
++        int tid = bound_tex_id(bound_tex(1, b->reg)); if (tid < 0 || tid >= g_ntreg || !g_treg[tid].ok || g_treg[tid].gone) continue;
++        const tex_t *t = &g_treg[tid].t; if (!fgc_big(t->d.width, t->d.height)) continue;
++        for (int k = 0; k < g_fgc.nrt; k++) if (g_fgc.rt[k].pool == t->pool && g_fgc.rt[k].off == t->off && &g_fgc.rt[k] != own) { at[n] = &g_fgc.rt[k]; reg[n++] = b->reg; break; } }
++    os_unfair_lock_unlock(&g_rmu); return n;
++}
++static int fgc_window(const tex_t *t) { for (int i = 0; i < FGC_WINS; i++) if (g_fgc.win_pool[i] == t->pool && g_fgc.win_off[i] == t->off && t->pool) return 1; return 0; }
++// A host texture like t for this file's own copies; the one it replaces leaves with the snapshots that may still read it
++static id<MTLTexture> fgc_tex(id<MTLTexture> old, MTLPixelFormat f, NSUInteger w, NSUInteger h, MTLTextureUsage u) {
++    if (old && old.width == w && old.height == h && old.pixelFormat == f && (old.usage & u) == u) return old;
++    if (old) fgw_retire([NSMutableArray arrayWithObject:old]);
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:MAX(w, 1ul) height:MAX(h, 1ul) mipmapped:NO]; d.storageMode = MTLStorageModePrivate; d.usage = u;
++    id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; if (t) snap_res_add(t); return t;
++}
++static void fgc_keep(const tex_t *win) {   // the window's picture as it is now, behind the draws so far: the open pass is cut
++    id<MTLTexture> src = present_raw_src(tex_mtl_replay(win)); if (!src || src.textureType != MTLTextureType2D || src.sampleCount != 1 || !fg_write_fmt(src.pixelFormat)) return;
++    g_fgc.kept_pic = fgc_tex(g_fgc.kept_pic, src.pixelFormat, src.width, src.height, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget); if (!g_fgc.kept_pic) return;
++    rp_flush(); id<MTL4ComputeCommandEncoder> bl = blit(); enc_b_copy_texture(bl, src, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(src.width, src.height, 1), g_fgc.kept_pic, 0, 0, MTLOriginMake(0, 0, 0));
++    g_fgc.kept = 1;
++}
++static void fgc_keep_mix(const tex_t *t) {   // the same for the texture the HUD is drawn into before the window's last draw takes it
++    id<MTLTexture> src = tex_mtl_replay(t); if (!src || src.textureType != MTLTextureType2D || src.sampleCount != 1) return;
++    g_fgc.mix = fgc_tex(g_fgc.mix, src.pixelFormat, src.width, src.height, MTLTextureUsageShaderRead); if (!g_fgc.mix) return;
++    rp_flush(); id<MTL4ComputeCommandEncoder> bl = blit(); enc_b_copy_texture(bl, src, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(src.width, src.height, 1), g_fgc.mix, 0, 0, MTLOriginMake(0, 0, 0)); g_fgc.kept_mix = 1;
++}
++static void fgc_hide(void) {   // draw_body, for the draw that brings the HUD: its texture reads as the colour the game cleared it to, or as it was before the HUD
++    int tid = bound_tex_id(bound_tex(1, g_fgc.comp.reg)); void *tv = NULL; os_unfair_lock_lock(&g_rmu); if (tid >= 0) tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv, use = g_fgc.mix; os_unfair_lock_unlock(&g_rmu);
++    if (!t || g_fb_n >= 4) { g_fgc.hid = -1; return; }
++    if (g_fgc.comp.on == 1) {
++        if (!g_fgc.blank || memcmp(g_fgc.blank_cc, g_fgc.comp.cc, sizeof g_fgc.blank_cc)) {
++            MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:1 height:1 mipmapped:NO]; d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
++            id<MTLTexture> b = [g_dev newTextureWithDescriptor:d]; if (!b) { g_fgc.hid = -1; return; }
++            [b replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:g_fgc.comp.cc bytesPerRow:16]; memcpy(g_fgc.blank_cc, g_fgc.comp.cc, sizeof g_fgc.blank_cc);
++            if (g_fgc.blank) defer_obj_release(g_fgc.blank); g_fgc.blank = b; res_add(b); }
++        use = g_fgc.blank;
++    } else if (!use || use.pixelFormat != (t.parentTexture ? t.parentTexture : t).pixelFormat) { g_fgc.hid = -1; return; }
++    if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
++    g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = 0xff; g_fb_n++;
++    g_fb_seq = g_draw_seq; args_dirty_all(); g_fb_rebind = 1;
++}
++static void fgc_hidden(void) { if (g_fgc.hid == 1 && R.rt.color[0]) fgc_keep(R.rt.color[0]); }   // the draw without its HUD is made: its picture, then the draw as the game wants it goes over all of it
++// Before a draw. 1: make it once without the HUD's texture first (g_fgc_hide)
++static int fgc_draw(const p_draw *dw, const p_draw_idx *di) {
++    const tex_t *c0 = R.has_rt && R.rt.n > 0 ? R.rt.color[0] : NULL; if (!c0 || S.rast_discard || !fgc_big(c0->d.width, c0->d.height)) return 0;
++    const int dt = R.rt.depth && S.ds.dt && (S.ds.dw || S.ds.df != NVN_DEPTH_FUNC_ALWAYS), cam = dt && fgc_scene(), win = fgc_window(c0); fgc_rt *own = fgc_target(c0); if (!own) return 0;
++    const uint64_t ind = dw ? dw->ind : di->ind; const int blend = S.color.blend_en & 1, n = ind ? 1 << 20 : dw ? dw->count : di->count; own->draws++; if (dt) own->scene++; else if (blend) own->over++;
++    fgc_rt *at[8]; int reg[8], k = !dt && n <= 6 ? fgc_samples(S.prog ? PROG_GET(S.prog) : nil, own, at, reg, 8) : 0; if (k) own->fx++;
++    // The scene's: drawn with its camera, or one draw over all of the target that is not blended with what is there and takes the frame's own targets
++    fgc_hud *h = win ? &g_fgc.hud : &own->hud; const fgc_comp *cp = &g_fgc.comp; const int mix = !win && cp->on == 2 && cp->pool == c0->pool && cp->off == c0->off; if (mix) h->want = cp->want;
++    if (!(dt && (cam || S.ds.dw)) && !(!blend && !dt && n <= 6 && (k || !h->draws)) && !(blend && n == 3 && k)) {
++        if (fgc_hud_draw(h, 0) && g_fgc.live) { if (mix) fgc_keep_mix(c0); else if (win && !g_fgc.hid) fgc_keep(c0); }
++        return 0; }
++    fgc_hud_draw(h, 1); if (!win) return 0;
++    g_fgc.cand.on = 0;
++    for (int i = 0; i < k && !g_fgc.cand.on; i++) {
++        const fgc_rt *t = at[i]; fgc_comp c = {.base = h->bases, .reg = reg[i], .w = t->w, .h = t->h, .want = t->hud.runs, .pool = t->pool, .off = t->off}; memcpy(c.cc, t->cc, sizeof c.cc);
++        if (k > 1 && t->clear && !t->scene && t->draws && t->over * 10 >= t->draws * 9 && t->fx * 4 <= t->draws) c.on = 1;   // cleared, and nothing but blended things without a depth test since, none of them made of the frame's other targets: a HUD
++        else if (t->hud.bases && t->hud.in) c.on = 2;   // the scene, and something over it since
++        if (c.on) g_fgc.cand = c; }
++    if (!cp->on || cp->base != h->bases || dt || n > 6 || ind || !g_fgc.live) return 0;
++    if (cp->on == 2) { int ok = 0; for (int i = 0; i < k; i++) ok |= reg[i] == cp->reg && at[i]->pool == cp->pool && at[i]->off == cp->off && at[i]->hud.in && at[i]->hud.cut == at[i]->hud.runs; if (!ok || !g_fgc.kept_mix) return 0; }
++    else { int tid = bound_tex_id(bound_tex(1, cp->reg)), same = 0; os_unfair_lock_lock(&g_rmu); if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok) same = g_treg[tid].t.d.width == (int)cp->w && g_treg[tid].t.d.height == (int)cp->h; os_unfair_lock_unlock(&g_rmu); if (!same) return 0; }
++    g_fgc.hid = 1; return 1;
++}
++
++// ---------- The depth ----------
++static int fgc_keeps(const tex_t *t) { return t && g_fgc.dpool && ((t->pool == g_fgc.dpool && t->off == g_fgc.doff) || t->serial == g_fgc.dser); }   // 0543, 0611: the scene's depth is read after the frame
++static int fgc_depth_ok(id<MTLTexture> t) { MTLPixelFormat f = t.pixelFormat; return t && (f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatDepth16Unorm) && (t.textureType == MTLTextureType2D || t.textureType == MTLTextureType2DMultisample) && t.storageMode != MTLStorageModeMemoryless && (t.usage & MTLTextureUsageShaderRead); }
++static id<MTLTexture> fgc_depth_tex(id<MTLTexture> old, id<MTLTexture> src, const float rect[4], int *wide) {   // about half as wide and high as the scene is drawn, and as it is shown
++    *wide = src.sampleCount == 2 && src.width * rect[2] * 1.3 < src.height * rect[3] * (double)g_fgc.ww / g_fgc.wh;   // two samples side by side: a scene drawn at half its width
++    double w = src.width * rect[2] * (*wide ? 2 : 1), h = src.height * rect[3]; NSUInteger qw = (NSUInteger)lround(MIN(w, (double)g_fgc.ww) / 2), qh = (NSUInteger)lround(MIN(h, (double)g_fgc.wh) / 2);
++    return fgc_tex(old, MTLPixelFormatR32Float, MAX(qw, 16ul), MAX(qh, 16ul), MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
++}
++static void fgc_depth_encode(id<MTL4CommandBuffer> cb, id<MTL4ArgumentTable> at, id<MTLBuffer> par, id<MTLTexture> src, id<MTLTexture> dst, const fgc_zin *z) {
++    memcpy(par.contents, z, sizeof *z); id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
++    [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:resource_vis()];
++    [ce setComputePipelineState:g_fgc_ps[src.sampleCount > 1 ? FGC_P_DEPTH_MS : FGC_P_DEPTH]]; [at setTexture:src.gpuResourceID atIndex:0]; [at setTexture:dst.gpuResourceID atIndex:1]; [at setAddress:par.gpuAddress atIndex:0]; [ce setArgumentTable:at];
++    [ce dispatchThreads:MTLSizeMake(dst.width, dst.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
++    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()]; [ce endEncoding];
++}
++static void fgc_rect(const float vp[4], id<MTLTexture> t, float r[4]) { r[0] = vp[0] / t.width; r[1] = vp[1] / t.height; r[2] = vp[2] / t.width; r[3] = vp[3] / t.height; if (!(r[2] > 0) || !(r[3] > 0) || r[0] < 0 || r[1] < 0 || r[0] + r[2] > 1.01f || r[1] + r[3] > 1.01f) { r[0] = r[1] = 0; r[2] = r[3] = 1; } }
++static int fgc_rev(const fgc_m4 *m, const fgc_view *v) { fgc_m4 o; int r = 1; return fgc_picture(m, v, &o, NULL, NULL, &r) ? r : -1; }
++static int fgc_rev_most(const fgc_rec *r) { int up = 0, n = 0; for (int i = 0; i < r->n; i++) { int v = fgc_rev(&r->r[i].m, &r->view); if (v >= 0) { n++; up += v; } } return n ? 2 * up >= n : -1; }   // whether near has more, as most readings have it
++// The game clears a depth target in the middle of its frame (OP_CLEAR_DS, before it is recorded): the scene's is kept first
++static void fgc_depth_gone(void) {
++    const tex_t *d = R.rt.depth; if (!d || !g_fgc.live || !g_fgc.nkey || !fgc_init() || g_fgc.saved == d->serial) return;
++    const fgc_watch *w = &g_fgc.w[0]; int b = -1; for (int i = 0; i < w->nval; i++) if (w->val[i].depth == d->serial && (b < 0 || w->val[i].n > w->val[b].n)) b = i;
++    if (b < 0 || w->val[b].n < 24 || !g_cb) return;
++    id<MTLTexture> src = own_tex_live(d->serial) ? tex_get(d->serial) : nil; fgc_m4 m; if (!fgc_depth_ok(src) || !fgc_persp(w->val[b].v, w->k.cols, &m)) return;
++    fgc_view v = {.ll = vp_origin_ll(), .zero = atomic_load(&g_depth_zero), .dr = {S.dr[0], S.dr[1]}}; int rev = fgc_rev(&m, &v), wide; if (rev < 0) return;
++    fgc_zin z = {.scale = rev ? 1 : -1, .bias = rev ? 0 : 1, .flip = g_fgc.lock >> 25 & 1}; fgc_rect(w->val[b].vp, src, z.rect); g_fgc.kept_z = fgc_depth_tex(g_fgc.kept_z, src, z.rect, &wide); if (!g_fgc.kept_z) return;
++    z.wide = (uint32_t)wide; rp_flush(); rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++    static unsigned at; id<MTLBuffer> par = g_fgc_par[SNAP_MAX + (at++ & 3)]; id<MTLTexture> dst = g_fgc.kept_z;
++    rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) { fgc_depth_encode(cb, g_fgc_args[1], par, src, dst, &z); }); g_fgc.saved = d->serial;
++}
++
++// ---------- The frame's end (the replay thread) ----------
++static void fgc_frame(const tex_t *t) {
++    if (fg_engine() != FG_ENGINE_CAMERA || !t || !on_sub_thread()) return;
++    if (!g_fgc_watch) { g_fgc_watch = 1; g_fgc.ww = 1280; g_fgc.wh = 720; }
++    fgc_rec *r = &g_fgc.next; *r = (fgc_rec){.why = FGC_NO_SCENE}; g_fgc.frames++;
++    int several = 0; const int hud = fgc_hud_end(&g_fgc.hud); r->pic = g_fgc.hid == 1 && g_fgc.kept ? FGC_HUD_KEPT : hud == FGC_HUD_KEPT && !g_fgc.kept ? FGC_HUD_NONE : g_fgc.cand.on ? FGC_HUD_NONE : hud;
++    for (int i = 0; i < g_fgc.nkey; i++) {   // the camera of each place followed, all of the same depth target
++        fgc_watch *w = &g_fgc.w[i]; if (w->n < 8 || w->n * 6 < (uint32_t)g_fgc.scene) continue;   // a place few of the scene's draws use is a shader's of its own, with who knows whose camera
++        if (r->why == FGC_NO_SCENE) r->why = FGC_NO_MATRIX;
++        int sev, b = fgc_main(w, g_fgc.last, g_fgc.nlast, &sev); if (b < 0) continue;
++        const fgc_val *q = &w->val[b]; id<MTLTexture> d = own_tex_live(q->depth) ? tex_get(q->depth) : nil; if (r->n && q->depth != r->ser) continue;
++        if (!r->n) { several = sev; r->ser = q->depth; r->saved = g_fgc.saved == q->depth;
++            for (int z = 0; z < g_fgc.nz; z++) if (g_fgc.z[z].ser == q->depth) { r->view = g_fgc.z[z].view; g_fgc.dser = q->depth; g_fgc.dpool = g_fgc.z[z].pool; g_fgc.doff = g_fgc.z[z].off; }
++            if (d) fgc_rect(q->vp, d, r->rect); if (!d && !r->saved) { r->why = FGC_NO_DEPTH; continue; } }
++        r->r[r->n].k = w->k; fgc_persp(q->v, w->k.cols, &r->r[r->n].m); r->n++;
++    }
++    memcpy(g_fgc.last, r->r, sizeof g_fgc.last); g_fgc.nlast = r->n;
++    if (r->n) { r->why = several ? FGC_SEVERAL : r->pic == FGC_HUD_NONE ? FGC_NO_HUDLESS : FGC_OK; }
++    else if (g_fgc.scene > 32 && r->why == FGC_NO_SCENE) r->why = FGC_NO_MATRIX;
++    // The place that proved right holds no camera any more in a scene of many draws (another level, other shaders): the search begins again
++    if (g_fgc.lock && !r->n && g_fgc.scene > 32) { if (++g_fgc.gone >= 30) { atomic_store(&g_fgc_lock, 0); g_fgc.gone = 0; } } else if (r->n) g_fgc.gone = 0;
++    r->lock = (int)(g_fgc.lock = atomic_load(&g_fgc_lock));
++    // While no place has proved right those found in the last look are followed; one that has is followed alone
++    if (g_fgc.lock) { if (g_fgc.nkey != 1 || (FGC_L(g_fgc.w[0].k, 0) | (g_fgc.lock & 1u << 25)) != g_fgc.lock) { fgc_key k = {(uint16_t)g_fgc.lock, (uint8_t)(g_fgc.lock >> 16), (uint8_t)(g_fgc.lock >> 24 & 1)}; uint32_t h = 1; fgc_follow(&k, &h, 1, 1); } }
++    else if (g_fgc.looks) { fgc_follow(g_fgc.found, g_fgc.hits, g_fgc.nfound, (uint32_t)MAX(g_fgc.looks / 4, 1)); g_fgc.looks = 0; g_fgc.nfound = 0; }
++    for (int i = 0; i < g_fgc.nkey; i++) { g_fgc.w[i] = (fgc_watch){.k = g_fgc.w[i].k}; g_fgc.u_addr[i] = 0; }
++    int known = 0; for (int i = 0; i < FGC_WINS; i++) known |= g_fgc.win_pool[i] == t->pool && g_fgc.win_off[i] == t->off;
++    if (!known) { g_fgc.win_pool[g_fgc.win_at] = t->pool; g_fgc.win_off[g_fgc.win_at] = t->off; g_fgc.win_at = (g_fgc.win_at + 1) % FGC_WINS; }
++    g_fgc.ww = MAX(t->d.width, 16); g_fgc.wh = MAX(t->d.height, 16);
++    g_fgc.comp = g_fgc.cand; g_fgc.cand.on = 0; g_fgc.nrt = 0; g_fgc.hid = 0; g_fgc.kept = g_fgc.kept_mix = 0; g_fgc.scene = 0; g_fgc.saved = 0; g_fgc.nz = 0;
++}
++
++// ---------- The snapshot's command buffer (the thread that takes the snapshots) ----------
++// Beside ring slot k's copy (dst) of the window's texture (raw; cr, scaled, sub as snap_take made it): the picture without the HUD, cut and scaled the same, and the depth
++static void fgc_slot(id<MTL4CommandBuffer> cb, int k, id<MTLTexture> raw, id<MTLTexture> dst, const NSUInteger cr[4], int scaled, int sub, double period) {
++    typeof(&g_fgc_s[0]) s = &g_fgc_s[k]; s->pic = nil; s->seq = g_snap[k].seq; s->r = g_fgc.next; g_fgc.next = (fgc_rec){.why = FGC_NO_SCENE};
++    g_fgc.live = period > 0.025 && atomic_load(&g_fga_state) == FGA_ON && fgc_init();   // two ticks a frame and a search that works: the next frame's pictures are kept
++    if (!g_fgc.live || s->r.why == FGC_NO_SCENE) return;
++    id<MTLTexture> kp = g_fgc.kept_pic;
++    if (s->r.pic == FGC_HUD_FREE) s->pic = dst;
++    else if (s->r.pic == FGC_HUD_KEPT && kp && kp.width == raw.width && kp.height == raw.height && kp.pixelFormat == raw.pixelFormat) {
++        if (!scaled && !sub) { g_fgc.kept_pic = s->clean; s->clean = kp; }   // the slot's last one is free as the slot is
++        else { s->clean = fgc_tex(s->clean, dst.pixelFormat, dst.width, dst.height, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
++            if (scaled) { if (s->clean && !fg_scale(cb, k, kp, s->clean, cr)) return; }
++            else if (s->clean) { id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder]; [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:resource_vis()];
++                [ce copyFromTexture:kp sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(cr[0], cr[1], 0) sourceSize:MTLSizeMake(dst.width, dst.height, 1) toTexture:s->clean destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
++                [ce barrierAfterStages:MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()]; [ce endEncoding]; } }
++        s->pic = s->clean;
++    }
++    if (s->r.why != FGC_OK) return;
++    if (sub || !s->pic) { s->r.why = FGC_NO_HUDLESS; return; }   // a crop shows a part of the picture the camera's matrix is for
++    s->flip = s->r.lock >> 25 & 1; s->rev = fgc_rev_most(&s->r); if (s->rev < 0) { s->r.why = FGC_NO_MATRIX; return; }
++    if (s->r.saved && g_fgc.kept_z) { id<MTLTexture> t = s->depth; s->depth = g_fgc.kept_z; g_fgc.kept_z = t; return; }
++    id<MTLTexture> src = own_tex_live(s->r.ser) ? tex_get(s->r.ser) : nil; if (!fgc_depth_ok(src)) { s->r.why = FGC_NO_DEPTH; return; }
++    int wide; fgc_zin z = {.scale = s->rev ? 1 : -1, .bias = s->rev ? 0 : 1, .flip = (uint32_t)s->flip}; memcpy(z.rect, s->r.rect, sizeof z.rect);
++    s->depth = fgc_depth_tex(s->depth, src, z.rect, &wide); if (!s->depth) { s->r.why = FGC_NO_DEPTH; return; }
++    z.wide = (uint32_t)wide; fgc_depth_encode(cb, g_fgc_args[0], g_fgc_par[k], src, s->depth, &z);
++}
++
++// ---------- The job ----------
++@interface NvFgcJob : NSObject { @public __strong id<MTLTexture> a, b, shown, da, db; int why, n, menu; fgc_pair p[FGC_HYPS]; fgc_key k[FGC_HYPS]; uint32_t flip, flip_a, flip_b, fixed; } @end   // flip: bit i, reading i has the picture the other way up from the depth; flip_a, flip_b: from the depth kept with each present
++@implementation NvFgcJob @end
++static int fgc_has(int k, int pk) { return fg_engine() == FG_ENGINE_CAMERA && pk >= 0 && g_fgc_s[k].pic && g_fgc_s[pk].pic && g_fgc_s[pk].seq + 1 == g_fgc_s[k].seq && g_fgc_s[k].pic.width == g_fgc_s[pk].pic.width && g_fgc_s[k].pic.height == g_fgc_s[pk].pic.height && g_fgc_s[k].pic.pixelFormat == g_fgc_s[pk].pic.pixelFormat; }
++static NvFgcJob *fgc_job_make(int k, int pk) {   // both presents have a picture without the HUD (fgc_has)
++    typeof(&g_fgc_s[0]) b = &g_fgc_s[k], a = &g_fgc_s[pk]; NvFgcJob *j = [NvFgcJob new]; j->a = a->pic; j->b = b->pic; j->shown = g_snap[k].tex; j->da = a->depth; j->db = b->depth;
++    j->why = b->r.why != FGC_OK ? b->r.why : a->r.why != FGC_OK ? FGC_FIRST : FGC_OK; if (j->why != FGC_OK) return j;
++    if (a->rev != b->rev || a->depth.width != b->depth.width || a->depth.height != b->depth.height) { j->why = FGC_FIRST; return j; }
++    int no = FGC_NO_MATRIX; j->fixed = b->r.lock != 0;
++    for (int i = 0; i < b->r.n; i++) for (int q = 0; q < a->r.n; q++) { if (!fgc_key_same(b->r.r[i].k, a->r.r[q].k) || fgc_other(&b->r.r[i], b->r.r, b->r.n, a->r.r, a->r.n) || fgc_rev(&b->r.r[i].m, &b->r.view) != b->rev) continue;
++        for (int f = 0; f < 2 && j->n < FGC_HYPS; f++) { if (b->r.lock && FGC_L(b->r.r[i].k, f) != (uint32_t)b->r.lock) continue;
++            fgc_view va = a->r.view, vb = b->r.view; va.flip = vb.flip = f; int w = fgc_pair_make(&a->r.r[q].m, &va, &b->r.r[i].m, &vb, 0.5, b->pic.width, b->pic.height, &j->p[j->n]); if (w != FGC_OK) { no = w; continue; }
++            j->k[j->n] = b->r.r[i].k; j->flip |= (uint32_t)f << j->n; j->flip_a |= (uint32_t)(f != a->flip) << j->n; j->flip_b |= (uint32_t)(f != b->flip) << j->n; j->n++; } }
++    if (!j->n) j->why = no;
++    return j;
++}
++static struct { __strong id<MTLBuffer> own, tally; __strong id<MTLTexture> z0, z; fgc_state st; fgc_key vote; uint32_t vote_flip; int votes, misfits, finds; uint64_t n, by[FGC_REASONS], first[FGC_REASONS]; float gpu[600]; int ngpu; uint32_t told; fgc_tally last; } g_fgc_j;   // the job queue's; told: the place the log has named last
++static void fgc_count(int why, double gpu) {   // one line every 600 pictures, one when nothing was found in the first 600
++    typeof(&g_fgc_j) j = &g_fgc_j; j->by[why]++; j->n++; if (why == FGC_OK) { j->gpu[j->ngpu % 600] = (float)(gpu * 1e3); j->ngpu++; }
++    if (j->n % 600) return;
++    char o[400]; size_t at = 0; o[0] = 0; for (int i = 1; i < FGC_REASONS; i++) { uint64_t d = j->by[i] - j->first[i]; if (d && at < sizeof o) at += (size_t)snprintf(o + at, sizeof o - at, "%s%s %.0f %%", at ? ", " : "", fgc_why_text(i), d / 6.0); }
++    MLOG("frame generation with the game's camera: %.0f %% of the last 600 pictures (GPU %.2f ms each at the median)%s%s; %u turns between it and the search so far", (j->by[0] - j->first[0]) / 6.0, fga_pct(j->gpu, MIN(j->ngpu, 600), 50), at ? "; the search made the others: " : "", o, j->st.turns);
++    memcpy(j->first, j->by, sizeof j->first);
++}
++static int g_fgc_any;   // a test lets the camera make every picture it has a pair of depths for, to see what that looks like
++enum { FGC_PAIRS = 512 };   // where the readings' matrices stand behind their counts: twelve are more than setBytes takes
++_Static_assert(FGC_HYPS * sizeof(fgc_tally) <= FGC_PAIRS, "the counts end before the matrices");
++// Over the grid of points: every reading of the camera the job has, and what of the scene the HUD hides. None: that alone (the job has no camera, for `why`)
++static int fgc_score_put(id<MTLComputeCommandEncoder> ce, fga_ses *s, int c, int p, NvFgcJob *j) {
++    typeof(&g_fgc_j) g = &g_fgc_j; if (!g->tally && !(g->tally = [g_dev newBufferWithLength:FGC_PAIRS + FGC_HYPS * sizeof(fgc_pair) options:MTLResourceStorageModeShared])) return 0;
++    memset(g->tally.contents, 0, FGC_PAIRS); memcpy((uint8_t *)g->tally.contents + FGC_PAIRS, j->p, sizeof j->p); fgc_sin in = {.flip_a = j->flip_a, .flip_b = j->flip_b, .n = j->why == FGC_OK ? (uint32_t)j->n : 0, .size = {(float)j->b.width, (float)j->b.height}};
++    __unsafe_unretained id<MTLTexture> t[6] = {s->iy[p], s->iy[c], in.n ? j->da : j->b, in.n ? j->db : j->b, j->shown, j->b};
++    [ce setComputePipelineState:g_fgc_ps[FGC_P_SCORE]]; [ce setTextures:t withRange:NSMakeRange(0, 6)]; [ce setBuffer:g->tally offset:0 atIndex:0]; [ce setBuffer:g->tally offset:FGC_PAIRS atIndex:1]; [ce setBytes:&in length:sizeof in atIndex:2];
++    [ce dispatchThreads:MTLSizeMake(FGC_GX, FGC_GY, 1) threadsPerThreadgroup:MTLSizeMake(16, 10, 1)]; return 1;
++}
++static int fgc_scored(NvFgcJob *j, int *why) {   // what the GPU counted: the reading that explains the two pictures, or -1 and why there is none
++    typeof(&g_fgc_j) g = &g_fgc_j; *why = j->why;
++    const fgc_tally *y = g->tally.contents; g->last = y[0];
++    if (fgc_covered(y[0].hud, j->menu)) { *why = FGC_MENU; atomic_store(&g_fgc_menu, 1); return -1; }
++    if (j->menu) atomic_store(&g_fgc_menu, 0);
++    if (*why != FGC_OK) return -1;
++    if (j->fixed) { g->last = y[0]; *why = g_fgc_any ? FGC_OK : fgc_judge(&y[0], g->st.on);
++        if (*why == FGC_OK && (j->flip_a | j->flip_b) & 1) *why = FGC_AGAIN;   // a depth kept before that was known, the other way up
++        if (*why == FGC_MISFIT) { if (++g->misfits >= 90) { atomic_store(&g_fgc_lock, 0); g->votes = 0; g->misfits = 0; MLOG("frame generation: the camera found does not explain the pictures any more; looking for it again"); } } else if (*why == FGC_OK) g->misfits = 0;
++        return *why == FGC_OK ? 0 : -1; }
++    int b = fgc_best(y, j->n); g->last = y[b < 0 ? 0 : b]; if (b < 0) { *why = FGC_MISFIT; for (int i = 0; i < j->n; i++) { int w = fgc_judge(&y[i], 0); if (w == FGC_STILL) *why = w; } return -1; }
++    uint32_t f = j->flip >> b & 1; if (g->votes && fgc_key_same(g->vote, j->k[b]) && g->vote_flip == f) g->votes++; else { g->vote = j->k[b]; g->vote_flip = f; g->votes = 1; }
++    if (g->votes >= 3 && fgc_sure(&y[b])) { const uint32_t l = FGC_L(j->k[b], f); atomic_store(&g_fgc_lock, l); g->misfits = 0; g->votes = 0; const fgc_tally *q = &y[b];
++        if (g->told != l && g->finds++ < 8) MLOG("frame generation: the game's camera found (vertex uniform buffer %d, byte %d, stored by %s%s): it explains the change between two pictures to %.0f %% (%.1f levels off, %.1f without it), %.0f %% of the points followed, %.1f pixels a frame", j->k[b].slot, j->k[b].off,
++             j->k[b].cols ? "columns" : "rows", f ? ", the depth the other way up" : "", 100 - 100.0 * q->cam / MAX(q->same, 1u), q->cam / 16.0 / MAX(q->seen, 1u), q->same / 16.0 / MAX(q->seen, 1u), 100.0 * q->seen / (FGC_GX * FGC_GY), fgc_moved(q)); g->told = l; }
++    *why = (j->flip_a | j->flip_b) >> b & 1 ? FGC_AGAIN : FGC_OK; return *why == FGC_OK ? b : -1;   // a depth kept the wrong way up: the next one is kept the right way
++}
++static int fgc_z_make(NSUInteger w, NSUInteger h) {   // the wanted instant's depth, of the size of the ones kept
++    typeof(&g_fgc_j) g = &g_fgc_j; if (g->own && g->z && g->z.width == w && g->z.height == h) return 1;
++    g->own = [g_dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModePrivate]; g->z0 = fgw_tex(MTLPixelFormatR32Float, w, h); g->z = fgw_tex(MTLPixelFormatR32Float, w, h); if (g->own && g->z0 && g->z) return 1;
++    g->own = nil; g->z0 = g->z = nil; return 0;
++}
++static void fgc_disp(id<MTLComputeCommandEncoder> ce, int ps, __unsafe_unretained id<MTLTexture> const *t, NSUInteger n, NSUInteger w, NSUInteger h) { [ce setComputePipelineState:g_fgc_ps[ps]]; if (n) [ce setTextures:t withRange:NSMakeRange(0, n)]; [ce dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)]; }
++// The generated picture into gen from the search's vectors (s->mv, s->all): with the camera by reading b, or by the vectors alone (b < 0)
++static int fgc_picture_put(id<MTLComputeCommandEncoder> ce, fga_ses *s, int c, int p, NvFgcJob *j, int b, id<MTLTexture> gen) {
++    typeof(&g_fgc_j) g = &g_fgc_j;
++    if (b < 0) {
++        if ((!s->age || s->age.width != gen.width || s->age.height != gen.height) && !(s->age = fgw_tex(MTLPixelFormatR8Unorm, gen.width, gen.height))) return 0;
++        __unsafe_unretained id<MTLTexture> a[3] = {j->a, j->b, s->age}, t[8] = {j->a, j->b, s->pick, s->age, gen, s->iy[c], s->iy[p], j->shown};
++        [ce setComputePipelineState:g_fga_ps[4]]; [ce setTextures:a withRange:NSMakeRange(0, 3)]; [ce dispatchThreads:MTLSizeMake(gen.width, gen.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)]; fgc_disp(ce, FGC_P_BLOCKS, t, 8, gen.width, gen.height);
++        return 1;
++    }
++    const fgc_pair *q = &j->p[b]; NSUInteger w = g->z.width, h = g->z.height;
++    [ce setComputePipelineState:g_fgc_ps[FGC_P_CLEAR]]; [ce setBuffer:g->own offset:0 atIndex:0]; [ce dispatchThreads:MTLSizeMake(w * h, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++    [ce setBytes:q length:sizeof *q atIndex:1];
++    for (uint32_t i = 0; i < 2; i++) { __unsafe_unretained id<MTLTexture> t[5] = {i ? j->db : j->da, i ? j->da : j->db, s->iy[i ? c : p], s->iy[i ? p : c], s->pick}; [ce setBytes:&i length:4 atIndex:2]; fgc_disp(ce, FGC_P_SPLAT, t, 5, w, h); }
++    { __unsafe_unretained id<MTLTexture> t[2] = {g->z0, nil}; fgc_disp(ce, FGC_P_CLOSE, t, 1, w, h); t[1] = g->z; fgc_disp(ce, FGC_P_FILL, t, 2, w, h); }
++    __unsafe_unretained id<MTLTexture> t[10] = {j->a, j->b, j->da, j->db, g->z, s->pick, s->iy[p], s->iy[c], j->shown, gen}; [ce setBytes:q length:sizeof *q atIndex:0]; fgc_disp(ce, FGC_P_WARP, t, 10, gen.width, gen.height);
++    return 1;
++}
++// The picture of a job whose two presents have one without the HUD. The caller holds both ring slots (fga_hold). Whether the camera holds is only known once the GPU has counted, and a second trip to
++// a busy GPU can cost the picture its tick: the way of the picture before is drawn together with the count, and the other way after it only where the count says otherwise (a few times a minute)
++static int fgc_make(fga_ses *s, int c, int p, NvFgcJob *j, id<MTLTexture> gen, double *gpu) {
++    typeof(&g_fgc_j) g = &g_fgc_j; int b = j->why == FGC_OK && j->fixed && g->st.on && !((j->flip_a | j->flip_b) & 1) ? 0 : -1, why = j->why; *gpu = 0;
++    if (j->why == FGC_OK && !fgc_z_make(j->db.width, j->db.height)) j->why = FGC_NO_DEPTH, b = -1;
++    for (int trip = 0; trip < 2; trip++) {
++        id<MTLCommandBuffer> cb = [g_fga_cq commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; if (!ce) return 0;
++        int scored = !trip && fgc_score_put(ce, s, c, p, j);
++        if (!trip) { __unsafe_unretained id<MTLTexture> u[4] = {s->iy[p], s->iy[c], s->mv, s->pick}; [ce setComputePipelineState:g_fga_ps[2]]; [ce setTextures:u withRange:NSMakeRange(0, 4)]; [ce setBytes:s->all length:sizeof s->all atIndex:0]; [ce dispatchThreads:MTLSizeMake(s->pick.width, s->pick.height, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)]; }
++        int put = fgc_picture_put(ce, s, c, p, j, b, gen);
++        [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; *gpu += cb.GPUEndTime - cb.GPUStartTime; if (cb.status != MTLCommandBufferStatusCompleted || !put) return 0;
++        if (trip) break;
++        int found = scored ? fgc_scored(j, &why) : -1; if (!scored && why == FGC_OK) why = FGC_MISFIT;
++        why = fgc_step(&g->st, why); if (why != FGC_OK) found = -1;
++        if (found == b) break;
++        b = found;
++    }
++    fgc_count(why, *gpu); return 1;
++}
++static void fgc_menu(fga_ses *s, int c, int p, NvFgcJob *j, double gpu) {   // the search made this picture from those shown: every eighth looks whether the HUD still covers the scene
++    static unsigned n; int why;
++    if (!(n++ & 7)) { id<MTLCommandBuffer> cb = [g_fga_cq commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder]; j->why = FGC_MENU; int ok = ce && fgc_score_put(ce, s, c, p, j); [ce endEncoding]; [cb commit]; [cb waitUntilCompleted]; if (ok && cb.status == MTLCommandBufferStatusCompleted) fgc_scored(j, &why); }
++    fgc_count(fgc_step(&g_fgc_j.st, FGC_MENU), gpu);
++}
++static void fgc_drop(void) {   // the thread that takes the snapshots, short of memory: what this engine keeps goes back
++    NSMutableArray<id<MTLAllocation>> *old = [NSMutableArray array];
++    for (int i = 0; i < SNAP_MAX; i++) { if (g_fgc_s[i].clean) [old addObject:g_fgc_s[i].clean]; if (g_fgc_s[i].depth) [old addObject:g_fgc_s[i].depth]; g_fgc_s[i].clean = g_fgc_s[i].depth = g_fgc_s[i].pic = nil; }
++    fgw_retire(old); g_fgc.live = 0;
++}
++static void fgc_teardown(void) {   // from fga_teardown, behind the jobs
++    for (int i = 0; i < SNAP_MAX; i++) g_fgc_s[i] = (typeof(g_fgc_s[0])){0};
++    g_fgc = (typeof(g_fgc)){0}; g_fgc_j = (typeof(g_fgc_j)){0}; atomic_store(&g_fgc_lock, 0); atomic_store(&g_fgc_menu, 0); g_fgc_watch = g_fgc_hide = 0; g_fgc_ok = -1;
++    for (int i = 0; i < 9; i++) g_fgc_ps[i] = nil; for (int i = 0; i < 2; i++) g_fgc_args[i] = nil; for (int i = 0; i < SNAP_MAX + 4; i++) g_fgc_par[i] = nil;
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4214,6 +4214,10 @@ void mtl_prepare(void) {
+ // left alone, and g_dr_pass 0 in every other pass, so each hook below is one int test
+ #include "nvn_direct.h"
+ static int g_sh_watch; static void sh_note(MTL4RenderPassDescriptor *pd);   // DM_HDR=3 (nvn_scenehdr.inc): the wide range surfaces the frame draws into
++// engine-patches-next/0800, DM_FRAMEGEN_ENGINE=camera (nvn_fgcam.inc): the game's camera, its depth and its picture without the HUD, for frame generation. g_fgc_watch is 0 with any other
++// engine, so each hook is one int test
++static int g_fgc_watch, g_fgc_hide;   // hide: the draw being made is made without the HUD's texture
++static int fgc_draw(const p_draw *dw, const p_draw_idx *di); static void fgc_hide(void), fgc_hidden(void), fgc_depth_gone(void), fgc_frame(const tex_t *t); static int fgc_keeps(const tex_t *t);
+ static int g_dr_mode = -1, g_dr_watch, g_dr_pass, g_dr_miss;   // mode: the switch, -1 = not read yet; pass: the open one draws into a texture the game presents (1), into the drawable (2); miss: the last draw's pipeline for it is not built yet
+ static int dr_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only);  // rp_begin_ex_: 1 when it attached the drawable itself (attach not called)
+ static void dr_vis(MTL4RenderPassDescriptor *pd);                             // the same, after the game's visibility buffer
+@@ -4231,7 +4235,7 @@ void mtl_prepare(void) {
+ static uint64_t g_mab_late, g_mab_premade;   // 0547: held twins made one frame before B, twins made at A1 after all
+ static void mab_frame(uint64_t f); static void mab_pass(MTL4RenderPassDescriptor *pd);
+ enum { MLZ_W_NONE, MLZ_W_LOAD, MLZ_W_LOAD_S, MLZ_W_OWN_CLEAR, MLZ_W_CLEAR_ONLY, MLZ_W_VIEW, MLZ_W_POOL, MLZ_W_SAMPLE, MLZ_W_COPY_SRC, MLZ_W_COPY_DST, MLZ_W_CLEAR_TEX,
+-       MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_N };
++       MLZ_W_CPU, MLZ_W_DLSS, MLZ_W_NOT_FUSED, MLZ_W_REMADE, MLZ_W_AHEAD, MLZ_W_PASS, MLZ_W_RELEASE, MLZ_W_MAKE, MLZ_W_HEAP, MLZ_W_KEPT, MLZ_W_N };
+ void mtl_sub_begin(void) {
+     dm_frame_wg_frame_begin(0);
+     if (dm_frame_deadline_on()) dm_frame_deadline_begin(fdl_now());
+@@ -29154,7 +29158,7 @@ static void sd_finish(void) {
+         // (Dark Souls' image-only AO pass). Mixed tile/image writers retain their store.
+         int img_dead = t->depth == 0 && t->load && t->img && !t->rast;
+         int dead = (udc_dead || img_dead) && !(ds_store && t->depth && t->fam_tex == ds_tex);
+-        if (g_ptr_mode > 0) dead |= ptr_store(i, dead);   // 0611 DM_NVN_PASS_TRIM: a store learned dead (nothing reads it before the next clear) is DontCare
++        if (g_ptr_mode > 0) dead |= ptr_store(i, dead) && !(g_fgc_watch && t->depth == 1 && fgc_keeps(R.rt.depth));   // 0611 DM_NVN_PASS_TRIM: a store learned dead (nothing reads it before the next clear) is DontCare
+         MTLStoreAction sa = dead ? MTLStoreActionDontCare : MTLStoreActionStore;
+         mla_att(t->ser, t->samples, t->load, t->wrote, sa != MTLStoreActionDontCare, t->depth);   // DM_MEMORYLESS_AUDIT: what a memoryless target would need here
+         // 0542 DM_NVN_MS_FUSE: a slot whose descriptor carries a resolve target (msf_attach) must resolve: Metal refuses any other final store for it (tools/metal-oracle F_cancel).
+@@ -33366,7 +33370,8 @@ static int msf_fused(int slot) {   // the pass opening (0543's mlz_pass, before
+     "sampled through a texture ID", "the source of a copy", "the destination of a copy", "cleared outside a pass", "read or written by the CPU", "an input of DLSS",
+     "its resolve is not fused into the pass that draws it (0542)", "an engine path made its private texture again", "a later op of the same submission reads it",
+     "a pass the twin cannot take (layered, face-split, slice-merged, geometry, a diagnostic that reads attachments, a draw that may end it early: 0542's msf_cut)", "its private texture could not be released (a pin holds it)",
+-    "no memoryless texture could be made", "its private texture shares a heap with other textures (a resolution family's, a storage pair's): releasing it gives nothing back"};
++    "no memoryless texture could be made", "its private texture shares a heap with other textures (a resolution family's, a storage pair's): releasing it gives nothing back",
++    "frame generation reads it after the frame (DM_FRAMEGEN_ENGINE=camera)"};
+ typedef struct {
+     const void *pool; int64_t off; uint64_t size; uint32_t fmt, w, h, samples;   // the range: NVNmemoryPool, offset and size in it, and the surface over it (never the NVNtexture pointer)
+     alias_key ak;                    // its host texture's sharing-table key (tex_alias_key): what a promotion releases
+@@ -33564,7 +33569,8 @@ static int mlz_take(int i, int slot, int clear_only, MTLRenderPassAttachmentDesc
+     if (st == MLZ_PRIVATE || (st == MLZ_OBSERVE && clean < MLZ_CLEAN)) return 0;
+     if (st == MLZ_MEMLESS && g_mlz_force_private) return 0;   // 0544: a frame of the A/B drawn private (attach makes the private twin; mlz_made expects it)
+     int why = 0;
+-    if (!mlz_view_ok(has_v, v)) why = MLZ_W_VIEW;
++    if (g_fgc_watch && kind == 0 && fgc_keeps(t)) why = MLZ_W_KEPT;   // 0800
++    else if (!mlz_view_ok(has_v, v)) why = MLZ_W_VIEW;
+     else if (clear_only) why = MLZ_W_CLEAR_ONLY;
+     else if (g_rp_layered || (kind == 1 && (g_fsp_plan.on || g_sm_plan.on || g_geo_omit_colors || g_mlz_nocolor))) why = MLZ_W_PASS;
+     else if (kind == 0 && !R.clear_d && gdv) why = MLZ_W_LOAD;
+@@ -34456,6 +34462,7 @@ static void ad_draw(NvProg *pr) {
+     if (g_ad_lw) g_ad_all = 1;   // and its own writes stay in the set past that flush (ad_clear emptied it)
+ }
+ static void draw_(const p_draw *dw, const p_draw_idx *di) {
++    if (__builtin_expect(g_fgc_watch, 0) && fgc_draw(dw, di)) { g_fgc_hide = 1; draw_body(dw, di); g_fgc_hide = 0; fgc_hidden(); }   // 0800: the picture without the HUD, then the draw as it is
+     draw_body(dw, di);
+     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
+ }
+@@ -34852,6 +34859,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     }
+     if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
++    if (__builtin_expect(g_fgc_hide, 0)) fgc_hide();
+     if (R.has_sc && !g_enc && !S.rast_discard) {
+         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
+         long x0 = R.sc.x < 0 ? 0 : R.sc.x, y0 = R.sc.y < 0 ? 0 : R.sc.y, x1 = (long)R.sc.x + R.sc.w, y1 = (long)R.sc.y + R.sc.h;
+@@ -38832,6 +38840,7 @@ void mtl_exec(const uint8_t *p) {
+                     rp_end();
+                 }
+                 if (R.rt.depth && (c->depth_mask || c->stencil_mask)) fb_snap_invalidate(R.rt.depth->serial);
++                if (g_fgc_watch && c->depth_mask) fgc_depth_gone();   // 0800
+                 if (c->depth_mask) { R.clear_d = 1; R.cd = c->depth; }
+                 if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; }
+                 PD("c %llu depth-stencil clear recorded ser=%llu depth=%g depth_mask=%d stencil=%d stencil_mask=%#x", g_stat_pass, R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, c->depth, c->depth_mask, c->stencil, c->stencil_mask);
+@@ -41692,7 +41701,7 @@ static void gpu_keep_drain(void) {}
+ static void gpu_keep_quit(void) {}
+ #endif
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy);
+-uint64_t mtl_present(const tex_t *t, double period, const int crop[4], unsigned flags, uint64_t *copy) { if (g_sh_watch || hdr_mode() == 3) sh_frame(t, crop, flags); return present_enqueue(t, period, crop, 0, flags, copy); }
++uint64_t mtl_present(const tex_t *t, double period, const int crop[4], unsigned flags, uint64_t *copy) { if (g_sh_watch || hdr_mode() == 3) sh_frame(t, crop, flags); if (fg_on()) fgc_frame(t); return present_enqueue(t, period, crop, 0, flags, copy); }
+ void *mtl_device(void) { mtl_init(); return (__bridge void *)g_dev; }
+ void *mtl_nvn_event(void) { return (__bridge void *)g_ev; }
+ void mtl_wait_gl_event(void *event, uint64_t value) {
+@@ -41926,6 +41935,7 @@ static uint64_t snap_take(id<MTLTexture> src, double period, const int crop[4],
+     if (fg_on()) {
+         int pk = (int)((atomic_load(&g_snap_next) + (uint64_t)g_snap_n - 1) % (uint64_t)g_snap_n);
+         g_snap[k].seq = g_fg_seq;
++        if (g_fgc_watch) fgc_slot(cb, k, raw, dst, cr, scaled, sub, period);   // 0800
+         fg_snap_encode(cb, k, pk, period);
+     }
+     cb_end(cb, nil);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -645,6 +645,17 @@ check_t_framegen: t_framegen
+ 	MTL_DEBUG_LAYER=1 ./t_framegen size
+ 	MTL_DEBUG_LAYER=1 ./t_framegen jobs
+ 	MTL_DEBUG_LAYER=1 ./t_framegen real
++# engine-patches-next 0800: frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera): what decides, then real textures and queues ("truth <folder>...": presents of a real game)
++t_fgcam: t_fgcam.c ../nvn/nvn_fgcam.h
++	clang -O1 -Wall -Wextra -o $@ t_fgcam.c -lm
++.PHONY: check_t_fgcam
++check_t_fgcam: t_fgcam
++	./t_fgcam
++t_fgcam_mtl: $(OBJ_DIR)/t/t_fgcam_mtl.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_fgcam_mtl
++check_t_fgcam_mtl: t_fgcam_mtl
++	MTL_DEBUG_LAYER=1 ./t_fgcam_mtl
+ .PHONY: check_t_present_snap
+ check_t_present_snap: t_present_snap
+ 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend
+diff --git a/dm/gfx/tests/t_fgcam.c b/dm/gfx/tests/t_fgcam.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_fgcam.c
+@@ -0,0 +1,147 @@
++// The decisions of frame generation with the game's camera (../nvn/nvn_fgcam.h), without Metal: which sixteen floats are a camera's matrix, the camera halfway between two, the matrices from
++// one picture into another, where the HUD starts, and when the camera is used.
++#include <stdio.h>
++#include <stdlib.h>
++#include "../nvn/nvn_fgcam.h"
++
++static int checks, failed;
++static void ck(const char *what, int ok) { checks++; if (!ok) { failed++; printf("FAIL: %s\n", what); } }
++static double rnd(double a, double b) { static uint64_t s = 88172645463325252ull; s ^= s << 13; s ^= s >> 7; s ^= s << 17; return a + (b - a) * (double)(s >> 11) / 9007199254740992.0; }
++
++enum { REV_INF, REV_FAR, D3D, GL };   // near at 1 and no far plane (Unreal), near at 1, near at 0, near at -w
++static fgc_m4 camera(const double at[3], double yaw, double pitch, double fov, double aspect, double n, double f, int kind, double jx, double jy) {
++    double cy = cos(yaw), sy = sin(yaw), cp = cos(pitch), sp = sin(pitch), fw[3] = {sy * cp, sp, cy * cp}, rt[3] = {cy, 0, -sy}, up[3] = {fw[1] * rt[2] - fw[2] * rt[1], fw[2] * rt[0] - fw[0] * rt[2], fw[0] * rt[1] - fw[1] * rt[0]}, h = 1 / tan(fov / 2);
++    double a = kind == REV_INF ? 0 : kind == REV_FAR ? -n / (f - n) : kind == D3D ? f / (f - n) : (f + n) / (f - n), b = kind == REV_INF ? n : kind == REV_FAR ? n * f / (f - n) : kind == D3D ? -n * f / (f - n) : -2 * n * f / (f - n);
++    fgc_m4 m; for (int j = 0; j < 3; j++) { m.m[0][j] = h / aspect * rt[j] + jx * fw[j]; m.m[1][j] = h * up[j] + jy * fw[j]; m.m[2][j] = a * fw[j]; m.m[3][j] = fw[j]; }
++    for (int i = 0; i < 4; i++) m.m[i][3] = -fgc_dot3(m.m[i], at) + (i == 2 ? b : 0);
++    return m;
++}
++static void store(const fgc_m4 *m, int cols, float v[16]) { for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) v[cols ? 4 * j + i : 4 * i + j] = (float)m->m[i][j]; }
++static void pic(const fgc_m4 *n, const double p[3], double o[3]) { double q[4]; for (int i = 0; i < 4; i++) q[i] = fgc_dot3(n->m[i], p) + n->m[i][3]; for (int i = 0; i < 3; i++) o[i] = q[i] / q[3]; }
++static void go(const float m[16], const double i[3], double o[3]) { double q[4]; for (int r = 0; r < 4; r++) q[r] = m[r] * i[0] + m[4 + r] * i[1] + m[8 + r] * i[2] + m[12 + r]; for (int r = 0; r < 3; r++) o[r] = q[r] / q[3]; }
++static fgc_view view(int kind) { return (fgc_view){.zero = kind != GL, .dr = {0, 1}}; }
++
++static void shapes(void) {
++    int hit = 0, wrong = 0, n = 0;
++    for (int k = 0; k < 4000; k++) {
++        double at[3] = {rnd(-2e5, 2e5), rnd(-1e3, 1e3), rnd(-2e5, 2e5)}; int kind = k & 3; float v[16];
++        fgc_m4 m = camera(at, rnd(-3, 3), rnd(-1.4, 1.4), rnd(0.4, 1.9), rnd(1.2, 2.4), rnd(0.05, 20), rnd(500, 50000), kind, rnd(-1e-3, 1e-3), rnd(-1e-3, 1e-3));
++        for (int c = 0; c < 2; c++) { store(&m, c, v); n++; fgc_m4 g; hit += fgc_persp(v, c, &g) && fabs(g.m[0][0] - (double)v[0]) < 1e-9; wrong += fgc_persp(v, !c, NULL); }
++    }
++    ck("every camera is known for one, stored by rows or by columns", hit == n);
++    ck("and hardly ever read the other way round", wrong * 100 < n);
++    if (wrong) printf("  %d of %d also pass the other way round\n", wrong, n);
++    int bad = 0;
++    for (int k = 0; k < 20000; k++) {
++        float v[16]; int t = k % 5;
++        if (t == 0) for (int i = 0; i < 16; i++) v[i] = (float)rnd(-2, 2);                                    // anything
++        else if (t == 1) { double a[3] = {0, 0, 0}; fgc_m4 m = camera(a, rnd(-3, 3), rnd(-1, 1), 1, 1.7, 1, 100, D3D, 0, 0); for (int j = 0; j < 4; j++) m.m[3][j] = j == 3; m.m[2][3] = rnd(-1, 1); store(&m, k & 8 ? 1 : 0, v); }   // a shadow's: no perspective
++        else if (t == 2) { double y = rnd(-3, 3); float q[16] = {(float)cos(y), 0, (float)-sin(y), 0, 0, 1, 0, 0, (float)sin(y), 0, (float)cos(y), 0, (float)rnd(-99, 99), (float)rnd(-9, 9), (float)rnd(-99, 99), 1}; memcpy(v, q, 64); }   // an object's place in the world
++        else if (t == 3) for (int i = 0; i < 16; i++) v[i] = i % 5 ? 0 : 1;                                   // the identity
++        else for (int i = 0; i < 16; i++) v[i] = (float)(i / 4 == 3 ? rnd(0, 1) : 0);                         // a colour
++        bad += fgc_persp(v, 0, NULL) + fgc_persp(v, 1, NULL);
++    }
++    ck("what is not a camera is not taken for one", bad * 1000 < 20000);
++    if (bad) printf("  %d of 20000 others pass\n", bad);
++    float nan[16]; for (int i = 0; i < 16; i++) nan[i] = NAN; float inf[16]; for (int i = 0; i < 16; i++) inf[i] = INFINITY;
++    ck("no NaN and no infinity", !fgc_persp(nan, 0, NULL) && !fgc_persp(nan, 1, NULL) && !fgc_persp(inf, 0, NULL) && !fgc_persp(inf, 1, NULL));
++}
++
++static void halfway(void) {
++    double worst = 0, wa = 0, wj = 0; int turned = 1;
++    for (int k = 0; k < 2000; k++) {
++        int kind = k & 3; double fov = rnd(0.6, 1.6), as = rnd(1.3, 2.2), n = rnd(0.1, 10), f = rnd(2000, 60000), at[3] = {rnd(-5e4, 5e4), rnd(-500, 500), rnd(-5e4, 5e4)}, yaw = rnd(-3, 3), pit = rnd(-1, 1), dy = rnd(-0.1, 0.1), mv[3] = {rnd(-60, 60), rnd(-5, 5), rnd(-60, 60)}, bt[3], mt[3];
++        for (int i = 0; i < 3; i++) { bt[i] = at[i] + mv[i]; mt[i] = at[i] + mv[i] / 2; }
++        fgc_m4 a = camera(at, yaw, pit, fov, as, n, f, kind, 0, 0), b = camera(bt, yaw + dy, pit, fov, as, n, f, kind, 0, 0);
++        fgc_view v = view(kind); v.ll = k >> 2 & 1; v.flip = k >> 3 & 1; if (k & 16) { v.dr[0] = 0.1f; v.dr[1] = 0.9f; }
++        fgc_pair p; if (fgc_pair_make(&a, &v, &b, &v, 0.5, 1920, 1080, &p)) { ck("a pair of cameras gives its matrices", 0); return; }
++        fgc_cam ca, cb; fgc_split(&a, &ca); fgc_split(&b, &cb); fgc_m4 j = fgc_join(&ca); for (int i = 0; i < 4; i++) for (int q = 0; q < 4; q++) wj = fmax(wj, fabs(j.m[i][q] - a.m[i][q]) / (1 + fabs(a.m[i][q])));
++        fgc_cam cm = fgc_mid(&ca, &cb, 0.5); for (int i = 0; i < 3; i++) wa = fmax(wa, fabs(cm.c[i] - mt[i])); turned &= fabs(fgc_turn(&ca, &cm) - fgc_turn(&cm, &cb)) < 1e-6;
++        fgc_m4 na, nb; double A, B; int rev; fgc_picture(&a, &v, &na, NULL, NULL, NULL); fgc_picture(&b, &v, &nb, &A, &B, &rev); ck("the depth is turned round where near is 0", rev == (kind <= REV_FAR));
++        for (int i = 0; i < 4; i++) {   // points of the world, near and far: where the one picture shows them, the other matrix must lead
++            double d = pow(10, rnd(1.2, 3.2)) + 2 * n, o = rnd(-0.5, 0.5), fw[3] = {sin(yaw + o) * cos(pit), sin(pit), cos(yaw + o) * cos(pit)}, w[3], pa[3], pb[3], g[3]; for (int q = 0; q < 3; q++) w[q] = bt[q] + d * fw[q];
++            double q3 = fgc_dot3(na.m[3], w) + na.m[3][3]; if (q3 < 2 * n) continue;
++            pic(&na, w, pa); pic(&nb, w, pb); if (fabs(pa[0]) > 2 || fabs(pa[1]) > 2) continue;
++            go(p.a2b, pa, g); worst = fmax(worst, fmax(fabs(g[0] - pb[0]), fabs(g[1] - pb[1]))); go(p.b2a, pb, g); worst = fmax(worst, fmax(fabs(g[0] - pa[0]), fabs(g[1] - pa[1])));
++            double m1[3], m2[3], back[3]; go(p.a2m, pa, m1); if (fabs(m1[0]) > 2 || fabs(m1[1]) > 2) continue;   // beside or behind the camera halfway
++             go(p.b2m, pb, m2); worst = fmax(worst, fmax(fabs(m1[0] - m2[0]), fabs(m1[1] - m2[1]))); go(p.m2a, m1, back); worst = fmax(worst, fabs(back[0] - pa[0])); go(p.m2b, m2, back); worst = fmax(worst, fabs(back[1] - pb[1]));
++            ck("a nearer point has more depth", pb[2] >= -1e-6 && pb[2] <= 1 + 1e-6 && fabs(pb[2] - (A + B / (fgc_dot3(nb.m[3], w) + nb.m[3][3]))) < 1e-6);
++        }
++    }
++    ck("a camera taken apart is put together again", wj < 1e-6); ck("the camera halfway stands halfway", wa < 1e-3); ck("and has turned half as far", turned);
++    ck("a point of the world is followed from picture to picture, within a tenth of a pixel", worst * 1920 < 0.1);
++    printf("halfway: %.4f pixels of 1920 off at the most\n", worst * 1920);
++}
++
++static void jitter(void) {
++    double at[3] = {10, 2, 30}; fgc_view v = view(REV_INF); fgc_pair p, q;
++    fgc_m4 a = camera(at, 0.3, 0, 1, 16.0 / 9, 1, 0, REV_INF, 0.8 / 1920, -0.6 / 1080), b = camera(at, 0.3, 0, 1, 16.0 / 9, 1, 0, REV_INF, -0.7 / 1920, 0.9 / 1080);
++    ck("a jittered still camera is still", !fgc_pair_make(&a, &v, &b, &v, 0.5, 1920, 1080, &p)); double x[3] = {0.3, 0.7, 0.01}, o[3]; go(p.a2b, x, o); ck("  the jitter is taken out", fabs(o[0] - x[0]) < 1e-6 && fabs(o[1] - x[1]) < 1e-6);
++    a = camera(at, 0.3, 0, 1, 16.0 / 9, 1, 0, REV_INF, 0.1, 0); b = camera(at, 0.31, 0, 1, 16.0 / 9, 1, 0, REV_INF, 0.1, 0); fgc_m4 na, nb; fgc_picture(&a, &v, &na, NULL, NULL, NULL); fgc_picture(&b, &v, &nb, NULL, NULL, NULL);
++    ck("a projection that is off its middle stays so", !fgc_pair_make(&a, &v, &b, &v, 0.5, 1920, 1080, &q)); double w[3] = {25, 4, 90}, pa[3], pb[3]; pic(&na, w, pa); pic(&nb, w, pb); go(q.a2b, pa, o); ck("  and leads to the same place", fabs(o[0] - pb[0]) < 1e-5);
++    b = camera(at, 1.2, 0, 1, 16.0 / 9, 1, 0, REV_INF, 0, 0); ck("a camera that turns by 50 degrees is a cut", fgc_pair_make(&a, &v, &b, &v, 0.5, 1920, 1080, &q) == FGC_CUT);
++    b = camera(at, 0.3, 0, 0.6, 16.0 / 9, 1, 0, REV_INF, 0, 0); ck("and so is another lens", fgc_pair_make(&a, &v, &b, &v, 0.5, 1920, 1080, &q) == FGC_CUT);
++}
++
++static void places(void) {
++    static uint8_t ub[1536]; float v[16], vp[4] = {0, 0, 1920, 1080}, half[4] = {0, 0, 960, 1080}, rest[4] = {960, 0, 960, 1080}; double at[3] = {100, 5, -40}, other[3] = {-90, 5, 60}; fgc_key k[FGC_KEYS]; uint32_t hits[FGC_KEYS];
++    for (size_t i = 0; i + 4 <= sizeof ub; i += 4) { float f = (float)rnd(-1, 1); memcpy(ub + i, &f, 4); }
++    fgc_m4 a = camera(at, 1, 0.1, 1, 16.0 / 9, 1, 1000, D3D, 0, 0), b = camera(other, -1, 0, 1, 8.0 / 9, 1, 1000, D3D, 0, 0); store(&a, 0, v); memcpy(ub + 160, v, 64); store(&b, 1, v); memcpy(ub + 448, v, 64);
++    int n = fgc_scan(ub, sizeof ub, 3, k, hits, 0, FGC_KEYS); int s1 = 0, s2 = 0; for (int i = 0; i < n; i++) { s1 |= k[i].off == 160 && !k[i].cols && k[i].slot == 3; s2 |= k[i].off == 448 && k[i].cols; }
++    ck("both matrices in a buffer are found, each stored its way", s1 && s2 && n <= 4); if (n > 4 || !s1 || !s2) for (int i = 0; i < n; i++) printf("  %d: %d %d\n", i, k[i].off, k[i].cols);
++    n = fgc_scan(ub, sizeof ub, 3, k, hits, n, FGC_KEYS); ck("a second look adds draws, not places", hits[0] == 2);
++    ck("a short buffer is not read past its end", fgc_scan(ub, 60, 0, k, hits, 0, FGC_KEYS) == 0);
++    fgc_watch w = {.k = {160, 3, 0}}; int several; store(&a, 0, v); for (int i = 0; i < 600; i++) fgc_note(&w, v, 7, vp);
++    fgc_m4 g = camera(at, 1, 0.1, 0.8, 16.0 / 9, 1, 1000, D3D, 0, 0); store(&g, 0, v); for (int i = 0; i < 150; i++) fgc_note(&w, v, 7, vp);
++    ck("the value most draws had is the camera; the weapon's own lens is not another", fgc_main(&w, NULL, 0, &several) == 0 && !several);
++    memset(&w, 0, sizeof w); w.k = (fgc_key){160, 3, 0}; store(&a, 0, v); for (int i = 0; i < 300; i++) fgc_note(&w, v, 7, half); store(&b, 0, v); for (int i = 0; i < 200; i++) fgc_note(&w, v, 7, rest);
++    ck("a screen split in two is two cameras", fgc_main(&w, NULL, 0, &several) == 0 && several);
++    memset(&w, 0, sizeof w); w.k = (fgc_key){160, 3, 0}; store(&a, 0, v); for (int i = 0; i < 300; i++) fgc_note(&w, v, 7, vp); store(&b, 0, v); for (int i = 0; i < 200; i++) fgc_note(&w, v, 9, half);
++    ck("a mirror drawn into a texture of its own is not", fgc_main(&w, NULL, 0, &several) == 0 && !several);
++    memset(&w, 0, sizeof w); w.k = (fgc_key){160, 3, 0}; for (int i = 0; i < 300; i++) { double p[3] = {rnd(-9, 9), 0, i}; g = camera(p, 0, 0, 1, 1.7, 1, 1000, D3D, 0, 0); store(&g, 0, v); fgc_note(&w, v, 7, vp); }
++    ck("a matrix for each object is no camera", fgc_main(&w, NULL, 0, &several) == -1);
++}
++
++// What stands beside the camera's matrix and is not it: the last frame's, the one without the camera's position, and sixteen floats begun one column early
++static void neighbours(void) {
++    double at[3] = {100, 5, -40}, to[3] = {101, 5, -39}, none[3] = {0, 0, 0}; fgc_read now[3], before[3]; const fgc_key kc = {160, 0, 0}, kl = {64, 0, 0}, kb = {224, 0, 0};
++    now[0] = (fgc_read){kl, camera(at, 1, 0.1, 1, 1.7, 1, 1000, D3D, 0, 0)}; now[1] = (fgc_read){kc, camera(to, 1.1, 0.1, 1, 1.7, 1, 1000, D3D, 0, 0)}; now[2] = (fgc_read){kb, camera(none, 1.1, 0.1, 1, 1.7, 1, 1000, D3D, 0, 0)};
++    double old[3] = {99, 5, -41}; before[0] = (fgc_read){kl, camera(old, 0.9, 0.1, 1, 1.7, 1, 1000, D3D, 0, 0)}; before[1] = (fgc_read){kc, now[0].m}; before[2] = (fgc_read){kb, camera(none, 1, 0.1, 1, 1.7, 1, 1000, D3D, 0, 0)};
++    ck("the last frame's matrix is known for one", fgc_other(&now[0], now, 3, before, 3)); ck("the one without the camera's position too", fgc_other(&now[2], now, 3, before, 3)); ck("the camera's is neither", !fgc_other(&now[1], now, 3, before, 3));
++    ck("alone, the one without a position stays", !fgc_other(&now[2], &now[2], 1, &before[2], 1)); before[0].m = before[1].m = now[1].m = now[0].m; ck("a camera that stands still says nothing about its neighbours", !fgc_other(&now[0], now, 2, before, 2) && !fgc_other(&now[1], now, 2, before, 2));
++    fgc_watch w = {.k = kc}; float v0[16], v1[16], vp[4] = {0, 0, 1920, 1080}; int several; fgc_read last = {kc, camera(at, 0, 0, 1, 1.7, 1, 1000, D3D, 0, 0)}; fgc_m4 cur = camera(to, 0, 0, 1, 1.7, 1, 1000, D3D, 0, 0); store(&last.m, 0, v0); store(&cur, 0, v1);
++    fgc_persp(v0, 0, &last.m); for (int i = 0; i < 90; i++) fgc_note(&w, v0, 7, vp); for (int i = 0; i < 40; i++) fgc_note(&w, v1, 7, vp);
++    ck("where some draws have the last frame's camera and some this one's, it is this one's", fgc_main(&w, &last, 1, &several) == 1 && !several);
++    memset(&w, 0, sizeof w); w.k = kc; for (int i = 0; i < 90; i++) fgc_note(&w, v0, 7, vp); ck("a camera that has not moved since is this frame's", fgc_main(&w, &last, 1, &several) == 0 && !several);
++    static uint8_t ub[256]; memset(ub, 0, sizeof ub); float v[16], one = 1; fgc_key k[FGC_KEYS]; uint32_t hits[FGC_KEYS]; fgc_m4 side = camera(at, 0, 0, 1, 1.7, 1, 1000, D3D, 0, 0); memcpy(ub + 76, &one, 4); store(&side, 1, v); memcpy(ub + 80, v, 64);   // the last column of another matrix, then the camera's
++    memcpy(v, ub + 64, 64); int n = fgc_scan(ub, sizeof ub, 0, k, hits, 0, FGC_KEYS); ck("a matrix read one column early passes when the camera looks along an axis, and is not kept", fgc_persp(v, 1, NULL) && n == 1 && k[0].off == 80 && k[0].cols);
++}
++
++static void hud(void) {
++    fgc_hud h = {0}; int kept = 0, r = 0;
++    for (int f = 0; f < 4; f++) { kept = fgc_hud_draw(&h, 1); for (int i = 0; i < 24; i++) kept += fgc_hud_draw(&h, 0) * (i == 0 ? 1 : 100); r = fgc_hud_end(&h); if (!f) ck("the first frame only shows where the HUD starts", !kept && r == FGC_HUD_NONE); }
++    ck("then the picture is kept before the HUD's first draw", kept == 1 && r == FGC_HUD_KEPT);
++    for (int f = 0; f < 3; f++) { kept = fgc_hud_draw(&h, 1); kept += fgc_hud_draw(&h, 0) * 10; fgc_hud_draw(&h, 1); kept += fgc_hud_draw(&h, 0); fgc_hud_draw(&h, 0); r = fgc_hud_end(&h); if (!f) ck("a frame that ends otherwise has none", r == FGC_HUD_NONE); }
++    ck("something drawn over the scene before its last pass is the scene's", kept == 1 && r == FGC_HUD_KEPT);
++    for (int f = 0; f < 2; f++) { kept = fgc_hud_draw(&h, 1); r = fgc_hud_end(&h); }
++    ck("a frame without a HUD is its own", !kept && r == FGC_HUD_FREE);
++    for (int f = 0; f < 3; f++) { kept = fgc_hud_draw(&h, 0); fgc_hud_draw(&h, 0); r = fgc_hud_end(&h); }
++    ck("a menu alone has no scene to keep", !kept && r == FGC_HUD_NONE); r = fgc_hud_end(&h); ck("nor has a frame that draws nothing", r == FGC_HUD_NONE);
++}
++
++static void judged(void) {
++    const uint32_t all = FGC_GX * FGC_GY; fgc_tally ok = {.seen = all * 8 / 10, .cam = all * 20, .same = all * 100, .moved = all * 160, .win = all / 2, .lose = all / 50}, t;
++    ck("a camera that explains the picture is used", fgc_judge(&ok, 0) == FGC_OK); t = ok; t.moved = all * 2; ck("one that stands still is not", fgc_judge(&t, 0) == FGC_STILL);
++    t = ok; t.cam = t.same; t.win = t.lose; ck("nor one that explains nothing", fgc_judge(&t, 0) == FGC_MISFIT && fgc_judge(&t, 1) == FGC_MISFIT); t = ok; t.seen = all / 10; ck("nor one whose depth is another scene's", fgc_judge(&t, 0) == FGC_MISFIT);
++    t = ok; t.moved = (uint32_t)(t.seen * 16 * 0.35); ck("a slow one is kept and not taken", fgc_judge(&t, 0) == FGC_STILL && fgc_judge(&t, 1) == FGC_OK); t = ok; t.cam = t.same * 9 / 10; ck("as is one that fits less well", fgc_judge(&t, 0) == FGC_MISFIT && fgc_judge(&t, 1) == FGC_OK);
++    ck("a menu over the scene covers it", fgc_covered(all * 9 / 10, 0) && !fgc_covered(all / 3, 0)); ck("and has to leave half of it free to end", fgc_covered(all * 55 / 100, 1) && !fgc_covered(all * 55 / 100, 0));
++    ck("a camera that explains most of the change is sure", fgc_sure(&ok)); t = ok; t.cam = t.same * 8 / 10; ck("one that explains a fifth of it is used and not sure", fgc_judge(&t, 0) == FGC_OK && !fgc_sure(&t));
++    fgc_tally c[4] = {ok, ok, ok, ok}; c[0].cam = c[0].same; c[0].win = 0; c[1].cam = all * 40; c[3].seen = 0; ck("of several readings the best is taken", fgc_best(c, 4) == 2); c[1].cam = c[2].cam = ok.same; ck("and none when none fits", fgc_best(c, 4) == -1);
++    fgc_state s = {0}; int first = 0; for (int i = 1; i <= 10; i++) if (fgc_step(&s, FGC_OK) == FGC_OK && !first) first = i; ck("the camera starts at the fourth good picture", first == FGC_NEED);
++    ck("one bad picture ends it at once", fgc_step(&s, FGC_MISFIT) == FGC_MISFIT && !s.on); int wait = 0; while (fgc_step(&s, FGC_OK) != FGC_OK) wait++; ck("and it waits twice as long after so short a time", wait == 2 * FGC_NEED - 1);
++    uint32_t turns = s.turns; for (int i = 0; i < 3000; i++) fgc_step(&s, i % 9 ? FGC_OK : FGC_MISFIT); ck("a scene at the limit does not go to and fro", s.turns - turns < 8);
++    memset(&s, 0, sizeof s); for (int i = 0; i < 400; i++) fgc_step(&s, FGC_OK); fgc_step(&s, FGC_CUT); wait = 0; while (fgc_step(&s, FGC_OK) != FGC_OK) wait++; ck("a cut costs four pictures", wait == FGC_NEED - 1);
++    memset(&s, 0, sizeof s); int used = 0; for (int i = 0; i < 900; i++) used += fgc_step(&s, i % 45 < 15 ? FGC_STILL : FGC_OK) == FGC_OK; ck("a camera that stops every second and a half is back soon each time", used == 20 * (30 - (FGC_NEED - 1)));
++}
++
++int main(void) { shapes(); halfway(); jitter(); places(); neighbours(); hud(); judged(); printf("%d checks, %d failed\n", checks, failed); return failed != 0; }
+diff --git a/dm/gfx/tests/t_fgcam_mtl.m b/dm/gfx/tests/t_fgcam_mtl.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_fgcam_mtl.m
+@@ -0,0 +1,181 @@
++// Frame generation with the game's camera (DM_FRAMEGEN_ENGINE=camera, ../nvn/nvn_fgcam.inc, ../msl/fgcam.metal) on real textures and queues. Without arguments: a small world drawn here for two
++// cameras, the picture made between them against the one the camera halfway sees. "t_fgcam_mtl truth <folder>..." does the same with consecutive presents of a real game: each folder holds
++// NN.shown, NN.pic (without the HUD, when it is not the same), NN.depth and meta.txt; every other present is given to each engine and what it makes is compared with the one between.
++// (ENGINES=gpu,media,camera: those alone; OUT=<folder>: what they make, raw; WOUT=<folder>: the same of the small world.)
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; if (!pass || getenv("V")) printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
++
++// ---------- Presents given by hand: a picture, the one without its HUD, a depth and cameras ----------
++typedef struct { id<MTLTexture> shown, pic, depth, turned;   // turned: the depth the other way up, as the engine keeps it once it knows
++    fgc_rec r; int rev, flip, why; } fgshot;
++static uint64_t g_seq = 10; static int g_at; static _Atomic int g_gpu_bad; static char g_gpu_err[600];
++static id<MTLTexture> tex_of(MTLPixelFormat f, int w, int h, const void *px) {   // private, as the snapshots are
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f width:(NSUInteger)w height:(NSUInteger)h mipmapped:NO]; d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageShaderRead;
++    size_t n = (size_t)w * (size_t)h * 4; id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; id<MTLBuffer> b = [g_dev newBufferWithBytes:px length:n options:MTLResourceStorageModeShared]; id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++    [e copyFromBuffer:b sourceOffset:0 sourceBytesPerRow:(NSUInteger)w * 4 sourceBytesPerImage:n sourceSize:MTLSizeMake((NSUInteger)w, (NSUInteger)h, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted]; snap_res_add(t); return t;
++}
++static uint8_t *pixels(id<MTLTexture> t) {
++    size_t n = t.width * t.height * 4; id<MTLBuffer> b = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared]; id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:t.width * 4 destinationBytesPerImage:n]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    uint8_t *o = malloc(n); memcpy(o, b.contents, n); return o;
++}
++static id<MTLTexture> give(const fgshot *s) {   // one present: the picture made between it and the one before, or nil
++    int k = g_at, pk = (g_at + g_snap_n - 1) % g_snap_n; g_at = (g_at + 1) % g_snap_n; static id<MTL4CommandAllocator> al[SNAP_MAX]; static id<MTL4CommandBuffer> cbs[SNAP_MAX]; if (!al[k]) { al[k] = [g_dev newCommandAllocator]; cbs[k] = [g_dev newCommandBuffer]; }   // kept, as the engine's own are
++    static double t_first; if (!t_first) t_first = CACurrentMediaTime();
++    if (!g_snap_ev) g_snap_ev = [g_dev newSharedEvent];
++    [al[k] reset]; id<MTL4CommandBuffer> cb = cbs[k]; [cb beginCommandBufferWithAllocator:al[k]]; atomic_fetch_add(&g_snap[k].take, 1);
++    g_snap[k].tex = s->shown; g_snap[k].seq = ++g_seq; g_fgc_watch = fg_engine() == FG_ENGINE_CAMERA; if (g_fgc_watch) fgc_init();
++    const uint32_t lock = atomic_load(&g_fgc_lock); const int fl = lock ? lock >> 25 & 1 : s->flip;
++    g_fgc_s[k] = (typeof(g_fgc_s[0])){.pic = s->pic, .depth = fl != s->flip ? s->turned : s->depth, .r = s->r, .seq = g_seq, .flip = fl, .rev = s->rev}; g_fgc_s[k].r.lock = (int)lock;
++    fg_snap_encode(cb, k, pk, 1 / 30.0); cb_end(cb, nil);   // names the residency sets
++     id<MTL4CommandBuffer> a[1] = {cb}; res_commit(); MTL4CommitOptions *o = [MTL4CommitOptions new]; [o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { if (f.error) { snprintf(g_gpu_err, sizeof g_gpu_err, "%s", f.error.description.UTF8String); atomic_store(&g_gpu_bad, 1); } }];
++    [g_q4 commit:a count:1 options:o]; uint64_t v = ++g_snap_v; [g_q4 signalEvent:g_snap_ev value:v]; g_snap[k].ev = v; atomic_store(&g_snap_cmt, v);
++    fga_kick(v);
++    for (int i = 0; i < 100 && !atomic_load(&g_gpu_bad); i++) if ([g_snap_ev waitUntilSignaledValue:v timeoutMS:100]) break;   // ten seconds at the most: a queue whose work the GPU refused signals nothing any more
++    if (atomic_load(&g_gpu_bad) || g_snap_ev.signaledValue < v) { printf("FAIL: the GPU did not finish present %llu, %.2f s after the first (slot %d): %s\n", (unsigned long long)g_seq, CACurrentMediaTime() - t_first, k, atomic_load(&g_gpu_bad) ? g_gpu_err : "no error reported within 10 s"); _exit(3); }
++    fga_drain();
++    uint64_t job = g_snap[k].job; return g_snap[k].gen_ok && (!job || atomic_load(&g_fga_end[job % FGA_END]) == (job << 1 | 1)) ? g_snap[k].gen : nil;
++}
++static int start(int engine, const fgshot *a, const fgshot *b) {   // the engine's session, made on this machine; the camera has proved itself on the first two
++    g_fg_engine = engine; g_fgc_any = 0; g_fgc_j.st = (fgc_state){0}; atomic_store(&g_fgc_lock, 0); g_fgc_j.votes = 0;
++    if (engine != FG_ENGINE_GPU) for (int i = 0; i < 400 && !(g_fga && !atomic_load(&g_fga_setting)); i++) { give(i & 1 ? b : a); usleep(10000); if (atomic_load(&g_fga_state) != FGA_ON) return 0; }
++    for (int i = 0; i < 12; i++) give(i & 1 ? b : a);
++    return 1;
++}
++static double psnr(const uint8_t *a, const uint8_t *b, size_t n, const uint8_t *mask, int want) { double s = 0; size_t m = 0; for (size_t i = 0; i < n; i++) if (!mask || mask[i] == want) { for (int c = 0; c < 3; c++) { double d = a[4 * i + c] - b[4 * i + c]; s += d * d; } m += 3; } return !m ? NAN : s ? 10 * log10(255.0 * 255 * (double)m / s) : 99; }
++
++// ---------- Real presents ----------
++static int load(NSString *dir, fgshot **out) {
++    NSString *m = [NSString stringWithContentsOfFile:[dir stringByAppendingString:@"/meta.txt"] encoding:NSUTF8StringEncoding error:nil]; if (!m) return 0;
++    int n = 0; fgshot *s = calloc(64, sizeof *s);
++    for (NSString *l in [m componentsSeparatedByString:@"\n"]) {
++        const char *c = l.UTF8String; int i, w, h, pf, why, pic, dw, dh, rev, fl, ll, z; float d0, d1;
++        if (sscanf(c, "frame %d %d %d %d why %d pic %d depth %d %d rev %d flip %d view %d %d %f %f", &i, &w, &h, &pf, &why, &pic, &dw, &dh, &rev, &fl, &ll, &z, &d0, &d1) == 14 && n < 64) {
++            fgshot *q = &s[n++]; NSData *(^rd)(const char *) = ^(const char *x) { return [NSData dataWithContentsOfFile:[NSString stringWithFormat:@"%@/%02d.%s", dir, i, x]]; }; NSData *a = rd("shown"), *b = rd("pic"), *d = rd("depth");
++            if (a.length != (size_t)w * h * 4) { printf("%s: no picture %d\n", dir.UTF8String, i); return 0; }
++            q->shown = tex_of((MTLPixelFormat)pf, w, h, a.bytes); q->pic = pic == 2 ? q->shown : b.length == a.length ? tex_of((MTLPixelFormat)pf, w, h, b.bytes) : nil; if (d.length == (size_t)dw * dh * 4 && dw) {   // kept whole by the bench, halved here as msl/fgcam.metal fgc_depth does (ZM: other ways, to compare)
++                const char *zm = getenv("ZM"); int m = zm ? atoi(zm) : 1, hw = dw * 3 > w * 2 ? dw / 2 : dw, hh = dh * 3 > h * 2 ? dh / 2 : dh; const float *z = d.bytes; float *o = malloc((size_t)hw * hh * 4);
++                for (int y = 0; y < hh; y++) for (int x = 0; x < hw; x++) { float v;
++                    if (hw == dw) v = z[y * dw + x]; else { float t[4] = {z[2 * y * dw + 2 * x], z[2 * y * dw + 2 * x + 1], z[(2 * y + 1) * dw + 2 * x], z[(2 * y + 1) * dw + 2 * x + 1]}; v = m == 0 ? t[(x & 1) * 2 + (y & 1)] : m == 1 ? fmaxf(fmaxf(t[0], t[1]), fmaxf(t[2], t[3])) : m == 2 ? t[0] : fminf(fminf(t[0], t[1]), fminf(t[2], t[3])); }
++                    o[y * hw + x] = v; }
++                q->depth = tex_of(MTLPixelFormatR32Float, hw, hh, o); float *u = malloc((size_t)hw * hh * 4); for (int y = 0; y < hh; y++) memcpy(u + y * hw, o + (hh - 1 - y) * hw, (size_t)hw * 4); q->turned = tex_of(MTLPixelFormatR32Float, hw, hh, u); free(u); free(o); }
++            q->rev = rev; q->flip = fl; q->why = why; q->r = (fgc_rec){.why = why, .view = {.ll = ll, .zero = z, .dr = {d0, d1}}}; if (why == FGC_OK && (!q->pic || !q->depth)) q->r.why = FGC_NO_DEPTH; }
++        else if (!strncmp(c, "cam ", 4) && n) { fgc_rec *r = &s[n - 1].r; if (r->n == FGC_KEYS) continue; int sl, of, co, at = 0; sscanf(c, "cam %d %d %d%n", &sl, &of, &co, &at); fgc_read *x = &r->r[r->n++]; x->k = (fgc_key){(uint16_t)of, (uint8_t)sl, (uint8_t)co}; char *e = (char *)c + at; for (int q = 0; q < 16; q++) x->m.m[q / 4][q % 4] = strtod(e, &e); }
++    }
++    for (int i = n - 1; i > 0; i--) { fgc_rec *r = &s[i].r; const fgc_rec *b = &s[i - 1].r; int m = 0; for (int q = 0; q < r->n; q++) if (!fgc_other(&r->r[q], NULL, 0, b->r, b->n)) r->r[m++] = r->r[q]; r->n = m; }   // the engine sees it from one present to the next; here every other one is left out
++    *out = s; return n;
++}
++static int truth(int ac, char **av) {   // OUT=<folder>: the pictures, raw; ENGINES=gpu,media,camera
++    static const char *const name[] = {"gpu", "media", "ane", "auto", "camera"}; const int all[] = {FG_ENGINE_GPU, FG_ENGINE_MEDIA, FG_ENGINE_CAMERA}; const char *only = getenv("ENGINES"), *out = getenv("OUT");
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_LINK", "0", 1); mtl_init(); mtl_snap_on(); g_snap_n = 3;
++    for (int f = 0; f < ac; f++) @autoreleasepool {
++        fgshot *s; int n = load(@(av[f]), &s); if (n < 3) { printf("%s: %d presents\n", av[f], n); continue; }
++        const char *sc = strrchr(av[f], '/') ? strrchr(av[f], '/') + 1 : av[f]; size_t px = s[0].shown.width * s[0].shown.height; double held = 0; int m = 0;
++        for (int i = 0; i + 1 < n; i++) { uint8_t *a = pixels(s[i].shown), *b = pixels(s[i + 1].shown); { double v = psnr(a, b, px, NULL, 0); held += v; m++; if (getenv("V")) printf(" %.1f", v); } free(a); free(b); }
++        printf("%-10s %d presents, %lux%lu, depth %lux%lu, %d readings, %s ; repeated %.2f dB\n", sc, n, (unsigned long)s[0].shown.width, (unsigned long)s[0].shown.height, (unsigned long)s[0].depth.width, (unsigned long)s[0].depth.height, s[0].r.n, fgc_why_text(s[1].why), held / m);
++        if (getenv("STRESS")) { g_fg_engine = fg_engine_parse(getenv("STRESS"), NULL); int ok = 0; for (int i = 0; i < 900; i++) { @autoreleasepool { ok += give(&s[i % n]) != nil; } if (getenv("RB") && i % 5 == 0) free(pixels(s[i % n].shown)); } printf("  stress: 900 presents, %d generated\n", ok); continue; }
++        for (int e = 0; e < 3; e++) { if (only && !strstr(only, name[all[e]])) continue;
++            if (!start(all[e], &s[0], &s[2])) { printf("  %-6s does not start here\n", name[all[e]]); continue; }
++            g_fgc_any = getenv("ANY") != NULL; double sum = 0, worst = 1e9, hud = 0, rest = 0, ms = 0; int c = 0, nh = 0, by[FGC_REASONS] = {0}; char each[400] = "";
++            for (int o = 0; o < 2; o++) for (int i = o; i < n; i += 2) {
++                uint64_t before[FGC_REASONS]; memcpy(before, g_fgc_j.by, sizeof before); id<MTLTexture> g = give(&s[i]); if (i < 2) continue;
++                uint8_t *t = pixels(s[i - 1].shown), *x = pixels(g ?: s[i - 2].shown), *mask = NULL; if (s[i - 1].pic && s[i - 1].pic != s[i - 1].shown) { uint8_t *p = pixels(s[i - 1].pic); mask = malloc(px); for (size_t q = 0; q < px; q++) { int d = 0; for (int k = 0; k < 3; k++) d |= abs(p[4 * q + k] - t[4 * q + k]) > 2; mask[q] = (uint8_t)d; } free(p); }
++                double v = psnr(x, t, px, NULL, 0); sum += v; if (v < worst) worst = v; c++; if (mask) { hud += psnr(x, t, px, mask, 1); rest += psnr(x, t, px, mask, 0); nh++; } int w = -1; for (int r = 0; r < FGC_REASONS; r++) if (g_fgc_j.by[r] != before[r]) { by[r]++; w = r; } (void)w;
++                snprintf(each + strlen(each), sizeof each - strlen(each), " %.1f%s", v, g ? "" : "!"); ms += all[e] == FG_ENGINE_GPU ? g_fg_gpu_last * 1e3 : g_fga_st.in_gpu * 1e3 + g_fga_st.gpu[(g_fga_st.n + 599) % 600];
++                if (out) { NSString *p = [NSString stringWithFormat:@"%s/%s_%02d_%s.raw", out, sc, i - 1, name[all[e]]]; [[NSData dataWithBytesNoCopy:x length:px * 4 freeWhenDone:NO] writeToFile:p atomically:NO]; }
++                free(t); free(x); free(mask); }
++            printf("  %-6s %.2f dB (worst %.2f), HUD %.2f, rest %.2f, GPU %.2f ms |%s |", name[all[e]], c ? sum / c : 0, worst, nh ? hud / nh : NAN, nh ? rest / nh : NAN, c ? ms / c : 0, each); if (all[e] == FG_ENGINE_CAMERA) { for (int r = 0; r < FGC_REASONS; r++) if (by[r]) printf(" %s x%d", fgc_why_text(r), by[r]);
++                const fgc_tally *y = &g_fgc_j.last; printf(" [seen %.2f hidden %.2f cam %.1f same %.1f moved %.1f win %u lose %u hud %.2f]", y->seen / 14400.0, y->hidden / 14400.0, y->cam / 16.0 / MAX(y->seen, 1u), y->same / 16.0 / MAX(y->seen, 1u), fgc_moved(y), y->win, y->lose, y->hud / 14400.0); }
++            printf("\n"); }
++        NSMutableArray *old = [NSMutableArray array]; for (int i = 0; i < n; i++) { if (s[i].shown) [old addObject:s[i].shown]; if (s[i].pic && s[i].pic != s[i].shown) [old addObject:s[i].pic]; if (s[i].depth) [old addObject:s[i].depth]; if (s[i].turned) [old addObject:s[i].turned]; s[i] = (fgshot){0}; }
++        snap_res_remove_many(old); g_seq += 10; free(s);   // the next scene's first present follows none
++    }
++    return 0;
++}
++// ---------- A small world, drawn here for any camera ----------
++enum { SW = 1280, SH = 720 };
++typedef struct { double at[3], yaw, pitch, box; } eye;   // box: where the thing that moves on its own stands
++static fgc_m4 eye_matrix(const eye *e, double jump) {   // reversed depth without a far plane, 60 degrees high
++    double cy = cos(e->yaw + jump), sy = sin(e->yaw + jump), cp = cos(e->pitch), sp = sin(e->pitch), fw[3] = {sy * cp, sp, cy * cp}, rt[3] = {cy, 0, -sy}, up[3] = {fw[1] * rt[2] - fw[2] * rt[1], fw[2] * rt[0] - fw[0] * rt[2], fw[0] * rt[1] - fw[1] * rt[0]}, h = 1 / tan(M_PI / 6);
++    fgc_m4 m; for (int j = 0; j < 3; j++) { m.m[0][j] = h * SH / SW * rt[j]; m.m[1][j] = h * up[j]; m.m[2][j] = 0; m.m[3][j] = fw[j]; } for (int i = 0; i < 4; i++) m.m[i][3] = -fgc_dot3(m.m[i], e->at) + (i == 2 ? 0.1 : 0); return m;
++}
++static double noise(int x, int y, int k) { uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + (uint32_t)k * 2246822519u; h = (h ^ (h >> 13)) * 1274126177u; return ((h ^ (h >> 16)) & 1023) / 1023.0; }
++static double grain(double u, double v, int k) { double s = 0; for (int o = 0; o < 3; o++) { double x = u * (1 << o), y = v * (1 << o), fx = x - floor(x), fy = y - floor(y); int ix = (int)floor(x), iy = (int)floor(y); fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
++    s += ((noise(ix, iy, k + o) * (1 - fx) + noise(ix + 1, iy, k + o) * fx) * (1 - fy) + (noise(ix, iy + 1, k + o) * (1 - fx) + noise(ix + 1, iy + 1, k + o) * fx) * fy) / (1 << o); } return s / 1.75; }
++// Posts and boxes on a floor before a sky. px: RGBA8; z: the depth buffer, rows from the top; own: which pixels show the thing that moves on its own
++static void draw_world(const eye *e, uint8_t *px, float *z, uint8_t *own) {
++    fgc_m4 m = eye_matrix(e, 0), v; fgc_m4 sq = m; for (int j = 0; j < 4; j++) sq.m[2][j] = j == 3 ? 1 : 0; for (int i = 0; i < 4; i++) if (i != 2) sq.m[i][3] = 0;
++    fgc_inv(&sq, &v); static const double B[9][6] = {{-6, 0, 14, -5, 5, 15}, {-2.2, 0, 9, -1.9, 4, 9.3}, {2, 0, 18, 6, 3, 21}, {4.5, 0, 11, 4.7, 6, 11.2}, {-12, 0, 26, -8, 7, 30}, {8, 0, 25, 9, 9, 26}, {-4, 0, 22, -3.8, 8, 22.2}, {0.5, 0, 30, 3, 5, 33}, {0, 0, 0, 0, 0, 0}};
++    dispatch_apply(SH, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t y) { for (int x = 0; x < SW; x++) {
++        double n[2] = {2 * (x + 0.5) / SW - 1, 1 - 2 * (y + 0.5) / SH}, d[3]; for (int i = 0; i < 3; i++) d[i] = v.m[i][0] * n[0] + v.m[i][1] * n[1] + v.m[i][3];   // along it w grows by 1
++        double best = 1e9, c[3] = {0.35 + 0.2 * n[1], 0.55 + 0.2 * n[1], 0.9}; int id = -1;
++        if (d[1] < 0) { double t = -e->at[1] / d[1]; if (t > 0 && t < 400) { best = t; id = 100; double u = e->at[0] + t * d[0], w = e->at[2] + t * d[2], g = grain(u * 1.5, w * 1.5, 1); c[0] = 0.25 + 0.5 * g; c[1] = 0.3 + 0.3 * g; c[2] = 0.2 + 0.2 * g; } }
++        for (int b = 0; b < 9; b++) { double lo[3], hi[3]; for (int i = 0; i < 3; i++) { lo[i] = B[b][i]; hi[i] = B[b][i + 3]; } if (b == 8) { lo[0] = e->box; hi[0] = e->box + 1.2; lo[1] = 0; hi[1] = 1.2; lo[2] = 7; hi[2] = 8; }
++            double t0 = 0, t1 = 1e9; int ax = 0; for (int i = 0; i < 3; i++) { double q0 = (lo[i] - e->at[i]) / d[i], q1 = (hi[i] - e->at[i]) / d[i]; if (q0 > q1) { double q = q0; q0 = q1; q1 = q; } if (q0 > t0) { t0 = q0; ax = i; } if (q1 < t1) t1 = q1; }
++            if (t0 < t1 && t0 > 0.05 && t0 < best) { best = t0; id = b; double p[3]; for (int i = 0; i < 3; i++) p[i] = e->at[i] + t0 * d[i] - (b == 8 && !i ? e->box : 0); double g = grain(p[(ax + 1) % 3] * 4, p[(ax + 2) % 3] * 4, 10 + b), s = ax == 1 ? 1 : ax == 0 ? 0.8 : 0.6; c[0] = s * (0.3 + 0.6 * noise(b, 1, 3) * g + 0.2 * g); c[1] = s * (0.2 + 0.7 * noise(b, 2, 3) * g + 0.1 * g); c[2] = s * (0.2 + 0.8 * noise(b, 3, 3) * g); } }
++        size_t i = y * SW + (size_t)x; for (int k = 0; k < 3; k++) px[4 * i + (size_t)k] = (uint8_t)lrint(255 * MIN(MAX(c[k], 0), 1)); px[4 * i + 3] = 255; if (z) z[i] = id < 0 ? 0 : (float)(0.1 / best); if (own) own[i] = id == 8; } });
++}
++static void draw_hud(uint8_t *px, uint8_t *mask, int whole) {   // a panel, a bar and stripes, or a page over nearly all of it
++    for (int y = 0; y < SH; y++) for (int x = 0; x < SW; x++) { int in = whole ? y > 30 : (x > 40 && x < 340 && y > 30 && y < 110) || (x > 900 && x < 1240 && y > 640 && y < 690); if (mask) mask[y * SW + x] = (uint8_t)in; if (!in) continue;
++        uint8_t *p = px + 4 * (y * SW + x); int s = (x / 7 + y / 9) & 1; p[0] = s ? 240 : 20; p[1] = s ? 230 : 24; p[2] = s ? 90 : 60; }
++}
++typedef struct { int hud, page, still, wrong, turned, two; double step; } scene;   // turned: the depth texture is the other way up; two: the last frame's matrix is found too, and first
++static fgshot present_of(const eye *e, const eye *before, const eye *told, const scene *o) {   // told: the camera the matrix is of
++    size_t n = SW * SH; uint8_t *px = malloc(n * 4); float *z = malloc(n * 4), *h = malloc(n); draw_world(e, px, z, NULL); fgshot s = {.rev = 1, .why = FGC_OK}; s.pic = tex_of(MTLPixelFormatRGBA8Unorm, SW, SH, px);
++    if (o->hud || o->page) { draw_hud(px, NULL, o->page); s.shown = tex_of(MTLPixelFormatRGBA8Unorm, SW, SH, px); } else s.shown = s.pic;
++    for (int y = 0; y < SH / 2; y++) for (int x = 0; x < SW / 2; x++) { const float *q = z + 2 * y * SW + 2 * x; h[(o->turned ? SH / 2 - 1 - y : y) * (SW / 2) + x] = fmaxf(fmaxf(q[0], q[1]), fmaxf(q[SW], q[SW + 1])); }
++    float *u = malloc(n); for (int y = 0; y < SH / 2; y++) memcpy(u + y * (SW / 2), h + (SH / 2 - 1 - y) * (SW / 2), SW / 2 * 4); s.depth = tex_of(MTLPixelFormatR32Float, SW / 2, SH / 2, h); s.turned = tex_of(MTLPixelFormatR32Float, SW / 2, SH / 2, u);
++    s.r = (fgc_rec){.why = FGC_OK, .view = {.zero = 1, .dr = {0, 1}}}; if (o->two) s.r.r[s.r.n++] = (fgc_read){{64, 0, 0}, eye_matrix(before, 0)}; s.r.r[s.r.n++] = (fgc_read){{128, 0, 0}, eye_matrix(told, 0)};
++    free(px); free(z); free(h); free(u); return s;
++}
++static void shot_free(fgshot *s, int n) { NSMutableArray *a = [NSMutableArray array]; for (int i = 0; i < n; i++) { [a addObject:s[i].shown]; if (s[i].pic != s[i].shown) [a addObject:s[i].pic]; [a addObject:s[i].depth]; [a addObject:s[i].turned]; s[i] = (fgshot){0}; } snap_res_remove_many(a); }
++enum { WALK = 9 };   // presents of one walk; the instants between them are drawn too
++static eye step_of(double i, double step) { return (eye){{-1 + 0.35 * i * step, 1.7, -2 + 0.5 * i * step}, 0.03 * i * step, -0.06, -2.5 + 0.45 * i}; }
++typedef struct { double all, own, hud; int cam, why; } result;   // dB against the picture the camera halfway sees; pictures made with the camera
++static result walk(int engine, const scene *o) {
++    fgshot s[WALK]; for (int i = 0; i < WALK; i++) { eye e = step_of(i, o->still ? 0 : 1), b = step_of(i - 1, o->still ? 0 : 1), w = step_of(o->wrong ? -1.7 * i : i, o->still ? 0 : 1); e.box = b.box = w.box = step_of(i, 1).box; s[i] = present_of(&e, &b, &w, o); }
++    result r = {0}; g_seq += 10; memset(g_fgc_j.by, 0, sizeof g_fgc_j.by); uint8_t *t = malloc(SW * SH * 4), *m = malloc(SW * SH), *h = calloc(SW * SH, 1); int n = 0;
++    for (int i = 0; i < WALK; i++) { uint64_t was = g_fgc_j.by[0]; id<MTLTexture> g = give(&s[i]); if (i < 5) continue;   // three to prove itself, four good ones to be used
++        eye e = step_of(i - 0.5, o->still ? 0 : 1); e.box = step_of(i - 0.5, 1).box; draw_world(&e, t, NULL, m); if (o->hud || o->page) draw_hud(t, h, o->page); uint8_t *x = pixels(g ?: s[i - 1].shown); r.cam += g_fgc_j.by[0] != was;
++        r.all += psnr(x, t, SW * SH, NULL, 0); r.own += psnr(x, t, SW * SH, m, 1); r.hud += o->hud || o->page ? psnr(x, t, SW * SH, h, 1) : 99; n++;
++        if (i == 6 && getenv("WOUT")) { [[NSData dataWithBytesNoCopy:x length:SW * SH * 4 freeWhenDone:NO] writeToFile:[NSString stringWithFormat:@"%s/w%d.raw", getenv("WOUT"), engine] atomically:NO]; [[NSData dataWithBytesNoCopy:t length:SW * SH * 4 freeWhenDone:NO] writeToFile:[NSString stringWithFormat:@"%s/true.raw", getenv("WOUT")] atomically:NO]; }
++        free(x); }
++    r.all /= n; r.own /= n; r.hud /= n; for (int w = 1; w < FGC_REASONS; w++) if (g_fgc_j.by[w] > g_fgc_j.by[r.why] || !r.why) r.why = w;
++    free(t); free(m); free(h); shot_free(s, WALK); return r;
++}
++static void fresh(int engine) { g_fg_engine = engine; g_fgc_any = 0; g_fgc_j.st = (fgc_state){0}; atomic_store(&g_fgc_lock, 0); atomic_store(&g_fgc_menu, 0); g_fgc_j.votes = 0; g_fgc_watch = 0; }
++static int world(void) {
++    setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_LINK", "0", 1); mtl_init(); mtl_snap_on(); g_snap_n = 3; g_fg_engine = FG_ENGINE_CAMERA; eye e0 = step_of(0, 1), e1 = step_of(1, 1); const scene plain = {0};
++    { fgshot a = present_of(&e0, &e0, &e0, &plain), b = present_of(&e1, &e0, &e1, &plain); int on = start(FG_ENGINE_CAMERA, &a, &b); shot_free(&a, 1); shot_free(&b, 1); if (!on) { printf("no motion search starts beside the GPU's here: nothing to check\n"); return 0; } }
++#define SHOW(what, r) printf("  %-34s %.2f dB, own way %.2f, HUD %.2f, with the camera %d of 4 (%s)\n", what, (r).all, (r).own, (r).hud, (r).cam, fgc_why_text((r).why))
++    fresh(FG_ENGINE_CAMERA); CHECK("the shaders are there", fgc_init());
++    fresh(FG_ENGINE_AUTO); result s = walk(FG_ENGINE_AUTO, &plain); SHOW("the search alone", s); CHECK("the other engines keep nothing for the camera", !g_fgc_watch && !s.cam);
++    fresh(FG_ENGINE_CAMERA); result c = walk(FG_ENGINE_CAMERA, &plain); SHOW("the camera", c); CHECK("the camera makes the pictures once it has proved itself", c.cam == 4); CHECK("they are nearer to what the camera halfway sees", c.all > s.all + 2 && c.all > 28); CHECK("what moves on its own stays near the search's", c.own > 30 && c.own > s.own - 3);
++    if (getenv("WOUT")) return 0;
++    fresh(FG_ENGINE_CAMERA); scene o = {.hud = 1}; result h = walk(FG_ENGINE_CAMERA, &o); SHOW("under a HUD", h); CHECK("a HUD stays as it is", h.hud > 45 && h.cam == 4 && h.all > c.all - 1);
++    fresh(FG_ENGINE_CAMERA); o = (scene){.turned = 1}; h = walk(FG_ENGINE_CAMERA, &o); SHOW("the depth the other way up", h); CHECK("a depth texture that is the other way up is found out", (atomic_load(&g_fgc_lock) >> 25 & 1) && h.cam >= 1);
++    fresh(FG_ENGINE_CAMERA); o = (scene){.two = 1}; h = walk(FG_ENGINE_CAMERA, &o); SHOW("beside the last frame's matrix", h); CHECK("the last frame's matrix is not taken for this one's", (atomic_load(&g_fgc_lock) & 0xffff) == 128 && h.cam == 4 && h.all > c.all - 0.5);
++    fresh(FG_ENGINE_CAMERA); o = (scene){.still = 1}; h = walk(FG_ENGINE_CAMERA, &o); SHOW("a still camera", h); CHECK("a still camera is left to the search", !h.cam && h.why == FGC_STILL && h.all > 25);
++    fresh(FG_ENGINE_CAMERA); o = (scene){.wrong = 1}; h = walk(FG_ENGINE_CAMERA, &o); SHOW("another camera's matrix", h); CHECK("another camera's matrix makes nothing worse", !h.cam && !atomic_load(&g_fgc_lock) && h.all > s.all - 0.5);
++    fresh(FG_ENGINE_AUTO); o = (scene){.page = 1}; s = walk(FG_ENGINE_AUTO, &o); fresh(FG_ENGINE_CAMERA); h = walk(FG_ENGINE_CAMERA, &o); SHOW("a page over the scene", h); CHECK("under a page the pictures shown are the ones looked at", !h.cam && h.why == FGC_MENU && atomic_load(&g_fgc_menu) && h.all > s.all - 0.1);
++    { fgshot a[WALK]; int first = 0; for (int i = 0; i < WALK; i++) { eye e = step_of(i, 1), b = step_of(i - 1, 1); a[i] = present_of(&e, &b, &e, &plain); } g_seq += 10; for (int r = 0; r < 3; r++) for (int i = 0; i < WALK && !first; i++) { uint64_t was = g_fgc_j.by[0]; give(&a[i]); if (g_fgc_j.by[0] != was) first = r * WALK + i; } CHECK("and the camera is back soon after it", first > 0 && !atomic_load(&g_fgc_menu)); shot_free(a, WALK); }
++    { tex_t t = {0}; int pool; t.pool = (void *)&pool; t.off = 4096; g_fgc.dpool = &pool; g_fgc.doff = 4096; int k = fgc_keeps(&t); t.off = 8192; t.serial = ~0ull; CHECK("the scene's depth target keeps its contents, another does not", k && !fgc_keeps(&t)); g_fgc.dpool = NULL; }
++    for (int i = 0; i < SNAP_MAX; i++) g_fgc_s[i].clean = tex_of(MTLPixelFormatRGBA8Unorm, 16, 16, (uint8_t[1024]){0}); fgc_drop(); int left = 0; for (int i = 0; i < SNAP_MAX; i++) left += g_fgc_s[i].clean || g_fgc_s[i].depth || g_fgc_s[i].pic; CHECK("short of memory it gives back what it keeps", !left);
++    return 0;
++}
++int main(int ac, char **av) { @autoreleasepool {
++    if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    if (ac > 2 && !strcmp(av[1], "truth")) return truth(ac - 2, av + 2);
++    world(); printf("%d checks, %d failed\n", checks, failed); return failed != 0;
++} }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1085,6 +1085,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - on draw-heavy NVN2 scenes with task/mesh pipelines and bindless texture pools, queue replay burns tens of millions of CPU instructions per frame rebuilding argument blocks (`@args_enc`) and re-walking `g_treg` / pool tables after serial-note overflows (`ser_sync`). → [Program switches, task/mesh draws, bindless pool patching, and serial-note overflow](../reference/frame-rate.md#program-switches-taskmesh-draws-bindless-pool-patching-and-serial-note-overflow)
+ - a game held at 30 fps on a 60 Hz display link shows each frame for two ticks; running real 60 fps doubles CPU/GPU work and heat (and is unreachable on slower GPUs such as M1 Max docked in Ocarina of Time). → [Frame generation between held presents](../reference/frame-rate.md#frame-generation-between-held-presents)
+ - `DM_FRAMEGEN=1` adds 5 to 12 ms of GPU work to every frame, on the queue the game itself is waiting for: a game that already fills a phone's GPU at 30 fps slows down or heats it instead of looking smoother. → [Frame generation off the GPU](../reference/frame-rate.md#frame-generation-off-the-gpu)
++- the pictures `DM_FRAMEGEN=1` makes lose thin things (cables, posts, ropes, fences), smear plain walls that pass close by and tear the edges of the picture as soon as the camera moves fast, whichever engine finds the motion. → [Frame generation with the game's camera](../reference/frame-rate.md#frame-generation-with-the-games-camera)
+ - `DM_NVN_TSV` and `DM_SLOWFRAME=1` report zero `@wait_ms` when acquire blocks on a display-link tick, or report the planned fallback delay instead of the elapsed wait. → [Acquire-wait telemetry measures elapsed pacing time](../reference/frame-rate.md#acquire-wait-telemetry-measures-elapsed-pacing-time)
+ - a game whose 60 fps patch is a `MATCH_CUTS` rule in `patches.py` (without `fps_target` in `game.tsv`) cannot be switched back to its original 30 fps from the launcher on Mac or iOS, and **Frame generation** stays visible despite `needs=DM_FPS_TARGET=30`. → [Runtime-selectable 60 fps function-matched cuts (`fps_60`)](../reference/frame-rate.md#runtime-selectable-60-fps-function-matched-cuts-fps_60)
+ - on NVN games that allocate many sparse/virtual memory pools (such as Unreal Engine 4 streamed textures), the submitting thread burns most of its time in `mtl_ubq_take` (`nvn_sparse_alias` + `nvn_host_readable`), `mtl_exec` spends tens of percent in `sm_plan` / `draw_samples_rt`, and continued multi-MRT render passes split repeatedly on `continued pass split: color-alias` even when sampling unrelated sparse textures—adding ~100 MB/frame of extra tile loads/stores and multi-millisecond GPU idle gaps between passes. → [Linear virtual-pool scans and false sparse render-target splits](../reference/frame-rate.md#linear-virtual-pool-scans-and-false-sparse-render-target-splits)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -75,7 +75,7 @@ DM_FPS_HOLD	player	`on` / `off` overrides the profile's `fps_hold`: whether late
+ DM_FPS_TARGET	player	Frame-rate cap: `30` or `60`, `40` for a build whose frame step takes ticks of 1/120 s (`FRAME_STEP_120`: Ocarina of Time; 30 elsewhere, on a screen not at a multiple of 120 Hz, in Low Power Mode, or with `DM_PRESENT_LINK=1`) ([40 fps in ticks of 1/120 s](reference/frame-rate.md#40-fps-in-ticks-of-1120-s)), `120` for a game whose profile has `fps_max 120` (60 otherwise), or `0` for the game's own limit; overrides the profile's `fps_target`
+ DM_FRAME_DEADLINE	switch	`1` (off by default, an experiment for CPU energy on iPhone) tells the system when each frame has to be ready, for all the threads that make it: their workgroup becomes an interval one (`frame_deadline.h`, `AudioWorkIntervalCreate`). Taken away for 10 s and more when frames come late; `frame deadline:` lines in the log (engine-patches-next/0761)
+ DM_FRAMEGEN	player	`1` (launcher: Frame generation, offered with the 30 fps frame rate): synthesizes a halfway frame between each two held presents on the display link, showing 60 pictures a second while the game draws 30; turns present snapshots on with a ring of at least 3; supports compute-writable formats and sRGB swapchains (normalized to raw non-sRGB storage; unsupported formats log `[RED]` once). `0` off (default) ([Frame generation between held presents](reference/frame-rate.md#frame-generation-between-held-presents))
+-DM_FRAMEGEN_ENGINE	switch	What finds the motion for `DM_FRAMEGEN=1` (iOS / macOS 26 for all but the first): `gpu` (unset) the host's own search on the GPU; `media` the video encoder's motion search, the GPU only moving the game's two pictures by it, at their size; `ane` the Neural Engine's frame interpolator, which gives the whole picture, for presents of at most 1280x720; `auto` the first of `media`, `ane`, `gpu` that starts on this device. A picture that is not ready for its tick is not shown (the game's own is), and repeated lateness, failures or memory pressure stop it for a time ([Frame generation off the GPU](reference/frame-rate.md#frame-generation-off-the-gpu))
++DM_FRAMEGEN_ENGINE	switch	What finds the motion for `DM_FRAMEGEN=1` (iOS / macOS 26 for all but the first): `gpu` (unset) the host's own search on the GPU; `media` the video encoder's motion search, the GPU only moving the game's two pictures by it, at their size; `ane` the Neural Engine's frame interpolator, which gives the whole picture, for presents of at most 1280x720; `auto` the first of `media`, `ane`, `gpu` that starts on this device; `camera` the same, but where the game's own camera and depth buffer explain the motion between its two frames they place every pixel, and what the search found is kept for what moves on its own ([Frame generation with the game's camera](reference/frame-rate.md#frame-generation-with-the-games-camera)). A picture that is not ready for its tick is not shown (the game's own is), and repeated lateness, failures or memory pressure stop it for a time ([Frame generation off the GPU](reference/frame-rate.md#frame-generation-off-the-gpu))
+ DM_FRAMEGEN_SCALE	switch	`0.5` to `1.0` scales the snapshot and generated picture size below the shown size under `DM_FRAMEGEN=1`; unset (`0`) uses the shown size (clamped to the drawable)
+ DM_FRAMEWORK	switch	`=1` (route C M1) compiles the game's modules into `DmIOS.app/Frameworks/DmGame.framework` instead of the executable, which `dlopen`s it at launch (`dm/ios/project-framework.yml`; the NSP script's `--framework` sets it); the default 0 keeps the usual in-executable build
+ DM_FRAMEWORK_NAME	switch	`=<name>` overrides the game framework product name (`FW_NAME`) in `build_ipa.sh` (default `DmGame`, or `DmGame<title ID>` with `DM_FRAMEWORK_ONLY`)
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1670,6 +1670,32 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_framegen` (`jobs`: the rules, with a maker of the test's own: session off the game's threads, halfway square, still square, waiting once, lateness, failures, memory pressure, resizes, formats through 420v, fallback of `auto`; `real`: the makers this Mac has). By hand: `t_framegen engines` (the table; `STAB_IMAGE` for a picture of your own), `t_framegen pace <GPU ms>`, `t_framegen truth <folder of consecutive pictures>`, `DM_FRAMEGEN_ENGINE=<engine> t_framegen stab`.
+ - **Found on:** synthetic pans and still pictures of games (iBuilderNX lot A, 2026-12-22); no game that shows 30 fps through NVN was at hand.
+ 
++### Frame generation with the game's camera
++
++- **Symptom:** the pictures `DM_FRAMEGEN=1` makes lose thin things (cables, posts, ropes, fences), smear plain walls that pass close by and tear the edges of the picture as soon as the camera moves fast, whichever engine finds the motion.
++- **Cause:** a motion search sees blocks of a picture, one motion each, and guesses where nothing stands out or where a surface enters the picture. A 3D game knows better: each point of its scene is where the camera's matrix puts it, and the depth buffer says which point each pixel shows.
++- **Fix:** `DM_FRAMEGEN_ENGINE=camera` (off by default; `dm/gfx/nvn/nvn_fgcam.h` decides, `nvn_fgcam.inc` is the Metal side, `dm/gfx/msl/fgcam.metal` the shaders). It is `auto` with the camera on top: the search still runs, for what moves on its own. No game is named.
++  - **The matrix:** sixteen floats of a vertex uniform buffer that have the shape of a perspective world to clip matrix (`fgc_persp`). Until a place has proved right, one draw in sixteen of one frame in eight is searched; then only that place is read. A place that holds the last frame's matrix, or the matrix without the camera's position, is told apart (`fgc_other`), and the inline updates a game queues over its uniform buffers are followed (Asterix & Obelix writes each frame's matrix over the last one's in the middle of the frame, at one address).
++  - **The depth:** kept with the snapshot at a quarter of its pixels, the nearest of each four. The scene's depth target is neither made memoryless (`DM_NVN_MEMLESS` says "its depth is kept for frame generation") nor is its store left out while the engine is on, and it is copied early when the game clears it in the middle of the frame.
++  - **The picture without the HUD:** what a game draws over its scene stands still while the scene moves. Three ways are told apart from how the frame before ended: the HUD drawn into the window's texture behind the tone map (the pass is cut before its first draw and the texture copied), a HUD texture put over the scene by the last draw (that draw is made once more with the texture reading as the colour it was cleared to), and a HUD drawn into the scene's texture before the last draw (a copy of that texture takes its place in a first run of the draw). A game that does none of these has no such picture and stays with the search.
++  - **The picture:** each point of both depths goes where the camera halfway puts it, the nearest keeps the place; a point the camera cannot explain (another car, a character, the player's car that stays put while the road goes by) goes where the search takes it. Each pixel then takes its surface from both pictures, or from the one that shows it.
++- **When it does not hold:** the GPU counts over 160x90 points whether the camera explains the change between the two pictures better than no motion does (`fgc_judge`). No matrix, several cameras in one depth target (a split screen), a cut, a camera that stands still, a depth that cannot be read, a picture that is mostly HUD (a menu over a running scene): the search makes that picture, as `auto` would. The camera comes back after four good pictures in a row, and after twice as many each time it left again soon (`fgc_step`), so a scene at the limit does not go to and fro. The count is drawn together with the picture the way the last one was made: a second trip to the GPU happens only when the way changes. One log line names the camera when it is found, and one every 600 pictures gives the share made with it and why the others were not.
++- **Measured:** on an M1 Pro (macOS 27.3), 1920x1080, consecutive real presents of the games: every other one is given to an engine, and what it makes is compared with the present between (`t_fgcam_mtl truth`), mean PSNR:
++
++  | Scenes | `gpu` | `media` | `camera` |
++  |---|---|---|---|
++  | Horizon Chase 2, a race (8) | 22.4 dB | 21.8 dB | 25.7 dB |
++  | Horizon Chase 2, another circuit seen from another side, behind the main menu (10) | 22.9 dB | 22.8 dB | 25.6 dB |
++  | Plants vs. Zombies, flights over the town (3) | 32.9 dB | 33.0 dB | 34.7 dB |
++  | Asterix & Obelix, a level seen from the side (9) | 28.4 dB | 28.4 dB | 30.9 dB |
++  | Refused and left to the search: aboard a plane, two still views (3) | 36.2 dB | 35.8 dB | 35.8 dB |
++
++  In play at 30 presents a second: 100 % of the pictures of a race, 74 % of a level of Asterix (the camera stood still for most of the rest) and 71 % of the flight were made with the camera, 5 to 34 changes between the two ways in two minutes. A picture took 1.3 ms of GPU at the median in Plants vs. Zombies and 2.2 to 3.7 in the other two, at the low clock of a Mac that waits for the screen, against 7.2 ms for `gpu` and 1.3 to 2.2 for `media` alone. What it keeps costs the game's own frames 0.6 ms of GPU more (Horizon Chase 2, five phases of 300 frames of each kind in one run: the copy, one more pass, the depth), the matrix 12 microseconds of processor a frame (0.6 ms once in eight frames while it is looked for), and the pictures and depths about 48 MB at 1080p, 21 MB at 720p. As many pictures were late as with `auto` in the same race.
++- **Several pictures between two presents (120 Hz screens):** not made. The camera halfway takes any instant (`fgc_mid`), so the maker could give two or three pictures for one search, but a ring slot holds one generated picture (`g_snap[].gen`), the display link owes one snapshot after it (`g_fg_owe`), and `fga_gate` waits for one job. It would take a picture and a finish time for each instant in the slot, an owed count that the link works down one tick at a time, a hold of 4 ticks of 1/120 s that keeps the presents' order when one of them is late, and an age rule for the HUD that no longer assumes two pictures a frame.
++- **Limits:** NVN games only. What moves on its own is as good as the search. Shadows, smoke and reflections move with neither the camera nor the depth; where the two pictures disagree along the camera's way the search's motion is blended in, and specks stay at the edge of the player's car and in its shadow. A game that draws with positions counted from the camera and has no matrix with its position is refused as soon as it moves.
++- **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_fgcam check_t_fgcam_mtl` (the rules without Metal; then a small world drawn for two cameras: the picture between them against the one the camera halfway sees, a thing that moves on its own, a HUD, a still camera, a wrong matrix, a menu, the way back). By hand: `t_fgcam_mtl truth <folder of consecutive presents>` compares the engines with the real picture between two presents.
++- **Found on:** Horizon Chase 2, Plants vs. Zombies: Battle for Neighborville, Asterix & Obelix: Mission Babylon (iBuilderNX lot R, 2026-12-24).
++
+ ### Acquire-wait telemetry measures elapsed pacing time
+ 
+ - **Symptom:** `DM_NVN_TSV` and `DM_SLOWFRAME=1` report zero `@wait_ms` when acquire blocks on a display-link tick, or report the planned fallback delay instead of the elapsed wait.

@@ -373,7 +373,7 @@ fn a_mock_run_whose_shaders_fail_is_not_a_success() {
     );
     assert_eq!(
         r.chain.status.get("assemble").map(String::as_str),
-        Some("ok")
+        Some("none (no shader library)")
     );
     assert!(!r.chain.all_ok());
     assert_eq!(r.chain.result, "failed (shaders)");
@@ -481,6 +481,76 @@ fn nup_and_exefs_are_two_ways_to_give_the_game_and_the_file_must_exist() {
     assert!(run(&b).err().expect("refused").contains("is not a file"));
 }
 
+/// An option only one kind of input reads is refused with another one, by name, instead of being dropped.
+#[test]
+fn an_option_the_input_does_not_read_is_refused() {
+    let _one = ONE_RUN_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let d = TempDir::new("cli-loose");
+    for f in ["g.nsp", "g.nup"] {
+        write(d.join(f), "GAME");
+    }
+    fs::create_dir_all(d.join("dump")).unwrap();
+    let base = |out: &str| CliArgs {
+        out: d.join(out),
+        mock: true,
+        ..Default::default()
+    };
+    let exefs = || args(&d);
+    let nsp = || CliArgs {
+        nsp: Some(d.join("g.nsp")),
+        ..base("nsp")
+    };
+    let nup = || CliArgs {
+        nup: Some(d.join("g.nup")),
+        ..base("nup")
+    };
+    let dump = || CliArgs {
+        dump: Some(d.join("dump")),
+        ..base("dump")
+    };
+    let program = |mut a: CliArgs| {
+        a.nup_program = Some(0);
+        a
+    };
+    let package = |mut a: CliArgs| {
+        a.nup_version = Some(0);
+        a
+    };
+    let damaged = |mut a: CliArgs| {
+        a.allow_damaged = true;
+        a
+    };
+    let update = |mut a: CliArgs| {
+        a.update = Some(d.join("g.nsp"));
+        a
+    };
+    let title = |mut a: CliArgs| {
+        a.title = Some(1);
+        a
+    };
+    for (a, want) in [
+        (program(nsp()), "--program needs --nup or --dump"),
+        (program(exefs()), "--program needs --nup or --dump"),
+        (package(nsp()), "--package needs --nup"),
+        (package(exefs()), "--package needs --nup"),
+        (package(dump()), "--dump-version"),
+        (update(dump()), "--update needs --nsp"),
+        (title(dump()), "--title needs --nsp"),
+        (damaged(exefs()), "--allow-damaged needs --nsp"),
+        (damaged(nup()), "--allow-damaged needs --nsp"),
+        (damaged(dump()), "--allow-damaged needs --nsp"),
+    ] {
+        let e = run(&a)
+            .err()
+            .unwrap_or_else(|| panic!("{want}: not refused"));
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    // the ones their input does read still run
+    for a in [program(package(nup())), program(dump()), damaged(nsp())] {
+        run(&a).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
 #[test]
 fn a_mock_chain_without_a_nup_reader_fails_stage_1_with_a_message_not_a_panic() {
     let _one = ONE_RUN_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
@@ -501,49 +571,49 @@ fn a_mock_chain_without_a_nup_reader_fails_stage_1_with_a_message_not_a_panic() 
     );
 }
 
+/// A pause asked while the layer's AIR libraries are made lets them finish (stopping there threw the whole library away: the build ends paused after it); a cancel stops them.
+#[cfg(feature = "glvk")]
 #[test]
-fn a_device_journal_is_replayed_and_a_different_decision_is_counted() {
-    let text = "1\tapp\tversion=1.0 (3)\tdevice=iPhone17,1\n\
-                2\tlaunch\tkind=Run\tin=args+args_ok\tapp=1.0 (3)\tdevice=iPhone17,1\n\
-                3\tlaunch\tkind=Nothing\tin=interrupted+args\n\
-                4\tlaunch\tkind=BootOnly\tin=boot+boot_read\n\
-                5\tlaunch\taction=Nothing\n\
-                6\tengine\tuse=bundled\n";
-    let (report, differ) = ibuilder_cli::replay_decisions_report(text);
-    assert_eq!(differ, 1, "{report}");
-    assert!(report.contains("DIFFERS: now Nothing"), "{report}");
-    assert!(report.contains("[1.0 (3) iPhone17,1]"), "{report}");
-    assert!(
-        report.contains("4 launch line(s): 2 same, 1 differ, 1 not replayable"),
-        "{report}"
-    );
-}
-
-#[test]
-fn a_journal_file_cut_before_its_last_newline_does_not_merge_with_the_next_file() {
-    // the `.1` file's last line was cut by a crash (the journal is not fsynced): joined as is, it ran into the next file's first line and
-    // `kind=Run4` was compared with the next line's inputs
-    let older = "2\tlaunch\tkind=Run\tin=args+args_ok\n3\tlaunch\tkind=Run".to_string();
-    let newer = "4\tlaunch\tkind=Nothing\tin=interrupted+args\n".to_string();
-    let (_, merged_differ) = ibuilder_cli::replay_decisions_report(&format!("{older}{newer}"));
-    assert_eq!(merged_differ, 1, "the bug this guards against");
-
-    let text = ibuilder_cli::join_journal_files(&[older, newer.clone(), String::new()]);
-    assert_eq!(
-        text,
-        "2\tlaunch\tkind=Run\tin=args+args_ok\n3\tlaunch\tkind=Run\n4\tlaunch\tkind=Nothing\tin=interrupted+args\n"
-    );
-    let (report, differ) = ibuilder_cli::replay_decisions_report(&text);
-    assert_eq!(differ, 0, "{report}");
-    assert!(
-        report.contains("3 launch line(s): 2 same, 0 differ, 1 not replayable"),
-        "{report}"
-    );
-    // a file that already ends with '\n' gets no blank line
-    assert_eq!(
-        ibuilder_cli::join_journal_files(&[newer.clone(), newer])
-            .lines()
-            .count(),
-        2
-    );
+fn a_pause_lets_the_layers_air_finish_and_a_cancel_stops_it() {
+    use ibuilder_cli::adapters::shaders::layer_air;
+    use ibuilder_pipeline::error::PipelineError;
+    use ibuilder_pipeline::stop;
+    let _one = ONE_RUN_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let spv = include_bytes!("../../ibuilder-air/tests/fixtures/layout/pc_direct_fs.spv");
+    let layer = ibuilder_glvk::Layer {
+        api: ibuilder_glvk::Api::Vk,
+        table: String::new(),
+        msl: vec![],
+        air: ["a", "b"]
+            .into_iter()
+            .map(|name| ibuilder_glvk::air::AirJob {
+                name: name.into(),
+                spv: spv.to_vec(),
+                argument_buffer: false,
+                expected_argbuf0_slots: None,
+                argbuf0_layout: None,
+                flip_vert_y: false,
+                fixup_clipspace: false,
+                use_opname_for_user_attr: false,
+            })
+            .collect(),
+        log: vec![],
+        shaders: 2,
+    };
+    for (asked, finishes) in [(stop::PAUSE, true), (stop::CANCEL, false)] {
+        let d = TempDir::new("layer-air-stop");
+        layer.write(d.path()).unwrap();
+        stop::clear();
+        stop::request(asked);
+        let mut lines = vec![];
+        let r = layer_air(&layer, d.path(), 1, &mut lines);
+        stop::clear();
+        if finishes {
+            assert_eq!(r.unwrap(), 2, "{lines:?}");
+            assert!(d.join("vk/air/b.metallib").is_file());
+        } else {
+            assert!(matches!(r, Err(PipelineError::Cancelled)), "{r:?}");
+            assert!(!d.join("vk/air").exists());
+        }
+    }
 }

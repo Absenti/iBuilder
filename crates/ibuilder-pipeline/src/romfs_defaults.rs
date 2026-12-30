@@ -1,16 +1,15 @@
-//! RomFS native defaults patchers — Rust port of upstream `nxnative` `dm/tools/*_defaults.py`:
+//! RomFS native defaults patchers, ports of upstream `dm/tools/*_defaults.py`:
 //!
-//! * [`basil`]: `basil_defaults.py` — reviewed, unit-relative 32-bit word edits in a Basil XBIN script archive.
-//! * [`feral`]: `feral_defaults.py` — unconditional integer defaults in Feral's `resources/specifications.xml`.
-//! * [`gro`]: `gro_defaults.py` — Serious Engine `.cfg` integer settings staged into a later-loading `.gro` ZIP overlay.
-//! * [`ini`]: `ini_defaults.py` — guarded integer defaults in a loose INI/CFG file.
-//! * [`kt`]: `kt_defaults.py` — KT Engine `Engine.Device.Switch.VSyncMode` in `COMMON/SETTINGS/SETTINGS.CFG`.
-//! * [`ue3`]: `ue3_defaults.py` — cooked Unreal Engine 3 `Coalesced_*.bin` FString config archives.
+//! * [`basil`]: reviewed, unit-relative 32-bit word edits in a Basil XBIN script archive.
+//! * [`feral`]: unconditional integer defaults in Feral's `resources/specifications.xml`.
+//! * [`gro`]: Serious Engine `.cfg` integer settings staged into a later-loading `.gro` ZIP overlay.
+//! * [`ini`]: guarded integer defaults in a loose INI/CFG file.
+//! * [`kt`]: KT Engine `Engine.Device.Switch.VSyncMode` in `COMMON/SETTINGS/SETTINGS.CFG`.
+//! * [`ue3`]: cooked Unreal Engine 3 `Coalesced_*.bin` FString config archives.
 //!
-//! In `ibuilder-pipeline`, staged default files are written to `extract/romfs-defaults/`, with the
-//! rest of the build they belong to, during stage 2 ([`stage_for_ctx`]) and appended to
-//! `DM_ROMFS_OVERLAY` at boot ([`apply_overlay`]) after any user mod overlays so user mods and
-//! `env.txt` still take precedence.
+//! Staged during stage 2 into `extract/romfs-defaults/` ([`stage_for_ctx`]; `extract/program/<n>/romfs-defaults/` for
+//! another program of a collection) and appended to `DM_ROMFS_OVERLAY` at boot ([`apply_overlay`]) after any user mod
+//! overlays, so user mods and `env.txt` still take precedence.
 
 use crate::adapters::RomfsFile;
 use crate::ctx::Ctx;
@@ -67,11 +66,22 @@ pub const OVERLAY: &str = "romfs-defaults";
 /// Where stage 2 writes the staged RomFS defaults: in `extract/`, with the build they belong to. A build that stopped after this stage left the files of the game's new version to the
 /// build before it, which still boots, as long as they lay in the game's own folder ([`booted_overlay_dir`]).
 pub fn defaults_overlay_dir(ctx: &Ctx) -> PathBuf {
+    extract_out(ctx).join(OVERLAY)
+}
+
+/// [`defaults_overlay_dir`] of another program of a collection (`index > 0`), beside its RomFS.
+pub fn program_overlay_dir(ctx: &Ctx, index: u16) -> PathBuf {
+    extract_out(ctx)
+        .join("program")
+        .join(index.to_string())
+        .join(OVERLAY)
+}
+
+fn extract_out(ctx: &Ctx) -> PathBuf {
     ctx.cfg
         .get_nonempty("extract_out")
         .map(PathBuf::from)
         .unwrap_or_else(|| ctx.docs.extract())
-        .join(OVERLAY)
 }
 
 /// The staged files of the build that boots: its own folder, which stage 2 makes even when it stages nothing; a build without it is from before, with its files in `Documents/games/<tid>/`.
@@ -237,18 +247,55 @@ pub fn stage_for_ctx(ctx: &Ctx, romfs_files: &[RomfsFile]) {
     let Some(tid) = ctx.title_id() else {
         return;
     };
-    let out_dir = defaults_overlay_dir(ctx);
-    rmtree(&out_dir);
-    if let Some(profile_dir) = defaults_dir(&ctx.docs.profile_derived(), &ctx.bundle, &tid) {
-        stage_logged(ctx, &tid, &profile_dir, romfs_files, &out_dir);
+    stage_for_title(ctx, &tid, romfs_files, &defaults_overlay_dir(ctx));
+}
+
+/// [`stage_for_ctx`] of one title into `out_dir`: the game's own, or another program of its collection ([`program_overlay_dir`]).
+pub fn stage_for_title(ctx: &Ctx, tid: &str, romfs_files: &[RomfsFile], out_dir: &Path) {
+    rmtree(out_dir);
+    if let Some(profile_dir) = defaults_dir(&ctx.docs.profile_derived(), &ctx.bundle, tid) {
+        stage_logged(ctx, tid, &profile_dir, romfs_files, out_dir);
+    }
+    match stage_commandline(romfs_files, out_dir) {
+        Ok(true) => ctx.log(&format!(
+            "stage 2 romfs-defaults: added bin/commandline.txt (REDengine's options, at the root of this copy) into {}",
+            out_dir.display()
+        )),
+        Ok(false) => {}
+        Err(e) => ctx.log(&format!(
+            "stage 2 romfs-defaults: [RED] cannot add bin/commandline.txt ({e})"
+        )),
     }
     // even empty: this build has no other files (`booted_overlay_dir`)
-    if let Err(e) = fs::create_dir_all(&out_dir) {
+    if let Err(e) = fs::create_dir_all(out_dir) {
         ctx.log(&format!(
             "stage 2 romfs-defaults: [RED] cannot create {}: {e}",
             out_dir.display()
         ));
     }
+}
+
+/// `packed_romfs`: REDengine 3's Switch 2 startup reads `bin/commandline.txt` and waits for ever before its first frame without it, and some
+/// copies keep the options at the RomFS root (The Witcher 3): they are added where the game asks. A file already staged there takes precedence.
+fn stage_commandline(romfs_files: &[RomfsFile], out_dir: &Path) -> Result<bool, String> {
+    let find = |path: &str| romfs_files.iter().find(|f| f.path == path);
+    let target = out_dir.join("bin").join("commandline.txt");
+    let (Some(options), None, Some(_), Some(_)) = (
+        find("commandline.txt"),
+        find("bin/commandline.txt"),
+        find("bin/gameconf.cfg"),
+        find("content/content0/shaderswitch2.cache"),
+    ) else {
+        return Ok(false);
+    };
+    if target.exists() {
+        return Ok(false);
+    }
+    let bytes = read_romfs_file(options)?;
+    fs::create_dir_all(out_dir.join("bin"))
+        .and_then(|()| fs::write(&target, bytes))
+        .map_err(|e| format!("write {}: {e}", target.display()))?;
+    Ok(true)
 }
 
 fn stage_logged(
@@ -284,7 +331,22 @@ pub fn apply_overlay(ctx: &Ctx) -> bool {
     let Some(tid) = ctx.title_id() else {
         return false;
     };
-    let dir = booted_overlay_dir(ctx, &tid);
+    // the program that starts (`boot::set_programs_env`, which names `DM_PROGRAMS` for a collection only): the launcher's files are not another program's
+    let program = ctx
+        .env
+        .get("DM_PROGRAM")
+        .filter(|_| {
+            ctx.env
+                .get(crate::assemble::DM_PROGRAMS_ENV)
+                .is_some_and(|v| !v.trim().is_empty())
+        })
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(0);
+    let dir = if program == 0 {
+        booted_overlay_dir(ctx, &tid)
+    } else {
+        program_overlay_dir(ctx, program)
+    };
     if !is_dir(&dir) {
         return false;
     }
@@ -1362,11 +1424,28 @@ pub mod ini {
                 );
             }
             let (name, original, updated) = (&row[0], &row[1], &row[2]);
-            let key = name.as_bytes();
+            let name_bytes = name.as_bytes();
+            let (target_section, key): (Option<&[u8]>, &[u8]) = if let Some(rest) =
+                name_bytes.strip_prefix(b"[")
+                && let Some(close) = rest.iter().position(|&b| b == b']')
+            {
+                let sec = rest[..close].trim_ascii();
+                let mut k = &rest[close + 1..];
+                while let Some(b) = k.first() {
+                    if matches!(b, b' ' | b'\t') {
+                        k = &k[1..];
+                    } else {
+                        break;
+                    }
+                }
+                (Some(sec), k)
+            } else {
+                (None, name_bytes)
+            };
             let before = original.as_bytes();
             let after = updated.as_bytes();
             if key.is_empty()
-                || !seen.insert(key)
+                || !seen.insert(name_bytes)
                 || before.is_empty()
                 || !before.iter().all(u8::is_ascii_digit)
                 || after.is_empty()
@@ -1376,6 +1455,7 @@ pub mod ini {
             }
 
             let mut matches: Vec<(usize, usize)> = Vec::new();
+            let mut current_section: &[u8] = b"";
             let mut line_start = 0;
             while line_start <= data.len() {
                 let line_end = data[line_start..]
@@ -1392,7 +1472,14 @@ pub mod ini {
                 while p < line.len() && matches!(line[p], b' ' | b'\t') {
                     p += 1;
                 }
-                if line[p..].starts_with(key) {
+                let trimmed = line[p..].trim_ascii_end();
+                if let Some(rest) = trimmed.strip_prefix(b"[")
+                    && let Some(inner) = rest.strip_suffix(b"]")
+                {
+                    current_section = inner.trim_ascii();
+                } else if target_section.is_none_or(|sec| current_section == sec)
+                    && line[p..].starts_with(key)
+                {
                     p += key.len();
                     while p < line.len() && matches!(line[p], b' ' | b'\t') {
                         p += 1;
@@ -1860,7 +1947,7 @@ pub mod ue3 {
                     let (key, _) = archive.string()?;
                     let start = archive.offset;
                     let (value, wide) = archive.string()?;
-                    let field = (ini.clone(), section.clone(), key.clone());
+                    let field = (ini.clone(), section.clone(), key);
                     let Some((old, new)) = wanted.get(&field) else {
                         continue;
                     };
@@ -2220,6 +2307,22 @@ RefreshRate_PC_Low=30\r\n";
         assert!(ini::apply(bad_val.as_bytes(), &rules).is_err());
     }
 
+    #[test]
+    fn ini_root_section_prefix_only_patches_before_first_header() {
+        let config = b"FPS = 30\r\n[WINDOWS]\r\nFPS = 30\r\n";
+        let expected = b"FPS = 60\r\n[WINDOWS]\r\nFPS = 30\r\n";
+        let rules = parse_tsv("resource/common/boot_config.ini\n[] FPS\t30\t60\n");
+        let patched = ini::apply(config, &rules).unwrap();
+        assert_eq!(patched, expected);
+        assert_eq!(ini::apply(&patched, &rules).unwrap(), expected);
+
+        let win_rules = parse_tsv("resource/common/boot_config.ini\n[WINDOWS] FPS\t30\t60\n");
+        assert_eq!(
+            ini::apply(config, &win_rules).unwrap(),
+            b"FPS = 30\r\n[WINDOWS]\r\nFPS = 60\r\n"
+        );
+    }
+
     // ---- 5. KT Engine -------------------------------------------------------
 
     #[test]
@@ -2462,6 +2565,40 @@ Engine.Renderer =
             vec![overflow_off, "0b010400".into(), "0b010c00".into()],
         ];
         assert!(basil::apply(&stock, &overflow_rules).is_err());
+    }
+
+    /// The Witcher 3 Switch 2 asks for `bin/commandline.txt` and waits for ever without it: a copy that has the options at the root gets them there.
+    #[test]
+    fn redengine_options_at_the_root_are_staged_under_bin() {
+        let tmp = tempfile_dir("redengine");
+        let ctx = crate::ctx::Ctx::builder(&tmp).build();
+        let out = tmp.join("romfs-defaults");
+        let target = out.join("bin/commandline.txt");
+        let files = |names: &[&str]| -> Vec<RomfsFile> {
+            names
+                .iter()
+                .map(|n| mem_file(n, format!("-{n}").into_bytes()))
+                .collect()
+        };
+        let layout = [
+            "commandline.txt",
+            "bin/gameconf.cfg",
+            "content/content0/shaderswitch2.cache",
+        ];
+        stage_for_title(&ctx, "040012F028BC2000", &files(&layout), &out);
+        assert_eq!(fs::read(&target).unwrap(), b"-commandline.txt");
+        // a file already at the path the game asks for takes precedence, and another layout is left alone
+        let mut own = layout.to_vec();
+        own.push("bin/commandline.txt");
+        stage_for_title(&ctx, "040012F028BC2000", &files(&own), &out);
+        assert!(!target.exists());
+        for missing in 0..layout.len() {
+            let mut some = layout.to_vec();
+            some.remove(missing);
+            stage_for_title(&ctx, "040012F028BC2000", &files(&some), &out);
+            assert!(!target.exists(), "without {}", layout[missing]);
+        }
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     fn tempfile_dir(tag: &str) -> PathBuf {

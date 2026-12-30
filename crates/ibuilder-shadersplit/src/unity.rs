@@ -147,6 +147,47 @@ pub fn bundle_payload(d: &[u8]) -> Option<&[u8]> {
     Some(&d[start..end])
 }
 
+/// `bundle_payload`'s third form (94a35a61): a whole bundle under a repeating XOR mask of 4 bytes (RichMan 10: every fourth byte ^ 1, `TnitxFS\0`). The mask is what turns the first four
+/// bytes into `Unit`; the next four, a plausible header and the file's exact length must agree. `head`: the file's first 128 bytes
+pub fn xor_mask(head: &[u8], len: u64) -> Option<[u8; 4]> {
+    let first = head.first_chunk::<4>()?;
+    let mask: [u8; 4] = std::array::from_fn(|i| first[i] ^ b"Unit"[i]);
+    if len < 48 || mask == [0; 4] {
+        return None;
+    }
+    let mut d = sl(head, 0, 128).to_vec();
+    unmask(&mut d, mask, 0);
+    let (fmt, size, csz, usz, flags, p) = bundle_header(&d)?;
+    let fits = (6..=8).contains(&fmt)
+        && u64::try_from(size) == Ok(len)
+        && csz > 0
+        && (p as u64).checked_add(csz as u64)? <= len
+        && usz >= 24
+        && flags & 0x3f <= 3;
+    fits.then_some(mask)
+}
+
+/// takes the mask off `b`, the bytes at `off` of the file
+fn unmask(b: &mut [u8], mask: [u8; 4], off: u64) {
+    for (i, x) in b.iter_mut().enumerate() {
+        *x ^= mask[(off as usize).wrapping_add(i) & 3];
+    }
+}
+
+/// A file read through its XOR mask
+pub struct Unmasked<'a>(pub &'a dyn Source, pub [u8; 4]);
+
+impl Source for Unmasked<'_> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.0.read_at(off, buf)?;
+        unmask(&mut buf[..n], self.1, off);
+        Ok(n)
+    }
+}
+
 /// `bundle_files(d)`: a UnityFS bundle to `[(node path, bytes)]`, unpacked whole as the Python does: what `unity_bundle`'s tests compare it with
 #[cfg(test)]
 pub(crate) fn bundle_files(d: &[u8]) -> Res<Vec<(String, Vec<u8>)>> {
@@ -418,11 +459,9 @@ impl<'a> Rd<'a> {
     }
 }
 
-/// Values one object may decode to: `NODES_PER_BYTE` for each byte of the object, plus `NODES_BASE` (review r4 4.4). Every value that reads its own bytes reads at least
-/// one (a primitive) or four (a count, a length), so only structures can come for free: an element type with no field reads nothing, and one whose only field is an array of such
-/// elements reads 4 bytes per element and then up to the whole object's size in empty values, which is the file's size squared (3,804 bytes made 1,805,002 values, `Ok`). One budget for the
-/// whole decode bounds every nesting of that, where a bound per array bounds one level only. An honest object needs far less: the most values per byte any element of the shipped
-/// Shader / ComputeShader layouts decodes to is 1.5 (`tests::honest_objects_stay_far_under_the_budget`), and the objects the split decodes are dominated by byte blobs (one value each).
+/// Values one object may decode to: `NODES_PER_BYTE` for each byte of the object, plus `NODES_BASE`. An array whose element type reads nothing costs 4 bytes
+/// and then up to the whole object's size in empty values, which is the file's size squared (3,804 bytes made 1,805,002 values): one budget for the whole
+/// decode bounds every nesting of that. An honest object needs at most 1.5 values per byte (`tests::honest_objects_stay_far_under_the_budget`).
 const NODES_PER_BYTE: usize = 8;
 const NODES_BASE: usize = 4096;
 
@@ -1573,6 +1612,54 @@ mod tests {
 
         let (bad_trunc, _, _) = make_prefixed(64, 7, Some(4096), &[]);
         assert!(bundle_payload(&bad_trunc).is_none());
+    }
+
+    #[test]
+    fn a_masked_bundle_is_known_by_its_header_and_its_length() {
+        let mut d = b"UnityFS\0\0\0\0\x07".to_vec();
+        d.extend_from_slice(b"5.x.x\x002021.3.0f1\0");
+        let at = d.len();
+        for v in [0, 96u32, 16, 24, 0x43] {
+            d.extend_from_slice(&v.to_be_bytes());
+        }
+        d.resize(96, 0xaa);
+        let known = |d: &[u8]| xor_mask(&d[..d.len().min(128)], d.len() as u64);
+        let masked = |d: &[u8], mask: [u8; 4]| {
+            let mut m = d.to_vec();
+            unmask(&mut m, mask, 0);
+            m
+        };
+        assert_eq!(known(&d), None); // as it is: not masked
+        for mask in [[1, 0, 0, 0], [0x12, 0x34, 0x56, 0x78], [9, 9, 9, 9]] {
+            let m = masked(&d, mask);
+            assert_eq!(known(&m), Some(mask));
+            // read back at any place
+            let src = crate::source::MemSource(&m);
+            let u = Unmasked(&src, mask);
+            for off in 0..9 {
+                assert_eq!(u.read(off, 50).unwrap(), &d[off as usize..][..50]);
+            }
+            // cut, or with a byte more: another file
+            assert_eq!(known(&m[..95]), None);
+            assert_eq!(known(&[&m[..], &[0]].concat()), None);
+            for n in 0..m.len() {
+                assert_eq!(known(&m[..n]), None, "{n} bytes");
+            }
+            // a header that is none: version 5, a block list of 0 bytes or past the end, another compression
+            for (o, v) in [
+                (8, 5u32),
+                (at + 8, 0),
+                (at + 8, 97),
+                (at + 12, 8),
+                (at + 16, 4),
+            ] {
+                let mut bad = d.clone();
+                bad[o..o + 4].copy_from_slice(&v.to_be_bytes());
+                assert_eq!(known(&masked(&bad, mask)), None, "{o:#x}");
+            }
+        }
+        assert_eq!(known(b"TnitxFS\0"), None);
+        assert_eq!(known(&[0; 200]), None);
     }
 
     #[test]

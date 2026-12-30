@@ -3,40 +3,20 @@
 //! The split must end where the engine's own split ended (with its text when that is a `[RED]` line of the engine), or write the same bytes and leave out as many files.
 //! The one difference on purpose: a Trinity file the damage turned into Oodle (compression 3) is the engine's red line for its range (no Mac host), and this port's refusal.
 
+use crate::common::{copy_dir, sha};
 use flate2::read::GzDecoder;
 use ibuilder_shadersplit::source::{FileSource, MemSource};
 use ibuilder_shadersplit::trinity::{View, packs_of};
 use ibuilder_shadersplit::{NoGate, Ruzstd, SplitError, SplitOptions, Zstd, split};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 const GAME: &str = "0100TESTTEST0000";
 
-fn sha(b: &[u8]) -> String {
-    Sha256::digest(b)
-        .iter()
-        .map(|x| format!("{x:02x}"))
-        .collect()
-}
-
 fn games() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/games")
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for e in std::fs::read_dir(from).unwrap() {
-        let e = e.unwrap();
-        let p = e.path();
-        if p.is_dir() {
-            copy_dir(&p, &to.join(e.file_name()));
-        } else {
-            std::fs::copy(&p, to.join(e.file_name())).unwrap();
-        }
-    }
 }
 
 /// gen_smash_trinity_vectors.py `rawframe`: one zstd frame of raw blocks

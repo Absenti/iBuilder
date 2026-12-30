@@ -49,6 +49,9 @@ pub struct Job<'a> {
     pub res: Option<&'a serde_json::Value>,
     /// a task or mesh shader (a job with `mesh_stage`; its stage is `cs`): the compute tail of `finish()` (`tg_spill`, `max_threads`) does not run, `dmsh_meshstage.to_stage` replaces it
     pub mesh: bool,
+    /// `bool(j.get('early_killer'))` (upstream 1ac400bca): flagged colour-writing pixel shader that may discard; kept late on `main0` with a `main0_early` read-only variant unless
+    /// `pool::fragment_stores` finds shader-owned memory writes (in which case `main0` gets `[[early_fragment_tests]]` directly)
+    pub early_killer: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -73,9 +76,11 @@ pub struct PostOut {
     /// pixel shader: the typed-output entry point holds the alpha test / the logic operation / dual-source blending (`dmsh_entry.typed_ops`: the reflection's
     /// `entry_u_alpha` / `entry_u_logic` / `entry_u_dual` / `entry_u_depth`)
     pub typed: crate::fsuint::TypedOps,
-    /// pixel shader: the `[[early_fragment_tests]]` entry point `main0_early` was added (nxnative 2b67b381, `dmsh_reflect.pool_early_variant`): `Some("standard")` or
-    /// `Some("read_only")` (the reflection's `entry_early`, and `early_read_only` for the second)
+    /// pixel shader: the `[[early_fragment_tests]]` entry point `main0_early` was added (nxnative 2b67b381 `dmsh_reflect.pool_early_variant` and upstream 1ac400bca `early_killer`):
+    /// `Some("standard")` or `Some("read_only")` (the reflection's `entry_early`, and `early_read_only` for the second)
     pub early: Option<&'static str>,
+    /// pixel shader: `early_killer` was promoted back to `[[early_fragment_tests]]` on `main0` because `pool::fragment_stores` found shader-owned writes
+    pub early_killer_promoted: bool,
     /// compute: tg_spill's bytes per workgroup (0: unchanged)
     pub tg_spill: u64,
     /// compute: compute_loops' contained loops (the reflection's `loop_sites`)
@@ -209,8 +214,11 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         step!(cur, n);
         let (n, _) = blend::discard_outputs(&cur);
         step!(cur, n);
-        // 100a5f2 (abc92036): several top-level conditional discards as one branch, after discard_outputs (see blend::discard_unify)
+        // 100a5f2 (abc92036) + 3348825dc (#4513): top-level conditional discards unified / loop-wrapped, after discard_outputs (see blend::discard_unify)
         let (n, _) = blend::discard_unify(&cur);
+        step!(cur, n);
+        // b8b5b5f32 (#4235): defer post-discard output writes to one end-of-main0 discard (see blend::discard_late)
+        let (n, _) = blend::discard_late(&cur);
         step!(cur, n);
     }
     let mut res = PostOut {
@@ -278,11 +286,27 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
             step!(cur, steps::raw_noinline(&cur, "ps"));
             step!(cur, steps::raw_cache_by_value(&cur));
             step!(cur, steps::sparse_storage_inline(&cur, "ps"));
+            let mut early_killer = job.early_killer;
+            // upstream 1ac400bca: a flagged colour-writing pixel killer with its own memory stores must not run for hidden fragments: promote main0 to [[early_fragment_tests]]
+            if early_killer
+                && pool::fragment_stores(&cur)
+                && let Ok(Some(e)) = side::entry(&cur, "main0")
+                && e.attr.is_empty()
+            {
+                let mut promoted = String::with_capacity(cur.len() + 25);
+                promoted.push_str(&cur[..e.start]);
+                promoted.push_str("[[early_fragment_tests]] ");
+                promoted.push_str(&cur[e.start..]);
+                cur = Cow::Owned(promoted);
+                early_killer = false;
+                res.early_killer_promoted = true;
+            }
             let fu = fs_uint(&cur);
-            // nxnative 2b67b381 (dmsh_build.py finish): a fragment shader whose only store is the host's pool read mark (or whose writable device array accessor is the
-            // template's own) gets a `[[early_fragment_tests]]` twin of main0, `main0_early`, calling the shared body; one that discards gets it as `read_only` (the host takes it
-            // only with a read-only depth). `early = j['stage'] == 'ps' and dmsh_reflect.pool_early_variant(src)`
-            let early = pool::pool_early_variant(&cur);
+            // nxnative 2b67b381 (dmsh_build.py finish) + upstream 1ac400bca (early_killer): a fragment shader whose only store is the host's pool read mark (or a flagged colour-writing
+            // pixel killer without stores of its own) gets a `[[early_fragment_tests]]` twin of main0, `main0_early`, calling the shared body; discarding shaders get it as `read_only`
+            let early = pool::pool_early_variant(&cur).or_else(|| {
+                (early_killer && !cur.contains("[[early_fragment_tests]]")).then_some("read_only")
+            });
             let shared = if fu.is_some() || early.is_some() {
                 side::shared_body(&cur)
             } else {
@@ -325,4 +349,62 @@ pub fn post_rewrites(src: &str, job: &Job) -> Result<PostOut, PostError> {
         Stage::Other(_) => unreachable!(),
     }
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_killer_emits_read_only_variant_unless_shader_stores_memory() {
+        let plain = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n",
+            "struct main0_out\n{\n    float4 o [[color(0)]];\n};\n",
+            "fragment main0_out main0(float4 p [[position]])\n{\n",
+            "    main0_out out = {};\n",
+            "    if (p.x < 0.0)\n    {\n        discard_fragment();\n    }\n",
+            "    out.o = float4(1.0);\n",
+            "    return out;\n}\n",
+        );
+        let res = serde_json::json!({"notes": [], "sbufs": []});
+        let jb = Job {
+            stage: Stage::Ps,
+            res: Some(&res),
+            early_killer: true,
+            ..Default::default()
+        };
+        let out = post_rewrites(plain, &jb).unwrap();
+        assert!(!out.early_killer_promoted);
+        assert_eq!(out.early, Some("read_only"));
+        assert!(
+            out.out
+                .contains("[[early_fragment_tests]] fragment main0_out main0_early(")
+        );
+        assert!(
+            !out.analysis
+                .as_deref()
+                .unwrap()
+                .contains("[[early_fragment_tests]]")
+        );
+
+        // With shader-owned memory writes: promote main0 directly instead of emitting main0_early
+        let storing = concat!(
+            "#include <metal_stdlib>\nusing namespace metal;\n",
+            "struct main0_out\n{\n    float4 o [[color(0)]];\n};\n",
+            "fragment main0_out main0(device uint* buf [[buffer(0)]], float4 p [[position]])\n{\n",
+            "    main0_out out = {};\n",
+            "    if (p.x < 0.0)\n    {\n        discard_fragment();\n    }\n",
+            "    buf[0] = 1u;\n",
+            "    out.o = float4(1.0);\n",
+            "    return out;\n}\n",
+        );
+        let out = post_rewrites(storing, &jb).unwrap();
+        assert!(out.early_killer_promoted);
+        assert_eq!(out.early, None);
+        assert!(
+            out.out
+                .contains("[[early_fragment_tests]] fragment main0_out main0(")
+        );
+        assert!(!out.out.contains("main0_early"));
+    }
 }

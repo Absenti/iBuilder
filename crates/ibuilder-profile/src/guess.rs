@@ -1,14 +1,21 @@
 //! `profile_guess.guess(F)`: the profile keys a game's own files decide, each with the reason written above it in
 //! `game.tsv`. Every rule is the Python's; keys left out keep `game.py`'s defaults.
 use crate::error::{Error, Result};
-use crate::facts::{Facts, ModFacts};
+use crate::facts::{Facts, ModFacts, kind};
 use crate::pyutil::{floordiv, hex};
-use crate::syms::HookSet;
+use crate::syms::{HookSet, dynsyms};
+use crate::{nso, search};
+use std::collections::BTreeSet;
+use std::io::Read;
+use std::path::Path;
 
 pub const APP_POOL: i128 = 0xCD50_0000; // the application memory pool of a 4 GB Switch (3285 MiB)
 pub const OUNCE_POOL: i128 = 0x2_4000_0000; // a Switch 2 game's (9 GB of 12 GB, not measured)
 pub const MIB: i128 = 1 << 20;
 pub const HEAP_API: &str = "_ZN2nn2os17SetMemoryHeapSizeEm";
+/// `shader_key_skip` of a Frostbite game (FC 25, 26 and 27's tables): see [`guess`].
+pub const FROSTBITE_KEY_SKIP: &str = "0x7d0+0x18";
+pub const FROSTBITE_KEY_SKIP_WHY: &str = "Frostbite hands a shader the control section of an earlier one: GLSLC's compile information there is left out of the shader keys";
 pub const GPU_DRIVERS: [&str; 2] = ["NintendoSDK_OpenGL", "NintendoSDK_Vulkan"];
 
 /// `{key: (value, reason)}` in profile order (a Python dict: insertion-ordered, `update` replaces in place).
@@ -38,6 +45,63 @@ pub fn load_order(m: &str) -> (bool, bool, u64) {
         .filter(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
         .map_or(0, |r| r.parse::<u64>().unwrap_or(u64::MAX));
     (m != "main", m == "sdk", n)
+}
+
+/// `profile_guess.main_modules(exefs, modules)`: the modules a hand-written list leaves out that `main` imports from, in load order: a module's slot is not
+/// fixed across a game's versions.  Never a GPU driver.  Reads nothing when the ExeFS holds no other module.
+pub fn main_modules(exefs: &Path, listed: &[String], hooks: &HookSet) -> Result<Vec<String>> {
+    // `nso_files`: the code modules of the folder, rtld apart, in name order
+    let mut names: Vec<String> = std::fs::read_dir(exefs)?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| {
+            let mut magic = [0u8; 4];
+            n != "rtld"
+                && std::fs::File::open(exefs.join(n))
+                    .and_then(|mut f| f.read_exact(&mut magic))
+                    .is_ok()
+                && &magic == b"NSO0"
+        })
+        .collect();
+    names.sort();
+    if names.iter().all(|n| listed.contains(n)) {
+        return Ok(Vec::new());
+    }
+    // `modules_supplying`: what each exports, then what main wants that neither a listed module nor the host supplies
+    let (mut want, mut have) = (BTreeSet::new(), BTreeSet::new());
+    let mut others: Vec<(String, BTreeSet<String>, String)> = Vec::new();
+    for name in names {
+        let img = nso::load_file(&exefs.join(&name))?.image;
+        let syms = dynsyms(&img)?;
+        if name == "main" {
+            want.extend(syms.iter().filter(|s| !s.defined).map(|s| s.name.clone()));
+        }
+        let exports: BTreeSet<String> = syms
+            .iter()
+            .filter(|s| s.defined && (s.bind == 1 || s.bind == 2))
+            .map(|s| s.name.clone())
+            .collect();
+        if listed.contains(&name) {
+            have.extend(exports);
+        } else {
+            let comps: BTreeSet<String> = search::nintendo_sdk_components(&img)
+                .into_iter()
+                .map(|c| String::from_utf8_lossy(&c).into_owned())
+                .collect();
+            let kind = kind(&comps, &exports);
+            others.push((name, exports, kind));
+        }
+    }
+    others.sort_by_key(|(n, _, _)| load_order(n)); // stable
+    Ok(others
+        .into_iter()
+        .filter(|(_, exports, kind)| {
+            !GPU_DRIVERS.contains(&kind.as_str())
+                && exports
+                    .iter()
+                    .any(|s| want.contains(s) && !have.contains(s) && !hooks.contains(s))
+        })
+        .map(|(n, _, _)| n)
+        .collect())
 }
 
 /// `engine(F)`: keys that follow from the engine rather than from a general signal.
@@ -225,6 +289,13 @@ pub fn guess(f: &Facts, hooks: &HookSet) -> Result<Guess> {
             ),
         );
     }
+    // Not for a Switch 2 game: an NVN2 key never reads the rule (`ctl::key_ctl`, the host's `keys_hash`)
+    if f.romfs.frostbite && !f.ounce && !f.arm32 {
+        g.set(
+            "shader_key_skip",
+            (FROSTBITE_KEY_SKIP.into(), FROSTBITE_KEY_SKIP_WHY.into()),
+        );
+    }
     // Unreal takes the layout above with no rule of its own (see profile_guess.py for why)
     for (k, v) in preset {
         g.set(k, v);
@@ -302,12 +373,10 @@ impl GlEvidence {
         })
     }
 
-    /// Why the guessed profile turns the OpenGL capture on, or `None`. The capture (`ibuilder_pipeline::glcapture`) is the path of an NVN
-    /// game that ALSO draws through OpenGL (Naruto Shippuden: Ultimate Ninja Storm 4: NVN for the game, OpenGL ES for its menus, which
-    /// stayed invisible without it): its GLSL is compiled at run time, so no shader split finds it. So: main draws with NVN, and calls the
-    /// OpenGL shader functions (imported, or named beside an EGL import, the evidence `profile_guess.py gl_name_count` takes). Not when
-    /// main compiles its own GLSL with GLSLC (`own_glslc` in `profile_guess.py`: Rayman 30th Anniversary Edition links EGL and names
-    /// glShaderSource, never uses them). A game with no NVN is not this path (the host's OpenGL or Vulkan layer draws it).
+    /// Why the guessed profile turns the OpenGL capture on (`ibuilder_pipeline::glcapture`), or `None`: an NVN game that ALSO draws
+    /// through OpenGL (Naruto Shippuden: Ultimate Ninja Storm 4's menus) compiles its GLSL at run time, so no shader split finds it. So:
+    /// main draws with NVN, and calls the OpenGL shader functions (imported, or named beside an EGL import). Not when main compiles its
+    /// own GLSL with GLSLC (Rayman 30th Anniversary Edition names glShaderSource and never uses it).
     pub fn gl_capture(&self) -> Option<String> {
         if !self.nvn || (self.glslc && self.glsl_src > 0) {
             return None;

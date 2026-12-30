@@ -8,7 +8,7 @@
  *  - zsign takes the team ID and the entitlements from the *provisioning profile*, not from the certificate.
  *    Signing with a certificate alone fails with "Can't find TeamId!", so the app's own embedded.mobileprovision is
  *    an argument here. The same profile is where entitlements come from, and on the iPhone a framework outside the
- *    bundle loads only when its signature carries them (probe 5C against 5A, docs/SIGNING.md); entitlementsPath is
+ *    bundle loads only when its signature carries them (probe 5C against 5A, docs/SIGNING.md); `entitlements` is
  *    how a caller chooses, rather than leaving it to zsign.
  *  - ZBundle::SignFolder only signs a .app or an .appex; handed a .framework it stops at "Can't find app folder!".
  *    A framework is signed at the Mach-O level instead, the way zsign's own SignNode does it for a bundle nested in
@@ -23,43 +23,10 @@
 extern "C" {
 #endif
 
-/* Signs one framework binary in place.
- *
- * p12Path            the certificate and its key, as exported from SideStore. A private temporary file, removed by
- *                    the caller; it is never stored anywhere permanent. It must arrive with its issuer's
- *                    certificate: GenerateCMS refuses a leaf whose issuer is not a chain it can present.
- * passphrase         the password that opens it.
- * provisionPath      the app's own embedded.mobileprovision, from which zsign reads the team ID.
- * entitlementsPath   a plist whose dict replaces the profile's entitlements: an empty dict for a framework that
- *                    carries no rights of its own. NULL or "" writes the profile's own entitlements into the
- *                    framework instead (probe test 5C, DeviceSigner's .appProfile); that needs
- *                    patches/zsign/0001-dylib-entitlements.patch, since stock zsign empties a dylib's entitlements.
- * frameworkPath      the .framework folder. Its Info.plist is hashed into the signature when it has one, and the
- *                    resource seal is written into it.
- * executableName     the Mach-O inside it, from the framework's CFBundleExecutable. Passed in rather than guessed:
- *                    the name is not always the framework's, and reading a plist in C++ would mean handling the
- *                    binary form.
- * identifier         the CodeDirectory identifier to write: the app's own, so iOS accepts the image outside the
- *                    bundle.
- * error              a NUL-terminated reason when the return value is non-zero.
- *
- * Returns 0 on success, non-zero on failure.
- */
 #define NXPOCKET_SIGN_CANCELLED 2
 
 /* Optional cancellation probe: return non-zero to abort hashing/signing promptly. */
 typedef int (*nxpocket_cancel_fn)(void *user);
-
-int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
-                        const char *provisionPath, const char *entitlementsPath,
-                        const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength);
-
-int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
-                                    const char *provisionPath, const char *entitlementsPath,
-                                    const char *frameworkPath, const char *executableName, const char *identifier,
-                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
-                                    char *error, int errorLength);
 
 /* Signs one framework binary in place with the app's own certificate, handed in as bytes rather than as files: the
  * .p12 and its password never have to be materialised on disk. The device path reads iPorterNX's Keychain item
@@ -67,23 +34,25 @@ int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
  * passes them straight down here. It needs sign/patches/zsign/0002-in-memory-asset.patch (ZSignAsset::InitFromMemory),
  * which is Init with the three file reads replaced by buffers.
  *
- * p12/p12Length               the .p12 bytes (certificate + key), out of the Keychain.
+ * p12/p12Length               the .p12 bytes (certificate + key), out of the Keychain. It must come with its issuer's
+ *                             certificate: GenerateCMS refuses a leaf whose issuer is not a chain it can present.
  * passphrase                  the password that opens it.
  * provision/provisionLength   the app's embedded.mobileprovision bytes, in memory; optional (NULL/0), in which case
  *                             TeamId comes from the certificate's Subject OU and only `entitlements` can give rights.
  * entitlements/…Length        a plist whose dict is written into the framework instead of the profile's entitlements (an
  *                             empty dict: no rights), with or without a profile; NULL/0 writes the profile's own
  *                             when a profile is given (probe 5C). Needs patches/zsign/0001-dylib-entitlements.patch.
- * frameworkPath, executableName, identifier, error   as nxpocket_zsign_sign.
+ * frameworkPath               the .framework folder. Its Info.plist is hashed into the signature when it has one, and the
+ *                             resource seal is written into it.
+ * executableName              the Mach-O inside it, from the framework's CFBundleExecutable. Passed in rather than guessed:
+ *                             the name is not always the framework's, and reading a plist in C++ would mean handling the
+ *                             binary form.
+ * identifier                  the CodeDirectory identifier to write: the app's own, so iOS accepts the image outside the
+ *                             bundle.
+ * error                       a NUL-terminated reason when the return value is non-zero.
  *
  * Returns 0 on success, non-zero on failure.
  */
-int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const char *passphrase,
-                               const unsigned char *provision, int provisionLength,
-                               const unsigned char *entitlements, int entitlementsLength,
-                               const char *frameworkPath, const char *executableName, const char *identifier,
-                               char *error, int errorLength);
-
 int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
                                            const unsigned char *provision, int provisionLength,
                                            const unsigned char *entitlements, int entitlementsLength,
@@ -127,9 +96,6 @@ int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char
  *
  * Returns 0 on success, non-zero on failure.
  */
-int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength);
-
 int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *executableName, const char *identifier,
                                     nxpocket_cancel_fn isCancelled, void *cancelUser,
                                     char *error, int errorLength);

@@ -119,6 +119,7 @@ fn the_pipelines_build_request_gives_the_pythons_files() {
         cas: &cas,
         tools: &tools,
         air_emit: ibuilder_shaderbuild::default_air_emit(),
+        air_refused: &Default::default(),
     };
     let lines = Mutex::new(Vec::<String>::new());
     let img = RustShaders

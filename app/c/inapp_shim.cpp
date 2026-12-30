@@ -14,6 +14,8 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/param.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <exception>
@@ -42,15 +44,44 @@ void fail(char *error, int length, const char *message) {
 bool present(const char *value) { return value && *value; }
 
 constexpr const char *kFreshSuffix = ".nxpocket-fresh";
+// zsign's own name for the longer copy of the binary it writes when the signature does not fit (ZMachO::ReallocCodeSignSpace).
+constexpr const char *kReallocSuffix = ".archo.0";
+
+// Appends the system's words for a full volume, which are what the chain and the app look for.
+std::string noRoomAfter(const char *what, bool noRoom) {
+    return noRoom ? std::string(what) + ": " + strerror(ENOSPC) : std::string(what);
+}
+
+// Whether the volume of `path` can hold one more copy of it, the signature's few hundredths included.
+bool roomForACopy(const std::string &path) {
+    struct stat info;
+    struct statfs volume;
+    if (stat(path.c_str(), &info) != 0 || statfs(path.c_str(), &volume) != 0) return true;
+    const uint64_t size = static_cast<uint64_t>(info.st_size);
+    return static_cast<uint64_t>(volume.f_bavail) * volume.f_bsize >= size + size / 32 + (1u << 20);
+}
+
+// zsign's Sign, which answers yes or no only. When the signature does not fit the binary's slot it writes the whole binary again beside it
+// and leaves that copy behind when the write fails: the copy goes, and a full volume is named (the player was otherwise told that the
+// certificate is wrong).
+bool signBinary(ZMachO &macho, ZSignAsset &asset, const std::string &binary, const char *identifier,
+                const std::string &infoSHA1, const std::string &infoSHA256, const std::string &seal, std::string &reason) {
+    errno = 0;
+    if (macho.Sign(&asset, /* bForce */ true, identifier, infoSHA1, infoSHA256, seal)) return true;
+    const int cause = errno;
+    const std::string copy = binary + kReallocSuffix;
+    struct stat info;
+    // looked at before the copy goes, which frees what it took
+    const bool noRoom = cause == ENOSPC || (stat(copy.c_str(), &info) == 0 && !roomForACopy(binary));
+    unlink(copy.c_str());
+    reason = noRoomAfter("zsign could not sign the framework binary", noRoom);
+    return false;
+}
 
 // Replaces `path` with a byte-identical copy written by write(2), under a new inode.
-//
-// zsign signs in place through a MAP_SHARED, PROT_WRITE mapping (ZMachO::OpenFile). The file on disk comes out
-// valid, but its pages stay in the unified buffer cache marked as written through a mapping, and when the same
-// process then maps the image to load it, iOS treats them as possibly altered: the second probe run had 5C's
-// signature accepted by dlopen and the app killed a moment later in dyld's fixups with SIGKILL (CODESIGNING,
-// "Invalid Page") on __LINKEDIT, while the very same file verified on a Mac. A fresh file never had a writable
-// mapping, so the kernel validates its pages against the signature like any other.
+// zsign signs in place through a MAP_SHARED, PROT_WRITE mapping (ZMachO::OpenFile). When the same process then
+// loads the image, iOS treats its cached pages as possibly altered and kills the app in dyld's fixups (SIGKILL
+// CODESIGNING, "Invalid Page"), though the file on disk is valid. A fresh file never had a writable mapping.
 bool rewriteAsFreshFile(const std::string &path, std::string &reason) {
     struct stat info;
     if (stat(path.c_str(), &info) != 0) {
@@ -195,6 +226,13 @@ bool hashFileCancellable(const std::string &path, nxpocket_cancel_fn isCancelled
     return ok;
 }
 
+// A folder without an Info.plist is no bundle: the export stages a loose dylib alone in one, and only the file goes in the IPA. A seal bound
+// into its signature would name resources that are not there (codesign: "invalid resource directory"), so such a binary is signed on its own.
+bool isBundle(const std::string &framework) {
+    struct stat info;
+    return stat((framework + "/Info.plist").c_str(), &info) == 0;
+}
+
 std::string escape(const std::string &text) {
     std::string out;
     out.reserve(text.size());
@@ -236,11 +274,10 @@ bool endsWith(const std::string &text, const std::string &suffix) {
     return text.size() >= suffix.size() && text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
 }
 
-// Writes <framework>/_CodeSignature/CodeResources and returns the bytes it ended up with, because that is what the
-// signature's resource slot covers. zsign only generates a seal for an app (GenerateCodeResources is private), yet
-// codesign rejects a bundle whose signature carries a resources slot but which has no seal on disk, and a framework
-// Apple signed always has one. Every file is sealed except the ones a more specific rule omits, the main executable
-// (covered by the Mach-O signature) and the seal itself, which cannot cover its own hash.
+// Writes <framework>/_CodeSignature/CodeResources and returns its bytes: the signature's resource slot covers them.
+// zsign only generates a seal for an app (GenerateCodeResources is private), yet codesign rejects a bundle with a
+// resources slot and no seal on disk. Every file is sealed except the ones a more specific rule omits, the main
+// executable (covered by the Mach-O signature) and the seal itself.
 bool writeCodeResources(const std::string &framework, const std::string &executableName,
                         nxpocket_cancel_fn isCancelled, void *cancelUser,
                         std::string &seal, std::string &reason, bool &cancelled) {
@@ -255,6 +292,9 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
     // invalidating the bundle signature.
     const std::string freshName = executableName + kFreshSuffix;
     unlink((framework + "/" + freshName).c_str());
+    // the same for zsign's longer copy, left by a run killed while writing it: sealed here, then removed by zsign
+    const std::string reallocName = executableName + kReallocSuffix;
+    unlink((framework + "/" + reallocName).c_str());
 
     std::set<std::string> files;
     ZFile::EnumFolder(framework.c_str(), true, NULL, [&](bool isFolder, const std::string &path) {
@@ -272,6 +312,7 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
     files.erase("_CodeSignature/CodeResources");
     files.erase(executableName);
     files.erase(freshName);
+    files.erase(reallocName);
 
     std::string first = "<dict>";
     std::string second = "<dict>";
@@ -342,66 +383,27 @@ bool writeCodeResources(const std::string &framework, const std::string &executa
 
     const std::string folder = framework + "/_CodeSignature";
     if (mkdir(folder.c_str(), 0755) != 0) {
+        const int cause = errno;
         struct stat status;
         if (stat(folder.c_str(), &status) != 0 || !S_ISDIR(status.st_mode)) {
-            reason = "the _CodeSignature folder could not be created";
+            reason = noRoomAfter("the _CodeSignature folder could not be created", cause == ENOSPC);
             return false;
         }
     }
     const std::string path = folder + "/CodeResources";
-    if (!ZFile::WriteFile(path.c_str(), plist)) {
-        reason = "the resource seal could not be written";
-        return false;
-    }
-    if (!ZFile::ReadFile(path.c_str(), seal) || seal.empty()) {
-        reason = "the resource seal could not be read back";
+    errno = 0;
+    // zsign does not look at what fclose says: a seal cut short by a full volume is only seen by reading it back
+    if (!ZFile::WriteFile(path.c_str(), plist) || !ZFile::ReadFile(path.c_str(), seal) || seal != plist) {
+        reason = noRoomAfter("the resource seal could not be written", errno == ENOSPC);
+        unlink(path.c_str());
         return false;
     }
     return true;
 }
 
-}  // namespace
-
-int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
-                                    const char *provisionPath, const char *entitlementsPath,
-                                    const char *frameworkPath, const char *executableName, const char *identifier,
-                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
-                                    char *error, int errorLength) {
-    try {
-    if (!present(p12Path) || !present(provisionPath) || !present(frameworkPath)
-        || !present(executableName) || !present(identifier)) {
-        fail(error, errorLength, "the signing request is incomplete");
-        return 1;
-    }
-    if (isCancelRequested(isCancelled, cancelUser)) {
-        fail(error, errorLength, "signing cancelled");
-        return NXPOCKET_SIGN_CANCELLED;
-    }
-
-    ZSignAsset asset;
-    // A .p12 holds both the certificate and the key, and Init reads it from the *key* argument: it tries a PEM key,
-    // then a DER key, then d2i_PKCS12_bio. The certificate argument is left empty because PKCS12_parse already
-    // yields the certificate. bAdhoc would return before loading anything and produce an image that carries no
-    // certificate at all, so it is off.
-    //
-    // bSHA256Only is ON, and that is not a detail. Left off, zsign writes the SHA-1 CodeDirectory in slot 0 and the
-    // SHA-256 one as the alternate, which is the 32-bit layout; codesign computes the SHA-256 hash for a 64-bit
-    // image and rejects the result with "code or signature have been modified". Every arm64 binary wants the
-    // SHA-256 directory in slot 0.
-    //
-    // entitlementsPath decides what the framework's signature carries: a file replaces the profile's Entitlements
-    // dict (an empty dict for none), and no file keeps the profile's, which is what iOS wants outside the bundle.
-    if (!asset.Init("", p12Path, provisionPath, present(entitlementsPath) ? entitlementsPath : "",
-                    passphrase ? passphrase : "",
-                    /* bAdhoc */ false, /* bSHA256Only */ true, /* bSingleBinary */ false)) {
-        fail(error, errorLength, "zsign refused the certificate or the provisioning profile");
-        return 1;
-    }
-    // No entitlements file means the caller asked for the profile's own (probe 5C, DeviceSigner's .appProfile).
-    // Stock zsign would still write an empty dict into a dylib, so the request needs the patched flag to mean
-    // anything: patches/zsign/0001-dylib-entitlements.patch. With a file, a dylib keeps zsign's own behaviour.
-    asset.m_bDylibEntitlements = !present(entitlementsPath);
-
+// The end of both paths once the asset is ready: seals the framework's files, signs its Mach-O and leaves it as a fresh file.
+int signFramework(ZSignAsset &asset, const char *frameworkPath, const char *executableName, const char *identifier,
+                  nxpocket_cancel_fn isCancelled, void *cancelUser, char *error, int errorLength) {
     const std::string framework(frameworkPath);
     const std::string binary = framework + "/" + executableName;
 
@@ -423,7 +425,7 @@ int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
     std::string seal;
     std::string reason;
     bool cancelled = false;
-    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
+    if (isBundle(framework) && !writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
         fail(error, errorLength, reason.c_str());
         return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
     }
@@ -435,8 +437,8 @@ int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
     // Identifier: the app's own. That is the point of the whole design — the probe found iOS rejects an image
     // carrying a different signature identifier. bForce re-signs a binary that already carries a signature, which
     // is what happens after a certificate renewal.
-    if (!macho.Sign(&asset, /* bForce */ true, identifier, infoSHA1, infoSHA256, seal)) {
-        fail(error, errorLength, "zsign could not sign the framework binary");
+    if (!signBinary(macho, asset, binary, identifier, infoSHA1, infoSHA256, seal, reason)) {
+        fail(error, errorLength, reason.c_str());
         return 1;
     }
     if (isCancelRequested(isCancelled, cancelUser)) {
@@ -449,23 +451,9 @@ int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
         return 1;
     }
     return 0;
-    } catch (const std::exception &e) {
-        fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during signing");
-        return 1;
-    } catch (...) {
-        fail(error, errorLength, "unexpected C++ exception during signing");
-        return 1;
-    }
 }
 
-int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
-                        const char *provisionPath, const char *entitlementsPath,
-                        const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
-    return nxpocket_zsign_sign_cancellable(p12Path, passphrase, provisionPath, entitlementsPath,
-                                           frameworkPath, executableName, identifier,
-                                           NULL, NULL, error, errorLength);
-}
+}  // namespace
 
 int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
                                            const unsigned char *provision, int provisionLength,
@@ -494,7 +482,9 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
         : std::string();
 
     ZSignAsset asset;
-    // bSHA256Only on: an arm64 image wants the SHA-256 CodeDirectory in slot 0 (docs/SIGNING.md).
+    // bSHA256Only is ON, and that is not a detail. Left off, zsign writes the SHA-1 CodeDirectory in slot 0 and the
+    // SHA-256 one as the alternate, which is the 32-bit layout; codesign computes the SHA-256 hash for a 64-bit
+    // image and rejects the result with "code or signature have been modified" (docs/SIGNING.md).
     if (!asset.InitFromMemory(p12Data, passphrase ? passphrase : "", provData, entitleData,
                               /* bSHA256Only */ true)) {
         fail(error, errorLength, "zsign refused the certificate or the provisioning profile");
@@ -504,48 +494,7 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
     // dict still means "no rights"; with neither a buffer nor a profile there is nothing to write.
     asset.m_bDylibEntitlements = !asset.m_strEntitleData.empty();
 
-    const std::string framework(frameworkPath);
-    const std::string binary = framework + "/" + executableName;
-
-    ZMachO macho;
-    if (!macho.Init(binary.c_str())) {
-        fail(error, errorLength, "the framework binary could not be read as a Mach-O");
-        return 1;
-    }
-
-    std::string infoSHA1;
-    std::string infoSHA256;
-    std::string infoPlist;
-    if (ZFile::ReadFile((framework + "/Info.plist").c_str(), infoPlist) && !infoPlist.empty()) {
-        ZSHA::SHA(infoPlist, infoSHA1, infoSHA256);
-    }
-
-    std::string seal;
-    std::string reason;
-    bool cancelled = false;
-    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
-        fail(error, errorLength, reason.c_str());
-        return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
-    }
-    if (isCancelRequested(isCancelled, cancelUser)) {
-        fail(error, errorLength, "signing cancelled");
-        return NXPOCKET_SIGN_CANCELLED;
-    }
-
-    // The app's own identifier, so iOS accepts an image outside the bundle (probe 5C).
-    if (!macho.Sign(&asset, /* bForce */ true, identifier, infoSHA1, infoSHA256, seal)) {
-        fail(error, errorLength, "zsign could not sign the framework binary");
-        return 1;
-    }
-    if (isCancelRequested(isCancelled, cancelUser)) {
-        fail(error, errorLength, "signing cancelled");
-        return NXPOCKET_SIGN_CANCELLED;
-    }
-    if (!rewriteAsFreshFile(binary, reason)) {
-        fail(error, errorLength, reason.c_str());
-        return 1;
-    }
-    return 0;
+    return signFramework(asset, frameworkPath, executableName, identifier, isCancelled, cancelUser, error, errorLength);
     } catch (const std::exception &e) {
         fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during in-memory signing");
         return 1;
@@ -553,17 +502,6 @@ int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Leng
         fail(error, errorLength, "unexpected C++ exception during in-memory signing");
         return 1;
     }
-}
-
-int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const char *passphrase,
-                               const unsigned char *provision, int provisionLength,
-                               const unsigned char *entitlements, int entitlementsLength,
-                               const char *frameworkPath, const char *executableName, const char *identifier,
-                               char *error, int errorLength) {
-    return nxpocket_zsign_sign_memory_cancellable(p12, p12Length, passphrase, provision, provisionLength,
-                                                  entitlements, entitlementsLength,
-                                                  frameworkPath, executableName, identifier,
-                                                  NULL, NULL, error, errorLength);
 }
 
 int nxpocket_p12_certificate(const unsigned char *p12Bytes, int p12Length, const char *passphrase,
@@ -658,63 +596,15 @@ int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *execu
     }
 
     ZSignAsset asset;
-    // Ad-hoc: no certificate and no provisioning profile. ZSignAsset::Init returns as soon as it sees bAdhoc, so
-    // the simulator — which has neither — can still run the whole signer in this process. bSHA256Only is on for
-    // the same reason it is on for the certified path: an arm64 image wants the SHA-256 CodeDirectory in slot 0.
-    // m_strSubjectCN stays empty, which makes SlotBuildRequirements emit the empty requirement set (ldid's shape).
+    // Ad-hoc: no certificate and no provisioning profile (ZSignAsset::Init returns as soon as it sees bAdhoc), so
+    // the simulator can run the whole signer. bSHA256Only: an arm64 image wants the SHA-256 CodeDirectory in slot
+    // 0. m_strSubjectCN stays empty, which makes SlotBuildRequirements emit the empty requirement set.
     if (!asset.Init("", "", "", "", "", /* bAdhoc */ true, /* bSHA256Only */ true, /* bSingleBinary */ false)) {
         fail(error, errorLength, "zsign refused the ad-hoc request");
         return 1;
     }
 
-    const std::string framework(frameworkPath);
-    const std::string binary = framework + "/" + executableName;
-
-    ZMachO macho;
-    if (!macho.Init(binary.c_str())) {
-        fail(error, errorLength, "the framework binary could not be read as a Mach-O");
-        return 1;
-    }
-
-    // The Info.plist, hashed into the signature's info slot, exactly as the certified path and zsign's own SignNode.
-    std::string infoSHA1;
-    std::string infoSHA256;
-    std::string infoPlist;
-    if (ZFile::ReadFile((framework + "/Info.plist").c_str(), infoPlist) && !infoPlist.empty()) {
-        ZSHA::SHA(infoPlist, infoSHA1, infoSHA256);
-    }
-
-    // The resource seal: a framework carries one, and codesign/the kernel expect it whenever the signature
-    // carries a resources slot. Same writer the certified path uses.
-    std::string seal;
-    std::string reason;
-    bool cancelled = false;
-    if (!writeCodeResources(framework, executableName, isCancelled, cancelUser, seal, reason, cancelled)) {
-        fail(error, errorLength, reason.c_str());
-        return cancelled ? NXPOCKET_SIGN_CANCELLED : 1;
-    }
-    if (isCancelRequested(isCancelled, cancelUser)) {
-        fail(error, errorLength, "signing cancelled");
-        return NXPOCKET_SIGN_CANCELLED;
-    }
-
-    // The identifier is the running app's own (the caller read it out of its own signature). bForce re-signs a
-    // binary that already carries a signature, so the same call works on a fresh or an already-signed framework.
-    if (!macho.Sign(&asset, /* bForce */ true, identifier, infoSHA1, infoSHA256, seal)) {
-        fail(error, errorLength, "zsign could not sign the framework binary");
-        return 1;
-    }
-    if (isCancelRequested(isCancelled, cancelUser)) {
-        fail(error, errorLength, "signing cancelled");
-        return NXPOCKET_SIGN_CANCELLED;
-    }
-    // zsign signs through a writable mapping; a fresh file with the same bytes is what the kernel will validate
-    // against the signature when this same process later dlopen()s it (docs/SIGNING.md's "invalid page" trap).
-    if (!rewriteAsFreshFile(binary, reason)) {
-        fail(error, errorLength, reason.c_str());
-        return 1;
-    }
-    return 0;
+    return signFramework(asset, frameworkPath, executableName, identifier, isCancelled, cancelUser, error, errorLength);
     } catch (const std::exception &e) {
         fail(error, errorLength, e.what() && *e.what() ? e.what() : "C++ exception during ad-hoc signing");
         return 1;
@@ -724,38 +614,9 @@ int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *execu
     }
 }
 
-int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
-    return nxpocket_sign_adhoc_cancellable(frameworkPath, executableName, identifier,
-                                           NULL, NULL, error, errorLength);
-}
-
 #else
 
 /* A build without the signing engine: the app compiles, imports and verifies, and refuses to sign. */
-int nxpocket_zsign_sign(const char *p12Path, const char *passphrase,
-                        const char *provisionPath, const char *entitlementsPath,
-                        const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
-    (void)p12Path; (void)passphrase; (void)provisionPath; (void)entitlementsPath;
-    (void)frameworkPath; (void)executableName; (void)identifier;
-    if (error && errorLength > 0) {
-        snprintf(error, static_cast<size_t>(errorLength),
-                 "this build has no signing engine: run tools/build_zsign.sh and rebuild");
-    }
-    return 1;
-}
-
-int nxpocket_zsign_sign_cancellable(const char *p12Path, const char *passphrase,
-                                    const char *provisionPath, const char *entitlementsPath,
-                                    const char *frameworkPath, const char *executableName, const char *identifier,
-                                    nxpocket_cancel_fn isCancelled, void *cancelUser,
-                                    char *error, int errorLength) {
-    (void)isCancelled; (void)cancelUser;
-    return nxpocket_zsign_sign(p12Path, passphrase, provisionPath, entitlementsPath,
-                               frameworkPath, executableName, identifier, error, errorLength);
-}
-
 int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char *passphrase,
                              unsigned char *der, int derCapacity, int *derLength,
                              char *error, int errorLength) {
@@ -767,49 +628,26 @@ int nxpocket_p12_certificate(const unsigned char *p12, int p12Length, const char
     return NXPOCKET_P12_UNREADABLE;
 }
 
-/* A build without the signing engine: the in-memory certified path refuses too. */
-int nxpocket_zsign_sign_memory(const unsigned char *p12, int p12Length, const char *passphrase,
-                               const unsigned char *provision, int provisionLength,
-                               const unsigned char *entitlements, int entitlementsLength,
-                               const char *frameworkPath, const char *executableName, const char *identifier,
-                               char *error, int errorLength) {
-    (void)p12; (void)p12Length; (void)passphrase; (void)provision; (void)provisionLength;
-    (void)entitlements; (void)entitlementsLength; (void)frameworkPath; (void)executableName; (void)identifier;
-    if (error && errorLength > 0) {
-        snprintf(error, static_cast<size_t>(errorLength),
-                 "this build has no signing engine: run sign/build_sign_app.sh and rebuild");
-    }
-    return 1;
-}
-
 int nxpocket_zsign_sign_memory_cancellable(const unsigned char *p12, int p12Length, const char *passphrase,
                                            const unsigned char *provision, int provisionLength,
                                            const unsigned char *entitlements, int entitlementsLength,
                                            const char *frameworkPath, const char *executableName, const char *identifier,
                                            nxpocket_cancel_fn isCancelled, void *cancelUser,
                                            char *error, int errorLength) {
-    (void)isCancelled; (void)cancelUser;
-    return nxpocket_zsign_sign_memory(p12, p12Length, passphrase, provision, provisionLength,
-                                      entitlements, entitlementsLength,
-                                      frameworkPath, executableName, identifier, error, errorLength);
-}
-
-/* A build without the signing engine: the ad-hoc path refuses, the same way the certified one does. */
-int nxpocket_sign_adhoc(const char *frameworkPath, const char *executableName, const char *identifier,
-                        char *error, int errorLength) {
-    (void)frameworkPath; (void)executableName; (void)identifier;
-    if (error && errorLength > 0) {
-        snprintf(error, static_cast<size_t>(errorLength),
-                 "this build has no signing engine: run sign/build_sign_app.sh and rebuild");
-    }
-    return 1;
+    (void)p12; (void)p12Length; (void)passphrase; (void)provision; (void)provisionLength;
+    (void)entitlements; (void)entitlementsLength;
+    return nxpocket_sign_adhoc_cancellable(frameworkPath, executableName, identifier, isCancelled, cancelUser, error, errorLength);
 }
 
 int nxpocket_sign_adhoc_cancellable(const char *frameworkPath, const char *executableName, const char *identifier,
                                     nxpocket_cancel_fn isCancelled, void *cancelUser,
                                     char *error, int errorLength) {
-    (void)isCancelled; (void)cancelUser;
-    return nxpocket_sign_adhoc(frameworkPath, executableName, identifier, error, errorLength);
+    (void)frameworkPath; (void)executableName; (void)identifier; (void)isCancelled; (void)cancelUser;
+    if (error && errorLength > 0) {
+        snprintf(error, static_cast<size_t>(errorLength),
+                 "this build has no signing engine: run sign/build_sign_app.sh and rebuild");
+    }
+    return 1;
 }
 
 #endif

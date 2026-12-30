@@ -1,0 +1,1288 @@
+# iBuilderNX (Claude) 2026-12-24: the game's last passes can draw into the drawable itself, at the game's size, and the system enlarges the layer: no present pass (DM_PRESENT_DIRECT=1, off by default)
+diff --git a/dm/gfx/msl/present.metal b/dm/gfx/msl/present.metal
+--- a/dm/gfx/msl/present.metal
++++ b/dm/gfx/msl/present.metal
+@@ -171,6 +171,9 @@ fragment float4 fs(V in [[stage_in]], texture2d<float> t [[texture(0)]], sampler
+     if ((flags & 64) != 0) rgb = present_dither(rgb, in.p.xy);
+     return float4(rgb, cm ? 1.0f : o.a);
+ }
++// DM_PRESENT_DIRECT (nvn_direct.inc dr_land): the drawable a frame was drawn into, read from the tile, into the game's texture beside it
++struct Land { float4 c [[color(1)]]; };
++fragment Land fs_direct_land(float4 c [[color(0)]]) { return Land{c}; }
+ 
+ // BT.2446-A's SDR white is L_SDR = 100 nits (input 1.0)
+ constant float P_SDR = 5.6969577f;   // 1 + 32 * (L_SDR / 10000)^(1/2.4)
+diff --git a/dm/gfx/nvn/nvn_direct.h b/dm/gfx/nvn/nvn_direct.h
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_direct.h
+@@ -0,0 +1,125 @@
++// The decisions of the game drawing straight into the screen's image (DM_PRESENT_DIRECT, engine-patches-next/0770; the Metal side is nvn_direct.inc), without Metal, so that
++// dm/gfx/tests/t_present_direct.c runs them alone.
++//
++// The present pass draws the game's finished picture into the layer's drawable: on an iPhone 15 Pro 0.8 to 1.5 ms of GPU a frame, only to make a copy. When the copy changes nothing
++// but the size, the game's last passes can write the drawable themselves and the system scales the layer. That holds for a frame only when every condition below holds, and going back
++// must cost nothing: one frame that cannot is copied back and presented as before, a game that keeps failing is left alone.
++#ifndef DM_NVN_DIRECT_H
++#define DM_NVN_DIRECT_H
++#include <stdint.h>
++#include <string.h>
++
++// Why a frame was presented through the copy. The order is the log's
++enum {
++    DRX_NONE,       // nothing stands in the way
++    DRX_SETTLE,     // the conditions hold, not for long enough yet
++    DRX_LINK,       // no display link, or not at 60 or 30 Hz
++    DRX_QUEUE,      // present snapshots, frame generation, the late latch (it times the present pass) or a present queue of its own
++    DRX_COLOR,      // HDR, or a colour conversion
++    DRX_FILTER,     // MetalFX, a filter, sharpness: the present pass changes the picture
++    DRX_CROP,       // only a part of the texture is shown, or in another shape
++    DRX_ORIGIN,     // stored bottom-up
++    DRX_FORMAT,     // not an 8-bit RGBA / BGRA texture of one level, layer and sample
++    DRX_SHARED,     // the CPU can read its memory
++    DRX_SMALL,      // the screen shows it smaller than it is (the pass filters it, and costs less), or one of the two sizes changed
++    DRX_CAPTURE,    // a screenshot or a diagnostic wants the picture
++    DRX_DRAW,       // a kind of draw this path does not take
++    DRX_HOST,       // the engine itself writes into it (a copy, a clear in parts)
++    DRX_READ,       // something reads it
++    DRX_PIPELINE,   // a pipeline for the screen's format is being built
++    DRX_COVER,      // its first draw leaves pixels unwritten
++    DRX_NODRAW,     // presented again without being drawn
++    DRX_DRAWABLE,   // no screen image was free when the game drew
++    DRX_PACE,       // the display link skipped ticks
++    DRX_N
++};
++static const char *const k_nvn_direct_why[DRX_N] = {
++    "ready", "waiting for steady frames", "no 60 or 30 Hz display link", "present snapshots, frame generation, the late latch or a queue of its own", "HDR or a colour conversion",
++    "MetalFX or a filter", "a crop or another shape", "a bottom-up picture", "its format", "memory the CPU reads", "a screen smaller than the picture or another size", "a capture",
++    "a draw of another kind", "a copy or a clear in parts", "the picture is read", "a pipeline being built", "pixels left undrawn", "not drawn again", "no free screen image", "late frames",
++};
++
++typedef struct {   // what one present looks like
++    int link_hz;             // the display link's rate, 0 without one
++    int queue, color, filter, crop, origin, format, shared, capture;   // 1: that condition fails
++    double pic_w, pic_h;     // the texture's size
++    double show_w, show_h;   // the size the screen shows it at, in the screen's pixels
++} nvn_direct_in;
++static inline int nvn_direct_refuse(const nvn_direct_in *in) {
++    if (in->link_hz != 60 && in->link_hz != 30) return DRX_LINK;
++    if (in->queue) return DRX_QUEUE;
++    if (in->color) return DRX_COLOR;
++    if (in->filter) return DRX_FILTER;
++    if (in->crop) return DRX_CROP;
++    if (in->origin) return DRX_ORIGIN;
++    if (in->format) return DRX_FORMAT;
++    if (in->shared) return DRX_SHARED;
++    if (in->capture) return DRX_CAPTURE;
++    // By whole pixels: present_viewport rounds the picture's size
++    if (!(in->pic_w >= 1 && in->pic_h >= 1) || in->show_w < in->pic_w - 0.5 || in->show_h < in->pic_h - 0.5) return DRX_SMALL;
++    return DRX_NONE;
++}
++
++// The settling: DIRECT_NEED presents in a row with every condition met before the layer is touched, twice as many after each time it had to be given back, and no more tries for the
++// run after DIRECT_TRIES, once the picture turned out to be read, or drawn in parts twice (its memory no longer holds what those need). What the player does (a screenshot, a filter,
++// HDR) is no failure and costs no try. A frame that waits for a pipeline goes through the copy on the same layer, up to DIRECT_BUILD in a row: a build that never ends keeps an image
++// of the screen for nothing
++enum { DIRECT_NEED = 300, DIRECT_NEED_MAX = 9600, DIRECT_TRIES = 8, DIRECT_BUILD = 120 };
++enum { DIRECT_STAY, DIRECT_ENTER, DIRECT_LEAVE };
++typedef struct {
++    int on;                    // the layer is at the game's size: frames may be direct
++    int over;                  // the reason it stays off for the rest of the run, 0 = none
++    unsigned good, need, tries, uncovered, building;
++    uint64_t n, direct, why[DRX_N];   // presents since the last report
++} nvn_direct_state;
++static inline int nvn_direct_leave(nvn_direct_state *s, int why) {
++    s->on = 0; s->good = s->building = 0;
++    if (why == DRX_CAPTURE || why == DRX_FILTER || why == DRX_COLOR) return DIRECT_LEAVE;
++    s->tries++; s->need = s->need ? s->need : DIRECT_NEED; s->need = s->need * 2 > DIRECT_NEED_MAX ? DIRECT_NEED_MAX : s->need * 2;
++    if (why == DRX_READ || (why == DRX_COVER && s->uncovered++) || s->tries >= DIRECT_TRIES) s->over = why;
++    return DIRECT_LEAVE;
++}
++// One present: direct (it went to the screen without the copy), else why. Returns what to do with the layer
++static inline int nvn_direct_step(nvn_direct_state *s, int direct, int why) {
++    s->n++;
++    if (!s->need) s->need = DIRECT_NEED;
++    if (direct) { s->direct++; s->building = 0; return DIRECT_STAY; }
++    if (s->over) { s->why[s->over]++; return DIRECT_STAY; }
++    if (s->on) {
++        // A frame with no free image goes through the copy, 1:1 on the same layer: nothing to undo
++        s->why[why ? why : DRX_DRAWABLE]++;
++        if (why == DRX_PIPELINE && ++s->building < DIRECT_BUILD) return DIRECT_STAY;
++        return why == DRX_NONE || why == DRX_DRAWABLE ? DIRECT_STAY : nvn_direct_leave(s, why);
++    }
++    if (why != DRX_NONE) { s->good = 0; s->why[why]++; return DIRECT_STAY; }
++    s->why[DRX_SETTLE]++;
++    if (++s->good < s->need) return DIRECT_STAY;
++    s->on = 1; s->good = 0;
++    return DIRECT_ENTER;
++}
++
++// The pace: ticks the display link skipped (its callbacks further apart than one and a half periods), in windows of 300. Holding a drawable from one tick to the next leaves the link
++// one image less, so what it skips while frames are direct is compared with the last window before. DIRECT_SLACK more than then means the layer is given back. A quarter of a second
++// without a callback is a pause (another app in front, a menu of the system), not a skip
++enum { DIRECT_WINDOW = 300, DIRECT_SLACK = 3 };
++typedef struct { int direct, ticks, skips, base; } nvn_direct_pace;   // base: the skips of the last window without, -1 = none yet
++static inline int nvn_direct_tick(nvn_direct_pace *p, int direct, double gap, double period) {   // 1: too many
++    if (p->direct != direct) { p->direct = direct; p->ticks = p->skips = 0; }
++    p->ticks++;
++    if (gap < 0.25 && period > 0 && gap > period * 1.5) p->skips += (int)(gap / period + 0.5) - 1;
++    const int base = p->base > 0 ? p->base : 0;
++    if (direct && p->skips > base + DIRECT_SLACK) { p->ticks = p->skips = 0; return 1; }
++    if (p->ticks >= DIRECT_WINDOW) { if (!direct) p->base = p->skips; p->ticks = p->skips = 0; }
++    return 0;
++}
++
++// The report every 600 presents: "412 of 600 frames drawn into the screen's image, the others: no free screen image 180, a capture 8"
++static inline int nvn_direct_report(nvn_direct_state *s, char *b, size_t cap, int (*put)(char *, size_t, const char *, ...)) {
++    if (s->n < 600) return 0;
++    size_t o = (size_t)put(b, cap, "%llu of %llu frames drawn into the screen's image", (unsigned long long)s->direct, (unsigned long long)s->n);
++    const char *sep = "; the others: ";
++    for (int i = 0; i < DRX_N && o + 96 < cap; i++) if (s->why[i]) { o += (size_t)put(b + o, cap - o, "%s%s %llu", sep, k_nvn_direct_why[i], (unsigned long long)s->why[i]); sep = ", "; }
++    s->n = s->direct = 0; memset(s->why, 0, sizeof s->why);
++    return 1;
++}
++#endif
+diff --git a/dm/gfx/nvn/nvn_direct.inc b/dm/gfx/nvn/nvn_direct.inc
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/nvn/nvn_direct.inc
+@@ -0,0 +1,366 @@
++// nvn_direct.inc: the game draws straight into the screen's image (DM_PRESENT_DIRECT, engine-patches-next/0770). Part of nvn_mtl.m. The decisions are in nvn_direct.h.
++//
++// The present pass (present_encode_m4) draws the finished picture into the layer's drawable, 0.8 to 1.5 ms of GPU a frame on an iPhone 15 Pro. When it only enlarges the picture, the
++// passes that draw the window texture can be given the drawable instead, at the game's size, and the system enlarges the layer with the same bilinear filter while it composes the
++// screen, which it does anyway. The game's own texture is then not written.
++//
++// - The drawable comes from the display link (CAMetalDisplayLink owns the layer: nextDrawable throws). The link hands one out at its tick, after the game drew, so the callback keeps a
++//   tick's drawable for the next frame when it shows nothing with it (dr_tick_end) and the frame drawn into it is presented at its own tick, without a command buffer (dr_present).
++//   One drawable is kept at a time: with the one on screen and the one on its way there, that is the layer's three. No drawable kept: the frame goes through the copy, on the same layer.
++// - Everything else about the present is as before: the queue, its tickets, the holds, the drain, the history, waitForDrawable and signalDrawable on the game's queue from the callback.
++// - A frame that meets something this path does not take (dr_color, dr_draw, dr_tex_op) is moved back in one tile pass, drawable to texture (dr_land), and presented through the copy.
++// - The drawable starts empty, so the first draw must cover it: the GPU counts its samples (dr_cover_read), before the first direct frame and in each one.
++// - A layer takes no RGBA8: the passes into the drawable have BGRA8 pipelines, the same values in another order, built in the background while the conditions settle (dr_pso).
++// Replay thread unless said otherwise.
++
++#import <QuartzCore/CATransaction.h>
++
++@interface NvDirect : NSObject { @public id<CAMetalDrawable> d; id<MTLTexture> srgb; tex_t t; int begun, forced, drawn, gen; uint64_t sub; _Atomic int live; } @end   // a kept drawable
++static _Atomic int g_dr_held;   // drawables kept: ready, being drawn or in the present queue
++static void dr_free(NvDirect *o) { if (o && atomic_exchange(&o->live, 0)) { o->d = nil; atomic_fetch_sub(&g_dr_held, 1); } }
++@implementation NvDirect
++- (void)dealloc { if (atomic_exchange(&live, 0)) atomic_fetch_sub(&g_dr_held, 1); }
++@end
++
++static nvn_direct_state g_dr_st;
++static NvDirect *g_dr_cur;                 // the drawable the frame being replayed is drawn into
++static os_unfair_lock g_dr_lk = OS_UNFAIR_LOCK_INIT;
++static NvDirect *g_dr_ready;               // the drawable waiting for the next frame (g_dr_lk)
++static _Atomic uint64_t g_dr_size;         // the size the layer is asked to have, w | h << 32: the game's; 0 = the front end's
++static _Atomic uint64_t g_dr_front;        // the size the front end gave the layer, read on the main thread
++static _Atomic int g_dr_lost, g_dr_slow;   // the callback's: the drawables have another size again (the front end laid out), the link skips ticks
++static _Atomic int g_dr_foreign;           // another thread read or wrote a followed texture
++static _Atomic int g_dr_gen;               // counts the times the game was suspended: a drawable kept from before is not used
++static int g_dr_why;                       // what the frame's passes met
++static int g_dr_counts;                    // the open pass: the first draw's samples are to be counted (1), being counted (2), counted (3)
++static int g_dr_own;                       // into g_dr_vis; 0: the game counts samples in this pass, and the draw takes a slot of its own among the game's
++
++// A texture the game presents. begun: this frame's first pass into it has opened; due: that pass cleared nothing, so the first draw must cover it; copied: this frame it was written
++// itself; hollow: its first draw left the alpha as it was, so no later one may blend with it; stale: its last frame went into a drawable
++typedef struct { tex_t t; int begun, due, hollow, copied, stale; uint64_t last; } dr_win;
++enum { DR_WINS = 4, DR_COUNTS = 64 };
++static dr_win g_dr_w[DR_WINS];
++static id<MTLBuffer> g_dr_vis; static struct { uint64_t fence, want, got; int own; } g_dr_cv[DR_COUNTS]; static uint64_t g_dr_cv_in, g_dr_cv_out;
++
++static int dr_same(const tex_t *a, const tex_t *b) { return a->off == b->off && a->d.format == b->d.format && a->d.width == b->d.width && a->d.height == b->d.height && a->d.levels == b->d.levels && a->d.depth == b->d.depth; }
++static dr_win *dr_find(const tex_t *t) {   // the followed texture whose memory t names
++    if (!t || !t->pool) return NULL;
++    for (int i = 0; i < DR_WINS; i++) { const tex_t *w = &g_dr_w[i].t;
++        if (w->pool == t->pool && t->off < w->off + (int64_t)w->L.size && w->off < t->off + (int64_t)(t->L.size ? t->L.size : 1)) return &g_dr_w[i]; }
++    return NULL;
++}
++static MTLPixelFormat dr_format(MTLPixelFormat f) {   // the drawable's format for a pass in f, 0 when there is none with the same values
++    return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm ? MTLPixelFormatBGRA8Unorm
++         : f == MTLPixelFormatRGBA8Unorm_sRGB || f == MTLPixelFormatBGRA8Unorm_sRGB ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatInvalid;
++}
++static id<MTLTexture> dr_tex(NvDirect *o, MTLPixelFormat f) {   // the drawable in f, alive until the submission being encoded has run (Metal 4 retains nothing)
++    id<MTLTexture> t = o->d.texture;
++    if (o->sub != g_fence + 1) { o->sub = g_fence + 1; defer_obj_unref(t); }
++    if (f == MTLPixelFormatBGRA8Unorm_sRGB) { if (!o->srgb) o->srgb = [t newTextureViewWithPixelFormat:f]; t = o->srgb; defer_obj_unref(t); }
++    return t;
++}
++
++// ---------- The drawable back into the game's texture ----------
++static os_unfair_lock g_dr_land_lk = OS_UNFAIR_LOCK_INIT;
++static struct { MTLPixelFormat f; __strong id<MTLRenderPipelineState> ps; } g_dr_land_ps[4];   // by the game texture's format (g_dr_land_lk)
++// nil until it is built (in the background, asked for at the first present of the format: no frame waits for it, and none is direct before it is there)
++static id<MTLRenderPipelineState> dr_land_pso(MTLPixelFormat f) {
++    if (!dr_format(f)) return nil;
++    id<MTLRenderPipelineState> ps = nil; int ask = 0, i = 0;
++    os_unfair_lock_lock(&g_dr_land_lk);
++    while (i < 3 && g_dr_land_ps[i].f && g_dr_land_ps[i].f != f) i++;   // (dr_format knows four)
++    if (g_dr_land_ps[i].f) ps = g_dr_land_ps[i].ps; else { g_dr_land_ps[i].f = f; ask = 1; }
++    os_unfair_lock_unlock(&g_dr_land_lk);
++    if (ask) bg_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
++        NSError *e = nil; id<MTLLibrary> lib = host_lib("present", &e);
++        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
++        d.vertexFunction = [lib newFunctionWithName:@"vs"]; d.fragmentFunction = [lib newFunctionWithName:@"fs_direct_land"];
++        d.colorAttachments[0].pixelFormat = dr_format(f); d.colorAttachments[0].writeMask = MTLColorWriteMaskNone; d.colorAttachments[1].pixelFormat = f;
++        id<MTLRenderPipelineState> made = d.fragmentFunction ? dev_rps(d, &e) : nil;
++        if (!made) MLOG("[RED] direct present: no pipeline to move a picture back (format %lu), so none is direct: %s", (unsigned long)f, e.localizedDescription.UTF8String);
++        os_unfair_lock_lock(&g_dr_land_lk); g_dr_land_ps[i].ps = made; os_unfair_lock_unlock(&g_dr_land_lk);
++    });
++    return ps;
++}
++// The frame leaves the drawable: what it drew goes into the game's texture, where it goes on. The drawable waits for the next frame again. Replay thread, a submission open
++static void dr_land(int why) {
++    NvDirect *o = g_dr_cur; if (!o) return;
++    g_dr_cur = nil; if (!g_dr_why) g_dr_why = why;
++    dr_win *w = dr_find(&o->t); if (w) w->copied = w->begun = 1;
++    if (g_enc) rp_end();
++    if (o->begun && !(o->forced && !o->drawn)) {   // (a pass that was only opened has nothing of the game's: its texture still holds what it held)
++        id<MTLTexture> s = tex_mtl_replay(&o->t); id<MTLRenderPipelineState> ps = s ? dr_land_pso(s.pixelFormat) : nil;
++        if (ps) {
++            if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
++            rp.colorAttachments[0].texture = dr_tex(o, dr_format(s.pixelFormat)); rp.colorAttachments[0].loadAction = MTLLoadActionLoad; rp.colorAttachments[0].storeAction = MTLStoreActionDontCare;
++            rp.colorAttachments[1].texture = s; rp.colorAttachments[1].loadAction = MTLLoadActionDontCare; rp.colorAttachments[1].storeAction = MTLStoreActionStore;
++            id<MTL4RenderCommandEncoder> en = enc_r_begin(rp); enc_r_pso(en, ps); enc_r_draw(en, MTLPrimitiveTypeTriangle, 0, 3); enc_r_end(en);
++            fam_mark_valid(s); if (w) w->stale = 0;
++        }
++    }
++    o->begun = o->forced = o->drawn = 0;
++    os_unfair_lock_lock(&g_dr_lk); NvDirect *was = g_dr_ready; g_dr_ready = o; os_unfair_lock_unlock(&g_dr_lk);
++    dr_free(was);
++}
++
++// ---------- The passes ----------
++static NvDirect *dr_take(const tex_t *t) {
++    os_unfair_lock_lock(&g_dr_lk); NvDirect *o = g_dr_ready; g_dr_ready = nil; os_unfair_lock_unlock(&g_dr_lk);
++    if (!o) return nil;
++    id<MTLTexture> d = o->d.texture;
++    if (o->gen != atomic_load(&g_dr_gen) || d.width != (NSUInteger)t->d.width || d.height != (NSUInteger)t->d.height || d.pixelFormat != MTLPixelFormatBGRA8Unorm) { dr_free(o); return nil; }
++    o->t = *t; return o;
++}
++// rp_begin_ex_, a colour slot: 1 when the pass got the drawable (attach not called). A pass into a followed texture that does not is observed: g_dr_pass 1
++static int dr_color(MTL4RenderPassDescriptor *pd, int i, int clear_only) {
++    const tex_t *t = R.rt.color[i]; dr_win *w = dr_find(t); if (!w) return 0;
++    if (g_dr_cur && g_dr_cur->gen != atomic_load(&g_dr_gen)) {   // suspended before its present: that frame was dropped
++        dr_win *was = dr_find(&g_dr_cur->t); if (was) { was->begun = was->due = was->hollow = 0; was->stale = 1; }
++        dr_free(g_dr_cur); g_dr_cur = nil; }
++    const view_t *v = R.rt.has_cview[i] ? &R.rt.cview[i] : NULL;
++    id<MTLTexture> base = tex_mtl_replay(t); MTLPixelFormat df = base ? dr_format(rt_view_fmt(base, v, v != NULL)) : MTLPixelFormatInvalid;
++    int others = i; for (int k = 0; k < R.rt.n && k < 8; k++) others |= k != i && R.rt.color[k];
++    int why = !df || !dr_same(t, &w->t) || (v && ((v->set_target && (int)v->target != t->d.target) || (v->set_levels && v->base_level) || (v->set_layers && v->min_layer))) ? DRX_FORMAT
++            : g_rp_whole ? DRX_HOST : others || g_rp_layered || g_dual_c0 || g_geo_omit_colors || g_fsp_plan.on || g_sm_plan.on ? DRX_DRAW : DRX_NONE;
++    if (why && !g_dr_why) g_dr_why = why;
++    const int mine = g_dr_cur && dr_find(&g_dr_cur->t) == w, first = !w->begun;
++    if (why && mine) dr_land(why);
++    if (!why && !g_dr_cur && first && !w->copied && g_dr_st.on && atomic_load(&g_dr_size) && sw_on(g_dr_mode)) g_dr_cur = dr_take(t);
++    if (first) { w->begun = 1; w->due = !R.clear_c[i]; }
++    NvDirect *o = g_dr_cur && dr_find(&g_dr_cur->t) == w ? g_dr_cur : nil;
++    g_dr_pass = o ? 2 : 1; g_dr_counts = w->due && !why && !clear_only;
++    if (!o) { w->copied = 1; return 0; }
++    if (!o->begun) { o->begun = 1; w->stale = 1;
++        if (w->due) { R.clear_c[i] = 1; R.cc[i] = MTLClearColorMake(0, 0, 0, 1); R.clear_c_bar[i] = 0; o->forced = 1; } }
++    pd.colorAttachments[i].texture = dr_tex(o, df);
++    return 1;
++}
++static void dr_host(void) { if (!g_dr_why) g_dr_why = DRX_HOST; if (g_dr_pass == 2) rp_end(); }   // the pass it opens next is refused the drawable (dr_color, g_rp_whole)
++static void dr_vis(MTL4RenderPassDescriptor *pd) {   // rp_begin_ex_, after the game's own counting: the buffer the first draw's samples go to
++    g_dr_own = 0; if (!g_dr_counts) return;
++    if (g_dr_cv_in - g_dr_cv_out >= DR_COUNTS) { g_dr_counts = 0; if (!g_dr_why) g_dr_why = DRX_COVER; return; }
++    if (g_vis_counting && g_vis_need) return;
++    g_dr_own = 1;
++    if (!g_dr_vis) { g_dr_vis = [g_dev newBufferWithLength:DR_COUNTS * 8 options:MTLResourceStorageModeShared]; res_add(g_dr_vis); }
++    pd.visibilityResultBuffer = g_dr_vis; g_enc_has_vis = 0;
++}
++static int dr_reads_alpha(int f) { return f == NVN_BLEND_FUNC_DST_ALPHA || f == NVN_BLEND_FUNC_ONE_MINUS_DST_ALPHA || f == NVN_BLEND_FUNC_SRC_ALPHA_SATURATE; }   // a blend factor that takes the target's alpha
++// draw_body, before the draw's pipeline: 1 when the pass was ended (the frame left the drawable, or the game counts samples from this draw on), and the caller opens it again
++static int dr_draw(__unsafe_unretained NvProg *pr, int pm, uint32_t vbuf_bias, int bc) {
++    __unsafe_unretained id<MTL4RenderCommandEncoder> en = (id)g_enc; dr_win *w = dr_find(R.rt.color[0]);
++    int why = !w || g_mtk.on || g_geo_mesh.on || g_wl.on || g_fsp_pass || g_sm_pass || g_geo_program || g_pso_lmap || S.tf_on || S.rast_discard || bc ? DRX_DRAW : DRX_NONE;
++    if (g_dr_own && g_vis_counting && g_vis_need) {   // the game counts from here on: its samples go to its own buffer
++        if (!g_dr_why) g_dr_why = DRX_COVER;
++        if (w) w->due = 0;
++        if (g_dr_pass == 2) dr_land(DRX_COVER); else rp_end();
++        return 1;
++    }
++    if (g_dr_counts == 2) { if (g_dr_own) enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0); else g_vis_cur = -1; g_dr_counts = 3; }   // -1: the game's next slot (draw_body), added to the same report
++    if (!why && g_dr_counts == 1) {   // the picture's first draw: what it must be to cover it, then the GPU's count
++        w->due = 0;
++        __unsafe_unretained NvShader *fs = pr->sh[1];   // the components it writes, as pso_desc has them. The alpha may be left out: no screen shows it
++        const uint32_t m = !fs || (fs->rf.color_known && !(fs->rf.color_mask & 1)) ? 0 : S.chmask.mask & (fs->rf.omap_known ? fs->rf.omap : 0xf) & 0xf;
++        w->hollow = !(m & 8);
++        if ((S.color.blend_en & 1) || (m & 7) != 7) { why = DRX_COVER; g_dr_counts = 3; }
++        else {
++            const uint64_t k = g_dr_cv_in++; typeof(g_dr_cv[0]) *c = &g_dr_cv[k % DR_COUNTS]; c->fence = g_fence + 1; c->want = (uint64_t)g_pass.tw * g_pass.th; c->got = 0; c->own = g_dr_own;
++            if (g_dr_own) enc_r_visibility(en, MTLVisibilityResultModeCounting, (NSUInteger)(k % DR_COUNTS) * 8);
++            else if (g_vis && g_vis_n < VIS_SLOTS) { g_vis_cur = -1;   // the draw takes the slot g_vis_n (draw_body): read when the submission has run, beside the game's own reading
++                post((post_op){.kind = 3, .mode = VIS_DIRECT, .addr = (uint64_t)(uintptr_t)&c->got, .type = g_vis_n, .vis = (void *)CFBridgingRetain(g_vis)}); }
++            g_dr_counts = 2;
++        }
++    }
++    else if (!why && w->hollow && (S.color.blend_en & 1) && (dr_reads_alpha(S.blend[0].src_rgb) || dr_reads_alpha(S.blend[0].dst_rgb))) why = DRX_COVER;
++    if (why) {
++        if (!g_dr_why) g_dr_why = why;
++        if (g_dr_pass != 2) return 0;
++        dr_land(why); return 1;
++    }
++    if (g_dr_pass == 2) { g_dr_cur->drawn++; return 0; }
++    // Observed: the same draw's pipeline for the drawable's format, built in the background
++    const uint32_t keep = g_pass.cfmt[0]; const int pull = g_pso_pull;
++    g_pass.cfmt[0] = (uint32_t)dr_format((MTLPixelFormat)keep); g_dr_pre = 1; g_dr_miss = 0;
++    (void)pso_get_pm(pr, pm ? 1 : -1, vbuf_bias);
++    g_pass.cfmt[0] = keep; g_dr_pre = 0; g_pso_pull = pull;
++    if (g_dr_miss) { g_dr_miss = 0; if (!g_dr_why) g_dr_why = DRX_PIPELINE; }
++    return 0;
++}
++static void dr_unbuilt(void) {   // the draw dr_draw let through has no pipeline for the drawable yet: it was not drawn
++    g_dr_miss = 0; if (g_dr_cur) g_dr_cur->drawn--;
++    if (g_dr_counts == 2) g_dr_cv[(g_dr_cv_in - 1) % DR_COUNTS].want = 0;
++    dr_land(DRX_PIPELINE);
++}
++static void *dr_pso(const pso_key *k, NvShader *vs, NvShader *fs) {   // pso_get_ for a pass into the drawable: a pipeline that is there, else it is built in the background and nil with g_dr_miss
++    __unsafe_unretained id<MTLRenderPipelineState> ps = pull_conversion(vs, k) || nvn_hm_get(&g_pso_fail, k) ? nil : sm_amp_get(k, vs, fs);
++    g_dr_miss = !ps; return (__bridge void *)ps;
++}
++// The sites of mlz_tex_op, and the scissored zero clear and the image bindings: an operation on a texture outside a render pass
++static void dr_tex_op(const tex_t *t, int why) {
++    if (why == MLZ_W_POOL) return;   // a texture ID alone reads nothing: the bindings are watched (MLZ_W_SAMPLE)
++    dr_win *w = dr_find(t); if (!w) return;
++    if (!on_sub_thread()) { atomic_store(&g_dr_foreign, why); return; }
++    const int write = why == MLZ_W_COPY_DST || why == MLZ_W_CLEAR_TEX, mine = g_dr_cur && dr_find(&g_dr_cur->t) == w && g_dr_cur->begun;
++    if (!g_dr_why) g_dr_why = write ? DRX_HOST : DRX_READ;
++    if (mine && why != MLZ_W_SAMPLE) dr_land(g_dr_why);   // (a binding is met inside a draw's encoding: the pass cannot end there)
++    else if (!write && (mine || w->stale) && !g_dr_st.over) {
++        g_dr_st.over = DRX_READ;
++        MLOG("[RED] direct present: the game reads a picture it presents (ser=%llu), whose last frame is on the screen only: off for this run; leave DM_PRESENT_DIRECT off for this game", (unsigned long long)t->serial);
++    }
++    if (write) w->copied = 1;
++}
++
++// ---------- The layer (main thread) ----------
++// At the game's size, the system enlarges it: to the picture's rectangle with bars around it, as present_viewport does (kCAGravityResizeAspect), or, when the front end already gave the
++// layer the picture's shape (its stretched picture), as the front end shows it. What the front end had set comes back when the frames stop being direct, the gravity a little later: the
++// last frames of the game's size are still on screen then, and the two show the front end's own size alike
++static struct { int on; CGSize was, set; NSString *gravity; CGColorRef back; } g_dl;
++static void dr_layer_apply(void) {
++    CAMetalLayer *l = (__bridge CAMetalLayer *)front_metal_layer(); if (!l) return;
++    const uint64_t v = atomic_load(&g_dr_size); const CGSize set = CGSizeMake((uint32_t)v, (uint32_t)(v >> 32));
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    if (v && !g_dl.on) {
++        const CGSize f = l.drawableSize; double pw, ph; present_shape(&pw, &ph); const MTLViewport vp = present_viewport(pw, ph, f.width, f.height);
++        if (vp.width < set.width - 0.5 || vp.height < set.height - 0.5) atomic_store(&g_dr_lost, 1);   // it changed since dr_look: too small
++        else {
++            if (!g_dl.gravity) { g_dl.gravity = l.contentsGravity; g_dl.back = CGColorRetain(l.backgroundColor); }
++            g_dl.on = 1; g_dl.was = f; g_dl.set = set;
++            if (vp.width < f.width || vp.height < f.height) { l.contentsGravity = kCAGravityResizeAspect; l.backgroundColor = CGColorGetConstantColor(kCGColorBlack); }
++            l.drawableSize = set;
++            MLOG("direct present: the layer has the game's size %.0fx%.0f, enlarged to %.0fx%.0f by the system (it was %.0fx%.0f)", set.width, set.height, vp.width, vp.height, f.width, f.height);
++        }
++    } else if (!v && g_dl.on) {
++        if (CGSizeEqualToSize(l.drawableSize, g_dl.set)) l.drawableSize = g_dl.was;   // (else the front end laid out since: its size stays)
++        g_dl.on = 0;
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
++            if (g_dl.on || !g_dl.gravity) return;
++            [CATransaction begin]; [CATransaction setDisableActions:YES];
++            l.contentsGravity = g_dl.gravity; l.backgroundColor = g_dl.back; g_dl.gravity = nil; CGColorRelease(g_dl.back); g_dl.back = NULL;
++            [CATransaction commit];
++        });
++    }
++    [CATransaction commit];
++    const CGSize f = g_dl.on ? g_dl.was : l.drawableSize;
++    atomic_store(&g_dr_front, (uint64_t)(uint32_t)f.width | (uint64_t)(uint32_t)f.height << 32);
++}
++static void dr_layer_want(uint32_t w, uint32_t h) {
++    atomic_store(&g_dr_size, (uint64_t)w | (uint64_t)h << 32); atomic_store(&g_dr_lost, 0); atomic_store(&g_dr_slow, 0);
++    dispatch_async(dispatch_get_main_queue(), ^{ dr_layer_apply(); });
++}
++static CGSize dr_canvas(CGSize s) {   // present_now, for a picture of the whole window: the front end's size, whatever the layer's is now
++    const uint64_t f = atomic_load(&g_dr_front); return g_dr_mode > 0 && f ? CGSizeMake((uint32_t)f, (uint32_t)(f >> 32)) : s;
++}
++static void dr_ready_drop(void) { os_unfair_lock_lock(&g_dr_lk); NvDirect *o = g_dr_ready; g_dr_ready = nil; os_unfair_lock_unlock(&g_dr_lk); dr_free(o); }
++static void dr_suspend(void) { atomic_fetch_add(&g_dr_gen, 1); dr_ready_drop(); }   // any thread: the game leaves the screen
++
++// ---------- The present ----------
++static nvn_direct_in dr_look(const tex_t *t, id<MTLTexture> src, const int crop[4], unsigned flags) {
++    nvn_direct_in in = {0}; NSUInteger r[4]; double pw, ph; present_shape(&pw, &ph);
++    in.link_hz = link_on() && !(g_link_vperiod > 0) && !link_screen_slow(mtl_link_rate()) ? mtl_link_rate() : 0;
++    CAMetalLayer *l = (__bridge CAMetalLayer *)front_metal_layer();
++    in.queue = mtl_snap_on() || fg_on() || link_latch_on() || !g_pq_used_q4 || present_queue_mode() == FRONT_MAC_PQ_ON || l.maximumDrawableCount < 3;   // DM_PRESENT_DRAWABLES=2: none to keep
++    in.color = hdr_mode() || (flags & PRESENT_VI_HDR) || l.pixelFormat != MTLPixelFormatBGRA8Unorm || present_route(src.pixelFormat, MTLPixelFormatBGRA8Unorm) != ROUTE_COPY;
++    in.origin = (flags & PRESENT_ORIGIN_LL) != 0;
++    const MTLTextureSwizzleChannels s = src.swizzle;
++    in.format = !dr_format(src.pixelFormat) || src.textureType != MTLTextureType2D || src.sampleCount != 1 || src.mipmapLevelCount != 1 || src.arrayLength != 1
++             || s.red != MTLTextureSwizzleRed || s.green != MTLTextureSwizzleGreen || s.blue != MTLTextureSwizzleBlue || s.alpha != MTLTextureSwizzleAlpha;
++    in.shared = !t->pool || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) || nvn_sparse_pool(t->pool) || gsb_target(t);   // gsb_target: every pass's pixels go into the game's memory too
++    in.crop = !present_crop_rect(src, crop, r) || r[0] || r[1] || r[2] != src.width || r[3] != src.height || fabs(((double)src.width / src.height) / (pw / ph) - 1) > 0.001;
++    static int diag = -1; if (diag < 0) diag = getenv("DM_NVN_SHOT") || getenv("DM_NVN_REGLUM") || getenv("DM_NVN_MEMLESS_AB") || getenv("DM_NVN_CAPTURE");
++    in.capture = diag || g_grab_cb || atomic_load_explicit(&g_cap_pending, memory_order_acquire) || g_nshotq || g_cap_on;
++    const uint64_t f = atomic_load(&g_dr_front); const MTLViewport vp = present_viewport(pw, ph, (double)(uint32_t)f, (double)(uint32_t)(f >> 32));
++    in.filter = present_filter_val() || present_pass_why() || (fx_mode() && fx_wanted(vp, src.width, src.height));
++    in.pic_w = src.width; in.pic_h = src.height; in.show_w = f ? vp.width : 0; in.show_h = f ? vp.height : 0;
++    return in;
++}
++static int dr_cover_read(void) {   // 1: a first draw whose frame the GPU has finished left pixels unwritten
++    int bad = 0;
++    for (; g_dr_cv_out != g_dr_cv_in && g_dr_cv[g_dr_cv_out % DR_COUNTS].fence <= atomic_load(&g_done); g_dr_cv_out++)
++        { const typeof(g_dr_cv[0]) *c = &g_dr_cv[g_dr_cv_out % DR_COUNTS]; bad |= c->want && (c->own ? ((const uint64_t *)g_dr_vis.contents)[g_dr_cv_out % DR_COUNTS] : c->got) != c->want; }
++    return bad;
++}
++// present_enqueue: the drawable the frame was drawn into (retained, for the queue), else NULL. *skip: the texture was not drawn since a frame that is only on the screen: nothing to show
++// that the screen does not show already
++static void *dr_frame(const tex_t *t, id<MTLTexture> src, const int crop[4], uint64_t ev_val, unsigned flags, int *skip) {
++    *skip = 0;
++    if (g_dr_mode < 0) { g_dr_mode = sw_mode("DM_PRESENT_DIRECT", 0);
++        if (g_dr_mode) MLOG("direct present: the game may draw into the screen's image once %d frames in a row allow it (DM_PRESENT_DIRECT)", DIRECT_NEED); }
++    if (!g_dr_mode || !on_sub_thread() || ev_val || t->serial >= EXT_SERIAL || (g_dr_st.over && !g_dr_watch)) return NULL;
++    static uint64_t n; dr_win *w = dr_find(t);
++    if (!w || !dr_same(t, &w->t)) {
++        if (!w) { w = &g_dr_w[0]; for (int i = 1; i < DR_WINS; i++) if (g_dr_w[i].last < w->last) w = &g_dr_w[i]; }
++        *w = (dr_win){.t = *t, .begun = 1, .copied = 1};
++    }
++    w->last = ++n; g_dr_watch = 1;
++    if (n % 60 == 1) dispatch_async(dispatch_get_main_queue(), ^{ dr_layer_apply(); });   // the front end's size, read on its thread
++    const nvn_direct_in in = dr_look(t, src, crop, flags);
++    int look = nvn_direct_refuse(&in), why = look ? look : g_dr_why ? g_dr_why : dr_land_pso(src.pixelFormat) ? DRX_NONE : DRX_PIPELINE;
++    if (dr_cover_read()) why = DRX_COVER;
++    if (atomic_exchange(&g_dr_foreign, 0)) why = DRX_READ;
++    if (!w->begun) why = DRX_NODRAW;
++    if (g_dr_st.on && atomic_load(&g_dr_slow)) why = DRX_PACE;
++    if (g_dr_st.on && (atomic_load(&g_dr_lost) || atomic_load(&g_dr_size) != ((uint64_t)src.width | (uint64_t)src.height << 32))) why = DRX_SMALL;
++    NvDirect *o = g_dr_cur; void *out = NULL;
++    // What the frame's own passes met has already moved it back. A present that differs from the ones before (a crop, a capture) moves it back here
++    if (o && dr_find(&o->t) == w && !look) { g_dr_cur = nil; out = (void *)CFBridgingRetain(o); }
++    else if (o) { const int own = !g_cb; if (own) mtl_sub_begin(); dr_land(look ? look : DRX_NODRAW); if (own) mtl_sub_commit(); }   // the present waits for it as for the frame's own (pq_item.sub_v)
++    if (!w->begun && w->stale) *skip = 1;
++    if (w->copied && !out) w->stale = 0;
++    w->begun = w->due = w->hollow = w->copied = 0; g_dr_why = DRX_NONE;
++    if (sw_on(g_dr_mode)) {
++        int act = nvn_direct_step(&g_dr_st, out != NULL, why);
++        if (act == DIRECT_STAY && g_dr_st.on && (g_dr_st.over || (out && why))) act = nvn_direct_leave(&g_dr_st, g_dr_st.over ? g_dr_st.over : why);   // on its way already: the next ones are not direct
++        if (act == DIRECT_ENTER) dr_layer_want((uint32_t)src.width, (uint32_t)src.height);
++        if (act == DIRECT_LEAVE) { dr_layer_want(0, 0); dr_ready_drop();
++            MLOG("%sdirect present: back to the copy (%s)%s", g_dr_st.over == DRX_COVER || g_dr_st.over == DRX_READ ? "[RED] " : "", k_nvn_direct_why[why ? why : g_dr_st.over], g_dr_st.over ? ", for the rest of the run" : ""); }
++        char b[900]; if (nvn_direct_report(&g_dr_st, b, sizeof b, snprintf)) MLOG("direct present: %s", b);
++        if (g_dr_st.over && !g_dr_cur && !out) g_dr_watch = 0;
++    }
++    return out;
++}
++// The callback (or, once the link is gone, the present thread) shows a frame that is in its drawable already
++static int dr_present(pq_item *it, uint64_t ticket, double target_ts) {
++    NvDirect *o = CFBridgingRelease(it->direct); it->direct = NULL;
++    dm_frame_wg_frame_begin(it->period > 0 ? (uint64_t)(it->period * 1e9) : 16666667ull);
++    g_present_n++; g_present_ser = it->t.serial; gpu_keep_note(it->period); PD("X ser=%llu direct", it->t.serial);
++    id<CAMetalDrawable> d = o->d; CAMetalLayer *l = (__bridge CAMetalLayer *)front_metal_layer();
++    const int ok = d && l && !atomic_load(&g_gpu_lost) && !atomic_load(&g_present_suspended) && o->gen == atomic_load(&g_dr_gen) && d.texture.pixelFormat == l.pixelFormat;
++    if (ok) {
++#if TARGET_OS_SIMULATOR
++        (void)target_ts; [g_q4 signalDrawable:d]; [d present];
++#else
++        [d addPresentedHandler:^(id<MTLDrawable> p) { CFTimeInterval tt = p.presentedTime; nvn_present_history_put(&g_present_history, ticket, tt > 0 ? tt : NVN_PRESENT_UNTIMED); pres_seen(ticket, tt); }];
++        [g_q4 signalDrawable:d];   // after the frame's own commits (sub_commit_wait), as the present pass's
++        if (target_ts > 0 || !(it->period > 0)) [d present]; else [d presentAfterMinimumDuration:it->period];
++#endif
++    }
++    dr_free(o);
++    pthread_mutex_lock(&g_pq_mu); g_present_gpu_s *= 0.75; pthread_mutex_unlock(&g_pq_mu);
++    return ok;   // the ticket: done with the presents before it (pq_done_catchup_locked), as nothing of this one reads the game's texture
++}
++static void dr_drop(void *direct) { dr_free((NvDirect *)CFBridgingRelease(direct)); }   // pq_drop_item: the frame is not shown
++// The end of a callback that counted as a tick (it returns in many places: a cleanup). Its drawable is kept for the next frame when nothing was shown with it and no other is kept
++static void dr_tick_end(dr_tick *k) {
++    const uint64_t v = atomic_load(&g_dr_size); static nvn_direct_pace pace = {.base = -1}; static int other;
++    if (g_dr_mode <= 0) return;
++    if (!v || !sw_on(g_dr_mode)) { nvn_direct_tick(&pace, 0, k->gap, k->period); other = 0; if (atomic_load(&g_dr_held) > 0) dr_ready_drop(); return; }
++    if (nvn_direct_tick(&pace, 1, k->gap, k->period)) atomic_store(&g_dr_slow, 1);
++    CAMetalDisplayLinkUpdate *u = (__bridge CAMetalDisplayLinkUpdate *)k->update; id<CAMetalDrawable> d = u.drawable; id<MTLTexture> t = d.texture;
++    if (!t || atomic_load(&g_present_suspended)) return;
++    if (t.width != (uint32_t)v || t.height != (uint32_t)(v >> 32)) { if (++other == 60) atomic_store(&g_dr_lost, 1); return; }   // the drawables made before the change come first
++    other = 0;
++    if (k->used || t.pixelFormat != MTLPixelFormatBGRA8Unorm || atomic_load(&g_dr_held) > 0) return;
++    NvDirect *o = [NvDirect new]; o->d = d; o->gen = atomic_load(&g_dr_gen); atomic_store(&o->live, 1); atomic_fetch_add(&g_dr_held, 1);
++    if (!atomic_load(&g_dr_res)) { id<MTLResidencySet> rs = ((CAMetalLayer *)d.layer).residencySet; if (rs) atomic_store(&g_dr_res, (void *)CFBridgingRetain(rs)); }   // named by every command buffer (res_name)
++    [g_q4 waitForDrawable:d];
++    os_unfair_lock_lock(&g_dr_lk); NvDirect *was = g_dr_ready; g_dr_ready = o; os_unfair_lock_unlock(&g_dr_lk);
++    dr_free(was);
++}
++static void dr_teardown(void) {   // dm_gfx_teardown, the GPU idle and no callback left
++    dr_ready_drop(); dr_free(g_dr_cur); g_dr_cur = nil;
++    if (atomic_load(&g_dr_size)) dr_layer_want(0, 0);
++    void *rs = atomic_exchange(&g_dr_res, NULL); if (rs) CFRelease(rs);
++    memset(&g_dr_st, 0, sizeof g_dr_st); memset(g_dr_w, 0, sizeof g_dr_w); g_dr_cv_in = g_dr_cv_out = 0; g_dr_vis = nil;
++    for (int i = 0; i < 4; i++) { g_dr_land_ps[i].f = MTLPixelFormatInvalid; g_dr_land_ps[i].ps = nil; }
++    g_dr_watch = g_dr_pass = g_dr_miss = g_dr_why = g_dr_counts = g_dr_pre = 0; g_dr_mode = -1; atomic_store(&g_dr_front, 0);
++}
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -929,11 +929,13 @@ static void snap_res_note(char *buf, size_t n) {
+ // choice of route around the driver's state, not a fix of its cause (docs/reference/frame-rate.md). A sparse mapping update (updateTextureMappings) is a queue operation and names no set.
+ // The naming holds g_res_commit_mu, apart from a set's commit, as the queue commits are made; another thread can hold it for a whole set commit, so each naming is timed with that wait
+ static _Atomic uint64_t g_res_names, g_res_name_ns, g_res_name_max;   // namings since the last residency line, their time with the wait for the lock, the longest one
++static _Atomic(void *) g_dr_res;   // DM_PRESENT_DIRECT: the layer's residency set, once a pass can draw into a drawable (nvn_direct.inc)
+ static void res_name(id cb, id<MTLResidencySet> also) {   // cb: a Metal 4 or classic command buffer (both answer useResidencySet:)
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     pthread_mutex_lock(&g_res_commit_mu);
+     if (g_res) [cb useResidencySet:g_res];
+     if (g_snap_res) [cb useResidencySet:g_snap_res];
++    void *dr = atomic_load(&g_dr_res); if (dr) [cb useResidencySet:(__bridge id<MTLResidencySet>)dr];
+     if (also) [cb useResidencySet:also];
+     pthread_mutex_unlock(&g_res_commit_mu);
+     uint64_t d = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0, m = atomic_load(&g_res_name_max);   // count, time and longest are reset apart: a naming can land in one line's time and the next line's count
+@@ -3926,7 +3928,7 @@ static void rc_gpu_write(uint64_t dst, uint64_t n) {
+ // Whether a report can still see the draws encoded now (vis_need_scan): 0 from a samples-passed reset or report whose next samples-passed op in this submission is a reset
+ static int g_vis_need = 1; static uint64_t g_vis_unseen;   // and the draws encoded with counting off for that reason (tests, diagnostics)
+ static vis_slot *g_vs; static int g_nvs, g_vscap;      // Slots since the last report or reset, in this submission
+-enum { VIS_REPORT, VIS_FOLD, VIS_ZERO };               // post_op mode for kind 3: add the slots and write the total / only add them / zero the total
++enum { VIS_REPORT, VIS_FOLD, VIS_ZERO, VIS_DIRECT };   // post_op mode for kind 3: add the slots and write the total / only add them / zero the total / one slot read apart (nvn_direct.inc)
+ static uint64_t g_vis_acc;                              // The counter's running total (post_run, under g_post_mu)
+ static uint64_t g_cnt_report[32], g_cnt_reset[32];       // Report / reset counts per counter type (diagnostics)
+ static void vis_clear(void) { for (int i = 0; i < g_nvs; i++) CFRelease(g_vs[i].buf); g_nvs = 0; g_vis_cur = -1; }
+@@ -4208,6 +4210,17 @@ void mtl_prepare(void) {
+ static void mlz_frame(uint64_t f);                                            // mtl_set_frame
+ // engine-patches-next/0611, DM_NVN_PASS_TRIM (the ptr_* block after the mlz_* block): stores nothing reads before the next clear become DontCare, learned per range. g_ptr_mode is
+ // -1 until the first pass reads the switch, 0 when it is unset; g_ptr_watch stays 0 while no range is tracked, so each hook is one int test (0543's op hooks test both counts)
++// engine-patches-next/0770, DM_PRESENT_DIRECT (nvn_direct.inc): the passes into the window's texture draw into the drawable itself. g_dr_watch is 0 while the switch is off or the game is
++// left alone, and g_dr_pass 0 in every other pass, so each hook below is one int test
++#include "nvn_direct.h"
++static int g_dr_mode = -1, g_dr_watch, g_dr_pass, g_dr_miss;   // mode: the switch, -1 = not read yet; pass: the open one draws into a texture the game presents (1), into the drawable (2); miss: the last draw's pipeline for it is not built yet
++static int dr_color(MTL4RenderPassDescriptor *pd, int slot, int clear_only);  // rp_begin_ex_: 1 when it attached the drawable itself (attach not called)
++static void dr_vis(MTL4RenderPassDescriptor *pd);                             // the same, after the game's visibility buffer
++static CGSize dr_canvas(CGSize s);                                            // present_now: the size a picture of the whole window is made at
++static void dr_host(void);                                                    // rp_begin: the engine draws something of its own into the open pass
++@class NvProg; static int dr_draw(__unsafe_unretained NvProg *pr, int pm, uint32_t vbuf_bias, int bc);   // draw_body, before the draw's pipeline: 1 when it ended the pass
++static void dr_unbuilt(void);                                                 // the same, with g_dr_miss: the frame leaves the drawable for the game's texture
++static void dr_tex_op(const tex_t *t, int why);                               // an operation on a texture outside a render pass (mlz_tex_op's sites)
+ static int g_ptr_mode = -1, g_ptr_watch;
+ static void ptr_pass_begin(void);              // rp_begin_ex_, after the store records: pending stores decided by this pass's loads, its ordinals taken
+ static int ptr_store(int i, int dead);         // sd_finish: 1 when g_sd[i]'s store becomes DontCare
+@@ -6684,6 +6697,7 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
+         else if (ops[i].kind == POST_LOOP_HIT) loop_hit_complete(ops[i].vis, ops[i].val, r->fence);
+         else if (ops[i].kind == 3) {   // Samples passed: the running total, in submission order
+             if (ops[i].mode == VIS_ZERO) { g_vis_acc = 0; continue; }
++            if (ops[i].mode == VIS_DIRECT) { *(uint64_t *)(uintptr_t)ops[i].addr = ((const uint64_t *)((__bridge id<MTLBuffer>)ops[i].vis).contents)[ops[i].type]; CFRelease(ops[i].vis); continue; }   // addr: the host's own
+             if (ops[i].v) {
+                 g_vis_acc += ((const uint64_t *)((__bridge id<MTLBuffer>)ops[i].vis).contents)[ops[i].type];
+                 CFRelease(ops[i].vis);
+@@ -10176,7 +10190,7 @@ int mtl_tex_gpu_owned(uint64_t serial) {
+     return (((id<MTLTexture>)o).usage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0 || objc_getAssociatedObject(o, &g_bcrt_gpu_key) != nil;
+ }
+ void mtl_tex_cpu_written(const tex_t *t) {
+-    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
+     uint64_t serial = t->serial;
+     if (!serial) return;
+     // nvn_ft_poll can mark a snapshot after Finalize. Serialize the live check with release (g_smu → g_cpu_tex_mu), so that mark goes straight to retired metadata.
+@@ -13491,14 +13505,14 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+ static void *rp_begin_ex_ref(int clear_only);
+ #define rp_begin_ex(clear_only) ((__bridge id<MTL4RenderCommandEncoder>)rp_begin_ex_ref(clear_only))
+ static NSUInteger g_rp_aw; static int g_rp_whole;
+-static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw)
++static id<MTL4RenderCommandEncoder> rp_begin(void) { if (g_enc && g_dr_pass) dr_host(); if (g_enc && g_rp_aw) rp_end(); g_rp_whole = 1; id<MTL4RenderCommandEncoder> e = rp_begin_ex(0); g_rp_whole = 0; return e; }   // the callers draw anywhere in the target (see g_rp_aw)
+ static void *rp_begin_ex_(int clear_only);
+ static void *rp_begin_ex_ref(int clear_only) { AP_B; void *e = rp_begin_ex_(clear_only); AP_E(1); return e; }
+ static void bare_dims(NSUInteger *w, NSUInteger *h);
+ static void *rp_begin_ex_(int clear_only) {
+     if (g_enc) return (__bridge void *)g_enc;
+     if (g_nlc && !g_lc_landing) lc_take_rt();   // waiting lazy clears: this pass's load actions, or landed before it when overlapping (see lc_take_rt)
+-    g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_enc_dual_c0 = g_dual_c0; g_pass_swrite = g_pass_swst = g_pass_vbar = g_pass_order = g_pass_late_res = g_pass_vdraws = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0;
++    g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_enc_dual_c0 = g_dual_c0; g_pass_swrite = g_pass_swst = g_pass_vbar = g_pass_order = g_pass_late_res = g_pass_vdraws = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0; g_dr_pass = 0;
+     if (!R.has_rt) { RED_ONCE(3, "no render target set before the draw"); return NULL; }
+     uint8_t dup_prefer = R.dup_prefer;
+     if (clear_only == 1) { dup_prefer = 0; for (int i = 0; i < R.rt.n && i < 8; i++) if (R.clear_c[i]) dup_prefer |= (uint8_t)(1u << i); }
+@@ -13520,7 +13534,8 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+     for (int i = 0; i < R.rt.n; i++) {
+         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i]) || (g_dual_c0 && i >= 1)) continue;
+         if (dup_omit >> i & 1) continue;   // a duplicate slot omitted in favour of its active sibling (see rt_dup_omit)
+-        if (!(g_mlz_watch && mlz_color(pd, i, clear_only))) attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 1);   // 0543: or its memoryless twin
++        if (!(g_mlz_watch && mlz_color(pd, i, clear_only)) && !(g_dr_watch && dr_color(pd, i, clear_only)))   // 0543: or its memoryless twin; 0770: or the drawable
++            attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 1);
+         if (!pd.colorAttachments[i].texture) continue;
+         any = 1;
+         if (g_zp_n && !bcrt_is(pd.colorAttachments[i].texture) && zp_take(pd.colorAttachments[i].texture)) {
+@@ -13802,7 +13817,7 @@ static void attach(MTLRenderPassAttachmentDescriptor *a, const tex_t *t, const v
+         if (!g_vis || g_vis_n >= VIS_SLOTS) { if (g_vis && !vis_in_ring(g_vis)) defer_obj_release(g_vis); g_vis = [g_dev newBufferWithLength:VIS_SLOTS * 8 options:MTLResourceStorageModeShared]; res_add(g_vis); g_vis_n = 0; }
+         pd.visibilityResultBuffer = g_vis;
+     }
+-    g_enc_vis = 0; g_enc_has_vis = g_vis_on;
++    g_enc_vis = 0; g_enc_has_vis = g_vis_on; if (g_dr_pass) dr_vis(pd);
+     // Layered rendering: a vertex shader that writes the layer selects the attachment layer per primitive only when the pass has renderTargetArrayLength; without it every layer went to the
+     // attached one. Pokémon Legends: Z-A builds its 32x32x32 colour grading LUT this way (b29f08619f379a83, one instance per depth plane) and tone-maps through it: only plane 0 was written and the
+     // whole picture came out black. The pass gets every layer the attachments have from their attached one on (3D: depth planes); the pass is split when the next draw's shader differs (draw)
+@@ -13854,7 +13869,8 @@ static int scissor_full(const tex_t *t, const view_t *v, int has_v) {
+ // Scissored zero clear (see OP_CLEAR_COLOR): land pending clears first, then copy from the zero buffer into the scissor rectangle of the attachment's level / slice in the replay stream's copy encoder. Multisample, 3D, depth / compressed formats are not handled (returns 0 and takes the old path)
+ static void fb_snap_invalidate(uint64_t ser);
+ static int clear_rect_zero(int i) {
+-    const tex_t *t = R.rt.color[i]; id<MTLTexture> mt = tex_mtl_replay(t); if (!mt) return 0;
++    const tex_t *t = R.rt.color[i]; if (g_dr_watch) dr_tex_op(t, MLZ_W_CLEAR_TEX);
++    id<MTLTexture> mt = tex_mtl_replay(t); if (!mt) return 0;
+     MTLTextureType tt = mt.textureType;
+     if (tt == MTLTextureType2DMultisample || tt == MTLTextureType2DMultisampleArray || tt == MTLTextureType3D || tt == MTLTextureTypeTextureBuffer) return 0;
+     size_t bpp = mtl_pf_bytes(mt.pixelFormat); if (!bpp) return 0;
+@@ -16269,7 +16285,7 @@ void mtl_reg_tex_gone(int tid) {
+ }
+ void mtl_reg_tex(int tid, const tex_t *t, const view_t *v) {
+     int id_ = tid; if (id_ < 0) return;
+-    if ((g_mlz_watch | g_ptr_watch) && t) mlz_tex_op(t, MLZ_W_POOL);   // 0543 DM_NVN_MEMLESS: a texture ID over a watched range (a shader may sample it)
++    if ((g_mlz_watch | g_ptr_watch | g_dr_watch) && t) mlz_tex_op(t, MLZ_W_POOL);   // 0543 DM_NVN_MEMLESS: a texture ID over a watched range (a shader may sample it)
+     os_unfair_lock_lock(&g_rmu);
+     if (!t && (id_ >= g_ntreg || !g_treg[id_].ok)) { os_unfair_lock_unlock(&g_rmu); return; }
+     if (id_ >= g_ntreg) { int n = id_ + 1024; g_treg = realloc_or_die(g_treg, n * sizeof *g_treg, "the texture registrations"); memset(g_treg + g_ntreg, 0, (n - g_ntreg) * sizeof *g_treg); g_ntreg = n; }
+@@ -16876,7 +16892,7 @@ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta_(int tid
+ // in it (tex_fast_rid_meta_ is the lookup itself)
+ static inline __attribute__((always_inline)) uint64_t tex_fast_rid_meta(int tid, void **out, uint8_t *tt, uint32_t *pf) {
+     uint64_t r = tex_fast_rid_meta_(tid, out, tt, pf);
+-    if (__builtin_expect(g_mlz_watch | g_ptr_watch, 0) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok) mlz_tex_op(&g_treg[tid].t, MLZ_W_SAMPLE);
++    if (__builtin_expect(g_mlz_watch | g_ptr_watch | g_dr_watch, 0) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok) mlz_tex_op(&g_treg[tid].t, MLZ_W_SAMPLE);
+     return r;
+ }
+ static inline __attribute__((always_inline)) uint64_t tex_fast_rid(int tid, void **out) {
+@@ -22845,6 +22861,7 @@ static int pso_skip_safe(NvProg *pr) {
+     uint64_t sk = ++skips; if (!(sk & (sk - 1)) && sk >= 1024) MLOG("draws skipped for a pipeline in the background: %llu so far", (unsigned long long)sk);
+     *skip = 1; return nil;
+ }
++static int g_dr_pre; static void *dr_pso(const pso_key *k, NvShader *vs, NvShader *fs);   // nvn_direct.inc
+ static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override, uint32_t vbuf_bias) {
+     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
+     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+@@ -22853,6 +22870,7 @@ static int pso_skip_safe(NvProg *pr) {
+     if (k.bias_clamp) fs = nil;
+     pso_key_vbuf_bias(&k, vbuf_bias);
+     if (pm_override >= 0) k.pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && pm_override;
++    if (__builtin_expect(g_dr_pass == 2 || g_dr_pre, 0) && !S.rast_discard && !g_pso_lmap && !g_pso_amp) return dr_pso(&k, vs, fs);   // 0770: a pass into the drawable never waits for a build
+     if (S.rast_discard) {
+         k.fsfn = DISCARD_MARK;
+         void *cached = nvn_hm_get(&g_pso, &k);
+@@ -27070,6 +27088,7 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
+             fam_decompress(&image, base);
+             os_unfair_lock_lock(&g_rmu);
+             if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone) {
++                if (g_dr_watch) dr_tex_op(&image, MLZ_W_COPY_DST);
+                 base = tex_mtl_replay(&image); tu_wrote(base); while (base.parentTexture) base = base.parentTexture;
+                 reinterpret = b->atom == 1 && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
+                 upgrade = base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret);
+@@ -27091,6 +27110,7 @@ static void image_prepare_one(int tid, const nvn_rbind *b, int bindless_pool) {
+     if (tid < g_ntreg && g_treg[tid].ok && !g_treg[tid].gone &&
+         (!bindless_pool || ((g_treg[tid].t.d.flags & NVN_TEXTURE_FLAGS_IMAGE) && img_pool_matches(&g_treg[tid], b)))) {
+         image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
++        if (g_dr_watch) dr_tex_op(&image, MLZ_W_COPY_DST);
+         base = tex_mtl_replay(&image); while (base.parentTexture) base = base.parentTexture;
+         reinterpret = b->atom == 1 && b->dpf != NVN_DPF_FLOAT && tex_atomic_alias(base);
+         if (base && (!(base.usage & MTLTextureUsageShaderWrite) || reinterpret)) {
+@@ -33641,6 +33661,7 @@ static void mlz_store(int depth, int idx, int wrote, MTLStoreAction *sa) {
+ // it): another surface over the bytes is another host texture, which the engine keeps apart from this one (its storage pairs and shared heaps are out of 0543's scope), so it
+ // reads nothing of the range; it only ends the guest's content of it
+ static void mlz_tex_op(const tex_t *t, int why) {
++    if (g_dr_watch) dr_tex_op(t, why);   // 0770 DM_PRESENT_DIRECT: a texture whose passes may draw into the drawable
+     if (g_ptr_watch) ptr_tex_op(t, why);   // 0611 DM_NVN_PASS_TRIM: a read of a tracked range
+     if (!t || !g_mlz_watch || !t->pool || !mlz_quick(t)) return;
+     id drop[MLZ_MAX]; int nd = 0;
+@@ -34859,6 +34880,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+     int sb_checked = bc ? sb_checked_need(pr->sh[0], NULL) : (g_mtk.on ? sb_checked_need3(g_mtk.ts, g_mtk.ms, pr->sh[1]) : sb_checked_need(pr->sh[0], pr->sh[1]));
+     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2) | ((sparse != 0) << 3) | ((bc & 3) << 4) | ((sb_checked != 0) << 6));
+     if (g_fb_tseq == g_draw_seq && g_fb_tfn) { g_pso_lmap = g_fb_tlmap; g_pso_fsfn = g_fb_tfn; g_pso_fz = g_fb_tdesc; PSO_DIRTY(); }   // same-pass feedback read from the tile (fb_tile_plan)
++    if (__builtin_expect(g_dr_pass, 0) && dr_draw(pr, pm_split, vbuf_bias, bc)) { en = (id)rp_begin_ex(0); if (!en) { drop_note(DR_NOPASS, "direct present"); return; } }   // 0770
+     if (g_mtk.on) { g_draw_cur_ps = mtk_pso(pr); g_draw_cur_pull = 0; g_draw_cur_pr = nil; if (!g_draw_cur_ps) { g_mtk.miss = 1; drop_note(DR_MESH, "task / mesh"); return; } }   // a task / mesh draw (mesh_tasks_draw)
+     else if (g_geo_mesh.on) {
+         if (g_draw_mp_ps && pr == g_draw_mp_pr && (__bridge void *)g_geo_mesh.fn == g_draw_mp_fn && g_draw_mp_pass == g_pass.serial && g_draw_mp_gen == g_mpso_sgen && g_draw_mp_flags == pso_flags && pc_tp() == g_pc_rep_tp) {
+@@ -34885,6 +34907,9 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+         g_sm_nwait++; PD("M %llu slice-merged pass: no amplified pipeline yet for vertex %s fragment %s; split here", g_stat_pass, pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
+         rp_end(); en = (id)rp_begin_ex(0); if (!en) { drop_note(DR_NOPASS, "slice-merged split"); return; }
+         g_draw_cur_ps = pso_get(pr, nil); g_draw_cur_pull = g_pso_pull; g_draw_cur_pr = pr; g_draw_cur_ps_pass = g_pass.serial; g_draw_cur_pso_flags = pso_flags; g_pso_dirty = !g_draw_cur_ps || g_draw_cur_pull; }
++    if (__builtin_expect(g_dr_miss, 0) && !g_draw_cur_ps && g_dr_pass == 2) {   // 0770: no pipeline for the drawable's format yet: the frame goes on in the game's texture
++        dr_unbuilt(); en = (id)rp_begin_ex(0); if (!en) { drop_note(DR_NOPASS, "direct present"); return; }
++        g_draw_cur_ps = pso_get_pm(pr, pm_split ? 1 : -1, vbuf_bias); g_draw_cur_pull = g_pso_pull; g_draw_cur_pr = pr; g_draw_cur_ps_pass = g_pass.serial; g_draw_cur_pso_flags = pso_flags; g_pso_dirty = !g_draw_cur_ps || g_draw_cur_pull; }
+     uint32_t raster_mask = draw_color_writes(pr);   // Capture the physical mapping before resetting the merged pipeline state.
+     uint8_t lm_copy[8]; const uint8_t *draw_lmap = g_pso_lmap ? memcpy(lm_copy, g_pso_lmap, sizeof lm_copy) : NULL;   // the same for the blend words (bz_bind, below)
+     if (g_pso_lmap) { g_pso_lmap = NULL; g_pso_fsfn = nil; memset(&g_pso_fz, 0, sizeof g_pso_fz); PSO_DIRTY(); }   // The next draw fetches again according to its own situation
+@@ -35623,7 +35648,7 @@ static void copy_d24s8_to_buffer(id<MTLTexture> t, const NVNcopyRegion *r, unsig
+ 
+ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
+     rp_flush();   // Materialize pending clears before reading, matching copy_t2t.
+-    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_SRC);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_SRC);   // 0543 (0611)
+     g_wr_epoch++; g_mdx_epoch++;
+     id<MTLTexture> t = tex_mtl_all(c->tex);
+     if (!t) return;
+@@ -35734,7 +35759,7 @@ static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0,
+ }
+ // CPU texture read (ReadTexels): for packaged textures the pool memory is the ground truth, de-layout and read directly; the rest are read back from the MTLTexture by blit (the caller has already waited for the GPU per NVN rules)
+ void mtl_read_texels(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
+-    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(t, MLZ_W_CPU);   // 0543 (0611)
+     PD("U cpu_read ser=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d dst=%p row=%lu img=%lu", t->serial, level, layer0, r->xoffset, r->yoffset, r->zoffset, r->width, r->height, r->depth, dst, (unsigned long)row, (unsigned long)img);
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     size_t wb = (size_t)((r->width + bw - 1) / bw) * bpb, hb = (r->height + bh - 1) / bh, x0 = (size_t)(r->xoffset / bw) * bpb, y0 = r->yoffset / bh;
+@@ -35844,7 +35869,7 @@ static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuf
+ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
+     if (!c->tex) return;
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
+-    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(c->tex, MLZ_W_COPY_DST);   // 0543 (0611)
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     if (!t) { PD("C ser=%llu (no host texture)", c->tex->serial); return; }
+     tex_t pair; int paired = bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the copied region goes into its other side after
+@@ -37068,7 +37093,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
+     if (!c->src || !c->dst) return nil;
+     if (g_msf_n && (c->flags & DM_COPY_RESOLVE)) { id<MTLTexture> fd = msf_take(c); if (fd) return fd; }   // 0542 DM_NVN_MS_FUSE: resolved by the store of the pass that drew it (the run's first op ends it)
+-    if (g_mlz_watch | g_ptr_watch) { mlz_tex_op(c->src, MLZ_W_COPY_SRC); mlz_tex_op(c->dst, MLZ_W_COPY_DST); }   // 0543 DM_NVN_MEMLESS: a copy (a resolve in a pass of its own too) reads or writes a watched range
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) { mlz_tex_op(c->src, MLZ_W_COPY_SRC); mlz_tex_op(c->dst, MLZ_W_COPY_DST); }   // 0543 DM_NVN_MEMLESS: a copy (a resolve in a pass of its own too) reads or writes a watched range
+     if (lc_sel_on()) {
+         if (g_enc) rp_end();
+         else {
+@@ -37731,7 +37756,7 @@ static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTextur
+ }
+ static void dlss_eval(const p_dlss *c) {
+     rp_flush();   // the passes before it land first: they write its inputs
+-    if (g_mlz_watch | g_ptr_watch) for (int k = 0; k < DLSS_TEXTURES; k++) mlz_tex_op(c->tex[k], MLZ_W_DLSS);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) for (int k = 0; k < DLSS_TEXTURES; k++) mlz_tex_op(c->tex[k], MLZ_W_DLSS);   // 0543 (0611)
+     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
+                    out = c->tex[DLSS_OUTPUT] ? tex_mtl_replay(c->tex[DLSS_OUTPUT]) : nil, bias = c->tex[DLSS_BIAS] ? tex_mtl_replay(c->tex[DLSS_BIAS]) : nil;
+     if (!col || !out) { static int once; if (!once++) MLOG("[RED] DLSS evaluated without %s", col ? "an output" : "an input colour"); return; }
+@@ -37955,7 +37980,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned
+ }
+ static void clear_tex(const p_clear_tex *c) {
+     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_overlaps_tex(c->tex)) rt_mirror_drain();
+-    if (g_mlz_watch | g_ptr_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543 (0611)
++    if (g_mlz_watch | g_ptr_watch | g_dr_watch) mlz_tex_op(c->tex, MLZ_W_CLEAR_TEX);   // 0543 (0611)
+     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
+     if (c->tex) fb_snap_invalidate(c->tex->serial);
+     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
+@@ -40568,7 +40593,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+ #endif
+     hdr_layer_update(src.pixelFormat);   // DM_HDR: the layer the window's route wants, and the screen's headroom
+     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));   // Same as the original path: the first frame compiles the pipeline before taking the drawable
+-    if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
++    if (g_grab_cb) grab_present(src, crop, dr_canvas(layer.drawableSize));   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+     if (atomic_load_explicit(&g_cap_pending, memory_order_acquire)) grab_capture(src, crop);   // Clean native-resolution screenshot (dm_gfx_capture_next)
+     uint64_t dt0 = now_ns();
+     id<CAMetalDrawable> dr = supplied ? supplied : [layer nextDrawable];
+@@ -40755,8 +40780,12 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+ // Swapchain texture return: before AcquireTexture gets a texture it waits for the ticket of that texture's previous present to be processed (mtl_present_wait), after which the commands the game draws into it
+ // are necessarily ordered after that blit on the GPU queue.
+ #define PQ 8
+-typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags; uint64_t job; } pq_item;   // job: the work on gen off the GPU's queue (nvn_fga.inc), 0 when the snapshot's command buffer makes it; src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
++typedef struct { tex_t t; void *src; double period; uint64_t frame; int crop[4]; double t_in; uint64_t ev_val, snap_v, sub_v, gen; void *gen_src; unsigned flags; uint64_t job; void *direct; } pq_item;   // job: the work on gen off the GPU's queue (nvn_fga.inc), 0 when the snapshot's command buffer makes it; src: CFBridgingRetain'ed MTLTexture resolved at enqueue; gen/gen_src: frame generation's synthesized picture (0/NULL = none); flags: the frame's HDR answer and origin; snap_v: its snapshot copy (snap_commit_wait); sub_v: the submissions a present of the game's own texture follows (sub_commit_wait); t_in: the time the game queued the frame (CACurrentMediaTime); ev_val: see g_ext_ev
++// direct: the frame is in this drawable already (DM_PRESENT_DIRECT, nvn_direct.inc)
++static int dr_present(pq_item *it, uint64_t ticket, double target_ts); static void dr_drop(void *direct); static void dr_suspend(void);
++typedef struct { void *update; double gap, period; int used; } dr_tick; static void dr_tick_end(dr_tick *k);   // a callback that counts as a tick
+ static void pq_drop_item(pq_item *it) {
++    if (it->direct) { dr_drop(it->direct); it->direct = NULL; }
+     uint64_t ser = it->t.serial; void *src = it->src, *gsrc = it->gen_src; it->src = NULL; it->gen_src = NULL;
+     if (ser && ser < EXT_SERIAL) mtl_tex_unpin(ser);
+     if (src) CFRelease(src);
+@@ -40921,6 +40950,7 @@ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayL
+     const double cb_gap = cb_prev > 0 ? cb - cb_prev : 0;
+     if (cb_gap > gap_max) gap_max = cb_gap;
+     cb_prev = cb; nticks++;
++    dr_tick drt __attribute__((cleanup(dr_tick_end))) = {(__bridge void *)update, cb_gap, tick_period, 0};   // DM_PRESENT_DIRECT: a drawable this tick shows nothing with is the next frame's
+     pthread_mutex_lock(&g_link_mu);
+     __atomic_store_n(&g_link_tick_ns, now_ns(), __ATOMIC_RELAXED);
+     const uint64_t tick = ++g_link_tick_n;
+@@ -41052,7 +41082,8 @@ - (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayL
+             show_src = it.src ? CFBridgingRelease(it.src) : nil; it.src = NULL;
+         }
+         uint64_t pin_ser = it.t.serial < EXT_SERIAL ? it.t.serial : 0; int pin_handed = 0;
+-        submitted = !atomic_load(&g_present_suspended) && show_src && present_now(show_src, gen ? it.gen : it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0, it.snap_v, pin_ser, &pin_handed);
++        if (it.direct) submitted = dr_present(&it, ticket, update.targetPresentationTimestamp);
++        else drt.used = 1, submitted = !atomic_load(&g_present_suspended) && show_src && present_now(show_src, gen ? it.gen : it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, update.drawable, update.targetPresentationTimestamp, latched_now ? update.targetTimestamp : 0, it.snap_v, pin_ser, &pin_handed);
+         if (pin_ser && !pin_handed) mtl_tex_unpin(pin_ser);
+     }
+     g_link_latch_health.prev = submitted && latched_now;
+@@ -41306,6 +41337,7 @@ static uint64_t drop_queued_presents_locked(void) {
+     return n;
+ }
+ static void present_drop_for_suspend(void) {
++    dr_suspend();
+     pthread_mutex_lock(&g_pq_mu);
+     fg_owe_clear_locked();
+     if (g_link_owns_layer) {
+@@ -41318,7 +41350,7 @@ static void present_drop_for_suspend(void) {
+     pthread_mutex_unlock(&g_pq_mu);
+ }
+ static _Atomic int g_fga_resumed;   // nvn_fga.inc
+-void mtl_set_present_suspended(int on) { int was = atomic_exchange(&g_present_suspended, on != 0); if (on) gpu_keep_wake(); else if (was) atomic_store(&g_fga_resumed, 1); }
++void mtl_set_present_suspended(int on) { int was = atomic_exchange(&g_present_suspended, on != 0); if (on) { gpu_keep_wake(); dr_suspend(); } else if (was) atomic_store(&g_fga_resumed, 1); }
+ void mtl_drop_queued_presents(void) {
+     pthread_mutex_lock(&g_pq_mu);
+     fg_owe_clear_locked();
+@@ -41368,7 +41400,8 @@ static void present_suspend_wait(void) {
+             if (it.gen_src) { CFRelease(it.gen_src); it.gen_src = NULL; }
+             id<MTLTexture> src = it.src ? CFBridgingRelease(it.src) : nil; it.src = NULL;
+             uint64_t pin_ser = it.t.serial < EXT_SERIAL ? it.t.serial : 0; int pin_handed = 0;
+-            submitted = !atomic_load(&g_present_suspended) && !atomic_load(&g_gfx_teardown) && src && present_now(src, it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, 0, 0, it.snap_v, pin_ser, &pin_handed);
++            if (it.direct) submitted = dr_present(&it, ticket, 0);
++            else submitted = !atomic_load(&g_present_suspended) && !atomic_load(&g_gfx_teardown) && src && present_now(src, it.t.serial, it.period, it.frame, ticket, it.crop, it.ev_val, it.flags, nil, 0, 0, it.snap_v, pin_ser, &pin_handed);
+             if (pin_ser && !pin_handed) mtl_tex_unpin(pin_ser);
+         }
+         pthread_mutex_lock(&g_pq_mu);
+@@ -41916,6 +41949,7 @@ static __attribute__((noinline, cold)) void frame_deadline_present(void) {
+     if (++np % 1800 == 0) { uint64_t over; double ms; uint64_t n = dm_frame_deadline_stats(&over, &ms); MLOG("frame deadline: %llu of the last 1800 frames had one, %llu were ready after it, %.1f ms before it on average", (unsigned long long)n, (unsigned long long)over, ms); }
+ }
+ // copy (may be NULL): the g_snap_ev value of the snapshot copy this present took, 0 when it took none (mtl_present_wait_texture)
++#include "nvn_direct.inc"   // DM_PRESENT_DIRECT: the frame drawn into the drawable itself
+ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy) {
+     atomic_store(&dm_present_ns, now_ns()); if (copy) *copy = 0;
+     if (!t || !t->serial || g_classic || atomic_load(&g_present_discard) || atomic_load(&g_present_suspended)) return 0;
+@@ -41936,7 +41970,8 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+     } else {
+         src = tex_made(t);
+     }
+-    if (!src) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
++    int dr_skip = 0; void *direct = src && g_dr_mode ? dr_frame(t, src, crop, ev_val, flags, &dr_skip) : NULL;   // DM_PRESENT_DIRECT (nvn_direct.inc)
++    if (!src || dr_skip) { pres_seen_frame(atomic_load(&g_cur_frame)); return 0; }
+     if (!ev_val && on_sub_thread()) {
+         static uint64_t pdraw; uint64_t dn = g_stat_draw; ps_note_present(t, (__bridge const void *)src, dn - pdraw); stretch_note(dn - pdraw); pdraw = dn;   // draft 0507: what this present shows; 0508: stretches with no draw
+     }
+@@ -41975,10 +42010,12 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
+             if (copy) *copy = g_snap[slot].ev;
+         }
+         pthread_mutex_unlock(&g_pq_mu);
++        if (direct) dr_drop(direct);
+         if (t->serial < EXT_SERIAL) mtl_tex_unpin(t->serial);
+         return 0;
+     }
+     pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){*t, (void *)CFBridgingRetain(src), period, atomic_load(&g_cur_frame), {0}, CACurrentMediaTime(), ev_val, ss ? g_snap[slot].ev : 0, !ss && !ev_val && on_sub_thread() ? g_fence : 0, 0, NULL, flags};
++    it->direct = direct;
+     if (crop && !(ss && whole)) memcpy(it->crop, crop, sizeof it->crop);   // (a snapshot that holds the crop alone is shown whole) The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
+     if (ss && g_snap[slot].gen_ok && g_snap[slot].gen) { it->gen = g_snap[slot].gen_serial; it->gen_src = (void *)CFBridgingRetain(g_snap[slot].gen); it->job = g_snap[slot].job; }
+     uint64_t tk = ++g_pq_in;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -151,7 +151,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_lock(&g_pq_mu);
+     fg_owe_clear_locked();
+     for (uint64_t k = g_pq_read + 1; k <= g_pq_in; k++) pq_drop_item(&g_pq[(k - 1) % PQ]);
+-    memset(g_pq, 0, sizeof g_pq);
++    memset(g_pq, 0, sizeof g_pq); dr_teardown();   // 0770
+     g_ext_retire = nil;
+     g_pq_inflight = 0;
+     g_fg_shown = 0; g_fg_owing = 0; g_fg_late = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -363,6 +363,14 @@ t_link_drain: t_link_drain.c ../nvn/nvn_link_drain.h ../nvn/nvn_link_latch.h
+ 	clang -O1 -Wall -o $@ t_link_drain.c
+ t_link_latch_cb: $(OBJ_DIR)/t/t_link_latch_cb.m.o $(OBJ_DIR)/t/t_link_ticks_screen.c.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++t_present_direct: t_present_direct.c ../nvn/nvn_direct.h
++	clang -O1 -Wall -o $@ t_present_direct.c
++t_present_direct_cb: $(OBJ_DIR)/t/t_present_direct_cb.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_present_direct_cb
++check_t_present_direct_cb: t_present_direct_cb
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_present_direct_cb
++	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_present_direct_cb
+ t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
+ 	clang -O1 -Wall -o $@ t_link_latch.c
+ t_gpu_keep: t_gpu_keep.c ../nvn/nvn_gpu_keep.h
+diff --git a/dm/gfx/tests/t_present_direct.c b/dm/gfx/tests/t_present_direct.c
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_present_direct.c
+@@ -0,0 +1,75 @@
++// The decisions of DM_PRESENT_DIRECT (nvn_direct.h): which presents may skip the copy, how long they must have been possible before the layer is touched, when it is given back,
++// the display link's skipped ticks, the report. No Metal.
++#include "../nvn/nvn_direct.h"
++#include <stdio.h>
++static int checks, failed;
++#define CHECK(name, ok) do { checks++; if (!(ok)) { failed++; printf("FAIL: %s (line %d)\n", name, __LINE__); } } while (0)
++static const nvn_direct_in good = {.link_hz = 60, .pic_w = 1920, .pic_h = 1080, .show_w = 2096, .show_h = 1179};   // a 1080p game on an iPhone 15 Pro
++static int with(void (*f)(nvn_direct_in *)) { nvn_direct_in in = good; f(&in); return nvn_direct_refuse(&in); }
++static void f_none(nvn_direct_in *i) { i->link_hz = 0; } static void f_120(nvn_direct_in *i) { i->link_hz = 120; } static void f_30(nvn_direct_in *i) { i->link_hz = 30; }
++static void f_queue(nvn_direct_in *i) { i->queue = 1; } static void f_color(nvn_direct_in *i) { i->color = 1; } static void f_filter(nvn_direct_in *i) { i->filter = 1; }
++static void f_crop(nvn_direct_in *i) { i->crop = 1; } static void f_origin(nvn_direct_in *i) { i->origin = 1; } static void f_format(nvn_direct_in *i) { i->format = 1; }
++static void f_shared(nvn_direct_in *i) { i->shared = 1; } static void f_capture(nvn_direct_in *i) { i->capture = 1; }
++static void f_small(nvn_direct_in *i) { i->show_w = 1280; i->show_h = 720; } static void f_same(nvn_direct_in *i) { i->show_w = 1920; i->show_h = 1080; } static void f_unknown(nvn_direct_in *i) { i->show_w = i->show_h = 0; }
++int main(void) {
++    CHECK("nothing in the way at 60 Hz", nvn_direct_refuse(&good) == DRX_NONE);
++    CHECK("nor at 30 Hz", with(f_30) == DRX_NONE);
++    CHECK("nor at the picture's own size", with(f_same) == DRX_NONE);
++    CHECK("no display link: the copy", with(f_none) == DRX_LINK);
++    CHECK("120 Hz: the copy", with(f_120) == DRX_LINK);
++    CHECK("snapshots, frame generation: the copy", with(f_queue) == DRX_QUEUE);
++    CHECK("HDR: the copy", with(f_color) == DRX_COLOR);
++    CHECK("MetalFX, a filter: the copy", with(f_filter) == DRX_FILTER);
++    CHECK("a crop: the copy", with(f_crop) == DRX_CROP);
++    CHECK("bottom-up: the copy", with(f_origin) == DRX_ORIGIN);
++    CHECK("another format: the copy", with(f_format) == DRX_FORMAT);
++    CHECK("CPU-visible memory: the copy", with(f_shared) == DRX_SHARED);
++    CHECK("a capture: the copy", with(f_capture) == DRX_CAPTURE);
++    CHECK("a smaller screen: the copy", with(f_small) == DRX_SMALL);
++    CHECK("the screen's size not known yet: the copy", with(f_unknown) == DRX_SMALL);
++
++    nvn_direct_state s = {0}; int enter = -1;
++    for (int i = 1; i <= DIRECT_NEED + 5 && enter < 0; i++) if (nvn_direct_step(&s, 0, DRX_NONE) == DIRECT_ENTER) enter = i;
++    CHECK("the layer is asked for after DIRECT_NEED frames in a row", enter == DIRECT_NEED && s.on);
++    CHECK("a frame without a free image changes nothing", nvn_direct_step(&s, 0, DRX_NONE) == DIRECT_STAY && s.on && s.why[DRX_DRAWABLE] == 1);
++    CHECK("a direct frame changes nothing", nvn_direct_step(&s, 1, DRX_NONE) == DIRECT_STAY && s.on && s.direct == 1);
++    CHECK("a pipeline being built changes nothing", nvn_direct_step(&s, 0, DRX_PIPELINE) == DIRECT_STAY && s.on);
++    CHECK("a capture gives the layer back, at no cost", nvn_direct_step(&s, 0, DRX_CAPTURE) == DIRECT_LEAVE && !s.on && !s.over && s.need == DIRECT_NEED && !s.tries);
++    s.on = 1; int build = 0; while (s.on && build < 1000) { nvn_direct_step(&s, 0, DRX_PIPELINE); build++; }
++    CHECK("a build that never ends gives it back", build == DIRECT_BUILD && s.tries == 1 && s.need == 2 * DIRECT_NEED);
++    for (int i = 0; i < 2 * DIRECT_NEED - 1; i++) CHECK("the second try waits twice as long", nvn_direct_step(&s, 0, DRX_NONE) == DIRECT_STAY);
++    CHECK("one frame that cannot starts the wait again", nvn_direct_step(&s, 0, DRX_CROP) == DIRECT_STAY && s.good == 0);
++    enter = -1; for (int i = 1; i <= 2 * DIRECT_NEED && enter < 0; i++) if (nvn_direct_step(&s, 0, DRX_NONE) == DIRECT_ENTER) enter = i;
++    CHECK("then it is asked for again", enter == 2 * DIRECT_NEED);
++    CHECK("a read picture ends it for the run", nvn_direct_step(&s, 0, DRX_READ) == DIRECT_LEAVE && s.over == DRX_READ);
++    for (int i = 0; i < 2 * DIRECT_NEED_MAX; i++) if (nvn_direct_step(&s, 0, DRX_NONE) != DIRECT_STAY || s.on) { CHECK("over is over", 0); break; }
++
++    s = (nvn_direct_state){0}; int tries = 0;   // a game that is never left alone
++    for (long i = 0; i < 400000 && !s.over; i++) { if (nvn_direct_step(&s, 0, s.on ? DRX_HOST : DRX_NONE) == DIRECT_ENTER) tries++; }
++    CHECK("DIRECT_TRIES tries at the most", tries == DIRECT_TRIES && s.over == DRX_HOST && s.need == DIRECT_NEED_MAX);
++    s = (nvn_direct_state){.on = 1, .need = DIRECT_NEED};
++    CHECK("pixels left undrawn once: given back", nvn_direct_step(&s, 0, DRX_COVER) == DIRECT_LEAVE && !s.over);
++    s.on = 1; CHECK("twice: for the run", nvn_direct_step(&s, 0, DRX_COVER) == DIRECT_LEAVE && s.over == DRX_COVER);
++
++    const double p = 1. / 60; nvn_direct_pace c = {.base = -1}; int slow = 0;
++    for (int i = 0; i < 2 * DIRECT_WINDOW; i++) slow |= nvn_direct_tick(&c, 0, i % 100 == 50 ? 2 * p : p, p);
++    CHECK("the copy's own skipped ticks are the measure", !slow && c.base == 3);
++    for (int i = 0; i < 5 * DIRECT_WINDOW; i++) slow |= nvn_direct_tick(&c, 1, i % 60 == 30 ? 2 * p : p, p);
++    CHECK("up to DIRECT_SLACK more a window: kept", !slow);
++    int at = -1; for (int i = 0; i < DIRECT_WINDOW && at < 0; i++) if (nvn_direct_tick(&c, 1, i % 10 == 5 ? 2 * p : p, p)) at = i;
++    CHECK("one tick in ten skipped: given back within 70 ticks", at > 0 && at < 70);
++    c = (nvn_direct_pace){.base = 0}; slow = 0;
++    for (int i = 0; i < DIRECT_WINDOW; i++) slow |= nvn_direct_tick(&c, 1, i % 100 == 9 ? 5.0 : p, p);
++    CHECK("a pause of the app is no skipped tick", !slow);
++
++    s = (nvn_direct_state){0}; char b[900];
++    for (int i = 0; i < 599; i++) nvn_direct_step(&s, 0, i < 8 ? DRX_CAPTURE : DRX_CROP);
++    CHECK("no report before 600 presents", !nvn_direct_report(&s, b, sizeof b, snprintf));
++    nvn_direct_step(&s, 1, DRX_NONE);
++    CHECK("the report counts the frames and names the reasons", nvn_direct_report(&s, b, sizeof b, snprintf) &&
++          !strcmp(b, "1 of 600 frames drawn into the screen's image; the others: a crop or another shape 591, a capture 8") && s.n == 0);
++    for (int i = 0; i < 600; i++) nvn_direct_step(&s, 0, i % DRX_N ? i % DRX_N : DRX_CROP);
++    CHECK("every reason fits its line", nvn_direct_report(&s, b, sizeof b, snprintf) && strlen(b) < 850 && strstr(b, k_nvn_direct_why[DRX_PACE]));
++    printf("t_present_direct: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++}
+diff --git a/dm/gfx/tests/t_present_direct_cb.m b/dm/gfx/tests/t_present_direct_cb.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_present_direct_cb.m
+@@ -0,0 +1,277 @@
++// DM_PRESENT_DIRECT (nvn_direct.inc) through the real replay (mtl_exec of hand-made records), present queue and display-link callback, called by hand on a layer that is on no
++// screen, as t_link_latch_cb.m does. What the screen gets is read from the drawable, and compared with the same frame drawn through the copy.
++//   0  the switch off: nothing is followed, the layer is not touched
++//   1  the frames settle, the layer takes the game's size, a tick without a frame gives the first drawable, and the next frames are drawn into drawables: the same pixels, the
++//      game's texture untouched, no command buffer of the present's own, the ticket done at the tick
++//   2  an RGBA8 window drawn through an sRGB view: the same bytes; a game that counts samples: its count and the first draw's
++//   3  a frame that copies its picture in the middle, one with a pipeline not met before, one with a clear the engine draws: moved back, the same pixels, the copy right
++//   4  a capture is asked for, a filter turned on in the game: that frame goes through the copy, the layer goes back to the front end's size and gravity
++//   5  presented again without being drawn: nothing new on the screen, no stale picture
++//   6  a picture its first draw does not cover: never settles; from a direct frame on, given back, the second time for the run
++//   7  frames dropped by the queue, a suspend, another size of the game's picture, the front end changing the layer's size: no drawable kept
++// make GAME=<id> check_t_present_direct_cb (under MTL_DEBUG_LAYER=1, with and without the encode thread)
++#include "../nvn/nvn_mtl.m"
++@interface FakeLinkUpdate : NSObject
++@property id<CAMetalDrawable> drawable;
++@property CFTimeInterval targetPresentationTimestamp;
++@property CFTimeInterval targetTimestamp;
++@end
++@implementation FakeLinkUpdate
++@end
++static CAMetalLayer *g_test_layer;
++void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++enum { TW = 64, TH = 36, FW_ = 172, FH = 79, NEED = 6 };   // the window's texture, and the front end's layer: a wider screen that shows the picture at 140x79
++static uint8_t *commands; static size_t used;
++static void emit(unsigned op, const void *p, size_t n) {
++    size_t size = (8 + n + 7) & ~7ull; op_hdr h = {op, (uint32_t)size};
++    memcpy(commands + used, &h, 8); if (n) memcpy(commands + used + 8, p, n); used += size;
++}
++static pool_t g_pool; static int64_t g_next_off;
++static prog_t g_prog[4] = {{.serial = 987101}, {.serial = 987102}, {.serial = 987103}, {.serial = 987104}};
++enum { P_FULL, P_PART, P_LATE, P_HALF };   // the whole picture, triangles over it, the same from another program, half of the picture
++static tex_t g_win[2], g_copy;
++static tex_t target(uint64_t serial, int w, int h) {
++    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = serial, .pool = &g_pool, .off = g_next_off};
++    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = w, .height = h, .depth = 1, .levels = 1, .samples = 1};
++    nvn_tex_layout(&t.d, &t.L); t.mem = g_pool.mem + t.off; g_next_off += (int64_t)((t.L.size + 0xffff) & ~0xffffull);
++    mtl_tex_init(&t); return t;
++}
++static void set_rt(tex_t *c, int srgb) { p_set_rt rt = {.n = 1}; rt.color[0] = c; if (srgb) { rt.has_cview[0] = 1; rt.cview[0].set_format = 1; rt.cview[0].format = NVN_FORMAT_RGBA8_SRGB; } emit(OP_SET_RT, &rt, sizeof rt); }
++static void vp(void) { p_viewports v = {.n = 1}; v.v[0][2] = TW; v.v[0][3] = TH; emit(OP_VIEWPORTS, &v, sizeof v); }
++static void tdraw(int prog, int first, int count) {
++    p_bind_program bp = {&g_prog[prog], 3}; emit(OP_BIND_PROGRAM, &bp, sizeof bp);
++    p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .first = first, .count = count, .instances = 1}; emit(OP_DRAW, &dr, sizeof dr);
++}
++static void copy(tex_t *s, tex_t *d) { p_copy_t2t c = {.src = s, .dst = d}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr; emit(OP_COPY_T2T, &c, sizeof c); }
++static void clear_part(void) {   // a clear in the middle of the pass, of three channels: drawn as a triangle
++    p_clear_color cl = {.index = 0, .mask = 7, .rgba = {0, 1, 0, 1}}; emit(OP_CLEAR_COLOR, &cl, sizeof cl);
++}
++enum { F_PLAIN = 0, F_SRGB = 1, F_COPY = 2, F_LATE = 4, F_CLEAR = 8, F_HALF = 16, F_EMPTY = 32, F_COUNT = 64 };
++static uint64_t g_frame = 10;
++static uint64_t *g_report;   // where a frame with F_COUNT has its samples written, as an engine's occlusion queries do
++static void frame(tex_t *t, int what) {   // one frame's submission: the picture into t
++    mtl_set_frame(g_frame++); used = 0;
++    const uint64_t passed = NVN_COUNTER_TYPE_SAMPLES_PASSED, rep[2] = {passed, (uint64_t)(uintptr_t)g_report}; if (what & F_COUNT) { *g_report = 7; emit(OP_RESET_COUNTER, &passed, 8); }
++    if (!(what & F_EMPTY)) {
++        set_rt(t, what & F_SRGB); vp(); tdraw(what & F_HALF ? P_HALF : P_FULL, 0, 3);
++        if (what & F_COPY) { copy(t, &g_copy); set_rt(t, what & F_SRGB); }
++        if (what & F_CLEAR) clear_part();
++        tdraw(what & F_LATE ? P_LATE : P_PART, 3, 6);
++    }
++    if (what & F_COUNT) emit(OP_REPORT_COUNTER, rep, 16);
++    emit(OP_END, NULL, 0);
++    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec(commands); rp_end();
++    CHECK("the submission completes", mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
++}
++static uint64_t show(tex_t *t) { return present_enqueue(t, 1. / 60, NULL, 0, 0, NULL); }
++static NSData *pixels(id<MTLTexture> t) {   // BGRA order whatever the format
++    if (!t) return nil;
++    mtl_finish_gpu();
++    id<MTLBuffer> b = [g_dev newBufferWithLength:TW * TH * 4 options:MTLResourceStorageModeShared]; static id<MTLCommandQueue> q; if (!q) q = [g_dev newCommandQueue];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder];
++    [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(TW, TH, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:TW * 4 destinationBytesPerImage:TW * TH * 4];
++    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    uint8_t *p = b.contents;
++    if (t.pixelFormat == MTLPixelFormatRGBA8Unorm || t.pixelFormat == MTLPixelFormatRGBA8Unorm_sRGB) for (int i = 0; i < TW * TH; i++) { uint8_t r = p[4 * i]; p[4 * i] = p[4 * i + 2]; p[4 * i + 2] = r; }
++    return [NSData dataWithBytes:p length:TW * TH * 4];
++}
++static int near(NSData *a, NSData *b) {   // the copy samples the texture through a filter: at one to one, one level at the most
++    if (a.length != TW * TH * 4 || b.length != a.length) return 0;
++    const uint8_t *p = a.bytes, *q = b.bytes; int bad = 0;
++    for (NSUInteger i = 0; i < a.length; i++) bad += abs(p[i] - q[i]) > 1;
++    if (bad) fprintf(stderr, "  %d of %lu bytes differ (first pixel %02x%02x%02x / %02x%02x%02x)\n", bad, (unsigned long)a.length, p[2], p[1], p[0], q[2], q[1], q[0]);
++    return !bad;
++}
++static void pump(void) { while (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, true) == kCFRunLoopRunHandledSource) {} }   // the main queue: the layer's changes
++static NvMetalDisplayLinkDelegate *g_delegate;
++static id<MTLTexture> tick_(int main) {   // one callback; the drawable it was given. main: the main thread ran before it
++    static double last; while (CACurrentMediaTime() < last + 0.004) usleep(200);
++    if (main) pump();
++    last = CACurrentMediaTime();
++    @autoreleasepool {
++        FakeLinkUpdate *u = [FakeLinkUpdate new]; id<CAMetalDrawable> d = [g_test_layer nextDrawable]; id<MTLTexture> t = d.texture;
++        if (!d) { CHECK("the layer has a drawable for the tick", 0); return nil; }
++        u.drawable = d; u.targetTimestamp = last + 0.0165; u.targetPresentationTimestamp = last + 0.050;
++        [g_delegate metalDisplayLink:(CAMetalDisplayLink *)(id)u needsUpdate:(CAMetalDisplayLinkUpdate *)u];
++        return t;
++    }
++}
++static id<MTLTexture> tick(void) { return tick_(1); }
++static NSData *g_want[128];   // each kind of frame as the game's own texture holds it when it is drawn there
++static id<MTLTexture> own(tex_t *t) { return tex_made(t); }
++static int is_direct(void) { return g_pq[(g_pq_in - 1) % PQ].direct != NULL; }   // the last frame queued is in a drawable
++static id<MTLTexture> queued_tex(void) { return is_direct() ? ((__bridge NvDirect *)g_pq[(g_pq_in - 1) % PQ].direct)->d.texture : nil; }
++static int settle(void) {   // frames through the copy until the layer has the game's size and a drawable is kept
++    g_dr_st.need = NEED;
++    for (int i = 0; i < 6 * NEED; i++) {
++        frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick();
++        if (g_dr_st.on) { tick(); tick(); tick(); return i + 1; }   // ticks with nothing to show: the first drawable
++        usleep(2000);   // (the pipelines build in the background)
++    }
++    return 0;
++}
++static void enc_done(void) { mtl_finish_gpu(); }
++int main(void) { @autoreleasepool {
++    alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
++    setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1);
++    setenv("DM_NVN_PREDICT", "0", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LATCH", "0", 1); setenv("DM_RT", "0", 1); setenv("DM_PRESENT_SNAP", "0", 1); setenv("DM_PRESENT_QUEUE", "0", 1);
++    unsetenv("DM_PRESENT_UPSCALE"); unsetenv("DM_HDR"); unsetenv("DM_NVN_SHOT"); unsetenv("DM_PRESENT_DIRECT");
++    mtl_init();
++    g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm; g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(FW_, FH);
++    [g_q4 addResidencySet:g_test_layer.residencySet];
++    void *memory = NULL; if (posix_memalign(&memory, getpagesize(), 1 << 20)) abort(); memset(memory, 0, 1 << 20); mtl_pool_add(memory, 1 << 20); commands = memory; g_report = (uint64_t *)((uint8_t *)memory + (1 << 20) - 64);
++    void *pm = NULL; if (posix_memalign(&pm, 16384, 4 << 20)) abort(); memset(pm, 0, 4 << 20);
++    g_pool = (pool_t){.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem = pm, .size = 4 << 20};
++    NSError *error = nil;
++    NSString *src = @"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct V { float4 p [[position]]; float4 c; };\n"
++        "vertex V v(uint n [[vertex_id]]) {\n"
++        "  const float2 p[9] = {float2(-1,-1), float2(3,-1), float2(-1,3),  float2(-0.9,-0.8), float2(0.7,-0.95), float2(-0.2,0.85),  float2(0.1,0.95), float2(-0.95,-0.3), float2(0.8,-0.6)};\n"
++        "  const float4 c[9] = {float4(0.1,0.2,0.9,1), float4(0.9,0.3,0.1,1), float4(0.2,0.9,0.4,1), float4(1,0,0,1), float4(1,1,0,1), float4(1,0,1,1), float4(0,1,0,1), float4(0,1,1,1), float4(1,1,1,1)};\n"
++        "  V o; o.p = float4(p[n], 0.5, 1); o.c = c[n]; return o; }\n"
++        "vertex V v_half(uint n [[vertex_id]]) { const float2 p[3] = {float2(-1,-1), float2(1,-1), float2(-1,1)}; V o; o.p = float4(p[n], 0.5, 1); o.c = float4(0.3,0.6,0.2,1); return o; }\n"
++        "fragment float4 f(V in [[stage_in]]) { return in.c; }\n"
++        "fragment float4 f_late(V in [[stage_in]]) { return in.c.gbra; }\n";
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error];
++    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
++    for (int i = 0; i < 4; i++) {
++        NvProg *pr = [NvProg new]; NSString *vn = i == P_HALF ? @"v_half" : @"v", *fnn = i == P_LATE ? @"f_late" : @"f";
++        pr->sh[0] = [NvShader new]; pr->sh[0]->stage = 0; pr->sh[0]->fn = fn4_note([lib newFunctionWithName:vn], lib, vn, nil);
++        pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->fn = fn4_note([lib newFunctionWithName:fnn], lib, fnn, nil); pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
++        serial_put(g_prog[i].serial, pr);   // NOLINT(clang-analyzer-osx.cocoa.RetainCount): serial_put retains it
++    }
++    g_win[0] = target(987001, TW, TH); g_win[1] = target(987002, TW, TH); g_copy = target(987003, TW, TH);
++    mtl_present_layer(1920, 1080);
++    g_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:[CAMetalLayer layer]];   // a link that never fires, on a layer of its own (nextDrawable throws on a layer a link owns)
++    g_dm_present_link = 1; g_link_started = 1; g_link_owns_layer = 1; g_link_applied = 1; g_link_mode = 1; g_present_link_env = 1; g_delegate = [NvMetalDisplayLinkDelegate new];
++
++    // ---- 0. off: the frames as they are today
++    for (int i = 0; i < 4; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    CHECK("0. off: nothing followed", !g_dr_mode && !g_dr_watch && !g_dr_st.n && atomic_load(&g_dr_held) == 0);
++    CHECK("0. off: the layer keeps its size", g_test_layer.drawableSize.width == FW_);
++    static const int kinds[] = {F_PLAIN, F_SRGB, F_COPY, F_LATE, F_CLEAR, F_CLEAR | F_COPY};
++    for (unsigned k = 0; k < sizeof kinds / sizeof *kinds; k++) { frame(&g_win[0], kinds[k]); g_want[kinds[k]] = pixels(own(&g_win[0])); }
++    CHECK("0. the kinds of frame differ", ![g_want[F_PLAIN] isEqual:g_want[F_SRGB]] && ![g_want[F_PLAIN] isEqual:g_want[F_LATE]] && ![g_want[F_PLAIN] isEqual:g_want[F_CLEAR]]);
++    NSData *want_copy; frame(&g_win[0], F_COPY); want_copy = pixels(own(&g_copy));
++
++    // ---- 1. settled, then direct
++    setenv("DM_PRESENT_DIRECT", "1", 1); g_dr_mode = -1;
++    CHECK("1. the frames settle and the layer is asked for", settle() >= NEED);
++    CHECK("1. the layer has the game's size, enlarged by the system with its shape kept", g_test_layer.drawableSize.width == TW && g_test_layer.drawableSize.height == TH && [g_test_layer.contentsGravity isEqualToString:kCAGravityResizeAspect]);
++    CHECK("1. one drawable kept", atomic_load(&g_dr_held) == 1 && g_dr_ready);
++    NSData *stale0 = pixels(own(&g_win[0])); (void)stale0;
++    uint64_t before = g_dr_st.direct; const uint64_t allocs = g_present_alloc_fence[0] + g_present_alloc_fence[1] + g_present_alloc_fence[2]; int same = 1, all = 1, done = 1;
++    frame(&g_copy, F_LATE);   // g_win[0] and [1] hold plain frames: other pictures into the drawables show which was written
++    for (int i = 0; i < 12; i++) {
++        frame(&g_win[i & 1], F_CLEAR & 0); uint64_t tk = show(&g_win[i & 1]); all &= is_direct(); id<MTLTexture> d = queued_tex();
++        tick(); pthread_mutex_lock(&g_pq_mu); done &= g_pq_done >= tk; pthread_mutex_unlock(&g_pq_mu); same &= near(pixels(d), g_want[F_PLAIN]);
++    }
++    CHECK("1. twelve frames in a row are drawn into drawables", all && g_dr_st.direct == before + 12);
++    CHECK("1. the screen gets the same pixels", same);
++    CHECK("1. their ticket is done at the tick", done);
++    frame(&g_win[0], F_PLAIN); tick(); CHECK("1. a tick while a frame is being drawn keeps no second drawable: the layer has three", atomic_load(&g_dr_held) == 1 && !g_dr_ready && g_dr_cur);
++    show(&g_win[0]); CHECK("1. and that frame goes to the screen as the others", is_direct()); tick();
++    CHECK("1. no present pass was encoded", allocs == g_present_alloc_fence[0] + g_present_alloc_fence[1] + g_present_alloc_fence[2]);
++    enc_done();
++
++    // ---- 2. through an sRGB view (the drawable's is made on the spot; its pipelines are not there at first: the first frames are moved back)
++    int moved = 0; same = 1;
++    for (int i = 0; i < 40 && !moved; i++) { frame(&g_win[i & 1], F_SRGB); show(&g_win[i & 1]);
++        id<MTLTexture> d = queued_tex(); if (d) { moved = 1; same &= near(pixels(d), g_want[F_SRGB]); } else same &= near(pixels(own(&g_win[i & 1])), g_want[F_SRGB]);
++        tick(); usleep(3000); }
++    CHECK("2. an sRGB view: a frame reaches a drawable once its pipelines are there, on the same layer", moved && g_dr_st.on);
++    CHECK("2. an sRGB view: the same bytes, in the drawable or moved back", same);
++
++    // ---- 2b. the game counts samples (an engine with occlusion queries never stops counting): both counts are right
++    { NSData *px; uint64_t want, in_drawable = 0; int ok = 1, off = 0, on = 0;
++      frame(&g_copy, F_COUNT); want = *g_report; CHECK("2. the frame has samples to count", want > TW * TH && want < 2 * TW * TH);
++      for (int i = 0; i < 40 && on < 6; i++) { frame(&g_win[i & 1], F_COUNT); ok &= *g_report == want; show(&g_win[i & 1]); id<MTLTexture> d = queued_tex();
++          if (d) { on++; in_drawable = *g_report; px = pixels(d); ok &= near(px, g_want[F_PLAIN]); } else off++;
++          tick(); }
++      CHECK("2. the game's own count is the same in a drawable", ok && on == 6 && in_drawable == want);
++      CHECK("2. and the first draw is still seen to cover the picture", g_dr_st.on && !g_dr_st.why[DRX_COVER]); }
++
++    // ---- 3. what a direct frame cannot take: moved back
++    static const struct { int what; const char *name; } odd[] = {{F_COPY, "a copy in the middle"}, {F_LATE, "a pipeline not built yet"}, {F_CLEAR, "a clear inside the pass"}};
++    for (unsigned k = 0; k < 3; k++) {
++        char n[160]; g_dr_st.tries = 0; g_dr_st.over = 0; if (!g_dr_st.on) settle(); else { tick(); tick(); }
++        snprintf(n, sizeof n, "3. %s: settled before it", odd[k].name); CHECK(n, g_dr_st.on && g_dr_ready);
++        frame(&g_copy, F_PLAIN); frame(&g_win[0], odd[k].what); show(&g_win[0]); int dir = is_direct(); id<MTLTexture> d = queued_tex();
++        NSData *got = pixels(d ? d : own(&g_win[0]));
++        snprintf(n, sizeof n, "3. %s: %s", odd[k].name, "presented through the copy"); CHECK(n, !dir);
++        snprintf(n, sizeof n, "3. %s: the same pixels", odd[k].name); CHECK(n, near(got, g_want[odd[k].what]));
++        if (k == 0) CHECK("3. the copy holds what was drawn before it", near(pixels(own(&g_copy)), want_copy));
++        id<MTLTexture> shown = tick(); if (!dir && shown.width == TW) { snprintf(n, sizeof n, "3. %s: the screen gets it through the copy", odd[k].name); CHECK(n, near(pixels(shown), g_want[odd[k].what])); }
++    }
++
++    // ---- 4. a capture
++    g_dr_st.tries = 0; g_dr_st.over = 0; if (!g_dr_st.on) settle(); else { tick(); tick(); }
++    frame(&g_win[0], F_PLAIN); CHECK("4. drawn into a drawable before the capture is asked for", g_dr_cur != nil);
++    atomic_store(&g_cap_pending, 1); show(&g_win[0]); atomic_store(&g_cap_pending, 0);
++    CHECK("4. a capture is asked for: that frame goes through the copy", !is_direct() && !g_dr_st.on);
++    CHECK("4. its texture holds the picture", near(pixels(own(&g_win[0])), g_want[F_PLAIN]));
++    tick(); pump();
++    CHECK("4. the layer has the front end's size again", g_test_layer.drawableSize.width == FW_ && g_test_layer.drawableSize.height == FH);
++    CHECK("4. no drawable is kept", atomic_load(&g_dr_held) == 0);
++    { double t = CACurrentMediaTime(); while (CACurrentMediaTime() < t + 0.4) pump(); }
++    CHECK("4. and its gravity, once its last frames are gone", [g_test_layer.contentsGravity isEqualToString:kCAGravityResize]);
++    for (int i = 0; i < 4; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++
++    if (!g_dr_st.on) settle(); else { tick(); tick(); }
++    frame(&g_win[0], F_PLAIN); const int before_it = g_dr_cur != nil; mtl_present_aa_set(1); show(&g_win[0]);
++    CHECK("4. the player turns a filter on: that very frame goes through the pass, which draws it", before_it && !is_direct() && !g_dr_st.on && near(pixels(own(&g_win[0])), g_want[F_PLAIN]));
++    tick(); frame(&g_win[1], F_PLAIN); show(&g_win[1]); tick(); CHECK("4. as the next ones, on the front end's layer", !g_dr_st.on && g_test_layer.drawableSize.width == FW_ && !g_dr_st.tries); mtl_present_aa_set(0);
++    g_dr_st.tries = 0; if (!g_dr_st.on) settle();
++    __block size_t gw = 0, gh = 0; mtl_grab_next_present(^(CGImageRef img) { gw = CGImageGetWidth(img); gh = CGImageGetHeight(img); });
++    frame(&g_win[0], F_PLAIN); show(&g_win[0]); tick_(0); { double t = CACurrentMediaTime(); while (!gw && CACurrentMediaTime() < t + 3) usleep(1000); }
++    CHECK("4. a picture of the whole window has the front end's size, not the game's", gw == FW_ && gh == FH);
++    for (int i = 0; i < 4; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++
++    // ---- 5. presented again without being drawn
++    g_dr_st.tries = 0; settle(); frame(&g_win[0], F_PLAIN); CHECK("5. a direct frame", show(&g_win[0]) && is_direct()); tick(); tick();
++    frame(&g_win[0], F_EMPTY); uint64_t in0 = g_pq_in;
++    CHECK("5. again without a draw: not presented (the screen shows it)", show(&g_win[0]) == 0 && g_pq_in == in0);
++    pump(); CHECK("5. and the frames go through the copy again", !g_dr_st.on);
++
++    // ---- 6. the first draw does not cover the picture
++    g_dr_st = (nvn_direct_state){.need = NEED}; for (int i = 0; i < 4 * NEED; i++) { frame(&g_win[i & 1], F_HALF); show(&g_win[i & 1]); tick(); }
++    CHECK("6. half a picture never settles", !g_dr_st.on && g_dr_st.why[DRX_COVER] > 0);
++    for (int round = 0; round < 2; round++) {
++        settle(); CHECK("6. whole pictures do", g_dr_st.on);
++        for (int i = 0; i < 8 && g_dr_st.on; i++) { frame(&g_win[i & 1], F_HALF); show(&g_win[i & 1]); tick(); tick(); }
++        CHECK("6. half a picture in a drawable: given back within 8 frames", !g_dr_st.on);
++    }
++    CHECK("6. the second time for the run", g_dr_st.over == DRX_COVER);
++    for (int i = 0; i < 6; i++) { frame(&g_win[i & 1], F_PLAIN); show(&g_win[i & 1]); tick(); }
++    CHECK("6. then nothing is followed any more", !g_dr_watch && atomic_load(&g_dr_held) == 0);
++
++    // ---- 7. frames that are never shown
++    g_dr_st = (nvn_direct_state){0}; g_dr_watch = 1; settle(); frame(&g_win[0], F_PLAIN); show(&g_win[0]);
++    CHECK("7. a direct frame waits in the queue", is_direct() && atomic_load(&g_dr_held) == 1);
++    mtl_drop_queued_presents(); CHECK("7. dropped: its drawable is given back", atomic_load(&g_dr_held) == 0);
++    tick(); tick(); CHECK("7. the next tick keeps another", atomic_load(&g_dr_held) == 1);
++    frame(&g_win[1], F_PLAIN); const int cur = g_dr_cur != nil;
++    mtl_set_present_suspended(1); present_drop_for_suspend(); CHECK("7. suspended in the middle of a frame: nothing is presented", cur && show(&g_win[1]) == 0);
++    mtl_set_present_suspended(0); frame(&g_win[1], F_PLAIN); show(&g_win[1]);
++    CHECK("7. back: that drawable is not used", !is_direct() && atomic_load(&g_dr_held) <= 1);
++    tick(); tick(); tick(); frame(&g_win[0], F_PLAIN); show(&g_win[0]); CHECK("7. and the frames after it are direct again", is_direct()); id<MTLTexture> dd = queued_tex(); tick(); CHECK("7. with the same pixels", near(pixels(dd), g_want[F_PLAIN]));
++    tex_t little[2] = {target(987005, 48, 27), target(987006, 48, 27)};   // the game goes to another resolution
++    frame(&little[0], F_PLAIN); show(&little[0]); CHECK("7. another size of picture: the copy again at once", !is_direct() && !g_dr_st.on); tick(); pump();
++    CHECK("7. on the front end's layer", g_test_layer.drawableSize.width == FW_ && atomic_load(&g_dr_held) == 0);
++    g_dr_st.need = NEED; for (int i = 0; i < 4 * NEED && !g_dr_st.on; i++) { frame(&little[i & 1], F_PLAIN); show(&little[i & 1]); tick(); }
++    tick(); tick(); tick(); frame(&little[0], F_PLAIN); show(&little[0]);
++    CHECK("7. then direct at that size", is_direct() && queued_tex().width == 48 && g_test_layer.drawableSize.height == 27); tick();
++    g_test_layer.drawableSize = CGSizeMake(FH, FW_);   // the phone turns: the front end lays out
++    for (int i = 0; i < 80 && g_dr_st.on; i++) { frame(&little[i & 1], F_PLAIN); show(&little[i & 1]); tick(); }
++    pump(); CHECK("7. the front end changes the layer: the copy again, at its size", !g_dr_st.on && g_test_layer.drawableSize.width == FH && atomic_load(&g_dr_held) == 0);
++    enc_done(); dr_teardown();
++    CHECK("7. torn down: nothing kept", !g_dr_cur && !g_dr_ready && !atomic_load(&g_dr_res) && atomic_load(&g_dr_held) == 0);
++    printf("t_present_direct_cb: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -1013,6 +1013,7 @@ One line per symptom in the [subsystem references](../reference/): what you see
+ - on a MacBook Air M2's fixed 60 Hz built-in display, the reporter measured about 50 ms from the game's present call to on-screen presentation with the display link, at both requested frame latencies 1 and 2, versus 29 ms with `DM_PRESENT_LINK=0`. After loading, all three runs held 60 fps with 0.3% of on-screen intervals outside 16.7 ± 2 ms and no frame-step changes. → [Fixed-rate display-link delay remains at latency 1](../reference/frame-rate.md#fixed-rate-display-link-delay-remains-at-latency-1)
+ - in fullscreen on a fixed 60 Hz external screen (a TV or monitor shown by direct scanout), a 60 fps game stutters and its frame step falls to 30 fps in stretches, while the same area holds 60 fps on the Mac's built-in screen at a fixed 60 Hz. GPU time is 12–13 ms a frame. In `DM_NVN_TSV`, `@pres_q_ms` reads about 16 ms, and a frame whose GPU work starts late has `@gpu_q_ms` of about 18 ms, against about 10 ms for the others. → [Presents miss their target in fixed-rate external fullscreen](../reference/frame-rate.md#presents-miss-their-target-in-fixed-rate-external-fullscreen)
+ - with the display link, one link tick more from the game's present to the screen than without it, every frame, in a window and in fullscreen: 40.3 ms against 31.7 ms with `DM_PRESENT_LINK=0` on a fixed 120 Hz screen at frame latency 1 (`@pres_at_ms` − `@t_s` in `DM_NVN_TSV`), with no dropped or late frames (issue #2648). → [The callback took the frame queued after the previous tick](../reference/frame-rate.md#the-callback-took-the-frame-queued-after-the-previous-tick)
++- on an iPhone the present pass, which only enlarges the finished picture to the screen's size, costs 0.8 to 1.5 ms of GPU a frame (`present command buffer GPU time`, iPhone 15 Pro, 1920×1080 to 2096×1179), and the system reads and scales the layer once more to compose the screen. → [Drawing into the drawable itself](../reference/frame-rate.md#drawing-into-the-drawable-itself)
+ - on the 60 Hz display link at frame latency 1, a 60 fps game whose GPU work is about 10 ms a frame drops to a steady 30.0 fps (`frame time p50 33.3 ms`, `on-screen` dropped 300/300 at `p99 33.3 ms`) immediately after a drain into the latch, while the 300-tick log reports 300 latched presents in 300 ticks with 0 timeouts and `DM_PRESENT_LATCH=0` holds 60 fps (issue #3251). → [The late latch locked GPU-heavy 60 fps games to 30 fps](../reference/frame-rate.md#the-late-latch-locked-gpu-heavy-60-fps-games-to-30-fps)
+ - at a 30 fps target, in fullscreen on a fixed 60 Hz screen, frames stay on screen 66.7 ms, often many in a row; in a window a late frame stays 50 ms. The `display link up to tick` lines count 300 ticks per 300 presents, but over 12-18 s instead of 10. → [The 30 Hz display link in fullscreen on a fixed-rate screen](../reference/frame-rate.md#the-30-hz-display-link-in-fullscreen-on-a-fixed-rate-screen)
+ - `DM_PRESENT_LINK=1` and `DM_PRESENT_LINK=2` both select the 30 Hz link at a 30 fps target in variable-refresh fullscreen. → [An explicit display link is ignored at 30 fps](../reference/frame-rate.md#an-explicit-display-link-is-ignored-at-30-fps)
+diff --git a/docs/env_switches.tsv b/docs/env_switches.tsv
+--- a/docs/env_switches.tsv
++++ b/docs/env_switches.tsv
+@@ -384,6 +384,7 @@ DM_PREEMPT	switch	`0` / `1` overrides the profile's `core_preempt`: also check a
+ DM_PREFLIGHT	switch	Set: a Mac app exits at once with status 0, before it reads its Info.plist, rolls its log or touches the saves, so a front end can open a new build through LaunchServices and macOS runs its first-start check of the bundle then (`launcher.c`, docs/frontends.md)
+ DM_PRELOAD	diagnostic	Set: on the Mac, runs the host's early background loading (`dm_host_preload_start`) as the iOS app does, to exercise that path
+ DM_PRESENT_DEPTH	switch	`=<n>` (default 1): without the display link (`DM_PRESENT_LINK=0`), the acquire waits until at most n presents queued are not yet on screen or dropped, as the drawables' presented handlers report, so a frame cap the game holds no longer piles frames up in the present queue and the layer's drawables (not with present snapshots); `0` is the Switch's double buffering, which a Mac holds only below the screen's rate (about 40 fps at most at a 60 fps cap). Each 300 shown frames the log gives the time from the game's enqueue to the screen (`present: game enqueue to screen`) and these waits
++DM_PRESENT_DIRECT	switch	`1` lets the game's last passes draw into the drawable itself, at the game's size, and the system enlarge the layer, so the present pass is not drawn (0.8-1.5 ms of GPU a frame on an iPhone 15 Pro). Only on the 60 or 30 Hz display link, for a whole 8-bit picture that nothing reads, crops, filters, scales with MetalFX or shows in HDR, after 300 such frames in a row; any other frame goes through the present pass as before. A line every 600 presents counts both and gives the reasons (`ab` with `DM_AB`; default `0`) ([Drawing into the drawable itself](reference/frame-rate.md#drawing-into-the-drawable-itself))
+ DM_PRESENT_DRAIN	switch	`1` / `0`: whether frames standing in the display link's present queue are drained (the acquire waits them out once, after the game has kept up for 2 s; no frame is dropped), and whether a 30 fps target keeps the 60 Hz display link in a window, where the drain halves a frame's wait for its tick; default on on the Mac; not set on iOS: the frames are drained and the 30 Hz link stays
+ DM_PRESENT_FIFO	switch	`0` makes the display link take the newest queued frame each tick, as before; by default it shows frames in order, at most one tick behind
+ DM_PRESENT_HZ	switch	`=<N>`: the frequency of presentation pacing (default 60); `0` means no frame limit and is for performance profiling only
+diff --git a/docs/reference/frame-rate.md b/docs/reference/frame-rate.md
+--- a/docs/reference/frame-rate.md
++++ b/docs/reference/frame-rate.md
+@@ -1001,6 +1001,19 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
+ - **Check:** `make -C dm/gfx/tests GAME=<id> t_link_drain t_link_latch t_link_latch_cb` and run them: the drain's latch rule, the drain into the latch and its backoff (`t_link_drain`); the wait's bounds, give-up and probe (`t_link_latch`); then the callback on a timeline with a game thread, its callbacks a 60 Hz period apart (a woken present latched, a standing frame first, the drain into the latch, a plain drain that does not enter it, a fallback that backs it off, give-up and probe with a 2-tick acquire). `t_link_ticks`, `t_present_rescue`, `t_present_alloc`.
+ - **Not checked:** iOS, the 120 Hz and 30 Hz links (the latch does not run there), and games that present long after their acquire returns (no drain ends in the latch).
+ 
++### Drawing into the drawable itself
++
++- **Symptom:** on an iPhone the present pass, which only enlarges the finished picture to the screen's size, costs 0.8 to 1.5 ms of GPU a frame (`present command buffer GPU time`, iPhone 15 Pro, 1920×1080 to 2096×1179), and the system reads and scales the layer once more to compose the screen.
++- **Cause:** the game draws its window texture and the host copies it into the layer's drawable. `CAMetalDisplayLink` owns the layer and gives the drawable at its tick, after the game has drawn.
++- **Fix:** `DM_PRESENT_DIRECT=1` (off by default; `nvn_direct.h`, `nvn_direct.inc`). The callback keeps the drawable of a tick that shows nothing with it; the next frame's passes into the window texture get that drawable instead, and its present is a `signalDrawable:` and a `present` with no command buffer. The layer has the game's size meanwhile and `kCAGravityResizeAspect` (the front end's own gravity when the layer already has the picture's shape).
++  - Before the layer is touched, 300 presents in a row must meet every condition: a 60 or 30 Hz display link, no present snapshots, late latch, frame generation or present queue of its own, no HDR, MetalFX, filter, sharpness, crop, lower-left origin or capture, a single 8-bit RGBA / BGRA texture whose passes the CPU does not see, shown at least at its own size.
++  - A frame that meets something the path does not take (a copy, a clear the engine draws, a mesh, tessellated or tile-read draw, a pipeline that is not built yet) is moved back from the drawable in one tile pass (`dr_land`) and presented as before. The layer goes back to the front end's size, and the next try waits twice as long, eight tries at most.
++  - The drawable starts empty. A frame that clears nothing must cover it with its first draw: the GPU counts that draw's samples, beside the game's own occlusion queries. A frame that does not is found a few frames late, black where nothing was drawn, and the second one turns the path off for the run. So does a read of a picture that is only on the screen.
++  - `CAMetalLayer` takes no RGBA8, so the passes into the drawable have BGRA8 pipelines, built in the background while the frames settle.
++  - One drawable is kept at a time: with the one on screen and the one on its way, that is the layer's three. If the link skips more ticks (`DIRECT_SLACK`) than in the last window without, the layer is given back.
++- **Found on:** Plants vs. Zombies: Battle for Neighborville (M1 Pro, a layer on no screen and a 60 Hz timer in the link's place): the game's own GPU time unchanged (9.1-9.4 ms), the present pass (0.2 ms there) gone in 50 to 86 % of the frames, as many empty ticks as without.
++- **Check:** `t_present_direct`, `check_t_present_direct_cb` (with and without the encode thread). Three captured frames drawn into a BGRA8 drawable and into the game's texture with the same inputs are the same bytes. Open: the pace on an iPhone, where the link may skip ticks with all three drawables in use, and the system's scaling beside the present pass's.
++
+ ### The late latch locked GPU-heavy 60 fps games to 30 fps
+ 
+ - **Symptom:** on the 60 Hz display link at frame latency 1, a 60 fps game whose GPU work is about 10 ms a frame drops to a steady 30.0 fps (`frame time p50 33.3 ms`, `on-screen` dropped 300/300 at `p99 33.3 ms`) immediately after a drain into the latch, while the 300-tick log reports 300 latched presents in 300 ticks with 0 timeouts and `DM_PRESENT_LATCH=0` holds 60 fps ([issue #3251](https://github.com/seedds/nxnative/issues/3251)).

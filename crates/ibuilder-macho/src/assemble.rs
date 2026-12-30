@@ -7,6 +7,7 @@
 //!
 //! ```text
 //! [host header, load commands rebuilt][host __TEXT content][game x0.. x1..]   __TEXT, grown
+//! [__DATA_OBJCINFO,__objc_imageinfo]                                          a copy of the host's, for the dyld of iOS 26
 //! [__DM<name>W,__img]...                                                      rw segments that fit below __DATA_CONST
 //! [host __DATA_CONST][host __DATA]                                            moved in the file, same vmaddr
 //! [__DM<name>W,__img]...                                                      overflow rw segments placed above __DATA
@@ -25,14 +26,24 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-/// The segments the prebuild places high (`load/prebuild_loadable.sh`: `-Wl,-segaddr,__DATA_CONST,$DM_DATA_CONST_ADDR -Wl,-segaddr,__DATA,$DM_DATA_ADDR`), leaving the vm range
-/// `[__TEXT end, lowest of the two)` free for the game.
+/// The segments the prebuild places high (`load/prebuild_loadable.sh`: `-Wl,-segaddr`), leaving the vm range `[__TEXT end, lowest of the two)` free for the
+/// game.
 ///
-/// That range is the whole contract between the host's link line and this assembler, and it is read from the host, never assumed: the assembler grows `__TEXT` into it, then puts one rw
-/// segment per module after it, and refuses ([`Plan::new`]) a host whose segments overlap, a game whose pieces do not end below the lowest high segment, and an output whose segments
-/// would overlap. The addresses of the shipped host are `__DATA_CONST` 0x7fff0000 (0x10000 bytes) and `__DATA` 0x80000000; the next engine's host has a `__DATA_CONST` of 0x14000 bytes and
-/// is linked at 0x2ff80000 (`scripts/lib-engine-next.sh`, `scripts/build-host.sh` `check_layout`). Nothing else depends on them: the engine's loader finds the game's pieces by section name.
+/// That range is the whole contract between the host's link line and this assembler, and it is read from the host, never assumed: the assembler grows `__TEXT`
+/// into it, then puts one rw segment per module after it, and refuses ([`Plan::new`]) a host whose segments overlap, a game whose pieces do not end below the
+/// lowest high segment, and an output whose segments would overlap. Nothing else depends on the addresses: the engine's loader finds the game's pieces by
+/// section name.
 pub const HIGH_SEGMENTS: [&str; 2] = ["__DATA_CONST", "__DATA"];
+
+/// One read-only page right after `__TEXT` with a copy of the host's `__objc_imageinfo` (8 bytes), so that the framework loads on iOS 26.
+///
+/// To decide whether an image may ever be unloaded, dyld reads the Swift version of the FIRST section named `__objc_imageinfo` of a segment whose name starts
+/// with `__DATA` (`MachOAnalyzer::hasSwiftOrObjC`), while the file is still mapped as one block in file order: it reads at the start of the file plus the
+/// section's vm address. The host's own is in `__DATA_CONST`, 800 MB up in memory and 100 MB into the file: past the end of the mapping, and the read faults or
+/// not according to what lies there (Pokémon Legends: Arceus on iOS 26.7.1 died in the `dlopen`). In this page the vm address is the file offset, and the
+/// search ends at the first section found.
+pub const IMAGE_INFO_SEGMENT: &str = "__DATA_OBJCINFO";
+const IMAGE_INFO_SECTION: &str = "__objc_imageinfo";
 
 /// Align `x` up to power-of-two `a`, returning an error instead of wrapping on 64-bit overflow.
 fn checked_align(x: u64, a: u64) -> Result<u64> {
@@ -365,6 +376,8 @@ pub struct Plan {
     data_parts: Vec<DataPart>,
     /// The nn::jit images (`__TEXT,__dm<tag>_jit`): (file offset, the image).
     jit_writes: Vec<(u64, Piece)>,
+    /// [`IMAGE_INFO_SEGMENT`]: (file offset, the host's `__objc_imageinfo`).
+    image_info: Option<(u64, Vec<u8>)>,
     /// ARM32 `.tr.idx` sections appended to `__DATA`: `(file_offset, module_index)`.
     arm32_ix_writes: Vec<(u64, usize, u8)>,
     le_old_off: u64,
@@ -591,14 +604,54 @@ impl Plan {
             "the game's sections do not fit in the gap the prebuild reserved"
         );
 
-        // ---- W segments: place in [text_new_size, gap_end) while they fit; any that would exceed
+        // ---- the copy of __objc_imageinfo, where dyld's early look at the file finds it (IMAGE_INFO_SEGMENT). A game that leaves no page free in the gap goes without it, as before.
+        let host_info = HIGH_SEGMENTS
+            .iter()
+            .filter_map(|n| byname.get(n))
+            .flat_map(|&i| &segs[i].secs)
+            .find(|s| s.name == IMAGE_INFO_SECTION && s.offset != 0 && s.size != 0);
+        let mut image_info: Option<(u64, Vec<u8>)> = None;
+        let mut info_seg: Option<Segment> = None;
+        if let Some(s) = host_info
+            && text_new_size + PG <= gap_end
+        {
+            let len = s.size.min(PG);
+            let bytes = read_vec(
+                host,
+                u64::from(s.offset),
+                len,
+                "the host's __objc_imageinfo",
+            )?;
+            info_seg = Some(Segment {
+                name: IMAGE_INFO_SEGMENT.into(),
+                vmaddr: text_new_size,
+                vmsize: PG,
+                fileoff: text_new_size,
+                filesize: PG,
+                maxprot: VM_PROT_R,
+                initprot: VM_PROT_R,
+                flags: 0,
+                secs: vec![Section::plain(
+                    IMAGE_INFO_SECTION,
+                    text_new_size,
+                    len,
+                    to_u32(text_new_size as i128, "__objc_imageinfo offset")?,
+                    s.align.min(14),
+                    s.flags,
+                )],
+            });
+            image_info = Some((text_new_size, bytes));
+        }
+        let low_start = text_new_size + if info_seg.is_some() { PG } else { 0 };
+
+        // ---- W segments: place in [low_start, gap_end) while they fit; any that would exceed
         //      gap_end overflow cleanly above __DATA (before __LINKEDIT) so > 2 GB games assemble
         //      without moving the host's __DATA_CONST / __DATA virtual addresses. -------------------------
         let mut w_low: Vec<Segment> = Vec::new();
         let mut w_high_mods: Vec<usize> = Vec::new();
         let mut w_offsets: Vec<u64> = vec![0; modules.len()];
-        let mut vm = text_new_size;
-        let mut wfo = text_new_size;
+        let mut vm = low_start;
+        let mut wfo = low_start;
         let mut overflowed = false;
         for (i, m) in modules.iter().enumerate() {
             let w_size = checked_align(m.w.len, PG)?;
@@ -655,7 +708,8 @@ impl Plan {
         let old_count = old_arr.len();
         let insert_at = starts_off + 4 + 4 * old_count;
         let insert_abs = cf_off + insert_at as u64;
-        let grow_raw = 4 * (segs.len() as i64 + modules.len() as i64 - old_count as i64);
+        let added = modules.len() as i64 + i64::from(info_seg.is_some());
+        let grow_raw = 4 * (segs.len() as i64 + added - old_count as i64);
         ensure!(
             grow_raw >= 0,
             "the host's fixups blob counts more segments than it has plus the game's"
@@ -819,6 +873,7 @@ impl Plan {
         }
         new_le.secs = Vec::new();
         let mut ordered: Vec<Segment> = vec![new_text];
+        ordered.extend(info_seg);
         ordered.extend(w_low);
         ordered.extend(data_two);
         ordered.extend(w_high);
@@ -913,7 +968,7 @@ impl Plan {
         }
 
         // ---- the file's final length: the furthest end of anything written --------------------------------
-        let mut total = content_end.min(host_len).max(text_new_size);
+        let mut total = content_end.min(host_len).max(low_start);
         for (i, m) in modules.iter().enumerate() {
             total = total.max(w_offsets[i] + m.w.len);
         }
@@ -943,6 +998,7 @@ impl Plan {
             new_lc_bytes,
             game_secs: game_offsets,
             jit_writes,
+            image_info,
             w_offsets,
             data_parts,
             arm32_ix_writes,
@@ -1002,6 +1058,10 @@ impl Plan {
         }
         for (off, img) in &self.jit_writes {
             write_piece(img, out, *off, &mut buf, "nn::jit image")?;
+        }
+        if let Some((off, bytes)) = &self.image_info {
+            out.write_all_at(bytes, *off)
+                .map_err(|e| Error::io("writing the copy of __objc_imageinfo", e))?;
         }
         for (i, m) in modules.iter().enumerate() {
             write_piece(
@@ -1255,9 +1315,8 @@ fn assemble_modules_to_file(
             )));
         }
     }
-    // A new file, never the old one truncated: the app may still have the previous framework mapped (a game that ran in this process and was quit without closing the app), and
-    // rewriting the pages of a mapped, signed image in place is what gets a process killed when one of them is read again. Stream to a unique sibling temp file and atomically
-    // rename into place so `out` is never missing or half-written on kill/ENOSPC, while still leaving any mapped old inode untouched.
+    // A new file, never the old one truncated: the app may still have the previous framework mapped, and rewriting the pages of a mapped, signed image in place
+    // gets a process killed when one of them is read again. Written to a sibling temp file and renamed, so `out` is never missing or half-written.
     static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = {
@@ -1638,6 +1697,110 @@ mod tests {
             0x8000 + 0x4000 + 0x4000 + 0x4000
         );
         assert_eq!(plan.report().info.w_bytes, 0x4000 + 0x8000);
+    }
+
+    /// What the dyld of iOS 26 does with a framework before it maps its segments (`MachOAnalyzer::hasSwiftOrObjC`): the first `__objc_imageinfo` of a `__DATA*` segment, read at its vm
+    /// address in the file as it lies. `None`: past the end of the file, where dyld faults.
+    fn early_image_info(file: &[u8]) -> Option<&[u8]> {
+        let cmds = u32::from_le_bytes(file[20..24].try_into().unwrap()) as usize;
+        let (_, _, segs) = parse(&file[..32 + cmds]).unwrap();
+        let s = segs
+            .iter()
+            .filter(|s| s.name.starts_with("__DATA"))
+            .flat_map(|s| &s.secs)
+            .find(|s| s.name == IMAGE_INFO_SECTION)
+            .expect("the host is Objective-C");
+        file.get(s.addr as usize..s.addr as usize + 8)
+    }
+
+    /// Pokémon Legends: Arceus on iOS 26: the host's `__objc_imageinfo` lies 800 MB up in memory, and dyld looks for it there in the file (see [`IMAGE_INFO_SEGMENT`]).
+    #[test]
+    fn the_dyld_of_ios_26_finds_the_image_info_inside_the_file() {
+        const INFO: [u8; 8] = [0, 0, 0, 0, 0x40, 0, 0, 0];
+        let plain = synthetic_host(0x200);
+        let host = with_image_info(plain.clone(), &INFO);
+        assert_eq!(
+            early_image_info(&host),
+            None,
+            "the host alone: what crashed"
+        );
+        let mods = pieces3();
+        let plan = Plan::new(&host, &mods, "").unwrap();
+        let mut out = MemSink::default();
+        plan.write(&host, &mods, &mut out).unwrap();
+        assert_eq!(early_image_info(&out.0), Some(&INFO[..]));
+        let segs = &plan.report().segments;
+        let names: Vec<&str> = segs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "__TEXT",
+                IMAGE_INFO_SEGMENT,
+                "__DMmainW",
+                "__DMsdkW",
+                "__DATA_CONST",
+                "__DATA",
+                "__LINKEDIT"
+            ]
+        );
+        let (info, text) = (&segs[1], &segs[0]);
+        assert_eq!(info.vmaddr, info.fileoff);
+        assert_eq!(info.vmaddr, text.vmsize);
+        assert_eq!((info.vmsize, info.filesize, info.initprot), (PG, PG, 1));
+        // the host's own is where the runtime looks for it, unchanged
+        let own = segs[4]
+            .secs
+            .iter()
+            .find(|s| s.name == IMAGE_INFO_SECTION)
+            .unwrap();
+        assert_eq!(own.addr, 0x7fff_0100);
+        assert_eq!(
+            &out.0[own.offset as usize..own.offset as usize + 8],
+            &INFO[..]
+        );
+        // the fixups blob counts the page too, and the host's two structs follow their segments
+        let cmds = u32::from_le_bytes(out.0[20..24].try_into().unwrap()) as usize;
+        let (_, lcs, _) = parse(&out.0[..32 + cmds]).unwrap();
+        let cf = lcs
+            .iter()
+            .find(|l| l.cmd == LC_DYLD_CHAINED_FIXUPS)
+            .unwrap();
+        let at = rd_u32(&out.0, cf.off + 8).unwrap() as usize;
+        let (_, starts) = read_old_starts(&out.0[at..]).unwrap();
+        assert_eq!(starts.len(), segs.len());
+        for (i, s) in segs.iter().enumerate() {
+            assert_eq!(
+                starts[i] != 0,
+                s.name.starts_with("__DATA") && i != 1,
+                "{}",
+                s.name
+            );
+        }
+        // a host with no Objective-C gets no page
+        let plan = Plan::new(&plain, &mods, "").unwrap();
+        assert!(
+            plan.report()
+                .segments
+                .iter()
+                .all(|s| s.name != IMAGE_INFO_SEGMENT)
+        );
+    }
+
+    /// `host` with an `__objc_imageinfo` of `info` 0x100 bytes into its `__DATA_CONST` (in place of the `__got`)
+    fn with_image_info(mut host: Vec<u8>, info: &[u8; 8]) -> Vec<u8> {
+        let cmds = u32::from_le_bytes(host[20..24].try_into().unwrap()) as usize;
+        let at = host[32..32 + cmds]
+            .windows(16)
+            .position(|w| w == b"__got\0\0\0\0\0\0\0\0\0\0\0")
+            .unwrap()
+            + 32;
+        host[at..at + 16].copy_from_slice(b"__objc_imageinfo");
+        host[at + 32..at + 40].copy_from_slice(&0x7fff_0100u64.to_le_bytes());
+        host[at + 40..at + 48].copy_from_slice(&8u64.to_le_bytes());
+        host[at + 48..at + 52].copy_from_slice(&0x8100u32.to_le_bytes());
+        host[at + 64..at + 68].copy_from_slice(&0u32.to_le_bytes()); // flags: a regular section
+        host[0x8100..0x8108].copy_from_slice(info);
+        host
     }
 
     /// The host's segment sizes are the file's word (review r2, N3): `align(x + 16383)` and `fileoff + filesize` wrapped in a release build and panicked in a debug one. A size that cannot be inside

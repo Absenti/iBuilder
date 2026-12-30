@@ -2,10 +2,11 @@
 
 use crate::Res;
 use crate::fde::got_values;
-use crate::matching::{Image, MatchError};
+use crate::matching::{Image, MatchError, adrp_of};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, word_hex};
+use crate::stubs_games::{GamePort, u32_at, word_hex};
 use ibuilder_a64::asm::b;
+use ibuilder_a64::bits::sx;
 use std::collections::BTreeSet;
 
 pub static PORT: GamePort = GamePort {
@@ -27,34 +28,12 @@ pub static PORT: GamePort = GamePort {
 const CLOTH_LAMBDA_RTTI: &[u8] =
     b"\0NSt3__110__function6__funcIZN3wld11ClothModuleC1ERNS2_6ObjectERNS2_19ClothColliderModuleERNS2_15ClothWindModuleEE3$_0FvvEEE\0";
 
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn adrp(w: u32, pc: i64) -> Option<(u32, i64)> {
-    if (w & 0x9f000000) != 0x90000000 {
-        return None;
-    }
-    let imm = ((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) as i64;
-    Some((w & 31, (pc & !0xfff) + (signed(imm, 21) << 12)))
-}
-
 fn branch_target(w: u32, pc: i64, link: bool) -> Option<i64> {
     let op = if link { 0x94000000 } else { 0x14000000 };
     if (w & 0xfc000000) != op {
         return None;
     }
-    Some(pc + signed((w & 0x3ffffff) as i64, 26) * 4)
+    Some(pc + sx(w & 0x3ffffff, 26) * 4)
 }
 
 fn resolve_adrp_ldr_x(img: &[u8], end_pc: i64, start_pc: i64, reg: u32) -> Option<i64> {
@@ -68,7 +47,7 @@ fn resolve_adrp_ldr_x(img: &[u8], end_pc: i64, start_pc: i64, reg: u32) -> Optio
             let lo_p = start_pc.max(pc - 36);
             let mut p = pc - 4;
             while p >= lo_p {
-                if let Some((rd, page)) = adrp(u32_at(img, p)?, p)
+                if let Some((rd, page)) = adrp_of(u32_at(img, p)?, p)
                     && rd == base
                 {
                     return Some(page + lo);

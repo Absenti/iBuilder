@@ -1,0 +1,318 @@
+# 0928-nvn-copies-honor-the-format-of-their-views
+#
+# Upstream: seedds/nxnative a21b7ed2f (MIT license)
+#
+# copy_t2t_enc applies the format overrides of srcView / dstView before comparing
+# formats (copy_t2t_view_fmt), also for DownsampleTextureView. Fallout 4 copies each
+# face from RGBA8 into RGBA8_SRGB through an RGBA8 view: it was encoded twice.
+#
+# Deviations from upstream:
+# - A view that names the texture's own format changes nothing (its host texture may
+#   stand in for that format).
+# - No BC: a block-compressed view of a texture held as ASTC is the matching ASTC
+#   format, as rt_view_fmt does.
+# - Two views of different formats over textures of one format, where no draw can
+#   convert (a multisample resolve, a block-compressed texture): copied as they are, as
+#   before. Upstream drops the copy.
+# - 0542: msf_plan does not fuse a resolve whose views change the format.
+#
+# No later upstream commit touches copy_t2t_view_fmt. The written texture is noted as
+# before (tu_wrote; enc_b_copy_* and tex_upgrade note the root of a view).
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_copy_view_format modes 0, 1, 3 and 3 without BC: 1 failed each.
+# - AFTER: modes 0-5, and 3 and 5 with DM_TEST_NO_BC=1: 0 failed; t_ms_fuse new case
+#   "a resolve through views of another format": refused, bytes equal.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -36110,6 +36110,7 @@ static int msf_plan(MTL4RenderPassDescriptor *pd, const p_copy_t2t *c, int *slot
+     const tex_t *st = c->src, *dt = c->dst;
+     if (c->flags != DM_COPY_RESOLVE || !st || !dt || st->d.samples <= 1 || dt->d.samples > 1 || st->d.target == NVN_TEXTURE_TARGET_3D || dt->d.target == NVN_TEXTURE_TARGET_3D
+         || c->sr.xoffset || c->sr.yoffset || c->sr.zoffset || c->dr.xoffset || c->dr.yoffset || c->dr.zoffset) MSF_NO(MSF_W_FMT);   // rec_downsample records whole levels and nothing else
++    if ((c->has_sv && c->sv.set_format && c->sv.format != st->d.format) || (c->has_dv && c->dv.set_format && c->dv.format != dt->d.format)) MSF_NO(MSF_W_FMT);   // resolved in its views' format (copy_t2t_view_fmt), not the attachment's
+     unsigned sl = c->has_sv && c->sv.set_levels ? c->sv.base_level : 0, dl = c->has_dv && c->dv.set_levels ? c->dv.base_level : 0;
+     unsigned sz0 = c->has_sv && c->sv.set_layers ? c->sv.min_layer : 0, dz0 = c->has_dv && c->dv.set_layers ? c->dv.min_layer : 0;
+     int slot = msf_slot(pd, st);
+@@ -40220,6 +40221,30 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+     for (int i = 0; i < nh; i++) ua_before_read(&hits[i], nil);
+     if (bindless && g_nua_bdirty) ua_prepare_bindless(bindless, 0);
+ }
++// A texture view's format override for CopyTextureToTexture / DownsampleTextureView: NVN2's CopyTextureToTexture honors srcView / dstView formats before
++// comparing source and destination formats (Fallout 4 composes faces into RGBA8 targets and copies every mip into an RGBA8_SRGB texture through an RGBA8
++// destination view, keeping the stored bytes rather than re-encoding sRGB). An sRGB ↔ linear twin view needs no PixelFormatView usage (tex_need_pfv == 0)
++// and works on compressed formats too; other equal-size uncompressed reinterpretations upgrade the base texture on demand.
++static id<MTLTexture> copy_t2t_view_fmt(const tex_t *t, id<MTLTexture> *base_io, const view_t *v, int has_v) {
++    id<MTLTexture> base = *base_io;
++    if (!base || !has_v || !v->set_format || v->format == t->d.format) return base;   // the texture's own format named: its host texture as it is, which may stand in for that format
++    uint32_t pf = 0; uint8_t swz[4]; int kind;
++    if (!(is_astc4(base.pixelFormat) && nvn_bc_astc_fmt((uint32_t)v->format, &pf, &kind))   // no BC: a block-compressed view is one of the ASTC the texture is held in (rt_view_fmt)
++        && !nvn_fmt_to_mtl(v->format, &pf, swz)) return base;
++    if (!pf || (MTLPixelFormat)pf == base.pixelFormat) return base;
++    MTLPixelFormat want = (MTLPixelFormat)pf;
++    if (tex_need_pfv(base.pixelFormat, want)) {
++        if (mtl_fmt_block(base.pixelFormat) || mtl_fmt_block(want)) return base;
++        size_t nb = mtl_pf_bytes(base.pixelFormat);
++        if (!nb || nb != mtl_pf_bytes(want)) return base;
++        if (!(base.usage & MTLTextureUsagePixelFormatView)) { base = tex_upgrade_pfv(t, base, want); *base_io = base; }
++        if (!(base.usage & MTLTextureUsagePixelFormatView)) return base;
++    }
++    id<MTLTexture> vt = [base newTextureViewWithPixelFormat:want];
++    if (!vt) return base;
++    defer_obj_unref(vt);
++    return vt;
++}
+ // GPU: texture -> texture (previously mislisted as a no-op, 3 times per frame on the character select page). Same size, not mirrored, same format -> blit layer by layer; the other semantics (scaling with filtering, mirroring, format change) cannot be expressed by blit: report a failure, to be implemented
+ static id<MTLBuffer> g_t2t_depth_plane; static id<MTLTexture> g_msaa_stage[4]; static int g_msaa_stage_n;
+ static id<MTLTexture> copy_t2t_enc(const p_copy_t2t *c) {
+@@ -40305,19 +40330,32 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+         return d;
+     }
+     if (!fam_full_d && fam_owner(s, NULL) != fam_owner(d, NULL)) fam_prepare_write(d, 0);
++    id<MTLTexture> s_base = s, d_base = d;
++    int same_tex = (s_base == d_base);
++    s = copy_t2t_view_fmt(c->src, &s_base, &c->sv, c->has_sv);
++    if (same_tex) d_base = s_base;
++    id<MTLTexture> d_base0 = d_base;
++    d = copy_t2t_view_fmt(c->dst, &d_base, &c->dv, c->has_dv);
++    if (same_tex && d_base != d_base0) { s_base = d_base; s = copy_t2t_view_fmt(c->src, &s_base, &c->sv, c->has_sv); }
++    // Views of two formats over textures of one: only a draw converts, and none resolves samples or writes a block-compressed texture. The content goes over as it is, as without the views
++    if (s.pixelFormat != d.pixelFormat && s_base.pixelFormat == d_base.pixelFormat && (s.sampleCount > 1 || mtl_fmt_block(s_base.pixelFormat))) { s = s_base; d = d_base; }
+     if (c->flags & DM_COPY_RESOLVE) {   // Downsample: multisample resolve into the single-sample destination (depth takes sample 0); with equal sample counts it is a plain whole copy
+         mla_resolve(c->src->serial);   // DM_MEMORYLESS_AUDIT: a resolve of a multisample source, in a pass of its own
+         NSUInteger sw = MAX(s.width >> sl, 1ul), sh = MAX(s.height >> sl, 1ul), dw = MAX(d.width >> dl, 1ul), dh = MAX(d.height >> dl, 1ul);
+         if (s.sampleCount == d.sampleCount && s.pixelFormat == d.pixelFormat && sw == dw && sh == dh) {
+             enc_b_copy_texture(blit(), s, sz0, sl, MTLOriginMake(0, 0, 0), MTLSizeMake(sw, sh, 1), d, dz0, dl, MTLOriginMake(0, 0, 0));
+-            return d;
++            return d_base;
+         }
+         // A single-sample source: a filtered scale of the whole level into the destination, converting the format (Bayonetta 2, SDK 3.6: 320x176 → 80x48 RGBA8 every frame, a quarter of
+         // its 1280x720 frame and a quarter of that, rounded up to 16; and its 1280x720 BGRA8 frame into an RGBA8 texture of the same size), drawn as a scaling copy with bilinear filtering
+         if (s.sampleCount == 1 && d.sampleCount == 1 && c->src->d.target != 2 && c->dst->d.target != 2) {
+-            if (!(d.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d.pixelFormat) && !fmt_int_or_ds(d.pixelFormat)) d = tex_upgrade(c->dst, d, MTLTextureUsageRenderTarget, d.pixelFormat);
++            if (!(d_base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d_base.pixelFormat) && !fmt_int_or_ds(d_base.pixelFormat)) {
++                d_base = tex_upgrade(c->dst, d_base, MTLTextureUsageRenderTarget, d_base.pixelFormat);
++                d = copy_t2t_view_fmt(c->dst, &d_base, &c->dv, c->has_dv);
++                if (same_tex) { s_base = d_base; s = copy_t2t_view_fmt(c->src, &s_base, &c->sv, c->has_sv); }
++            }
+             NVNcopyRegion sr = {0, 0, 0, (int)sw, (int)sh, 1}, dr = {0, 0, 0, (int)dw, (int)dh, 1};
+-            if (copy_t2t_draw(s, d, sl, sz0, dl, dz0, &sr, &dr, !fmt_int_or_ds(s.pixelFormat), 0)) return d;
++            if (copy_t2t_draw(s, d, sl, sz0, dl, dz0, &sr, &dr, !fmt_int_or_ds(s.pixelFormat), 0)) return d_base;
+         }
+         if (s.sampleCount <= 1 || d.sampleCount != 1 || s.pixelFormat != d.pixelFormat) {
+             RED_ONCE(72, "Downsample case not implemented: %lux%lu %lu samples format %lu → %lux%lu %lu samples format %lu", (unsigned long)s.width, (unsigned long)s.height, (unsigned long)s.sampleCount,
+@@ -40358,7 +40396,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+                                                (unsigned long)sw, (unsigned long)sh, (unsigned long)s.sampleCount, (unsigned long)s.pixelFormat,
+                                                (unsigned long)dw, (unsigned long)dh, (unsigned long)MIN(sw, dw), (unsigned long)MIN(sh, dh));
+         }
+-        return d;
++        return d_base;
+     }
+     PD("t src=%llu lv%u sl%u xyz=%d,%d,%d dst=%llu lv%u sl%u xyz=%d,%d,%d size=%d,%d,%d", c->src->serial, sl, sz0, c->sr.xoffset, c->sr.yoffset, c->sr.zoffset,
+        c->dst->serial, dl, dz0, c->dr.xoffset, c->dr.yoffset, c->dr.zoffset, c->sr.width, c->sr.height, c->sr.depth);
+@@ -40372,18 +40410,21 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+         && (d.usage & MTLTextureUsageShaderWrite)) {
+         int ok = 1;
+         for (int z = 0; z < nz && ok; z++) ok = copy_t2t_astc(s, d, sl, sz0 + c->sr.zoffset + z, dl, dz0 + c->dr.zoffset + z, c->sr.xoffset, c->sr.yoffset, c->dr.xoffset, c->dr.yoffset, c->sr.width, c->sr.height);
+-        if (ok) return d;
++        if (ok) return d_base;
+     }
+     // The draw path renders into the destination: one made without render-target use (packaged) gets it first, as a whole-level clear does (Paper Mario: The Thousand-Year Door copies a
+     // 128x128 RGBA8 render target into an RG8 texture, mirrored in Y)
+     if ((c->sr.width != c->dr.width || c->sr.height != c->dr.height || s.pixelFormat != d.pixelFormat || (c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))) && !s3 && !d3
+-        && !(d.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d.pixelFormat) && d.sampleCount == 1 && !fmt_int_or_ds(s.pixelFormat) && !fmt_int_or_ds(d.pixelFormat))
+-        d = tex_upgrade(c->dst, d, MTLTextureUsageRenderTarget, d.pixelFormat);
++        && !(d_base.usage & MTLTextureUsageRenderTarget) && !mtl_fmt_block(d_base.pixelFormat) && d_base.sampleCount == 1 && !fmt_int_or_ds(s.pixelFormat) && !fmt_int_or_ds(d.pixelFormat)) {
++        d_base = tex_upgrade(c->dst, d_base, MTLTextureUsageRenderTarget, d_base.pixelFormat);
++        d = copy_t2t_view_fmt(c->dst, &d_base, &c->dv, c->has_dv);
++        if (same_tex) { s_base = d_base; s = copy_t2t_view_fmt(c->src, &s_base, &c->sv, c->has_sv); }
++    }
+     if ((c->sr.width != c->dr.width || c->sr.height != c->dr.height || s.pixelFormat != d.pixelFormat || (c->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))) && !s3 && !d3
+         && (c->sr.depth ? c->sr.depth : 1) == (c->dr.depth ? c->dr.depth : 1)
+         && !(c->flags & ~(NVN_COPY_FLAGS_ENGINE_2D_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT | NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))
+         && copy_t2t_draw(s, d, sl, sz0, dl, dz0, &c->sr, &c->dr, !!(c->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT), c->flags))   // format change / scaling / mirroring: draw it (see copy_t2t_draw)
+-        return d;
++        return d_base;
+     // The depth plane of a depth-stencil texture into a depth-only one, or back (EA SPORTS FC 27's Frostbite copies its 1920x1080 Depth32Float_Stencil8 target into a Depth32Float
+     // texture): a blit copies only between equal formats, so the 32-bit float depth goes through a buffer, taken from and written to the combined texture's depth plane
+     if (!s3 && !d3 && c->sr.width == c->dr.width && c->sr.height == c->dr.height && (c->sr.depth ? c->sr.depth : 1) == 1 && (c->dr.depth ? c->dr.depth : 1) == 1
+@@ -40400,7 +40441,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+         enc_b_copy_texture_buffer_opt(blit(), s, sz0, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, 0), MTLSizeMake(c->sr.width, c->sr.height, 1), g_t2t_depth_plane, 0, row, img, so);
+         enc_b_copy_buffer_texture_opt(blit(), g_t2t_depth_plane, 0, row, img, MTLSizeMake(c->sr.width, c->sr.height, 1), d, dz0, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, 0), dop);
+         static int once; if (!once++) MLOG("depth plane copy: %dx%d Metal format %lu → %lu through a staging buffer", c->sr.width, c->sr.height, (unsigned long)s.pixelFormat, (unsigned long)d.pixelFormat);
+-        return d;
++        return d_base;
+     }
+     // Equal-size bit-preserving copy between distinct formats of the same texel size (e.g. Star Wars Outlaws copies 64x64 R16Uint → R16Unorm without ENGINE_2D):
+     // reinterpret the source via a pixel-format view so the GPU blit copies raw texel bits directly.
+@@ -40408,8 +40449,11 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+         && !(c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT) && s.pixelFormat != d.pixelFormat
+         && s.sampleCount == d.sampleCount && !mtl_fmt_block(s.pixelFormat) && !mtl_fmt_block(d.pixelFormat)
+         && mtl_pf_bytes(s.pixelFormat) && mtl_pf_bytes(s.pixelFormat) == mtl_pf_bytes(d.pixelFormat)) {
+-        if (!(s.usage & MTLTextureUsagePixelFormatView)) s = tex_upgrade_pfv(c->src, s, d.pixelFormat);
+-        id<MTLTexture> sv = (s.usage & MTLTextureUsagePixelFormatView) ? [s newTextureViewWithPixelFormat:d.pixelFormat] : nil;
++        if (tex_need_pfv(s_base.pixelFormat, d.pixelFormat) && !(s_base.usage & MTLTextureUsagePixelFormatView)) {
++            s_base = tex_upgrade_pfv(c->src, s_base, d.pixelFormat);
++            if (same_tex) { d_base = s_base; d = copy_t2t_view_fmt(c->dst, &d_base, &c->dv, c->has_dv); }
++        }
++        id<MTLTexture> sv = (!tex_need_pfv(s_base.pixelFormat, d.pixelFormat) || (s_base.usage & MTLTextureUsagePixelFormatView)) ? [s_base newTextureViewWithPixelFormat:d.pixelFormat] : nil;
+         if (sv) { s = sv; defer_obj_unref(sv); }
+     }
+     if (c->sr.width != c->dr.width || c->sr.height != c->dr.height || (c->sr.depth ? c->sr.depth : 1) != (c->dr.depth ? c->dr.depth : 1) || (c->flags & ~NVN_COPY_FLAGS_ENGINE_2D_BIT & ~NVN_COPY_FLAGS_LINEAR_FILTER_BIT)
+@@ -40429,7 +40473,7 @@ static void ua_prepare_shader(NvShader *sh, int st) {
+             enc_b_copy_texture(b, s, s3 ? 0 : sz0 + src_z, sl, MTLOriginMake(c->sr.xoffset, c->sr.yoffset, s3 ? src_z : 0),
+                                MTLSizeMake(c->sr.width, c->sr.height, 1), d, d3 ? 0 : dz0 + dst_z, dl, MTLOriginMake(c->dr.xoffset, c->dr.yoffset, d3 ? dst_z : 0));
+         }
+-    return d;
++    return d_base;
+ }
+ // Without BC formats (before the iPhone 15 Pro) a block-compressed texture's host texture holds ASTC or decompressed texels, which are not what its storage holds (gsb_host_ok): after
+ // a texture copy into one, the blocks are copied from the source's storage into the destination's, as the console copies them in memory. The source's level is deswizzled into the
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -785,6 +785,18 @@ check_t_copy_missing: t_copy_missing
+ 	MTL_DEBUG_LAYER=1 ./t_copy_missing 1
+ 	MTL_DEBUG_LAYER=1 ./t_copy_missing 2
+ 	MTL_DEBUG_LAYER=1 ./t_copy_missing 3
++t_copy_view_format: $(OBJ_DIR)/t/t_copy_view_format.m.o $(MTL_T_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++.PHONY: check_t_copy_view_format
++check_t_copy_view_format: t_copy_view_format
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 0
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 1
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 2
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 3
++	MTL_DEBUG_LAYER=1 DM_TEST_NO_BC=1 ./t_copy_view_format 3
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 4
++	MTL_DEBUG_LAYER=1 ./t_copy_view_format 5
++	MTL_DEBUG_LAYER=1 DM_TEST_NO_BC=1 ./t_copy_view_format 5
+ t_initial_uncached: $(OBJ_DIR)/t/t_initial_uncached.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_initial_uncached: RUN_ENV = MTL_DEBUG_LAYER=1
+diff --git a/dm/gfx/tests/t_copy_view_format.m b/dm/gfx/tests/t_copy_view_format.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_copy_view_format.m
+@@ -0,0 +1,97 @@
++// CopyTextureToTexture honors srcView / dstView format overrides before comparing formats:
++// mode 0: RGBA8 → RGBA8_SRGB through an RGBA8 destination view (Fallout 4's face copy) copies raw bytes with zero PixelFormatView upgrades.
++// mode 1: RGBA8_SRGB → RGBA8 through an RGBA8 source view copies raw bytes with zero PixelFormatView upgrades.
++// mode 2: RGBA8 → RGBA8_SRGB with no view format override converts through copy_t2t_draw (sRGB-encodes linear values, matching NVN2's 2D engine).
++// iBuilderNX:
++// mode 3: BC7 → BC7_SRGB through a BC7 destination view copies the blocks (run with DM_TEST_NO_BC=1 too: the textures are ASTC there, and the view names a BC format).
++// mode 4: a multisample resolve of RGBA8 into RGBA8 through an RGBA8_SRGB destination view still resolves (no draw converts it).
++// mode 5: BC7 → BC7 through a BC7_SRGB destination view still copies the blocks.
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
++static void finish(void) {
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes");
++    CHECK(!mtl_last_commit_error(), "GPU has no error");
++}
++static int more(int mode) {
++    tex_t src = {.magic=MAGIC('T','E','X',0), .serial=987711};
++    src.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=mode == 4 ? NVN_FORMAT_RGBA8 : NVN_FORMAT_BPTC_UNORM, .width=8, .height=8, .depth=1, .levels=1, .samples=1};
++    tex_t dst = src; dst.serial++;
++    if (mode == 3) dst.d.format = NVN_FORMAT_BPTC_UNORM_SRGB;
++    if (mode == 4) { src.d.target = NVN_TEXTURE_TARGET_2D_MULTISAMPLE; src.d.samples = 4; }
++    MTLTextureDescriptor *sd = tex_desc(&src, 0), *dd = tex_desc(&dst, 0);
++    if (!sd || !dd) return 2;
++    sd.storageMode = mode == 4 ? MTLStorageModePrivate : MTLStorageModeShared; dd.storageMode = MTLStorageModeShared;
++    if (mode == 4) { sd.usage |= MTLTextureUsageRenderTarget; dd.usage |= MTLTextureUsageRenderTarget; }
++    id<MTLTexture> s = [g_dev newTextureWithDescriptor:sd], d = [g_dev newTextureWithDescriptor:dd];
++    CHECK(s && d, "test textures allocate"); if (!s || !d) return 2;
++    NSUInteger row = mode == 4 ? 32 : 32, rows = mode == 4 ? 8 : 2, n = row * rows;
++    uint8_t input[256], sentinel[256], got[256];
++    for (unsigned i = 0; i < sizeof input; i++) input[i] = mode == 4 ? (const uint8_t[4]){51, 102, 153, 255}[i & 3] : (uint8_t)(i * 7 + 3);
++    memset(sentinel, 0x5a, sizeof sentinel);
++    MTLRegion all = MTLRegionMake2D(0, 0, 8, 8);
++    [d replaceRegion:all mipmapLevel:0 withBytes:sentinel bytesPerRow:row];
++    if (mode != 4) [s replaceRegion:all mipmapLevel:0 withBytes:input bytesPerRow:row];
++    else {
++        id<MTLCommandBuffer> cb = [[g_dev newCommandQueue] commandBuffer]; MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++        rp.colorAttachments[0].texture = s; rp.colorAttachments[0].loadAction = MTLLoadActionClear; rp.colorAttachments[0].storeAction = MTLStoreActionStore; rp.colorAttachments[0].clearColor = MTLClearColorMake(0.2, 0.4, 0.6, 1);
++        [[cb renderCommandEncoderWithDescriptor:rp] endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    }
++    res_add(s); res_add(d); mtl_tex_init(&src); mtl_tex_init(&dst); serial_put(src.serial, s); serial_put(dst.serial, d);
++    p_copy_t2t copy = {.src=&src, .dst=&dst, .sr={0,0,0,8,8,1}, .dr={0,0,0,8,8,1}, .has_dv = 1, .flags = mode == 4 ? DM_COPY_RESOLVE : 0};
++    copy.dv.set_format = 1; copy.dv.format = mode == 3 ? NVN_FORMAT_BPTC_UNORM : mode == 4 ? NVN_FORMAT_RGBA8_SRGB : NVN_FORMAT_BPTC_UNORM_SRGB;
++    uint64_t up_before = g_pfv_upgrades;
++    mtl_sub_begin(); copy_t2t(&copy); finish();
++    id<MTLTexture> now = serial_get(dst.serial);
++    [(now ? now : d) getBytes:got bytesPerRow:row fromRegion:all mipmapLevel:0];
++    CHECK(!memcmp(got, input, n), mode == 4 ? "the resolve is not dropped" : "every block is copied as it is");
++    CHECK(g_pfv_upgrades == up_before, "no PixelFormatView upgrade");
++    mtl_tex_release(&src); mtl_tex_release(&dst); mtl_drain();
++    printf("t_copy_view_format mode=%d%s: %d checks, %d failed\n", mode, no_bc() ? " (no BC)" : "", checks, failed);
++    return failed != 0;
++}
++int main(int argc, char **argv) { @autoreleasepool {
++    int mode = argc > 1 ? atoi(argv[1]) : 0;
++    if (mode < 0 || mode > 5) return 2;
++    mtl_init();
++    if (mode > 2) return more(mode);
++    tex_t src = {.magic=MAGIC('T','E','X',0), .serial=987701};
++    src.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=(mode == 1) ? NVN_FORMAT_RGBA8_SRGB : NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
++    tex_t dst = src; dst.serial++; dst.d.format = (mode == 1) ? NVN_FORMAT_RGBA8 : NVN_FORMAT_RGBA8_SRGB;
++    MTLTextureDescriptor *sd = tex_desc(&src, 0), *dd = tex_desc(&dst, 0);
++    if (!sd || !dd) return 2;
++    sd.storageMode = dd.storageMode = MTLStorageModeShared;
++    if (mode == 2) dd.usage |= MTLTextureUsageRenderTarget;
++    id<MTLTexture> s = [g_dev newTextureWithDescriptor:sd], d = [g_dev newTextureWithDescriptor:dd];
++    CHECK(s && d, "test textures allocate"); if (!s || !d) return 2;
++    CHECK(s.pixelFormat != d.pixelFormat, "the two base formats differ");
++    uint8_t input[64], sentinel[64], got[64];
++    for (unsigned i = 0; i < sizeof input; i++) input[i] = (uint8_t)(i * 3 + 7);
++    memset(sentinel, 0x5a, sizeof sentinel);
++    [s replaceRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0 withBytes:input bytesPerRow:16];
++    [d replaceRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0 withBytes:sentinel bytesPerRow:16];
++    res_add(s); res_add(d); mtl_tex_init(&src); mtl_tex_init(&dst); serial_put(src.serial, s); serial_put(dst.serial, d);
++    uint64_t up_before = g_pfv_upgrades;
++    p_copy_t2t copy = {.src=&src, .dst=&dst, .sr={0,0,0,4,4,1}, .dr={0,0,0,4,4,1}};
++    if (mode == 0) { copy.has_sv = 1; copy.sv.set_format = 1; copy.sv.format = NVN_FORMAT_RGBA8; copy.has_dv = 1; copy.dv.set_format = 1; copy.dv.format = NVN_FORMAT_RGBA8; }
++    else if (mode == 1) { copy.has_sv = 1; copy.sv.set_format = 1; copy.sv.format = NVN_FORMAT_RGBA8; }
++    mtl_sub_begin(); copy_t2t(&copy); finish();
++    id<MTLTexture> now = serial_get(dst.serial);
++    CHECK(now != nil, "destination still has a host texture");
++    [(now ? now : d) getBytes:got bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,4) mipmapLevel:0];
++    if (mode < 2) {
++        CHECK(!memcmp(got, input, sizeof got), "view format override preserves every byte");
++        CHECK(g_pfv_upgrades == up_before, "sRGB twin view needs no PixelFormatView upgrade");
++    } else {
++        CHECK(memcmp(got, input, sizeof got) != 0, "un-overridden RGBA8 -> RGBA8_SRGB converts through draw");
++        CHECK(got[0] > input[0] && got[3] == input[3], "sRGB encode brightens RGB and keeps linear alpha");
++    }
++    mtl_tex_release(&src); mtl_tex_release(&dst); mtl_drain();
++    printf("t_copy_view_format mode=%d: %d checks, %d failed\n", mode, checks, failed);
++    return failed != 0;
++} }
+diff --git a/dm/gfx/tests/t_ms_fuse.m b/dm/gfx/tests/t_ms_fuse.m
+--- a/dm/gfx/tests/t_ms_fuse.m
++++ b/dm/gfx/tests/t_ms_fuse.m
+@@ -77,6 +77,10 @@ static void update_ub(void) {   // an inline uniform update of 16 bytes in the p
+ }
+ static void tclear_tex(tex_t *t, float v) { p_clear_tex c = {.tex = t, .mask = 15, .c.f = {v, 0.25f, 0.5f, 1}}; c.r = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; emit(OP_CLEAR_TEX, &c, sizeof c); }
+ static void resolve(tex_t *s, tex_t *d) { p_copy_t2t c = {.src = s, .dst = d, .flags = DM_COPY_RESOLVE}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr; emit(OP_COPY_T2T, &c, sizeof c); }
++static void resolve_srgb(tex_t *s, tex_t *d) {   // DownsampleTextureView through sRGB views of both RGBA8 textures: the samples average as linear light
++    p_copy_t2t c = {.src = s, .dst = d, .flags = DM_COPY_RESOLVE, .has_sv = 1, .has_dv = 1}; c.sr = (NVNcopyRegion){0, 0, 0, TW, TH, 1}; c.dr = c.sr;
++    c.sv.set_format = c.dv.set_format = 1; c.sv.format = c.dv.format = NVN_FORMAT_RGBA8_SRGB; emit(OP_COPY_T2T, &c, sizeof c);
++}
+ static void update_handle(int tid) {   // an inline update of the TEXU handle word (bind_handle_ubo's slot): the draws after it read that texture
+     struct { uint64_t d, n; uint32_t v[4]; } u = {(uint64_t)(uintptr_t)(mem + 16384), 16, {(uint32_t)tid, 0, 0, 0}}; emit(OP_UPDATE_UB, &u, sizeof u);
+ }
+@@ -262,6 +266,8 @@ int main(void) { @autoreleasepool {
+     setenv("DM_NVN_MS_FUSE", "1", 1); g_msf_mode = -1; CHECK(msf_on() == 1, "DM_NVN_MS_FUSE=1 is on");
+     // ---- 1. many draws, then the resolve
+     fuse_case("1. one draw, an empty barrier and a scissor before the resolve", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 1); barrier(0); scissor(1); resolve(S0, D0); }, D0, NULL, 1, 0);
++    // The attachment's own format is not the views': the copy path resolves it (copy_t2t_view_fmt), as with the fusion off
++    fuse_case("1. a resolve through views of another format", ^{ set_rt(S0, NULL, NULL); clear(0); viewport(); bind(&program); tdraws(0, 16); resolve_srgb(S0, D0); }, D0, NULL, 0, MSF_W_FMT);
+     double cost[3] = {0}; const int ns[3] = {2, 16, 200};
+     g_mla_mode = 1;
+     for (int i = 0; i < 3; i++) {

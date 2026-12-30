@@ -4,7 +4,7 @@ import Foundation
 // MARK: - Pure logic (testable without UIKit / network)
 
 /// Validates, filters, and serializes `pso_user.tsv` into `prewarm-filtered-v2`
-/// (compatible with `nxnative/dm/ios/Sources/PrewarmUpload.swift` and `ibuilder-shaderbuild/src/prewarm_share.rs`).
+/// (compatible with `nxnative/dm/ios/Sources/PrewarmUpload.swift`).
 enum PrewarmShareLogic {
     static let formatVersion = "prewarm-filtered-v2"
     static let filteredHeader = "# prewarm-filtered-v2"

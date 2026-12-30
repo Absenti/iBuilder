@@ -43,6 +43,34 @@ pub trait Source: Send + Sync {
     }
 }
 
+/// Many small reads one after another (a name table): 64 KiB at a time are kept, so that memory does not follow the size of what holds them
+pub struct Window<'a> {
+    src: &'a dyn Source,
+    at: u64,
+    buf: Vec<u8>,
+}
+
+impl<'a> Window<'a> {
+    pub fn new(src: &'a dyn Source) -> Window<'a> {
+        Window {
+            src,
+            at: 0,
+            buf: Vec::new(),
+        }
+    }
+
+    /// `d[at:at+n]`, clamped to the data
+    pub fn get(&mut self, at: u64, n: usize) -> io::Result<&[u8]> {
+        let held = self.at + self.buf.len() as u64;
+        if at < self.at || at.saturating_add(n as u64) > held {
+            self.buf = self.src.read(at, n.max(64 << 10))?;
+            self.at = at;
+        }
+        let a = (at - self.at) as usize;
+        Ok(crate::bytes::sl(&self.buf, a, a.saturating_add(n)))
+    }
+}
+
 pub struct MemSource<'a>(pub &'a [u8]);
 
 impl Source for MemSource<'_> {
@@ -136,6 +164,15 @@ const SEARCH_CHUNK: usize = 1 << 20;
 /// Which of `needles` occur in the source, searched in chunks of 1 MiB (with the overlap a needle needs) so that a huge file costs no memory.
 /// Returns one flag per needle (it stops early once every needle was seen).
 pub fn contains_each(src: &dyn Source, needles: &[&[u8]]) -> io::Result<Vec<bool>> {
+    contains_each_if(src, needles, &mut |_, _| Ok(true))
+}
+
+/// [`contains_each`] where a place only counts when `ok(needle, offset)` says so: a signature of four bytes turns up by chance about once in 4 GiB of compressed or encrypted data
+pub fn contains_each_if(
+    src: &dyn Source,
+    needles: &[&[u8]],
+    ok: &mut dyn FnMut(usize, u64) -> io::Result<bool>,
+) -> io::Result<Vec<bool>> {
     const CHUNK: usize = SEARCH_CHUNK;
     let mut seen = vec![false; needles.len()];
     let maxn = needles.iter().map(|n| n.len()).max().unwrap_or(1);
@@ -156,8 +193,14 @@ pub fn contains_each(src: &dyn Source, needles: &[&[u8]]) -> io::Result<Vec<bool
         }
         let w = &buf[..got];
         for (i, f) in finders.iter().enumerate() {
-            if !seen[i] && f.find(w).is_some() {
-                seen[i] = true;
+            if seen[i] {
+                continue;
+            }
+            for p in f.find_iter(w) {
+                if ok(i, off + p as u64)? {
+                    seen[i] = true;
+                    break;
+                }
             }
         }
         if seen.iter().all(|&s| s) || got < want {
@@ -166,6 +209,21 @@ pub fn contains_each(src: &dyn Source, needles: &[&[u8]]) -> io::Result<Vec<bool
         off += CHUNK as u64;
     }
     Ok(seen)
+}
+
+/// Whether `needle` starts in `[from, to)`, in chunks of 1 MiB
+pub fn contains_between(src: &dyn Source, needle: &[u8], from: u64, to: u64) -> io::Result<bool> {
+    let finder = memchr::memmem::Finder::new(needle);
+    let mut off = from;
+    while off < to {
+        let step = (to - off).min(SEARCH_CHUNK as u64);
+        let w = src.read(off, step as usize + needle.len() - 1)?;
+        if finder.find(&w).is_some() {
+            return Ok(true);
+        }
+        off += step;
+    }
+    Ok(false)
 }
 
 /// `d.find(needle, from)` over a source, in chunks of 1 MiB with the overlap a needle needs

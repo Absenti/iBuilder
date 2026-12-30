@@ -26,29 +26,12 @@ pub struct Reader {
     pub tags: &'static [&'static str],
 }
 
-/// The reader families and their revisions. Bump a reader's `rev` when a change can alter what it finds; add a family with rev 1 (a library recorded without it is at 0).
-/// History: every family existed at SPLIT_REV 3 with rev 1, except: cpk and d3cpk (new: CRI CPK and Diablo III packages, cpk.rs), ea (new: EA's encrypted shader archives, nxnative
-/// cb6eb28b), falcom, mvgl, nxsd and unreal-pak (new in nxnative 930e9195, 131bd013 + 8cc63cc9, a63ca651, the Unreal paks of uepak.py), casc, cra, lspk, pdat and rpf6 (lspk.py, casc.py,
-/// cra.py with scan_blob's NARC branch, pdat_jobs, rpf6.py: those games ended with "unsupported container" before), smash-arc and trinity (new: smash_arc.rs, trinity.rs),
-/// phyre 2 (930e9195: whole GLSLC outputs in an RYHP container that holds no Phyre program),
-/// snowdrop 2 (e74c3fa7: each block of a bare zlib cache must decode to exactly 64 KB, the last one to the rest),
-/// unreal-pak 2 (IoStore containers: UE5 shader libraries and export bundles beside an inline pak; paks with an encrypted index, the AES key from main),
-/// frostbite and ttdat (new: `frostbite.py` 682fdd26, `ttdat.py` 9f834e41 + 5cd38d39). 9f834e41 also gave main's loose control sections two more rules (`raw_shaders`: a code copy built by
-/// address, a unique adjacent code area): the TT Games form. Its known game re-splits through ttdat (its DATs are in `uses`); generic stays at 1, so a library of a game without TT DATs whose
-/// main has such loose sections keeps its tables until it is split again for another reason (bumping generic would split every library again).
-/// nxnative 033793f0 sync: bahs, mtarc, nxcx, rage-wad, redengine, sharc, telltale, vbf (new); ipk 2 (version 5 archives), ue3 2 (zero padding after the last chunk), zip 2 (Star Fox's
-/// chained-LZ4 members, refused before). The zstd reader now decodes every frame of a file (6aaf73ba): a file of several frames was cut after the first; it has no family of its own, and a
-/// game whose RomFS has such a file is split again only through another reason.
-/// nxnative 34a7b06 sync (SPLIT_REV 4, so every library is split again anyway: the pair tables changed for every game): dbx, forge, nsgz, shadercache-nx, vfs2, zxnb (new);
-/// cpk 2 (Unity files in its entries), cra 2 (member bounds), ue3 3 (wide chunks, control-first records, shared buffers), unity 2 (the 2017.2 layout), unreal-pak 3 (v8 paks).
-/// nxnative 2b67b381 sync (SPLIT_REV 5: main's generic scan changed for every game, Tomodachi Life's 0x28-byte records in raw_shaders, and the pixel cover reads an NVN2 SPH at its own place):
-/// bethesda, bl, datnx, pak2, ppkg, renderdragon, spelunky, vc (new); apf 2 (the 2b67b381 entry checks); bahs 2 (agl's .sharcfb skipped, big-endian SARC), redengine 2 (REDengine 4's NVN2 caches, any `.cache`), ue3 4 (compact
-/// records without a control section), unity 3 (four more known trees, other renderers' compute variants left out, Unity 5.5 kernel names), unreal-pak 4 (UTF-16 directory markers, a
-/// directory without any supplies neither source, standalone GLSLC outputs).
-/// nxnative 4a226034 sync (SPLIT_REV 10: the target's NVN generation filters every game's shaders): ycd (new: Mina the Hollower's `.pak.yc`); forge 3 (block v2 u32 chunk sizes in v27 LZO
-/// forges), saber 2 (index entries with hash suffixes, `nx64_*.sdc`), trinity 3 (packs with no
-/// listed file skipped), ttdat 6 (duplicate CC4 hashes allowed unless a shader needs one), zip 6 (`nx64_*.sdc` members). generic stays at 1 (ROUL movie
-/// enhancement files, Retro RFRM walked by structure, NVN2 chunks): SPLIT_REV 10 covers them.
+/// The reader families and their revisions. Bump a reader's `rev` when a change can alter what it finds; add a family with rev 1 (a library recorded without it
+/// is at 0). The history of each is this file's git log and docs/SHADER-SPLIT-PORT-*.md.
+///
+/// Bumping `generic` splits every library again: a change of it waits for a bump of [`crate::split::SPLIT_REV`], or is left to the next one. So a library of a
+/// game without TT DATs whose main has loose control sections (9f834e41), or of a game whose RomFS has a zstd file of several frames (6aaf73ba), keeps its
+/// tables until it is split again for another reason.
 pub const READERS: &[Reader] = &[
     Reader {
         name: "apf",
@@ -161,6 +144,13 @@ pub const READERS: &[Reader] = &[
         claims: &[".drp", "#59530e7f"],
         tags: &[],
     },
+    // Koei Tecmo's GxArchivedFile (gdat.rs). No claim: a library made before this reader is found through `generic-late`
+    Reader {
+        name: "gdat",
+        rev: 1,
+        claims: &[],
+        tags: &["#GDAT@"],
+    },
     // EA's BIG4 / EASF / chunk containers / NXSHADER (easf.rs, nxnative cb6eb28b): BIG4, EASF, NXSH(ADER), chun(kzip/zstd/lzma/kref)
     Reader {
         name: "ea",
@@ -184,7 +174,7 @@ pub const READERS: &[Reader] = &[
     // FromSoftware Switch 2 DCX (DFLT/KRAK) + BND4 + CGSB shader bundles (ELDEN RING Tarnished Edition, 12809b7d)
     Reader {
         name: "fromsoft",
-        rev: 1,
+        rev: 2, // 2: its vertex shaders are padded for the pixel shaders they may be drawn with (`SINGLE_STAGE`)
         claims: &["#44435800"],
         tags: &["#CGSB@"],
     },
@@ -200,6 +190,15 @@ pub const READERS: &[Reader] = &[
         name: "generic",
         // stays at 1: 4a226034's ROUL movie enhancement files, Retro RFRM chunks walked by structure and their NVN2 chunks for an NVN2 target come with SPLIT_REV 10,
         // which splits every library again anyway (bumping generic would also mark every library without a record stale)
+        rev: 1,
+        claims: &[],
+        tags: &[],
+    },
+    // what a split left out without a word when a library was made (`left_out_before`): GDAT archives, sead's NVN1 primitive programs, one of the two NDSR packs of an NDVE file. A
+    // family of its own, because `generic` 2 would split every library again. The `-late` of its name has `split_verdict` ask the games that use `generic` (every one), and only
+    // those that hold such a file are split again
+    Reader {
+        name: "generic-late",
         rev: 1,
         claims: &[],
         tags: &[],
@@ -262,9 +261,17 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "ipk",
-        rev: 3, // 3: 9f59267e sync
+        rev: 4, // 4: directory-first UbiArt IPK v5 entries (dc860a5eb)
         claims: &["#50ec12ba"],
         tags: &[],
+    },
+    // Keen / Kaiko's KPKl and bKPK archives (keen_pak.rs, 99250a1a). Darksiders Warmastered Edition's is in `main`, which no record tells of: the packs its engine keeps beside it (`.oppc`)
+    // are what a library made before is known by
+    Reader {
+        name: "keen-pak",
+        rev: 1,
+        claims: &[".oppc"],
+        tags: &["#KPK@"],
     },
     // Kha / Kinc Haxe base64 shaders embedded in main (CrossCode, c0c465fa)
     Reader {
@@ -283,6 +290,14 @@ pub const READERS: &[Reader] = &[
         name: "kpka",
         rev: 2, // 2: 4th SDF layout (Kunitsu-Gami NVN2) and stage disambiguation (12809b7d)
         claims: &["#4b504b41"],
+        tags: &[],
+    },
+    // the RE Engine SDF layout `kpka` did not know before nxnative 76392a5e (Street Fighter 6): given to a library with a KPKA archive and no shader from an SDF file of several entries
+    // (`add_labels`). A family of its own, because `kpka` 3 would split every RE Engine game again
+    Reader {
+        name: "kpka-late",
+        rev: 1,
+        claims: &[],
         tags: &[],
     },
     // Team Ninja databin / patchbin tdpack streams (100a5f2)
@@ -311,6 +326,13 @@ pub const READERS: &[Reader] = &[
         rev: 1,
         claims: &[".pak"],
         tags: &["#BSHD#"],
+    },
+    // Metalhead's PhyreEngine archives (metaltech.rs, b51de5c6: Super Mega Baseball 3), no shader found before. The files hold a raw deflate stream, so nothing at their start tells them
+    Reader {
+        name: "metaltech",
+        rev: 1,
+        claims: &[".mt"],
+        tags: &[],
     },
     // MT Framework ARC v7 / v9 and SPK packages, headed or contiguous (c931e584)
     Reader {
@@ -381,8 +403,8 @@ pub const READERS: &[Reader] = &[
     },
     Reader {
         name: "phyre",
-        rev: 3, // 3: MGS4 VPAK\x03\x00\x01\x00 routed to phyre_shaders (100a5f2)
-        claims: &["#52594850", "#5650414b", ".phyre"],
+        rev: 4, // 4: length-prefixed stage records past +8 (Thumper cache/shaders.nx, f2b414c1d)
+        claims: &["#52594850", "#5650414b", "#52465820", ".phyre"], // RYHP, VPAK, Remedy's RFX (read since SPLIT_REV 10, which split every library again)
         tags: &["#PHYRE@"],
     },
     // Kylotonn's PPKG v2 packages: their .PFX effects (2b67b381)
@@ -516,11 +538,27 @@ pub const READERS: &[Reader] = &[
         claims: &[],
         tags: &[],
     },
+    // whole bundles under an XOR mask of 4 bytes (`unity::xor_mask`, 94a35a61: RichMan 10's 374 `.bytes` files), given beside `unity`: only a game that holds one is split again. A claim
+    // of their first bytes would also split the games whose unknown kinds were too many to write down
+    Reader {
+        name: "unity-late-xor",
+        rev: 1,
+        claims: &[],
+        tags: &[],
+    },
     Reader {
         name: "unreal-pak",
-        rev: 9, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d); 8: Gzip and Zstd IoStore blocks; 9: UE4-mesh sage_record frequency table (9f59267e)
+        rev: 10, // 5: Oodle / LZ5; 6: v5/v6 + compact v6, deleted entries, encrypted IoStore key_guid, Oodle {u64,u32} framing (100a5f2); 7: LSLG RT modules, LZ4 sage_record, .ini skip (12809b7d); 8: Gzip and Zstd IoStore blocks; 9: UE4-mesh sage_record frequency table (9f59267e); 10: Switch 2 LSLG records inline and as ray hit groups, ray shaders left out of the choice of that table, two more forms of RTCore metadata
         claims: &[".pak", ".ushaderbytecode", ".utoc", ".ucas"],
         tags: &["#UE"],
+    },
+    // the Unreal shader archives an add-on brings in its own paks and IoStore containers, not read until split.rs had its add-on pass: given for such a container in a DLC root
+    // (`classify_files`). A family of its own, because a new revision of `unreal-pak` splits every Unreal game again. The `-late` of its name has `split_verdict` ask the games that use `unreal-pak`
+    Reader {
+        name: "unreal-pak-late",
+        rev: 1,
+        claims: &[],
+        tags: &[],
     },
     // Virtuos VBF archives (vbf.py), refused before
     Reader {
@@ -563,11 +601,34 @@ pub const READERS: &[Reader] = &[
         claims: &["#504b0304", "#565a4950"],
         tags: &[],
     },
+    // XNB files behind their length and a zlib stream (Owlboy's effects, 98ef88f5). Not `zxnb` 3: Tribute Games' libraries stay as they are
+    Reader {
+        name: "xnz",
+        rev: 1,
+        claims: &[".xnz"],
+        tags: &[],
+    },
     // Yacht Club Games' YCD v8 packs (`.pak.yc`, Mina the Hollower; 4a226034)
     Reader {
         name: "ycd",
         rev: 1,
         claims: &["#59434400", ".yc"],
+        tags: &[],
+    },
+    // Saber's Switch 2 shader caches (`saber::is_switch2`, a868b5c0: SnowRunner), given beside `zip`: their names and their NVN2 records were not read. `saber` is at the same revision, as
+    // its Switch games read as before
+    Reader {
+        name: "zip-late-ounce",
+        rev: 1,
+        claims: &[],
+        tags: &[],
+    },
+    // ZIP archives with Oodle members (method 15, 734849b4: Kingdom Come: Deliverance), given beside `zip`. No library was ever made of such a game, as the split ended there: the name is for
+    // the next revision, and has a split that stopped there start its jobs again (`split::memo_version`)
+    Reader {
+        name: "zip-oodle",
+        rev: 1,
+        claims: &[],
         tags: &[],
     },
     // Tribute Games' raw-DEFLATE XNB (.zxnb) effects with MonoGame MGFX version 10 (3bcf8213, 551228c9)
@@ -605,15 +666,6 @@ pub fn revisions() -> String {
         .join(" ")
 }
 
-/// [`LEGACY`] in the same form
-pub fn legacy_revisions() -> String {
-    let m: BTreeMap<&str, u32> = LEGACY.iter().copied().collect();
-    m.iter()
-        .map(|(n, r)| format!("{n}={r}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// What one split needed: the reader families it used and the kinds of the files no reader recognised
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Record {
@@ -638,10 +690,26 @@ impl Record {
 
     /// the families whose tags this shader label carries
     pub fn add_label(&mut self, label: &str) {
+        if label.contains(crate::readers::TAG) {
+            return; // a reader installed over the air: it has its own row, and its labels may look like any other's
+        }
         for r in READERS {
             if r.tags.iter().any(|t| has_tag(label, t)) {
                 self.uses.insert(r.name.to_string());
             }
+        }
+    }
+
+    /// the families that only the labels of the whole library tell
+    pub fn add_labels<'a>(&mut self, labels: impl IntoIterator<Item = &'a str>) {
+        let mut several = false;
+        for l in labels {
+            self.add_label(l);
+            several |= sdf_of_several(l);
+        }
+        // No shader from a second SDF entry: the layout of the game's SDF files was not known. (Those of one entry could be read all the same: Kunitsu-Gami's layout reads them alike)
+        if self.uses.contains("kpka") && !several {
+            self.uses.insert("kpka-late".into());
         }
     }
 
@@ -684,6 +752,11 @@ impl Record {
     }
 }
 
+/// `<file>#SDF#var<i>` with i > 0: a shader of an RE Engine definition of several entries (jobs.rs)
+fn sdf_of_several(label: &str) -> bool {
+    label.rsplit_once("#SDF#var").is_some_and(|(_, i)| i != "0")
+}
+
 /// `#UE` must not match the Unreal Engine 3 reader's `#UE3@`
 fn has_tag(label: &str, tag: &str) -> bool {
     if tag != "#UE" {
@@ -724,7 +797,9 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
     let lower = rel.to_ascii_lowercase();
     let mut out: Vec<&'static str> = Vec::new();
     let h4 = h(0, 4);
-    if crate::easf::recognizes(h(0, 8)) {
+    if crate::gdat::is_gdat(h(0, 12)) {
+        out.push("gdat");
+    } else if crate::easf::recognizes(h(0, 8)) {
         out.push("ea");
     } else if h4 == crate::cpk::CPK_MAGIC && lower.ends_with(".cpk") {
         out.push("cpk");
@@ -778,6 +853,8 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("ktgl-databin");
     } else if crate::ktgl::is_ktgl_lnk(&head, &lower) {
         out.push("ktgl-lnk");
+    } else if crate::keen_pak::MAGICS.iter().any(|m| h4 == *m) {
+        out.push("keen-pak");
     } else if h4 == crate::nxsd::MAGIC {
         out.push("nxsd");
     } else if h4 == crate::nlg::NLG_MAGIC {
@@ -790,8 +867,14 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("dbx");
     } else if h4 == b"HSPK" {
         out.push("nsgz");
+    } else if lower.ends_with(".mt")
+        || (rel.ends_with(".mt.index") && crate::metaltech::index_of(src).is_some())
+    {
+        out.push("metaltech");
     } else if lower.ends_with(".zxnb") {
         out.push("zxnb");
+    } else if lower.ends_with(".xnz") {
+        out.push("xnz");
     } else if lower.ends_with(".nx")
         && crate::archive::shadercache_nx_framing_by(len, &mut |o, n| {
             src.read(o, n).unwrap_or_default()
@@ -815,7 +898,7 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         || (lower.ends_with(".archive") && h(0, 8) == b"RDAR\x0c\0\0\0")
         || (lower.ends_with(".bundle") && h(0, 8) == b"POTATO70")
         || (lower.ends_with(".cache") && matches!(h4, b"CC3W" | b"CS3W"))
-        || (lower.ends_with(".w3speech") && h4 == b"CSPW")
+        || (lower.ends_with(".w3speech") && matches!(h4, b"CPSW" | b"CSPW"))
     {
         out.push("redengine");
     } else if h(0, 8) == crate::bethesda::BSA105 {
@@ -886,9 +969,21 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         out.push("phyre"); // Unravel TWO's KIT shards hold Phyre effects
     } else if h4 == b"PK\x03\x04" || h4 == b"VZIP" {
         out.push("zip");
+        let entries = crate::jobs::zip_entries(src).unwrap_or_default();
+        if entries.iter().any(|e| crate::saber::is_switch2(&e.name)) {
+            out.push("zip-late-ounce");
+        }
+        if entries
+            .iter()
+            .any(|e| e.method == crate::jobs::OODLE_METHOD)
+        {
+            out.push("zip-oodle");
+        }
     } else if h4 == b"RYHP"
         || h(0, 8) == b"VPAK\x03\x00\x01\x00"
+        || h(0, 8) == b"RFX \x09\x00\x00\x00"
         || h(8, 12) == crate::ctl::GFX_MAGIC.as_slice()
+        || crate::scan::length_prefixed_code_src(src)
     {
         out.push("phyre");
     } else if head.windows(8).any(|w| w == b"UnityFS\0")
@@ -898,6 +993,9 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
         if crate::unity_bundle::left_out_before(rel, src) {
             out.push("unity-late");
         }
+    } else if crate::unity::xor_mask(h(0, 128), len).is_some() {
+        out.push("unity");
+        out.push("unity-late-xor");
     } else if h4 == [0, 0, 0, 0]
         && len >= 8 + 0x50
         && matches!(crate::falcom::falcom_pkg(src), Ok(Some(_)))
@@ -918,6 +1016,15 @@ pub fn classify_source(rel: &str, src: &dyn Source) -> Result<Vec<&'static str>,
     }
 }
 
+/// Does this file start like one that an earlier split left shaders out of without a word: a GDAT archive, sead's NVN1 primitive programs, an NDVE file with a first NDSR pack
+/// (only the second one's length was read)
+fn left_out_before(src: &dyn Source) -> bool {
+    let head = src.read(0, 0x58).unwrap_or_default();
+    crate::gdat::is_gdat(&head)
+        || crate::nvn::sead_prim_nvn1_head(&head)
+        || (head.starts_with(b"NDVE") && crate::bytes::u32le(&head, 8).is_ok_and(|n| n != 0))
+}
+
 /// [`classify_source`] of every file, into a record (an unreadable file counts as an unknown kind `<ext>#`). The reads are spread over a few threads: a RomFS image of 186,583
 /// files (Ocarina of Time, 26 GB) costs one random read each, about 11 s on one thread on an M1 Pro
 pub fn classify_files(files: &[FileRef]) -> Record {
@@ -925,13 +1032,24 @@ pub fn classify_files(files: &[FileRef]) -> Record {
         let mut r = Record::default();
         for f in files {
             match f.loc.open() {
-                Ok(src) => match classify_source(&f.rel, &src) {
-                    Ok(fams) => r.uses.extend(fams.into_iter().map(String::from)),
-                    Err((e, m)) => {
-                        r.uses.insert("generic".into());
-                        r.add_unknown(&e, &m);
+                Ok(src) => {
+                    if left_out_before(&src) {
+                        r.uses.insert("generic-late".into());
                     }
-                },
+                    match classify_source(&f.rel, &src) {
+                        Ok(fams) => {
+                            // root 0 is the game's own (a later version's root, in a split that has one, only adds a name a verdict asks about)
+                            if f.root > 0 && fams.contains(&"unreal-pak") {
+                                r.uses.insert("unreal-pak-late".into());
+                            }
+                            r.uses.extend(fams.into_iter().map(String::from));
+                        }
+                        Err((e, m)) => {
+                            r.uses.insert("generic".into());
+                            r.add_unknown(&e, &m);
+                        }
+                    }
+                }
                 Err(_) => r.add_unknown(&ext_of(&f.rel), ""),
             }
         }
@@ -977,15 +1095,10 @@ pub fn probe(romfs: &Path, dlc: &[&Path], shader_map: Option<&Path>) -> Result<R
     }
     let mut r = classify_files(&files);
     r.uses.insert("generic".into()); // main is always scanned by the generic readers
-    if let Some(m) = shader_map
-        && let Ok(text) = std::fs::read_to_string(m)
-    {
-        for line in text.lines() {
-            if let Some(label) = line.splitn(5, '\t').nth(4) {
-                r.add_label(label);
-            }
-        }
-    }
+    let text = shader_map
+        .and_then(|m| std::fs::read_to_string(m).ok())
+        .unwrap_or_default();
+    r.add_labels(text.lines().filter_map(|l| l.splitn(5, '\t').nth(4)));
     Ok(r)
 }
 
@@ -1016,7 +1129,7 @@ mod tests {
         r.add_unknown("", "00000000");
         assert_eq!(r.unknown_text(), "#00000000 .bin#*");
         assert!(r.text().starts_with(
-            "revs\tapf=2 bahs=3 bethesda=2 bl=1 bpak=1 casc=1 codecs=1 cpck=1 cpk=2 cra=3 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=2 ea=3 falcom=1 forge=3 fromsoft=1 frostbite=3 generic=1 glslcobj=1 godot-pck=1 halley=1 hbh1=1 hvp=1 idcl=1 idtech-res=1 iga=1 ipk=3 kha=1 kit=1 kpka=2 ktgl-databin=1 ktgl-lnk=1 liquid=1 lspk=1 mtarc=1 mvgl=2 nlg=2 nndxdhsc=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=2 pdat=1 phyre=3 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 rpkg=2 saber=2 shadercache-nx=1 sharc=1 smash-arc=2 snowdrop=4 spelunky=1 telltale=1 tiger=1 trinity=3 ttdat=6 ue3=6 unity=4 unity-late=1 unreal-pak=9 vbf=1 vc=2 vfs2=1 vfs3=1 vfs3-early=2 ycd=1 zip=6 zxnb=2"
+            "revs\tapf=2 bahs=3 bethesda=2 bl=1 bpak=1 casc=1 codecs=1 cpck=1 cpk=2 cra=3 d3cpk=1 datnx=2 dbx=1 diesel=1 drp=2 ea=3 falcom=1 forge=3 fromsoft=2 frostbite=3 gdat=1 generic=1 generic-late=1 glslcobj=1 godot-pck=1 halley=1 hbh1=1 hvp=1 idcl=1 idtech-res=1 iga=1 ipk=4 keen-pak=1 kha=1 kit=1 kpka=2 kpka-late=1 ktgl-databin=1 ktgl-lnk=1 liquid=1 lspk=1 metaltech=1 mtarc=1 mvgl=2 nlg=2 nndxdhsc=1 nsgz=1 nxcx=1 nxsd=1 pak2=2 parc=2 pdat=1 phyre=4 ppkg=1 rage-wad=1 redengine=3 renderdragon=1 rpf6=2 rpkg=2 saber=2 shadercache-nx=1 sharc=1 smash-arc=2 snowdrop=4 spelunky=1 telltale=1 tiger=1 trinity=3 ttdat=6 ue3=6 unity=4 unity-late=1 unity-late-xor=1 unreal-pak=10 unreal-pak-late=1 vbf=1 vc=2 vfs2=1 vfs3=1 vfs3-early=2 xnz=1 ycd=1 zip=6 zip-late-ounce=1 zip-oodle=1 zxnb=2"
         ));
         let mut r2 = Record::default();
         r2.add_label("/c.fxcb#CPCKdeadbeef");

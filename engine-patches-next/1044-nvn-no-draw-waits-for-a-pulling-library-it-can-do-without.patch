@@ -1,0 +1,363 @@
+# 1044-nvn-no-draw-waits-for-a-pulling-library-it-can-do-without
+#
+# Ours. Tears of the Kingdom, The Witcher 3 and SnowRunner stop for seconds at their first start on this Mac; the log of an iPhone has the same signature in another game.
+#
+# Defect. The prediction (pso_predict_rest_) hands each proposed key's base lookup to a worker, but made the pulling descriptor it may need first, on the submit thread: pso_desc_pull loads the shader's
+# pulling library (<key>_bp). In an app that converts the game's shaders itself these are all Metal text (Tears of the Kingdom: 14,006 of 14,006), so each was a compile of 0.06-2 s the game's frame
+# waited for, one after the other. This Mac, Metal's cache empty: 17.0 to 17.8 of the 17.7 to 19.1 s the submit thread spent on pipelines, 108 to 115 libraries. In most lookups (154 to 162 of 173 to
+# 192) the key's own base was found and the library had been compiled for nothing; no draw was ever drawn with a stand-in in those runs (The Witcher 3 drew 136). The iPhone18,3's log: 19.3
+# of 20.2 s in the prediction. A draw's own miss did the same (hybrid_get), and one lock was held around the compile, so a draw also waited for the library of another shader.
+#
+# Change.
+#   - The prediction: the pulling descriptor is made by the worker (pso_bg_look), only when the key's own base is not found. If the library is not there, it is asked for (pull_ask) and the key's own
+#     build is admitted at once.
+#   - A draw (hybrid_get): the library is loaded by a worker. The draw gives it 5 ms, once a shader, out of the frame's budget (a load Metal's cache serves takes 1-4 ms), then goes on without a stand-in,
+#     as it does when the pair's pulling base is not made yet, and looks again at its next miss. pull_soon normalizes its timespec and dm_gfx_teardown resets g_nw_frame / g_nw_spent for frame 0.
+#   - The prefetch of the rest of a submission, in the loop the submit thread waits for (DM_PSO_NOWAIT=0, which the app sets for a game whose list has at most 10,000 lines), loads no pulling library any
+#     more and asks for none: four in five would be for nothing, in the queue of the builds asked for by draws that have a stand-in (pp_bg_queue).
+#   - Each shader has its state (not asked, asked, asked and waited for, ready, not usable) under g_pull_mu, which no load holds. Who cannot do without the library loads it itself as before (pull_fn: a
+#     layout Metal cannot fetch, pull_pso; a wide line; the prewarm). If a worker is at it already, a text is compiled once: host/0007 joins the two and lends the compile the draw's priority.
+# What is drawn does not change; when a stand-in or a pipeline comes may. No new variable, no new export.
+#
+# Not covered. The shadow-input libraries (<key>_bv) that stayed text are still compiled where they are needed (one a session in Tears of the Kingdom, 0.4 s). Two places still load every pulling library
+# ahead, on worker threads: mtl_prog_prefetch, and host/0007's part of the submission's prefetch under DM_PSO_NOWAIT=1. The submit thread does not wait for them, but they are most of what is compiled.
+#
+# The host series applies on top as before; it applies after 1042, with or without 1043.
+#
+# Tests: t_pull_ask (new, real Metal 4 compiles): 41 checks; against the engine before 1044, 6 of 13 fail; before the teardown budget reset fix, 1 fails. Measured on The Witcher 3 and Tears of the Kingdom.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 9d325d5..8eae82b 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -20596,30 +20596,62 @@ static void vconv_elem(int f, const uint8_t *p, float o[4]) {
+ }
+ // The pulling entry point (in <key>_bp, dmsh_pull.py, under the name the reflection's "pull" gives it: pentry, today the shader's own, main0 or main0_z), loaded on first need; a
+ // failure is final for the shader (its draws keep waiting for their pipelines as before)
+-static os_unfair_lock g_pull_lock = OS_UNFAIR_LOCK_INIT;
+-// Loads the pulling entry into vs (pfn_state 1, or 2 when it is not usable). pull_fn holds g_pull_lock around it; shader_prefetch_rest calls it on a shader no other thread has yet
++// engine-patches-next/1044: vs->pfn_state, pfn and wlfn are read and written under g_pull_mu, which no load holds: that library may be Metal text to compile (0.06-2 s; an app that converts the game's
++// shaders itself has every one of them as text), and one lock around the compile made a draw wait for the library of another shader. PULL_ASKED: a worker was asked to load it (pull_ask); PULL_LATE:
++// and a draw has already given it g_pull_wait_us; PULL_BAD: not usable, for good
++enum { PULL_NONE = 0, PULL_READY = 1, PULL_BAD = 2, PULL_ASKED = 3, PULL_LATE = 4 };
++static pthread_mutex_t g_pull_mu = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_pull_cv = PTHREAD_COND_INITIALIZER;
++// Loads the pulling entry of vs on this thread and publishes it. Two threads may load the same one: a draw that must have it (pull_fn) does not wait for a worker that is at it, whose priority may be
++// lower. A library file is then read twice; a text is compiled once, host/0007 joining the two and lending the compile the draw's priority. The first result stays
+ static void pull_load(NvShader *vs) {
+     {
+-        vs->pfn_state = 2;
+         size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bp.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
+         NSString *name = vs->pentry ?: vs->ventry;
+         NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
+         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
+         if (f && vs->rf.nb && [f newArgumentEncoderWithBufferIndex:vs->rf.abi].encodedLength != vs->arg_len) { why = "its argument buffer differs from the base library's"; f = nil; }
+-        if (f) { vs->pfn = f; vs->pfn_state = 1;
+-            NSString *wn = vs->wlentry ?: [NSString stringWithFormat:@"%@_wl", vs->ventry];
+-            vs->wlfn = fn_load(lib, wn, &e); }
+-        else { static _Atomic int n; if (n++ < 8) MLOG("[RED] pulling library of %s not usable (%s%s%s): its draws wait for their pipelines", vs->key, why, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }
++        id<MTLFunction> wl = f ? fn_load(lib, vs->wlentry ?: [NSString stringWithFormat:@"%@_wl", vs->ventry], &e) : nil;
++        pthread_mutex_lock(&g_pull_mu); int first = vs->pfn_state != PULL_READY && vs->pfn_state != PULL_BAD;
++        if (first) { vs->pfn = f; vs->wlfn = wl; vs->pfn_state = f ? PULL_READY : PULL_BAD; pthread_cond_broadcast(&g_pull_cv); }
++        pthread_mutex_unlock(&g_pull_mu);
++        if (!f && first) { static _Atomic int n; if (n++ < 8) MLOG("[RED] pulling library of %s not usable (%s%s%s): its draws wait for their pipelines", vs->key, why, e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }
+     }
+ }
+-static id<MTLFunction> pull_fn(NvShader *vs) {
++static int pull_state(NvShader *vs, id<MTLFunction> __strong *f) {
++    pthread_mutex_lock(&g_pull_mu); int st = vs->pfn_state; if (f) *f = st == PULL_READY ? vs->pfn : nil; pthread_mutex_unlock(&g_pull_mu); return st;
++}
++static id<MTLFunction> pull_fn(NvShader *vs) {   // for who cannot do without it (pull_pso, a wide line, the prewarm): loaded here unless it is there
+     if (!vs->has_pull || vs->layer_out) return nil;
+-    os_unfair_lock_lock(&g_pull_lock);
+-    if (!vs->pfn_state) pull_load(vs);
+-    id<MTLFunction> f = vs->pfn_state == 1 ? vs->pfn : nil;
+-    os_unfair_lock_unlock(&g_pull_lock);
++    id<MTLFunction> f = nil; int st = pull_state(vs, &f);
++    if (st != PULL_READY && st != PULL_BAD) { pull_load(vs); (void)pull_state(vs, &f); }
+     return f;
+ }
++static dispatch_queue_t pp_queue(int lib); static uint64_t nw_left_ns(void); static void nw_spend_ns(uint64_t ns);
++static int g_pso_pred;
++#define PULL_WAIT_US 5000   // what a draw gives a library that is a file, or that Metal's cache holds: such a load takes 1-4 ms
++static int g_pull_wait_us = PULL_WAIT_US;   // tests may adjust
++// 1044: for a stand-in, which a draw can do without: whether vs's pulling entry is settled (there, or not usable). When not, a worker is asked for it, once, and nobody waits. Any thread.
++// draw: a draw misses its pipeline now (the prefetch's queues: user-initiated on iOS), else it is a prediction's lookup
++static int pull_ask(NvShader *vs, int draw) {
++    if (!vs->has_pull || vs->layer_out) return 1;
++    pthread_mutex_lock(&g_pull_mu); int st = vs->pfn_state; if (st == PULL_NONE) vs->pfn_state = PULL_ASKED; pthread_mutex_unlock(&g_pull_mu);
++    if (st == PULL_NONE) bg_async(pp_queue(draw), ^{ pull_load(vs); });   // the block keeps vs
++    return st == PULL_READY || st == PULL_BAD;
++}
++// The same for the draw itself (submit thread), which gives a load g_pull_wait_us, once a shader, out of the frame's budget (DM_PSO_NOWAIT_MS). Past it the draw has no stand-in, as when the pair's
++// pulling base is not made yet, and looks again at its next miss
++static int pull_soon(NvShader *vs) {
++    if (pull_ask(vs, 1)) return 1;
++    uint64_t t0 = bp_now(), until = t0 + MIN(nw_left_ns(), (uint64_t)g_pull_wait_us * NSEC_PER_USEC);
++    pthread_mutex_lock(&g_pull_mu);
++    for (uint64_t now; vs->pfn_state == PULL_ASKED; ) {
++        if ((now = bp_now()) >= until) { vs->pfn_state = PULL_LATE; break; }
++        uint64_t rem = until - now;
++        struct timespec rel = {(time_t)(rem / NSEC_PER_SEC), (long)(rem % NSEC_PER_SEC)}; pthread_cond_timedwait_relative_np(&g_pull_cv, &g_pull_mu, &rel);
++    }
++    int st = vs->pfn_state; pthread_mutex_unlock(&g_pull_mu); nw_spend_ns(bp_now() - t0);
++    return st == PULL_READY || st == PULL_BAD;
++}
+ static inline int vin_fmt(const pso_key *k, int a) { return a >= 32 ? 0 : k ? pso_key_attr(k, a).fmt : a < S.nattr ? S.attr[a].fmt : 0; }   // as pso_key_fill fills the key
+ enum { VIN_SHADOW = 1, VIN_NATIVE_I2F = 2 };   // shared descriptor / draw routing; 0 keeps all CPU fallbacks for special entry points
+ // The component type input v takes its attribute as: the class of the attribute's format when a shadow of that class exists (on), else the declared type
+@@ -24770,6 +24802,7 @@ static void hy_base_kick(MTLRenderPipelineDescriptor *d, uint64_t off) {
+ static id<MTLRenderPipelineState> hybrid_get(const pso_key *k, NvShader *vs, NvShader *fs) {
+     __unsafe_unretained id<MTLRenderPipelineState> h = (__bridge id<MTLRenderPipelineState>)pso_gen_get(&g_pso_hy, &g_pso_hy_evict, &g_pso_hy_warm, k);
+     if (h) return h;
++    if (vs->has_pull && !k->bias_clamp && !(g_pso_pred ? pull_ask(vs, 0) : pull_soon(vs))) { g_hy_none++; return nil; }   // 1044
+     MTLRenderPipelineDescriptor *d = vs->has_pull ? pso_desc_pull(k, vs, fs) : nil;
+     if (!d) return nil;
+     NSError *e = nil; uint64_t off = (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB);   // pair archive specialization (pre_fn, pso_offline.py): dynamic dm_bz_fc/dm_rop_fc serves every blend/ROP state of the pair; dm_sparse_off and dm_sb_fits true for the common fast path
+@@ -32970,7 +33003,7 @@ static int state_op(uint32_t op, const void *a) {
+ // The shader libraries of the programs bound in the rest of the submission, loaded in parallel before the prediction walks it. The first submission in a new area binds a few
+ // hundred shaders the run has not loaded yet, and loading them one by one on the submit thread (library, functions, argument encoder, reflection) took about 1 s of the frame that
+ // entered Zora's Domain on a cold start (Breath of the Wild, M2 Max: 220 libraries). shader_load runs on the warm-up thread as well, so it may run off the submit thread; the results
+-// enter the cache here, on the submit thread, as shader_get enters them. With hybrid pipelines a vertex shader's pulling entry is loaded with it. Called by the first pipeline miss of
++// enter the cache here, on the submit thread, as shader_get enters them. Called by the first pipeline miss of
+ // a submission (pso_predict_rest), so a run whose shaders are all loaded never walks the commands for it
+ static os_unfair_lock g_pf_lock = OS_UNFAIR_LOCK_INIT;
+ static uint64_t g_pf_n, g_pf_ns;
+@@ -33004,7 +33037,7 @@ static void shader_prefetch_rest(void) {
+     NSMutableArray *res = [NSMutableArray arrayWithCapacity:n]; for (NSUInteger i = 0; i < n; i++) [res addObject:NSNull.null];
+     dispatch_apply(n, DISPATCH_APPLY_AUTO, ^(size_t i) { @autoreleasepool {
+         NvShader *o = shader_load_z(keys[i], stages[i].intValue, 0, depths[i].intValue, gen);
+-        if (o && hy && o->stage == 0 && o->has_pull && !o->layer_out) pull_load(o);
++        (void)hy;   // 1044: its pulling library is not loaded here, where the submit thread waits: the lookup that finds no base asks for it, or the draw (pull_ask)
+         os_unfair_lock_lock(&g_pf_lock); if (o) res[i] = o; os_unfair_lock_unlock(&g_pf_lock);
+     } });
+     unsigned got = 0;
+@@ -33054,12 +33087,15 @@ static dispatch_queue_t bgl_queue(void) {
+         for (int i = 0; i < n; i++) q[i] = dispatch_queue_create("dm.nvn.pso-look", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0)); });
+     return q[atomic_fetch_add(&rr, 1) % (unsigned)n];
+ }
+-static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, MTLRenderPipelineDescriptor *pull, uint64_t off, uint64_t pull_off, int spec, PsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
++// vs, fs: the shaders of k, vs nil without a pulling entry. 1044: the pulling descriptor is made here, and only when the key's own base is not found: made before the lookup, it had the submit thread load the
++// library of every proposed key, most of them for nothing
++static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, NvShader *vs, NvShader *fs, uint64_t off, uint64_t pull_off, int spec, PsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
+     pso_key kc = *k; g_bgl_n++;
+     bg_async(bgl_queue(), ^{ @autoreleasepool {   // in bg_group: a lookup still running when dm_gfx_teardown clears the tables crashed the app
+         uint64_t t0 = bp_now(); NSError *e = nil;
+         id<MTLRenderPipelineState> ps = pso_build_ex(full, off, &e, 0);
+-        if (!ps && pull) { ps = pso_build_ex(pull, pull_off, &e, 0); if (!ps) hy_base_kick(pull, pull_off); }
++        MTLRenderPipelineDescriptor *pull = !ps && vs && pull_ask(vs, 0) ? pso_desc_pull(&kc, vs, fs) : nil;
++        if (pull) { ps = pso_build_ex(pull, pull_off, &e, 0); if (!ps) hy_base_kick(pull, pull_off); }
+         if (ps) g_bgl_found++;
+         else if (pso_pend_kick_d(&kc, full, spec, budget)) g_pp_admit++;   // a draw met at once is admitted whatever runs, a guess within the budget
+         g_bgl_ns += bp_now() - t0; g_bgl_done++;
+@@ -33165,7 +33201,7 @@ static void pso_predict_rest_(void) {
+             if (hm_get_id(&g_pp_looked, &bk)) continue;   // its base is being looked up, or was: found it is made by now, missing its build was admitted or its draw waits
+             hm_put_id(&g_pp_looked, &bk, NSNull.null);
+             if (i >= na) qb_looked++;
+-            pso_bg_look(qk, d, qv->has_pull ? pso_desc_pull(qk, qv, qf) : nil, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_checked ? 0u : FN_OFF_SB), i < na ? 2 : 1, budget);
++            pso_bg_look(qk, d, qv->has_pull && !qk->bias_clamp ? qv : nil, qf, pso_off(qk, qf, 0), (qk->border ? 0u : FN_OFF_BORDER) | (qk->sparse ? 0u : FN_OFF_SPARSE) | (qk->sb_checked ? 0u : FN_OFF_SB), i < na ? 2 : 1, budget);
+             continue;
+         }
+         if (hy && hybrid_get(qk, qv, qf) != nil) continue;   // a whole pipeline (no base to look up): its stand-in, as before
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+index ef7be85..8bff6d6 100644
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -789,6 +789,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     pthread_mutex_lock(&g_nw_mu); [g_nw removeAllObjects]; pthread_mutex_unlock(&g_nw_mu);   // DM_PSO_NOWAIT's unclaimed builds (keys hold this game's NvShader pointers); its builds ran on bg_group, waited for above
+     g_nw_error = nil;   // 1042: do not leak an unclaimed failure into the next session
+     atomic_store_explicit(&g_nw_budget_milli, -1, memory_order_release);
++    g_nw_frame = UINT64_MAX; g_nw_spent = 0;   // 1044: frame 0 of the next session starts with a full budget
+     atomic_store_explicit(&g_present_sharp_milli, -1, memory_order_release);
+     atomic_store_explicit(&g_present_aa, -1, memory_order_release);
+     atomic_store_explicit(&g_present_color, -1, memory_order_release);
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index 0739a5b..16ef94e 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -927,6 +927,10 @@ $(OBJ_DIR)/t/t_pull.m.o: ../tools/dmsh_pull.metal
+ t_pull: $(OBJ_DIR)/t/t_pull.m.o $(MTL_T_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_pull: RUN_ENV = MTL_DEBUG_LAYER=1
++# engine-patches-next/1044: no draw and no prediction waits for a pulling library it can do without
++t_pull_ask: t_pull_ask.m $(MTL_T_DEP)
++	clang $(CFLAGS) -fobjc-arc -o $@ t_pull_ask.m $(MTL_T_SRC) $(FW)
++check_t_pull_ask: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_pull_inv: t_pull_inv.m ../tools/dmsh_pull.py ../tools/dmsh_pull.metal
+ 	clang -O1 -g -Wall -fobjc-arc -o $@ t_pull_inv.m -framework Metal -framework Foundation
+ check_t_pull_inv: RUN_ENV = MTL_DEBUG_LAYER=1
+diff --git a/dm/gfx/tests/t_pull_ask.m b/dm/gfx/tests/t_pull_ask.m
+new file mode 100644
+index 0000000..1f96471
+--- /dev/null
++++ b/dm/gfx/tests/t_pull_ask.m
+@@ -0,0 +1,170 @@
++// No draw and no prediction waits for a pulling library that may be left out (engine-patches-next/1044). An app that converts the game's shaders itself has every <key>_bp as Metal text, which takes 0.06-2 s
++// to compile, and the prediction loaded those of the whole submission on the submit thread (Tears of the Kingdom's first start: 17 of the 18 s its frames waited for pipelines). Real Metal 4 compiles of
++// synthetic shaders; a device in front of Metal counts the loads of the pulling libraries and holds them. What it shows:
++//  1 a prediction returns while the library is held, loads none on the submit thread, and hands the key's own build over at once;
++//  2 a key whose own base is found: its pulling library is not loaded at all;
++//  3 a draw whose own pulling library is there takes its stand-in while a worker compiles another shader's;
++//  4 a draw whose library is held goes on without a stand-in, after g_pull_wait_us once, then at once; it takes the stand-in when the library has come. A load that takes no time is waited for;
++//  5 a draw that must have the pulling pipeline (pull_pso) gets it while a worker holds the same library, and the first of the two results stays;
++//  6 a shader let go while its library is loaded lives until the load is over; a library that does not load is asked for once; the teardown during a load starts none of those in line.
++//  7 the prefetch of the programs a submission binds, which the submit thread waits for, loads their libraries and no pulling library;
++// With the host-level patches (HOST_SRC_TEARDOWN) the libraries are Metal source. Against the engine before 1044 (no PULL_WAIT_US) the parts it can run fail
++#include "../nvn/nvn_mtl.m"
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++static int checks, failed;
++#define EXPECT(name, want, got) do { long long w_ = (long long)(want), g_ = (long long)(got); checks++; if (w_ != g_) { printf("FAIL %s: expected %lld, got %lld (line %d)\n", name, w_, g_, __LINE__); failed++; } } while (0)
++#define EXPECT_TRUE(name, cond) EXPECT(name, 1, (cond) ? 1 : 0)
++static int until(int (^cond)(void), double seconds) { uint64_t t0 = bp_now(); while (!cond()) { if (bp_now() - t0 > seconds * 1e9) return 0; usleep(500); } return 1; }
++static double ms_of(void (^b)(void)) { uint64_t t0 = bp_now(); b(); return (bp_now() - t0) / 1e6; }
++
++@interface Gate : NSObject { @public id<MTLDevice> d; _Atomic int on, hold, loads, mine, in; } @end   // mine: loads on the submit thread (this test's main thread); held for 1.5 s at most, so an engine that waits fails and does not hang
++@implementation Gate
++- (id)forwardingTargetForSelector:(SEL)s { return d; }
++- (BOOL)respondsToSelector:(SEL)s { return [(id)d respondsToSelector:s]; }
++- (void)load {   // hold 1: every load is held until hold changes; 2: the first one alone
++    if (!atomic_load(&on)) return;
++    int n = atomic_fetch_add(&loads, 1), h = atomic_load(&hold); if (pthread_main_np()) atomic_fetch_add(&mine, 1);
++    if (h == 2 && n) return;
++    atomic_fetch_add(&in, 1); for (uint64_t t0 = bp_now(); h && atomic_load(&hold) == h && bp_now() - t0 < 1500000000ull; ) usleep(500);
++    atomic_fetch_sub(&in, 1);
++}
++- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)e { [self load]; return [d newLibraryWithData:data error:e]; }
++- (id<MTLLibrary>)newLibraryWithSource:(NSString *)t options:(MTLCompileOptions *)o error:(NSError **)e { [self load]; return [d newLibraryWithSource:t options:o error:e]; }
++@end
++static Gate *g;
++static void gate(int hold) { atomic_store(&g->loads, 0); atomic_store(&g->mine, 0); atomic_store(&g->on, 1); atomic_store(&g->hold, hold); }
++static NSString *g_dir, *g_salt;
++static NSString *text(int i, int pull) { return [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nvertex float4 %s(uint n[[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[n]%s,%d.0/%@.0,1); }\n%s",
++    pull ? "vp" : "v", pull ? ".yx" : "", i + 1, g_salt, pull ? "" : "fragment float4 f() { return float4(1,0,0,1); }\n"]; }
++static int metallib(NSString *m) {   // the text m as a library file beside it, in its place
++    NSTask *t = [NSTask new]; t.executableURL = [NSURL fileURLWithPath:@"/usr/bin/xcrun"]; t.arguments = @[@"-sdk", @"macosx", @"metal", m, @"-o", [m stringByAppendingString:@"lib"]];
++    if (![t launchAndReturnError:nil]) return 0; [t waitUntilExit]; [NSFileManager.defaultManager removeItemAtPath:m error:nil]; return !t.terminationStatus;
++}
++static int fixture(NSString *key, int i) {   // the pulling library of shader i, as a file
++    NSString *m = [g_dir stringByAppendingFormat:@"/%@_bp.metal", key]; [text(i, 1) writeToFile:m atomically:YES encoding:NSUTF8StringEncoding error:nil];
++#ifdef HOST_SRC_TEARDOWN
++    return 1;
++#else
++    return metallib(m);
++#endif
++}
++static NSString *key16(int i) { return [NSString stringWithFormat:@"%016x", 0xc0000000u + (unsigned)i]; }
++static prog_t *bound(int i) {   // a program of one vertex shader as the game sets it, its library, reflection and pulling library in files
++    prog_t *p = calloc(1, sizeof *p); p->magic = MAGIC('P', 'R', 'O', 'G'); p->nstage = 1; p->serial = nvn_new_serial(); uint8_t *c = calloc(1, 0x100), *code = calloc(1, 256), md[8]; uint32_t magic = 0x98761234u, ver = 0xc9u, len = 128;
++    memcpy(c, &magic, 4); memcpy(c + 4, &ver, 4); memcpy(c + 0x44, &len, 4); code[0] = (uint8_t)i; code[2] = 0x5a; p->sd[0].control = c; p->sd[0].data = (uint64_t)(uintptr_t)code; if (!prog_key(p, 0, md)) abort();
++    NSString *k = @""; for (int j = 0; j < 8; j++) k = [k stringByAppendingFormat:@"%02x", md[j]]; NSString *m = [g_dir stringByAppendingFormat:@"/%@_b.metal", k]; [text(i, 0) writeToFile:m atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    [[NSString stringWithFormat:@"{\"chain\": \"%s\", \"route\": \"B\", \"entry\": \"v\", \"entry_z\": \"v\", \"bindings\": [], \"vertex_inputs\": [], \"pull\": {\"entry\": \"vp\", \"entry_z\": \"vp\"}}", DMSH_CHAIN]
++        writeToFile:[g_dir stringByAppendingFormat:@"/%@_b.json", k] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    if (!metallib(m) || !fixture(k, i)) abort(); NSMutableDictionary *map = [NSMutableDictionary dictionaryWithDictionary:g_shmap ?: @{}]; map[k] = @"vertex"; g_shmap = map; return p;
++}
++static NSMutableArray<NvProg *> *g_kept;   // pipelines are kept by their shaders' addresses: none is given to another
++static NvProg *program_(int i) {
++    NSError *e = nil; id<MTLLibrary> lib = [g->d newLibraryWithSource:text(i, 0) options:nil error:&e]; if (!lib) { printf("%s\n", e.localizedDescription.UTF8String); exit(1); }
++    NvProg *p = [NvProg new]; NvShader *v = p->sh[0] = [NvShader new], *f = p->sh[1] = [NvShader new]; f->stage = 1; f->rf.color_known = 1; f->rf.color_mask = 1;
++    snprintf(v->key, sizeof v->key, "%016x_b", 0xc0000000u + (unsigned)i); snprintf(f->key, sizeof f->key, "%016x_b", 0xd0000000u + (unsigned)i);
++    v->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil); f->fn = fn4_note([lib newFunctionWithName:@"f"], lib, @"f", nil); v->ventry = @"v"; v->pentry = @"vp"; v->has_pull = 1; return p;
++}
++static NvProg *program(int i) { NvProg *p = program_(i); if (!g_kept) g_kept = [NSMutableArray array]; [g_kept addObject:p]; return p; }
++static pso_key key_of(NvProg *p) { pso_key k; state_reset(); memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.samples = 1; pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0); return k; }
++static uint8_t g_cmd[1024];
++static double predict(NvProg *p, int i) {   // the submission's prediction with one draw of p left in it; its time
++    static prog_t pg[64]; pg[i].serial = 880000 + (uint64_t)i; serial_put(pg[i].serial, p);
++    memset(g_cmd, 0, sizeof g_cmd); p_draw draw = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3}; unsigned size = (unsigned)((8 + sizeof draw + 7) & ~7u); op_hdr h = {OP_DRAW, size}, end = {OP_END, 8};
++    memcpy(g_cmd, &h, 8); memcpy(g_cmd + 8, &draw, sizeof draw); memcpy(g_cmd + size, &end, 8);
++    state_reset(); S.prog = &pg[i]; memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.samples = 1; g_exec_next = g_cmd; double t = ms_of(^{ pso_predict_rest(); }); g_exec_next = NULL; return t;
++}
++static int pull_base(NvProg *p, pso_key *k) { NSError *e = nil; return pso_build(pso_desc_pull(k, p->sh[0], p->sh[1]), (k->border ? 0u : FN_OFF_BORDER) | (k->sparse ? 0u : FN_OFF_SPARSE) | (k->sb_checked ? 0u : FN_OFF_SB), &e) != nil; }
++// an archive that has every pipeline of the shaders' own entry
++@interface OwnArchive : NSObject { @public _Atomic int found; } @end
++@implementation OwnArchive
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTL4PipelineDescriptor *)d error:(NSError **)e {
++    MTL4FunctionDescriptor *f = ((MTL4RenderPipelineDescriptor *)d).vertexFunctionDescriptor; while ([f isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) f = ((MTL4SpecializedFunctionDescriptor *)f).functionDescriptor;
++    if (![((MTL4LibraryFunctionDescriptor *)f).name isEqualToString:@"v"]) return nil;
++    atomic_fetch_add(&found, 1); return [g_comp4 newRenderPipelineStateWithDescriptor:d compilerTaskOptions:nil error:e];
++}
++@end
++
++int main(void) { @autoreleasepool {
++    alarm(120); setvbuf(stdout, NULL, _IOLBF, 0); setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_MTL4", "1", 1);
++    unsetenv("DM_PSO_HYBRID"); unsetenv("DM_PSO_NOWAIT_MS"); setenv("DM_PSO_NOWAIT", "0", 1); mtl_init(); if (!hybrid_on()) { printf("t_pull_ask: no Metal 4 bases on this system, not run\n"); return 0; }
++    char tmpl[] = "/tmp/t_pull_ask.XXXXXX"; if (!mkdtemp(tmpl)) return 1; g_dir = @(tmpl); g_salt = [NSString stringWithFormat:@"%d", 100000 + getpid()]; g_msl_dir = g_dir;
++    for (int i = 0; i < 52; i++) if ((i < 20 || i >= 40) && i != 9 && !fixture(key16(i), i)) { printf("t_pull_ask: no Metal compiler (xcrun metal), not run\n"); return 0; }
++    g = [Gate new]; g->d = g_dev; g_dev = (id<MTLDevice>)g; __block id<MTLRenderPipelineState> ps = nil; double t;
++    atomic_store(&g_sub_thread_set, 1); g_sub_thread = pthread_self();
++
++    // ---- 1
++    {   NvProg *p = program(0); pso_key k = key_of(p); uint64_t n0 = g_bgl_n; gate(1); t = predict(p, 0); printf("-- a prediction whose pulling library is held: %.1f ms\n", t);
++        EXPECT_TRUE("a prediction does not wait for a pulling library", t < 200); EXPECT("... it loads none on the submit thread", 0, atomic_load(&g->mine)); EXPECT("... its lookup is handed over", 1, g_bgl_n - n0);
++        EXPECT_TRUE("... and ends while the library is held", until(^{ return (int)(g_bgl_done == g_bgl_n); }, 1) && atomic_load(&g->hold)); EXPECT_TRUE("... with the key's own build admitted", pso_pend_find(&k) >= 0);
++        ps = pso_pend_take(&k); EXPECT_TRUE("... which the draw takes", ps != nil); atomic_store(&g->hold, 0); (void)until(^{ return (int)!atomic_load(&g->in); }, 5); }
++    // ---- 2
++    {   NvProg *p = program(1); OwnArchive *a = [OwnArchive new]; NSArray *was = g_arch4p; g_arch4p = @[(id<MTL4Archive>)a]; gate(0); (void)predict(p, 1); (void)until(^{ return (int)(g_bgl_done == g_bgl_n); }, 5); usleep(50000);
++        EXPECT_TRUE("the key's own base is found", atomic_load(&a->found) >= 1); EXPECT("... and its pulling library is not loaded", 0, atomic_load(&g->loads)); g_arch4p = was; }
++    // ---- 3
++    {   NvProg *slow = program(2), *p = program(3); pso_key k = key_of(p); gate(0); EXPECT_TRUE("the pair's pulling base", pull_base(p, &k)); gate(1); dispatch_group_t w = dispatch_group_create();
++        dispatch_group_async(w, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ @autoreleasepool { (void)pull_fn(slow->sh[0]); } }); (void)until(^{ return atomic_load(&g->in); }, 5);
++        t = ms_of(^{ ps = hybrid_get(&k, p->sh[0], p->sh[1]); }); printf("-- a stand-in while a worker compiles another library: %.1f ms\n", t); EXPECT_TRUE("another shader's library holds no draw", t < 200 && ps); atomic_store(&g->hold, 0); dispatch_group_wait(w, DISPATCH_TIME_FOREVER); }
++    // ---- 7
++    {   prog_t *a = bound(30), *b = bound(31); unsigned at = 0; const prog_t *both[2] = {a, b}; memset(g_cmd, 0, sizeof g_cmd);
++        for (int i = 0; i < 2; i++) { p_bind_program bp = {.prog = both[i], .stages = 1}; op_hdr h = {OP_BIND_PROGRAM, (uint32_t)((8 + sizeof bp + 7) & ~7u)}; memcpy(g_cmd + at, &h, 8); memcpy(g_cmd + at + 8, &bp, sizeof bp); at += h.size; }
++        op_hdr end = {OP_END, 8}; memcpy(g_cmd + at, &end, 8); gate(0); uint64_t n0 = g_pf_n; g_exec_next = g_cmd; shader_prefetch_rest(); g_exec_next = NULL; usleep(300000);
++        EXPECT("the prefetch loads the two programs' shaders", 2, g_pf_n - n0); EXPECT("... their libraries alone", 2, atomic_load(&g->loads));
++        NvShader *v = g_shcache.allValues.firstObject; EXPECT_TRUE("... which have a pulling one", v && v->has_pull && !v->pfn_state); }
++#ifdef PULL_WAIT_US
++    // ---- 4
++    {   NvProg *p = program(4); pso_key k = key_of(p); __block uint64_t none = g_hy_none; mtl_set_frame(1); gate(1); t = ms_of(^{ ps = hybrid_get(&k, p->sh[0], p->sh[1]); }); double again = ms_of(^{ (void)hybrid_get(&k, p->sh[0], p->sh[1]); });
++        printf("-- a draw whose library is held: %.1f ms, then %.2f ms\n", t, again); EXPECT_TRUE("held: no stand-in", ps == nil); EXPECT_TRUE("held: the draw gives it its time", t >= 4 && t < 100); EXPECT_TRUE("held: once", again < 3); EXPECT("held: counted as misses without a base", 2, g_hy_none - none);
++        EXPECT("held: loaded by a worker, once", 1, atomic_load(&g->loads) * !atomic_load(&g->mine)); atomic_store(&g->hold, 0); EXPECT_TRUE("held: it comes", until(^{ return (int)(pull_state(p->sh[0], NULL) == PULL_READY); }, 5));
++        EXPECT_TRUE("held: its base", pull_base(p, &k)); EXPECT_TRUE("held: then the draw has its stand-in", hybrid_get(&k, p->sh[0], p->sh[1]) != nil);
++        p = program(5); pso_key k5 = key_of(p); NvProg *twin = program(5); gate(0); EXPECT_TRUE("quick: the base", pull_base(twin, &k5)); mtl_set_frame(2); g_pull_wait_us = 1000000; setenv("DM_PSO_NOWAIT_MS", "1000", 1); atomic_store(&g_nw_budget_milli, -1);
++        t = ms_of(^{ (void)hybrid_get(&k5, p->sh[0], p->sh[1]); }); EXPECT("quick: the library is there when the draw goes on", PULL_READY, pull_state(p->sh[0], NULL)); printf("-- a load that takes no time: %.1f ms\n", t); EXPECT_TRUE("quick: waited for no longer than it takes", t < 900); g_pull_wait_us = PULL_WAIT_US; }
++    // ---- 5
++    {   NvProg *p = program(6); pso_key k = key_of(p); gate(2); (void)pull_ask(p->sh[0], 0); (void)until(^{ return atomic_load(&g->in); }, 5);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 600 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&g->hold, 0); }); t = ms_of(^{ ps = pull_pso(&k, p->sh[0], p->sh[1]); });
++        printf("-- a draw that must have its pulling pipeline, a worker held in the same library for 600 ms: %.1f ms\n", t); EXPECT_TRUE("must have: it gets it", ps != nil); id<MTLFunction> f = p->sh[0]->pfn;
++#ifdef HOST_SRC_TEARDOWN
++        EXPECT("must have: one compile of the same text, which it joins", 1, atomic_load(&g->loads)); EXPECT_TRUE("must have: no longer than that", t > 300 && t < 1400);   // lib_from_source lends the compile its priority
++#else
++        EXPECT("must have: from a load of its own", 1, atomic_load(&g->mine)); EXPECT_TRUE("must have: without waiting for the worker", t < 500);
++#endif
++        (void)until(^{ return (int)!atomic_load(&g->in); }, 5); usleep(50000); EXPECT_TRUE("must have: the first result stays", f && p->sh[0]->pfn == f && p->sh[0]->pfn_state == PULL_READY); }
++    // ---- 6
++    {   __weak NvShader *seen = nil; gate(1); @autoreleasepool { NvProg *p = program_(7); seen = p->sh[0]; (void)pull_ask(p->sh[0], 0); (void)until(^{ return atomic_load(&g->in); }, 5); p = nil; }
++        EXPECT_TRUE("let go while its library is loaded: it lives", seen != nil); atomic_store(&g->hold, 0); EXPECT_TRUE("... until the load is over", until(^{ return (int)(seen == nil); }, 5));
++        NvProg *p = program(9); pso_key k = key_of(p); gate(0); (void)pull_ask(p->sh[0], 0); EXPECT_TRUE("no library: settled", until(^{ return (int)(pull_state(p->sh[0], NULL) == PULL_BAD); }, 5)); EXPECT_TRUE("no library: no stand-in", !hybrid_get(&k, p->sh[0], p->sh[1])); EXPECT("no library: not asked for again", 1, pull_ask(p->sh[0], 1));
++        // two threads ask and need the same ones
++        NSMutableArray<NvProg *> *many = [NSMutableArray array]; for (int i = 10; i < 20; i++) [many addObject:program(i)]; gate(0);
++        dispatch_apply(200, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { NvShader *v = many[i % 10]->sh[0]; if (i % 3) (void)pull_ask(v, (int)(i & 1)); else (void)pull_fn(v); });
++        __block int ready = 0; EXPECT_TRUE("many threads: every library comes", until(^{ ready = 0; for (NvProg *q in many) ready += pull_state(q->sh[0], NULL) == PULL_READY; return (int)(ready == 10); }, 10));
++        many = [NSMutableArray array]; for (int i = 40; i < 50; i++) [many addObject:program(i)]; gate(1); for (NvProg *q in many) (void)pull_ask(q->sh[0], 0); (void)until(^{ return atomic_load(&g->in); }, 5); usleep(50000);
++        int begun = atomic_load(&g->loads); dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&g->hold, 0); });
++        t = ms_of(^{ dm_gfx_teardown(); }); printf("-- the teardown with %d loads under way and %d in line: %.0f ms\n", begun, 10 - begun, t); EXPECT_TRUE("teardown: it returns once the loads under way are over", t >= 150 && t < 3000); EXPECT("teardown: none of those in line begins", begun, atomic_load(&g->loads)); EXPECT_TRUE("teardown: some were in line", begun < 10); }
++    // ---- 8 (B1044-1: normalized timespec in pull_soon when wait >= 1 s; B1044-2: teardown resets g_nw_frame / g_nw_spent for frame 0)
++    {
++        g_dev = (id<MTLDevice>)g; g_msl_dir = g_dir; atomic_store(&g_sub_thread_set, 1); g_sub_thread = pthread_self();
++        NvProg *p = program(50);
++        mtl_set_frame(3); g_pull_wait_us = 1200000; setenv("DM_PSO_NOWAIT_MS", "1500", 1); atomic_store(&g_nw_budget_milli, -1);
++        gate(1);
++        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ atomic_store(&g->hold, 0); });
++        __block int ready = 0;
++        t = ms_of(^{ ready = pull_soon(p->sh[0]); });
++        printf("-- pull_soon with wait >= 1 s (1.2 s, ready in 120 ms): %.1f ms\n", t);
++        EXPECT("wait >= 1 s sleeps cleanly and wakes on ready", 1, ready);
++        EXPECT_TRUE("wait >= 1 s does not spin out the full 1.2 s", t < 600);
++        g_pull_wait_us = PULL_WAIT_US;
++        // B1044-2: exhaust frame 0 budget, teardown, and confirm frame 0 of the next session starts with a full budget
++        mtl_set_frame(0); setenv("DM_PSO_NOWAIT_MS", "50", 1); atomic_store(&g_nw_budget_milli, -1);
++        uint64_t left0 = nw_left_ns();
++        nw_spend_ns(left0 + 1);
++        EXPECT("frame 0 budget exhausted before teardown", 0, nw_left_ns());
++        dm_gfx_teardown();
++        EXPECT_TRUE("frame 0 starts with a full budget after teardown", nw_left_ns() > 0);
++    }
++#endif
++    [NSFileManager.defaultManager removeItemAtPath:g_dir error:nil];
++    printf("t_pull_ask: %d checks, %d failed\n", checks, failed); return failed != 0;
++} }

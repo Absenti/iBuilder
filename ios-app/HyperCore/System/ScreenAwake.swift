@@ -17,8 +17,6 @@ enum ScreenAwake {
         apply()
     }
 
-    static var isHeld: Bool { !reasons.isEmpty }
-
     private static func apply() {
         let on = !reasons.isEmpty
         if UIApplication.shared.isIdleTimerDisabled != on { UIApplication.shared.isIdleTimerDisabled = on }

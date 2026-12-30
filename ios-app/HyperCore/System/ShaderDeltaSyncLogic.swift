@@ -15,6 +15,12 @@ enum ShaderDeltaSyncLogic {
     static let packMagic = Data("DMSBCASP".utf8)
     static let idxMagic = Data("DMSBIDX2".utf8)
     static let packVersion: UInt32 = 1
+    static let packVersionRaw: UInt32 = 2
+
+    /// Matches `packcas.rs`: version 1 (compressed) and version 2 (raw, left by paused/failed builds without `shader_cache_keep`).
+    static func isSupportedPackVersion(_ ver: UInt32) -> Bool {
+        ver == packVersion || ver == packVersionRaw
+    }
 
     // MARK: - 1. CAS Index & Delta Framing
 
@@ -70,11 +76,6 @@ enum ShaderDeltaSyncLogic {
     /// Digests present locally that the remote NAS does not have yet.
     static func missingOnRemote(local: Set<String>, remote: Set<String>) -> Set<String> {
         local.subtracting(remote)
-    }
-
-    /// Digests present on the remote NAS that this device does not have yet.
-    static func missingLocally(local: Set<String>, remote: Set<String>) -> Set<String> {
-        remote.subtracting(local)
     }
 
     /// Remote NAS folder components for CAS differential sync (`ShaderPacks/cas/<chain>`).
@@ -167,7 +168,7 @@ enum ShaderDeltaSyncLogic {
             do { try fh.seek(toOffset: pos) } catch { break }
             guard let hdr = try? fh.read(upToCount: 14), hdr.count == 14,
                   hdr.prefix(8) == packMagic,
-                  readU32LE(hdr, at: 8) == packVersion else { break }
+                  isSupportedPackVersion(readU32LE(hdr, at: 8)) else { break }
             let dlen = Int(readU16LE(hdr, at: 12))
             guard dlen > 0, dlen <= 1024, fileSize - pos >= UInt64(14 + dlen + 8) else { break }
             guard let meta = try? fh.read(upToCount: dlen + 8), meta.count == dlen + 8 else { break }
@@ -298,7 +299,7 @@ enum ShaderDeltaSyncLogic {
                 throw NSError(domain: "ShaderDeltaSync", code: 2, userInfo: [NSLocalizedDescriptionKey: "en-tête delta CAS invalide"])
             }
             let ver = readU32LE(hdr, at: 8)
-            guard ver == packVersion else {
+            guard isSupportedPackVersion(ver) else {
                 throw NSError(domain: "ShaderDeltaSync", code: 3, userInfo: [NSLocalizedDescriptionKey: "version delta CAS non gérée"])
             }
             let dlen = Int(readU16LE(hdr, at: 12))

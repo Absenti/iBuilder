@@ -1,0 +1,82 @@
+# 1047-vk-freed-memory-leaves-the-converted-image-list
+#
+# Ours (Gemini audit 2).
+# vkFreeMemory left the images bound to the memory (linear, converted format) in conv_sync's list: the next submit read the freed VkDeviceMemory. Vulkan
+# allows freeing before the image is destroyed.
+# Test: t_vk_free_conv (AddressSanitizer)
+#
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+index ee7f155..375e7bb 100644
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1902,3 +1902,10 @@ t_perf_tuning: t_perf_tuning.m ../nvn/nvn_aniso.h ../nvn/nvn_mip_skip.h
+ .PHONY: check_t_perf_tuning
+ check_t_perf_tuning: t_perf_tuning
+ 	./t_perf_tuning
++
++# Gemini audit 2 (1047)
++t_vk_free_conv: t_vk_free_conv.m ../vk/hle_vk.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(GFX_H)
++	clang $(CFLAGS) -fsanitize=address -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_vk_free_conv.m $(MTL_T_SRC) ../nvn/nvn_mtl.m $(FW)
++.PHONY: check_t_vk_free_conv
++check_t_vk_free_conv: t_vk_free_conv
++	./t_vk_free_conv
+diff --git a/dm/gfx/tests/t_vk_free_conv.m b/dm/gfx/tests/t_vk_free_conv.m
+new file mode 100644
+index 0000000..972497b
+--- /dev/null
++++ b/dm/gfx/tests/t_vk_free_conv.m
+@@ -0,0 +1,26 @@
++// 1047: memory freed before the image bound to it (converted linear format) must leave conv_sync's list; built with AddressSanitizer
++#include "../vk/hle_vk.m"
++int dm_guest_as_contains(uintptr_t address) { (void)address; return 0; }
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
++void dm_vi_layer_crop(int c[4]) { c[0] = c[1] = c[2] = c[3] = 0; }
++int dm_opmode(void) { return 1; }
++int main(void) {
++    VkImageCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R4G4_UNORM_PACK8, .extent = {16, 16, 1},
++                            .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_SAMPLED_BIT};
++    VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 4096, .memoryTypeIndex = 1};
++    VkImage a, b; VkDeviceMemory ma, mb;
++    if (h_vkCreateImage(NULL, &ci, NULL, &a) || h_vkCreateImage(NULL, &ci, NULL, &b)) { fprintf(stderr, "no image\n"); return 2; }
++    h_vkAllocateMemory(NULL, &ai, NULL, &ma); h_vkAllocateMemory(NULL, &ai, NULL, &mb);
++    if (h_vkBindImageMemory(NULL, a, ma, 0) || h_vkBindImageMemory(NULL, b, mb, 0)) { fprintf(stderr, "no bind\n"); return 2; }
++    conv_sync();
++    h_vkFreeMemory(NULL, ma, NULL);   // allowed: the image is only destroyed afterwards
++    conv_sync();                      // the next submit
++    int ok = g_nconv == 1 && g_conv[0] == b;
++    h_vkDestroyImage(NULL, a, NULL); h_vkDestroyImage(NULL, b, NULL); h_vkFreeMemory(NULL, mb, NULL);
++    ok = ok && g_nconv == 0;
++    printf("t_vk_free_conv: %s\n", ok ? "passed" : "FAILED"); return !ok;
++}
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index a0ac355..6d7b262 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -1089,8 +1089,10 @@ static int image_view_formats_supported(const void *next) {
+     OLOG("AllocateMemory %p %llu bytes type %u", (void *)m, (unsigned long long)m->size, m->type);
+     *out = m; return VK_SUCCESS;
+ }
++static void conv_forget(VkDeviceMemory m);
+ VKB(vkFreeMemory, void, VkDevice d, VkDeviceMemory m, const VkAllocationCallbacks *a) {
+     (void)d; (void)a; if (!m || !vk_live_del(m)) return;
++    conv_forget(m);
+     if (m->buf) g_mem_bytes -= m->size;
+     dtor_mem(m);
+ }
+@@ -1167,6 +1169,12 @@ static void conv_remove(VkImage im) {
+     for (size_t i = 0; i < g_nconv; i++) if (g_conv[i] == im) { g_conv[i] = g_conv[--g_nconv]; break; }
+     pthread_mutex_unlock(&g_convmu);
+ }
++// Memory may be freed while an image bound to it lives (it is only destroyed afterwards): conv_sync no longer reads it
++static void conv_forget(VkDeviceMemory m) {
++    pthread_mutex_lock(&g_convmu);
++    for (size_t i = 0; i < g_nconv; ) if (g_conv[i]->cmem == m) { g_conv[i]->cmem = NULL; g_conv[i] = g_conv[--g_nconv]; } else i++;
++    pthread_mutex_unlock(&g_convmu);
++}
+ static uint32_t x4(uint32_t v) { return v * 17; } static uint32_t x5(uint32_t v) { return (v << 3) | (v >> 2); } static uint32_t x6(uint32_t v) { return (v << 2) | (v >> 4); }
+ static uint32_t conv_ob(int conv) { return conv == CV_R4G4 ? 2 : 4; }   // expanded texture bytes per texel
+ static void conv_row(int conv, const uint8_t *r, uint8_t *o, uint32_t n) {

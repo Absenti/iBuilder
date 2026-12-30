@@ -21,6 +21,7 @@
 #include <map>
 #include <set>
 #include <stdexcept>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -115,6 +116,7 @@ struct SpvType {
   uint32_t image_arrayed = 0; // 1=array
   uint32_t image_ms = 0;      // 1=multisampled
   uint32_t image_sampled = 1; // 1=sampled, 2=storage
+  uint32_t image_format = ImgFmt_Unknown; // SPIR-V Image Format
   bool is_buffer_block = false;
   uint32_t array_stride = 0;
   bool stride_wrapped = false;
@@ -371,12 +373,12 @@ bool texel_matches_scalar(TexelKind k, const SpvType &scalar) {
   }
 }
 
-std::string image_msl_name(const SpvType &t, const IdTable<SpvType> &types) {
+std::string image_msl_name(const SpvType &t, const IdTable<SpvType> &types, bool wide = false) {
   std::string acc = (t.image_sampled == 2) ? "read_write" : (t.image_ms || t.image_dim == Dim_Buffer) ? "read" : "sample";
   std::string elem = "float";
   switch (image_texel_kind(t, types)) {
     case TexelKind::F16: elem = "half"; break;
-    case TexelKind::U32: elem = "uint"; break;
+    case TexelKind::U32: elem = wide ? "ulong" : "uint"; break;
     case TexelKind::S32: elem = "int"; break;
     default: break;
   }
@@ -537,7 +539,9 @@ struct Decos {
   bool centroid = false;
   bool sample = false;
   bool non_writable = false;
+  bool invariant = false;
   uint32_t index = 0;
+  std::unordered_set<uint32_t> member_invariant;
   std::unordered_map<uint32_t, uint32_t> member_offsets;
   std::unordered_map<uint32_t, int32_t> member_builtins;
   std::unordered_map<uint32_t, bool> member_row_major;
@@ -822,8 +826,11 @@ struct SideConfig {
   bool enable_loop_guard = false;
   bool enable_zsnap = false;
   bool enable_atomic_fadd = false;
+  bool discard_late = false;
   bool flip_vert_y = false;
   bool use_opname_for_user_attr = false;
+  bool per_vertex = false;  // a pixel shader's `dm_pv<L>_<v>` inputs are Metal 4's vertex_value<float4> (the MSL's per_vertex): AIR 2.8, iOS / macOS 26
+  uint32_t tg_spill = 0;  // the reflection's tg_spill: the bytes of shared memory a workgroup takes in dm_tg (0: threadgroup memory)
 };
 
 inline bool spv_op_has_result(uint16_t op) {
@@ -863,6 +870,21 @@ inline SideConfig make_base_side_config(uint32_t flags) {
   cfg.enable_atomic_fadd = (flags & 0x800u) != 0;
   cfg.flip_vert_y = (flags & 0x1000u) != 0;
   cfg.use_opname_for_user_attr = (flags & 0x4000u) != 0;
+  cfg.discard_late = (flags & 0x8000u) != 0;
+  cfg.per_vertex = (flags & 0x20000u) != 0;
+  return cfg;
+}
+
+// main0_u, the typed outputs (bits 3 to 6 of air_ffi_translate_ps_bx's bx_mask)
+inline SideConfig typed_side_config(uint32_t flags, uint8_t mask) {
+  SideConfig cfg = make_base_side_config(flags);
+  cfg.mode = SideMode::Typed;
+  cfg.u_alpha = (mask & 0x08u) != 0;
+  cfg.u_logic = (mask & 0x10u) != 0;
+  cfg.u_dual = (mask & 0x20u) != 0;
+  cfg.u_depth = (mask & 0x40u) != 0;
+  cfg.early_fragment_tests = (flags & 0x10000u) != 0;
+  cfg.honor_spv_early_fragment_tests = (mask & 0x08u) == 0;
   return cfg;
 }
 
@@ -1022,6 +1044,7 @@ struct ParsedSpv {
   std::unordered_set<uint32_t> sb_length_tests;  // find_storage_length_tests
   bool calls_sparse_storage = false;             // a `dmsh_sparse_storage_*` helper is there (is_sparse_storage_helper)
   bool kill_lowered = false;                    // lower_kill_to_helper rewrote an OpKill
+  bool kill_ends = false;                       // unify_discards: main's OpKill is `discard_fragment(); return;`, with nothing of the outputs' code
   std::deque<std::vector<uint32_t>> own_words;  // the instructions it wrote (stable addresses, padded as padded_words)
 };
 
@@ -1037,6 +1060,37 @@ inline std::string find_name_or(const IdTable<std::string> &names, uint32_t id, 
 inline bool has_name_eq(const IdTable<std::string> &names, uint32_t id, const char *s) {
   auto it = names.find(id);
   return it != names.end() && it->second == s;
+}
+
+// The engine's bit0_mask: the 0 / -1 mask of a tested bit 0, `(x & 1) != 0 ? -1 : 0`, is written from the bit, `0 - (x & 1)`, so that the compare keeps one user,
+// its branch. With a sign extension and a branch on it, Apple's GPU compiler for the M3 and the A17 Pro on can pick a bit-test jump it has no encoding for and dies
+// while the pipeline is built (`LLVM ERROR: Failed to encode.`). Run after mem2reg and the folds, where the shape the compiler would see is the one looked at.
+inline void write_bit0_masks(airbc::Module &m, airbc::Function *f) {
+  auto int_const = [](const airbc::Value *v, uint32_t want) -> bool {
+    if (v->vk != airbc::Value::Const || v->type->kind != airbc::Type::Int) return false;
+    const auto *c = static_cast<const airbc::Constant *>(v);
+    if (c->ck != airbc::Constant::Int && c->ck != airbc::Constant::Null) return false;
+    return static_cast<uint32_t>(c->ck == airbc::Constant::Int ? c->bits : 0) == want;
+  };
+  auto inst = [](airbc::Value *v, airbc::Op op) -> airbc::Instruction * {
+    if (v->vk != airbc::Value::Inst) return nullptr;
+    auto *i = static_cast<airbc::Instruction *>(v);
+    return i->op == op ? i : nullptr;
+  };
+  for (auto *bb : f->blocks) {
+    for (auto *i : bb->insts) {
+      if (i->op != airbc::Op::Select || i->type->kind != airbc::Type::Int || i->type->n != 32 || !int_const(i->ops[1], 0xFFFFFFFFu) || !int_const(i->ops[2], 0)) continue;
+      auto *test = inst(i->ops[0], airbc::Op::Cmp);
+      if (!test || test->sub != 33 /*ICMP_NE*/ || !int_const(test->ops[1], 0)) continue;
+      auto *bit = inst(test->ops[0], airbc::Op::BinOp);
+      if (!bit || bit->sub != airbc::And || bit->type != i->type || !(int_const(bit->ops[0], 1) || int_const(bit->ops[1], 1))) continue;
+      // the select itself becomes the subtraction, so its users need no rewrite
+      i->op = airbc::Op::BinOp;
+      i->sub = airbc::Sub;
+      i->flags = 0;
+      i->ops = {m.constNull(i->type), bit};
+    }
+  }
 }
 
 // Matches `dmsh_shared_store8_<digits>` (returns 8) or `dmsh_shared_store16_<digits>` (returns 16), else 0.
@@ -1311,6 +1365,771 @@ int lower_kill_to_helper(ParsedSpv &out, char *err_buf, size_t err_cap) {
   return 0;
 }
 
+// discard_unify (dmsh_rewrite.py, blend.rs), on the module: what Apple's GPU compiler does wrong with a pixel shader that discards, then samples or loops, is avoided by
+// the same change of its flow as in the MSL. The discards of main's own level only raise a flag, in place of their branch; the returns of pixels already discarded go; one
+// exit on the flag comes after the last operation that needs the whole quad: a neighbour's derivatives (nxnative #4115), several `discard; return` in a row (#1723). A
+// loop between a discard and such an operation runs unless every lane is discarded, and one discard ends the shader (#4513: a discarded lane went round for ever).
+//
+// `shape` is what the MSL pass made of this shader, in the order of its text: D a discard that raises the flag, K one left as it is, E the exit `if (dm_disc) { discard;
+// return; }`, X the one that goes on, W `if (!simd_all(dm_disc))`, L `if (!dm_disc)`, T the last discard. The plan is made here from the module, by the same rules, and has
+// to give the same letters: a shader the two read differently keeps its .metal.
+int unify_discards(ParsedSpv &out, const char *shape, char *err_buf, size_t err_cap) {
+  auto refuse = [&](const std::string &why) {
+    set_err(err_buf, err_cap, "discard_unify: " + why);
+    return 2;
+  };
+  const std::string want = shape;
+  uint32_t entry = 0;
+  for (const auto &iv : out.insns)
+    if (iv.op == OpEntryPoint && iv.wc >= 4) entry = iv.w[2];
+
+  // ---- the module: types, variables, and what each function does
+  std::unordered_map<uint32_t, uint32_t> pointee;                     // pointer type -> storage class
+  std::unordered_map<uint32_t, uint32_t> var_class;                   // variable, or a pointer made from it -> storage class
+  std::unordered_set<uint32_t> helper_vars, sinks;
+  std::unordered_map<uint32_t, std::pair<bool, bool>> fn_does;        // function -> (side effect, quad operation), its callees' included
+  uint32_t bool_ty = 0, uint_ty = 0, void_ty = 0, max_id = 0;
+  size_t first_fn = SIZE_MAX, begin = SIZE_MAX, end = SIZE_MAX;
+  auto quad_op = [](uint16_t op) {
+    switch (op) {
+      case OpImageSampleImplicitLod: case OpImageSampleDrefImplicitLod: case OpImageSampleProjImplicitLod: case OpImageSampleProjDrefImplicitLod:
+      case OpImageSparseSampleImplicitLod: case OpImageSparseSampleDrefImplicitLod: case OpImageQueryLod:
+      case OpDPdx: case OpDPdy: case OpFwidth: case OpDPdxFine: case OpDPdyFine: case OpFwidthFine: case OpDPdxCoarse: case OpDPdyCoarse: case OpFwidthCoarse:
+      case OpGroupNonUniformQuadBroadcast: case OpGroupNonUniformQuadSwap:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto effect = [&](const InsView &iv) {
+    switch (iv.op) {
+      case OpImageWrite: case OpControlBarrier: case OpMemoryBarrier: case OpAtomicFAddEXT: case OpIsHelperInvocationEXT: case OpCopyMemory:
+        return true;
+      case OpLoad:
+        return helper_vars.count(iv.w[3]) > 0;
+      case OpStore: {
+        auto it = var_class.find(iv.w[1]);  // a pointer that is not followed to a variable of the shader's own is memory
+        return it == var_class.end() || (it->second != SC_Function && it->second != SC_Private && it->second != SC_Output);
+      }
+      default:
+        return iv.op >= OpAtomicLoad && iv.op <= OpAtomicXor;
+    }
+  };
+  std::unordered_map<uint32_t, std::vector<uint32_t>> callees;
+  uint32_t fn = 0;
+  for (size_t k = 0; k < out.insns.size(); ++k) {
+    const auto &iv = out.insns[k];
+    if (spv_has_result_type(iv.op) && iv.wc >= 3) max_id = std::max(max_id, iv.w[2]);
+    else if (iv.op == OpLabel || (iv.op >= OpTypeVoid && iv.op <= OpTypeFunction)) max_id = std::max(max_id, iv.w[1]);
+    switch (iv.op) {
+      case OpTypeBool: bool_ty = iv.w[1]; break;
+      case OpTypeInt:
+        if (iv.w[2] == 32 && iv.w[3] == 0) uint_ty = iv.w[1];
+        break;
+      case OpTypeVoid: void_ty = iv.w[1]; break;
+      case OpTypePointer: pointee[iv.w[1]] = iv.w[2]; break;
+      case OpDecorate: if (iv.w[2] == Dec_BuiltIn && iv.wc >= 4 && iv.w[3] == BI_HelperInvocation) helper_vars.insert(iv.w[1]); break;
+      case OpName: {
+        const std::string n = decode_spv_str(iv.w + 2, iv.wc - 2);
+        for (const char *p : {"dmsh_raw_", "dmsh_sparse_", "dm_atomic_", "dmsh_tg_fence"})
+          if (n.compare(0, std::strlen(p), p) == 0) sinks.insert(iv.w[1]);
+        break;
+      }
+      case OpVariable: var_class[iv.w[2]] = iv.w[3]; break;
+      case OpAccessChain: case OpInBoundsAccessChain:
+        if (auto it = var_class.find(iv.w[3]); it != var_class.end()) var_class[iv.w[2]] = it->second;
+        break;
+      case OpFunctionParameter:  // a pointer given to a helper: of the class its type says
+        if (auto it = pointee.find(iv.w[1]); it != pointee.end()) var_class[iv.w[2]] = it->second;
+        break;
+      case OpFunction:
+        if (first_fn == SIZE_MAX) first_fn = k;
+        fn = iv.w[2];
+        if (fn == entry) {
+          begin = k;
+          if (iv.w[1] != void_ty) return refuse("an entry point that returns a value");
+        }
+        break;
+      case OpFunctionEnd: if (fn == entry) end = k; fn = 0; break;
+      case OpFunctionCall: callees[fn].push_back(iv.w[3]); break;
+      default: break;
+    }
+    if (fn) {
+      fn_does[fn].first |= effect(iv) || iv.op == OpDemoteToHelperInvocation || iv.op == OpKill;
+      fn_does[fn].second |= quad_op(iv.op);
+    }
+  }
+  if (begin == SIZE_MAX || end == SIZE_MAX || !bool_ty) return refuse("no entry point, or no condition");
+  for (uint32_t s : sinks) fn_does[s].first = true;
+  for (bool more = true; more;) {
+    more = false;
+    for (const auto &[f, cs] : callees)
+      for (uint32_t c : cs) {
+        const auto of = fn_does[c];
+        auto &me = fn_does[f];
+        if ((of.first && !me.first) || (of.second && !me.second)) me = {me.first || of.first, me.second || of.second}, more = true;
+      }
+  }
+
+  // ---- the blocks of main
+  struct Block { size_t start = 0, end = 0, merge = SIZE_MAX, first = 0; };  // [label, terminator], the merge instruction, the first instruction after the phis
+  std::unordered_map<uint32_t, Block> blocks;
+  std::vector<uint32_t> order;
+  for (size_t k = begin; k < end; ++k) {
+    const auto &iv = out.insns[k];
+    if (iv.op == OpLabel) {
+      order.push_back(iv.w[1]);
+      blocks[iv.w[1]].start = k;
+      blocks[iv.w[1]].first = k + 1;
+    } else if (!order.empty()) {
+      auto &b = blocks[order.back()];
+      b.end = k;
+      if (iv.op == OpPhi) b.first = k + 1;
+      if (iv.op == OpSelectionMerge || iv.op == OpLoopMerge) b.merge = k;
+      if (iv.op == OpDemoteToHelperInvocation && order.size() == 1) return refuse("a discard that is not under a condition");
+    }
+  }
+  if (order.empty()) return refuse("main has no block");
+  auto succs = [&](uint32_t id) {
+    const auto &t = out.insns[blocks[id].end];
+    std::vector<uint32_t> v;
+    if (t.op == OpBranch) v = {t.w[1]};
+    else if (t.op == OpBranchConditional) v = {t.w[2], t.w[3]};
+    else if (t.op == OpSwitch) {
+      v = {t.w[2]};
+      // a 64-bit selector's literals take two words: every word that names a block is taken, one too many only makes the region larger
+      for (uint16_t j = 3; j < t.wc; ++j) if (blocks.count(t.w[j])) v.push_back(t.w[j]);
+    }
+    return v;
+  };
+
+  // ---- equal values: a number for each result of main, the same for the same pure operation on the same values
+  std::unordered_map<uint32_t, uint32_t> number;
+  std::map<std::vector<uint32_t>, uint32_t> known;
+  std::unordered_map<uint32_t, uint32_t> stores;   // Function variable -> how many stores (an access chain or a call that takes it: many)
+  std::unordered_map<uint32_t, uint32_t> stored;   // ... stored once so far, at main's own level -> the value
+  std::unordered_set<uint32_t> written;            // ... stored so far
+  std::unordered_map<uint32_t, const InsView *> logic;
+  for (size_t k = begin; k < end; ++k) {
+    const auto &iv = out.insns[k];
+    if (iv.op == OpStore) stores[iv.w[1]]++;
+    if (iv.op == OpAccessChain || iv.op == OpInBoundsAccessChain || iv.op == OpCopyObject) stores[iv.w[3]] += 2;
+    if (iv.op == OpFunctionCall) for (uint16_t j = 4; j < iv.wc; ++j) stores[iv.w[j]] += 2;
+  }
+  auto num = [&](uint32_t id) { auto it = number.find(id); return it == number.end() ? id : it->second; };
+  auto see = [&](const InsView &iv, bool own_level) {
+    if (iv.op == OpStore) {
+      auto vc = var_class.find(iv.w[1]);
+      if (vc != var_class.end() && vc->second == SC_Function && stores[iv.w[1]] == 1) {
+        written.insert(iv.w[1]);
+        if (own_level) stored[iv.w[1]] = num(iv.w[2]);
+      }
+      return;
+    }
+    if (!spv_has_result_type(iv.op) || iv.wc < 3) return;
+    const uint32_t id = iv.w[2];
+    if (iv.op == OpLogicalNot || iv.op == OpLogicalAnd) logic[id] = &iv;
+    std::vector<uint32_t> key{iv.op, iv.w[1]};
+    switch (iv.op) {
+      case OpLoad: {
+        const uint32_t p = iv.w[3];
+        auto vc = var_class.find(p);
+        if (vc == var_class.end()) return;
+        if (vc->second == SC_Function) {
+          // written once, before: the value stored, or (under a condition) the one the variable keeps from then on
+          if (!written.count(p)) return;
+          if (auto st = stored.find(p); st != stored.end()) { number[id] = st->second; if (auto l = logic.find(st->second); l != logic.end()) logic[id] = l->second; return; }
+          key.push_back(p);
+          break;
+        }
+        // an input or a uniform does not change while the shader runs
+        if ((vc->second != SC_Input && vc->second != SC_Uniform && vc->second != SC_UniformConstant) || helper_vars.count(p)) return;
+        key.push_back(num(p));
+        break;
+      }
+      case OpAccessChain: case OpInBoundsAccessChain:
+      case OpBitcast: case OpFNegate: case OpSNegate: case OpNot: case OpLogicalNot: case OpFAdd: case OpFSub: case OpFMul: case OpFDiv: case OpIAdd: case OpISub: case OpIMul:
+      case OpBitwiseAnd: case OpBitwiseOr: case OpBitwiseXor: case OpShiftLeftLogical: case OpShiftRightLogical: case OpShiftRightArithmetic:
+      case OpConvertFToU: case OpConvertFToS: case OpConvertSToF: case OpConvertUToF: case OpUConvert: case OpSConvert: case OpFConvert:
+      case OpLogicalAnd: case OpLogicalOr: case OpLogicalEqual: case OpLogicalNotEqual: case OpSelect: case OpIsNan: case OpIsInf:
+      case OpIEqual: case OpINotEqual: case OpUGreaterThan: case OpSGreaterThan: case OpUGreaterThanEqual: case OpSGreaterThanEqual:
+      case OpULessThan: case OpSLessThan: case OpULessThanEqual: case OpSLessThanEqual:
+      case OpFOrdEqual: case OpFUnordEqual: case OpFOrdNotEqual: case OpFUnordNotEqual: case OpFOrdLessThan: case OpFUnordLessThan: case OpFOrdGreaterThan:
+      case OpFUnordGreaterThan: case OpFOrdLessThanEqual: case OpFUnordLessThanEqual: case OpFOrdGreaterThanEqual: case OpFUnordGreaterThanEqual:
+      case OpVectorTimesScalar: case OpDot: case OpCompositeConstruct:
+        for (uint16_t j = 3; j < iv.wc; ++j) key.push_back(num(iv.w[j]));
+        break;
+      case OpCompositeExtract:
+        key.push_back(num(iv.w[3]));
+        for (uint16_t j = 4; j < iv.wc; ++j) key.push_back(iv.w[j]);
+        break;
+      case OpExtInst:  // GLSL.std.450 has no operation with an effect but the ones that write through a pointer
+        if (iv.w[4] == GLSLstd450Modf || iv.w[4] == GLSLstd450Frexp) return;
+        key.push_back(iv.w[3]);
+        key.push_back(iv.w[4]);
+        for (uint16_t j = 5; j < iv.wc; ++j) key.push_back(num(iv.w[j]));
+        break;
+      default:
+        return;  // a sample, a phi, a call...: equal to itself only
+    }
+    auto [it, fresh] = known.emplace(std::move(key), id);
+    if (!fresh) {
+      number[id] = it->second;
+      if (auto l = logic.find(it->second); l != logic.end()) logic[id] = l->second;
+    }
+  };
+  using Lits = std::set<std::pair<uint32_t, bool>>;  // what a condition implies, each a value and whether it is negated
+  std::function<void(uint32_t, bool, Lits &, int)> implies = [&](uint32_t id, bool neg, Lits &to, int depth) {
+    auto it = logic.find(id);
+    if (it != logic.end() && depth < 32) {
+      const auto &iv = *it->second;
+      if (iv.op == OpLogicalNot) return implies(iv.w[3], !neg, to, depth + 1);
+      if (!neg) {
+        implies(iv.w[3], false, to, depth + 1);
+        implies(iv.w[4], false, to, depth + 1);
+        return;
+      }
+    }
+    to.insert({num(id), neg});
+  };
+
+  // ---- main's own level, one step after another: an instruction, a selection, a loop
+  struct Step {
+    size_t at = 0;             // the instruction, a selection's merge instruction, a loop header's label
+    uint32_t block = 0, merge = 0;
+    bool construct = false, loop_header = false, barrier = false, loop = false, quad = false, writes_out = false;
+    std::vector<uint32_t> region;  // a construct's own blocks
+    bool discard = false, negated = false, killed = false;
+    uint32_t cond = 0;
+    Lits lits;
+    std::string left;          // K for each discard inside that stays
+  };
+  std::vector<Step> steps;
+  std::string sites;  // the text's D and K, in order
+  for (char c : want) if (c == 'D' || c == 'K') sites += c;
+  size_t site = 0;
+  bool returns = false;
+  auto look = [&](Step &s, size_t k) {
+    const auto &iv = out.insns[k];
+    s.barrier |= effect(iv);
+    s.quad |= quad_op(iv.op);
+    if (iv.op == OpFunctionCall) s.barrier |= fn_does[iv.w[3]].first, s.quad |= fn_does[iv.w[3]].second;
+    if (iv.op == OpStore) if (auto it = var_class.find(iv.w[1]); it != var_class.end()) s.writes_out |= it->second == SC_Output;
+  };
+  // whether the phis of `merge` take one value from `from` and from `keep`: the edge can go without a change
+  auto same_phis = [&](uint32_t merge, uint32_t keep, uint32_t from) {
+    for (size_t k = blocks[merge].start + 1; out.insns[k].op == OpPhi; ++k) {
+      const auto &iv = out.insns[k];
+      uint32_t a = 0, b = 0;
+      for (uint16_t j = 3; j + 1 < iv.wc; j += 2) {
+        if (iv.w[j + 1] == keep) a = iv.w[j];
+        if (iv.w[j + 1] == from) b = iv.w[j];
+      }
+      if (b != 0 && a != b) return false;
+    }
+    return true;
+  };
+  std::unordered_set<uint32_t> seen;
+  for (uint32_t cur = order[0]; cur != 0;) {
+    if (!blocks.count(cur) || !seen.insert(cur).second) return refuse("main's flow is not a line of constructs");
+    const Block &b = blocks[cur];
+    if (out.insns[b.end].op == OpLoopMerge || b.end == b.start) return refuse("a block without an end");
+    const bool loop = b.merge != SIZE_MAX && out.insns[b.merge].op == OpLoopMerge;
+    if (!loop) {
+      const size_t stop = b.merge != SIZE_MAX ? b.merge : b.end;
+      for (size_t k = b.first; k < stop; ++k) {
+        see(out.insns[k], true);
+        Step s;
+        s.at = k;
+        s.block = cur;
+        look(s, k);
+        if (out.insns[k].op == OpDemoteToHelperInvocation) s.barrier = true, s.left = "K", ++site;
+        steps.push_back(std::move(s));
+      }
+      if (b.merge == SIZE_MAX) {
+        const auto &t = out.insns[b.end];
+        Step s;
+        s.at = b.end;
+        s.block = cur;
+        if (t.op == OpBranch) {
+          steps.push_back(std::move(s));
+          cur = t.w[1];
+          continue;
+        }
+        if (t.op != OpReturn && t.op != OpUnreachable) return refuse("a branch without a construct");
+        returns = t.op == OpReturn;
+        steps.push_back(std::move(s));
+        break;
+      }
+    }
+    Step s;
+    s.construct = true;
+    s.loop_header = s.loop = loop;
+    s.at = loop ? b.start : b.merge;
+    s.block = cur;
+    s.merge = out.insns[b.merge].w[1];
+    // the construct's blocks, in the order of the module
+    std::unordered_set<uint32_t> in;
+    std::vector<uint32_t> todo = loop ? std::vector<uint32_t>{cur} : succs(cur);
+    while (!todo.empty()) {
+      const uint32_t x = todo.back();
+      todo.pop_back();
+      if (x == s.merge || (!loop && x == cur) || !blocks.count(x) || !in.insert(x).second) continue;
+      for (uint32_t y : succs(x)) todo.push_back(y);
+    }
+    for (uint32_t x : order) if (in.count(x)) s.region.push_back(x);
+    const auto &t = out.insns[b.end];
+    const size_t first_site = site;
+    size_t kills = 0;
+    bool leaves = false;
+    for (uint32_t x : s.region)
+      for (size_t k = blocks[x].start; k <= blocks[x].end; ++k) {
+        const auto &iv = out.insns[k];
+        look(s, k);
+        kills += iv.op == OpDemoteToHelperInvocation;
+        leaves |= iv.op == OpReturn || iv.op == OpKill;
+        s.loop |= iv.op == OpLoopMerge;
+      }
+    site += kills;
+    const bool one_arm = !loop && t.op == OpBranchConditional && (t.w[2] == s.merge) != (t.w[3] == s.merge);
+    if (one_arm) {
+      s.negated = t.w[2] == s.merge;
+      s.cond = t.w[1];
+      implies(s.cond, s.negated, s.lits, 0);
+    }
+    if (one_arm && s.region.size() == 1 && kills == 1 && first_site < sites.size() && sites[first_site] == 'D') {
+      // if (c) { discard; }
+      const Block &d = blocks[s.region[0]];
+      s.discard = d.end == d.start + 2 && out.insns[d.start + 1].op == OpDemoteToHelperInvocation && out.insns[d.end].op == OpBranch && same_phis(s.merge, cur, s.region[0]);
+    } else if (one_arm && kills == 0 && leaves && !s.barrier && !s.quad && !s.loop) {
+      // if (c) { [if (d) {] outputs; return; [}] }: gone with the pixels of an earlier discard when what it implies holds that one's condition
+      uint32_t x = s.negated ? t.w[3] : t.w[2], outer = s.merge;
+      size_t walked = 0;
+      bool ok = true;
+      while (ok) {
+        const Block &r = blocks[x];
+        ++walked;
+        for (size_t k = r.first; k < r.end; ++k) {
+          const auto &iv = out.insns[k];
+          see(iv, false);
+          ok &= iv.op != OpFunctionCall;
+        }
+        const auto &e = out.insns[r.end];
+        if (e.op == OpReturn) break;
+        ok &= e.op == OpBranchConditional && r.merge != SIZE_MAX && (e.w[2] == out.insns[r.merge].w[1]) != (e.w[3] == out.insns[r.merge].w[1]);
+        if (!ok) break;
+        const uint32_t m2 = out.insns[r.merge].w[1];
+        const Block &j = blocks[m2];
+        ++walked;
+        ok &= j.end == j.start + 1 && out.insns[j.end].op == OpBranch && out.insns[j.end].w[1] == outer && same_phis(outer, cur, m2);
+        implies(e.w[1], e.w[2] == m2, s.lits, 0);
+        x = e.w[2] == m2 ? e.w[3] : e.w[2];
+        outer = m2;
+      }
+      s.killed = ok && walked == s.region.size();
+    }
+    if (!s.discard) {
+      s.left.assign(kills, 'K');
+      s.barrier |= kills != 0 || leaves;
+      if (s.killed) s.barrier = false;
+      else for (uint32_t x : s.region) for (size_t k = blocks[x].first; k <= blocks[x].end; ++k) see(out.insns[k], false);
+    }
+    cur = s.merge;
+    steps.push_back(std::move(s));
+  }
+
+  // ---- the plan, as blend.rs unify_body makes it from the text's statements (indices into `steps`)
+  struct Seg {
+    std::vector<size_t> discards, killed, outs;
+    std::vector<Lits> sets;
+    size_t quad_end = 0;  // after its last quad operation, 0: none
+    bool to_end = false;
+  };
+  struct Whole : Seg {
+    std::vector<size_t> loops, quads;
+    std::vector<Seg> subs;
+    bool open = false;
+  };
+  std::vector<Whole> wholes;
+  Whole now;
+  bool active = false;
+  Seg sub;
+  auto close_sub = [&](bool to_end) {
+    if (!now.open) return;
+    sub.to_end = to_end;
+    now.subs.push_back(std::move(sub));
+    sub = Seg{};
+    now.open = false;
+  };
+  auto close = [&](bool to_end) {
+    if (!active) return;
+    close_sub(to_end);
+    now.to_end = to_end;
+    wholes.push_back(std::move(now));
+    now = Whole{};
+    active = false;
+  };
+  auto is_killed = [](const std::vector<Lits> &sets, const Lits &l) {
+    return std::any_of(sets.begin(), sets.end(), [&](const Lits &s) { return std::includes(l.begin(), l.end(), s.begin(), s.end()); });
+  };
+  const size_t last = steps.size() - 1;  // main's return
+  for (size_t i = 0; i < last; ++i) {
+    const Step &s = steps[i];
+    if (s.discard) {
+      active = true;
+      now.discards.push_back(i);
+      now.sets.push_back(s.lits);
+      now.open = true;
+      sub.discards.push_back(i);
+      sub.sets.push_back(s.lits);
+      continue;
+    }
+    if (s.killed && active && is_killed(now.sets, s.lits)) {
+      now.killed.push_back(i);
+      if (now.open) {
+        if (is_killed(sub.sets, s.lits)) sub.killed.push_back(i);
+        else close_sub(false);
+      }
+      continue;
+    }
+    if (s.barrier || s.killed) {
+      close(false);
+      continue;
+    }
+    if (!active) continue;
+    if (s.quad) now.quad_end = i + 1, now.quads.push_back(i);
+    if (s.writes_out) now.outs.push_back(i);
+    if (s.loop) {
+      now.loops.push_back(i);
+      close_sub(false);
+    } else if (now.open) {
+      if (s.quad) sub.quad_end = i + 1;
+      if (s.writes_out) sub.outs.push_back(i);
+    }
+  }
+  close(returns);
+
+  std::unordered_set<size_t> raise, drop, exit_for;   // discards that raise the flag, killed returns that go, the one of them an exit takes the place of
+  std::set<size_t> exit_at, wrap_at;                  // before that step
+  size_t end_at = SIZE_MAX, live_at = SIZE_MAX;
+  auto out_before = [](const Seg &s, size_t p) { return std::any_of(s.outs.begin(), s.outs.end(), [&](size_t o) { return o < p; }); };
+  for (const Whole &w : wholes) {
+    std::vector<size_t> hazards;
+    for (size_t l : w.loops)
+      if (w.discards.front() < l && std::any_of(w.quads.begin(), w.quads.end(), [&](size_t q) { return q >= l; })) hazards.push_back(l);
+    if (!hazards.empty() && returns) {
+      const size_t live = std::max(w.discards.back() + 1, w.quad_end);
+      if (!out_before(w, live)) {
+        std::set<size_t> starts;
+        for (size_t l : hazards) {
+          size_t d = 0;
+          for (size_t x : w.discards) if (x < l) d = x + 1;
+          if (d < live && (starts.empty() || d > *starts.rbegin())) starts.insert(d);
+        }
+        if (!starts.empty()) {
+          raise.insert(w.discards.begin(), w.discards.end());
+          drop.insert(w.killed.begin(), w.killed.end());
+          wrap_at.insert(starts.begin(), starts.end());
+          live_at = live;
+          break;
+        }
+      }
+    }
+    for (const Seg &s : w.subs) {
+      if (s.discards.empty() || s.killed.empty()) continue;
+      const bool defer = s.quad_end && std::any_of(s.killed.begin(), s.killed.end(), [&](size_t r) { return r < s.quad_end; });
+      if (!defer && s.discards.size() < 2) continue;
+      const size_t last_discard = s.discards.back() + 1, at = std::max(last_discard, s.quad_end), last_return = s.killed.back();
+      if (last_return >= at && !out_before(s, last_return)) exit_for.insert(last_return);
+      else if (defer && (!returns || at < last) && !out_before(s, at)) exit_at.insert(at);
+      else if (s.to_end && returns && !out_before(s, last_discard)) end_at = last;
+      else continue;
+      raise.insert(s.discards.begin(), s.discards.end());
+      drop.insert(s.killed.begin(), s.killed.end());
+    }
+  }
+
+  std::string got;
+  for (size_t i = 0; i < steps.size(); ++i) {
+    if (exit_at.count(i)) got += 'E';
+    if (end_at == i) got += 'X';
+    if (wrap_at.count(i)) got += 'W';
+    if (live_at == i) got += 'L';
+    if (raise.count(i)) got += 'D';
+    else if (steps[i].discard) got += 'K';
+    else if (exit_for.count(i)) got += 'E';
+    else got += steps[i].left;
+  }
+  if (live_at != SIZE_MAX) got += 'T';
+  if (raise.empty() || got != want) return refuse("not the shape of the text\nthe module gives " + got + ", the text has " + want);
+
+  // ---- the new main
+  auto own = [&](std::vector<uint32_t> w) -> InsView {
+    const uint16_t wc = static_cast<uint16_t>(w.size());
+    const uint16_t op = static_cast<uint16_t>(w[0]);
+    w[0] = (uint32_t(wc) << 16) | op;
+    w.resize(w.size() + kSpvTailPad, 0);
+    out.own_words.push_back(std::move(w));
+    return {op, out.own_words.back().data(), wc};
+  };
+  uint32_t next = std::max(max_id + 1, out.spv_id_bound);
+  const uint32_t ptr_ty = next++, no = next++, flag = next++, tail = next++, scope = next++;
+  std::unordered_map<size_t, std::vector<InsView>> before;      // instruction -> what goes ahead of it
+  std::unordered_map<uint32_t, std::vector<InsView>> ends;      // block -> its new merge instruction and terminator, and a block after it
+  std::unordered_map<uint32_t, uint32_t> tail_of;               // a block cut in two -> its second part, which the phis now name
+  std::unordered_set<uint32_t> gone;
+  auto cut = [&](size_t i, const std::function<uint32_t(std::vector<InsView> &)> &make) {
+    // ahead of a loop: at the end of the block before it
+    size_t p = i;
+    if (steps[p].loop_header) {
+      if (p == 0 || out.insns[steps[p - 1].at].op != OpBranch) return false;
+      --p;
+    }
+    auto &v = before[steps[p].at];
+    tail_of[steps[p].block] = make(v);
+    return true;
+  };
+  auto exit_on_flag = [&](std::vector<InsView> &v) {
+    const uint32_t on = next++, kill = next++, rest = next++;
+    for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, on, flag}, {OpSelectionMerge, rest, 0}, {OpBranchConditional, on, kill, rest},
+                                                                 {OpLabel, kill}, {OpKill}, {OpLabel, rest}}) v.push_back(own(w));
+    return rest;
+  };
+  for (size_t i = 0; i < steps.size(); ++i) {
+    bool ok = true;
+    if (exit_at.count(i)) ok &= cut(i, exit_on_flag);
+    if (end_at == i) {
+      ok &= cut(i, [&](std::vector<InsView> &v) {
+        const uint32_t on = next++, disc = next++, rest = next++;
+        for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, on, flag}, {OpSelectionMerge, rest, 0}, {OpBranchConditional, on, disc, rest},
+                                                                     {OpLabel, disc}, {OpDemoteToHelperInvocation}, {OpBranch, rest}, {OpLabel, rest}}) v.push_back(own(w));
+        return rest;
+      });
+    }
+    if (wrap_at.count(i)) {
+      ok &= cut(i, [&](std::vector<InsView> &v) {
+        const uint32_t on = next++, all = next++, rest = next++;
+        for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, on, flag}, {OpGroupNonUniformAll, bool_ty, all, scope, on},
+                                                                     {OpBranchConditional, all, tail, rest}, {OpLabel, rest}}) v.push_back(own(w));
+        return rest;
+      });
+    }
+    if (live_at == i) {
+      ok &= cut(i, [&](std::vector<InsView> &v) {
+        const uint32_t on = next++, rest = next++;
+        for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, on, flag}, {OpBranchConditional, on, tail, rest}, {OpLabel, rest}}) v.push_back(own(w));
+        return rest;
+      });
+    }
+    if (!ok) return refuse("no block to put an exit in");
+    const Step &s = steps[i];
+    if (raise.count(i)) {
+      auto &v = ends[s.block];
+      uint32_t c = s.cond;
+      if (s.negated) v.push_back(own({OpLogicalNot, bool_ty, next, c})), c = next++;
+      const uint32_t was = next++, is = next++;
+      for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, was, flag}, {OpLogicalOr, bool_ty, is, was, c}, {OpStore, flag, is}, {OpBranch, s.merge}})
+        v.push_back(own(w));
+      gone.insert(s.region.begin(), s.region.end());
+    } else if (exit_for.count(i)) {
+      auto &v = ends[s.block];
+      const uint32_t on = next++, kill = next++;
+      for (auto &&w : std::initializer_list<std::vector<uint32_t>>{{OpLoad, bool_ty, on, flag}, {OpSelectionMerge, s.merge, 0}, {OpBranchConditional, on, kill, s.merge},
+                                                                   {OpLabel, kill}, {OpKill}}) v.push_back(own(w));
+      gone.insert(s.region.begin(), s.region.end());
+    } else if (drop.count(i)) {
+      ends[s.block].push_back(own({OpBranch, s.merge}));
+      gone.insert(s.region.begin(), s.region.end());
+    }
+  }
+  std::vector<InsView> done;
+  done.reserve(out.insns.size() + 64);
+  done.insert(done.end(), out.insns.begin(), out.insns.begin() + first_fn);
+  done.push_back(own({OpTypePointer, ptr_ty, SC_Function, bool_ty}));
+  done.push_back(own({OpConstantFalse, bool_ty, no}));
+  if (!uint_ty) done.push_back(own({OpTypeInt, uint_ty = next++, 32, 0}));
+  done.push_back(own({OpConstant, uint_ty, scope, 3 /* Subgroup */}));
+  done.insert(done.end(), out.insns.begin() + first_fn, out.insns.begin() + begin);
+  for (size_t k = begin; k < blocks[order[0]].start; ++k) done.push_back(out.insns[k]);
+  for (uint32_t id : order) {
+    if (gone.count(id)) continue;
+    const Block &b = blocks[id];
+    auto eit = ends.find(id);
+    bool flag_made = id != order[0];
+    for (size_t k = b.start; k <= b.end; ++k) {
+      const auto &iv = out.insns[k];
+      if (!flag_made && iv.op != OpLabel && iv.op != OpVariable) {
+        done.push_back(own({OpVariable, ptr_ty, flag, SC_Function}));
+        done.push_back(own({OpStore, flag, no}));
+        flag_made = true;
+      }
+      if (auto bit = before.find(k); bit != before.end()) done.insert(done.end(), bit->second.begin(), bit->second.end());
+      if (eit != ends.end() && k == b.merge) {
+        done.insert(done.end(), eit->second.begin(), eit->second.end());
+        break;
+      }
+      if (iv.op != OpPhi) {
+        done.push_back(iv);
+        continue;
+      }
+      std::vector<uint32_t> w(iv.w, iv.w + 3);
+      for (uint16_t j = 3; j + 1 < iv.wc; j += 2) {
+        if (gone.count(iv.w[j + 1])) continue;
+        auto ti = tail_of.find(iv.w[j + 1]);
+        w.insert(w.end(), {iv.w[j], ti == tail_of.end() ? iv.w[j + 1] : ti->second});
+      }
+      done.push_back(own(std::move(w)));
+    }
+  }
+  if (live_at != SIZE_MAX) done.push_back(own({OpLabel, tail})), done.push_back(own({OpKill}));
+  done.insert(done.end(), out.insns.begin() + end, out.insns.end());
+  out.insns = std::move(done);
+  out.spv_id_bound = next;
+  out.kill_lowered = out.kill_ends = true;
+  return 0;
+}
+
+// The 64-bit max / min of a texel (SURED.U64: a visibility buffer's depth over its id) as the shader translator writes it: two 32-bit atomics in a row on an rg32ui
+// image, the low word first, their results unused. Metal has the one operation, on a texture<ulong> of the same RG32Uint texture; atomic.rs (wide_atomics) writes it in
+// the MSL. Here each low atomic is matched to its high one, and anything else done with such an image refuses the shader: run as two they would compare each word alone.
+struct WideImageAtomics {
+  std::unordered_set<uint32_t> images;          // the variables, to be declared texture<ulong>
+  std::unordered_map<size_t, size_t> low_of;    // instruction index of a high atomic -> its low one
+  std::unordered_set<size_t> lows;
+};
+int pair_wide_image_atomics(const std::vector<InsView> &insns, const std::function<bool(uint32_t)> &is_rg32ui, WideImageAtomics &out, char *err_buf, size_t err_cap) {
+  struct Texel { uint32_t image, coord; };
+  std::unordered_map<uint32_t, Texel> texels;
+  for (const auto &iv : insns) {
+    if (iv.op != OpImageTexelPointer || !is_rg32ui(iv.w[3])) continue;
+    texels[iv.w[2]] = {iv.w[3], iv.w[4]};
+    out.images.insert(iv.w[3]);
+  }
+  if (out.images.empty()) return 0;
+  auto refuse = [&](const char *why) {
+    set_err(err_buf, err_cap, std::string("64-bit image atomic: ") + why);
+    return 2;
+  };
+  std::unordered_map<uint32_t, size_t> def;
+  std::unordered_set<uint32_t> values, results;  // the images loaded, the atomics' results
+  for (size_t k = 0; k < insns.size(); ++k) {
+    const auto &iv = insns[k];
+    if (spv_has_result_type(iv.op) && iv.wc >= 3) def[iv.w[2]] = k;
+    if (iv.op == OpLoad && out.images.count(iv.w[3])) values.insert(iv.w[2]);
+  }
+  auto is_atomic = [](uint16_t op) { return (op >= OpAtomicLoad && op <= OpAtomicXor) || op == OpAtomicFAddEXT; };
+  // A pointer into a variable no atomic writes to
+  auto read_only = [&](uint32_t ptr) {
+    for (int depth = 0; depth < 8; ++depth) {
+      auto d = def.find(ptr);
+      if (d == def.end()) return false;
+      const auto &p = insns[d->second];
+      if (p.op == OpVariable) return p.w[3] == SC_Function || p.w[3] == SC_Input || p.w[3] == SC_Uniform || p.w[3] == SC_UniformConstant;
+      if (p.op != OpAccessChain && p.op != OpInBoundsAccessChain) return false;
+      ptr = p.w[3];
+    }
+    return false;
+  };
+  // Two coordinates that are one: the same id, or the same pure expression of the same values. A variable read twice counts when nothing is stored in between.
+  std::function<bool(uint32_t, uint32_t, int)> same = [&](uint32_t a, uint32_t b, int depth) -> bool {
+    if (a == b) return true;
+    auto ia = def.find(a), ib = def.find(b);
+    if (depth > 8 || ia == def.end() || ib == def.end()) return false;
+    const auto &x = insns[ia->second], &y = insns[ib->second];
+    if (x.op != y.op || x.wc != y.wc || x.w[1] != y.w[1]) return false;
+    switch (x.op) {
+      case OpLoad:
+        if (x.w[3] != y.w[3]) return false;
+        for (size_t k = std::min(ia->second, ib->second) + 1; k < std::max(ia->second, ib->second); ++k) {
+          const uint16_t op = insns[k].op;
+          if (op == OpStore || op == OpFunctionCall || op == OpLabel || op == OpCopyMemory) return false;
+          // an atomic on anything but a texel writes to memory the variable may be in
+          if (is_atomic(op) && !texels.count(insns[k].w[op == OpAtomicStore ? 1 : 3]) && !read_only(x.w[3])) return false;
+        }
+        return true;
+      case OpCompositeConstruct:
+      case OpBitcast:
+      case OpCopyObject:
+      case OpIAdd:
+      case OpISub:
+      case OpIMul:
+      case OpShiftLeftLogical:
+      case OpShiftRightLogical:
+      case OpBitwiseAnd:
+        for (uint16_t j = 3; j < x.wc; ++j)
+          if (!same(x.w[j], y.w[j], depth + 1)) return false;
+        return true;
+      case OpCompositeExtract:
+        for (uint16_t j = 4; j < x.wc; ++j)
+          if (x.w[j] != y.w[j]) return false;
+        return same(x.w[3], y.w[3], depth + 1);
+      default:
+        return false;
+    }
+  };
+  size_t low = SIZE_MAX;
+  for (size_t k = 0; k < insns.size(); ++k) {
+    const auto &iv = insns[k];
+    const bool atomic = is_atomic(iv.op);
+    auto tex = atomic ? texels.find(iv.op == OpAtomicStore ? iv.w[1] : iv.w[3]) : texels.end();
+    if (tex != texels.end()) {
+      if ((iv.op != OpAtomicUMax && iv.op != OpAtomicUMin) || iv.wc < 7) return refuse("an atomic that is not a max or a min");
+      if (results.count(iv.w[4]) || results.count(iv.w[5]) || results.count(iv.w[6])) return refuse("its result is used");
+      results.insert(iv.w[2]);
+      if (low == SIZE_MAX) {
+        low = k;
+        continue;
+      }
+      const auto &lo = insns[low];
+      const Texel &a = texels[lo.w[3]], &b = tex->second;
+      if (lo.op != iv.op || a.image != b.image || !same(a.coord, b.coord, 0)) return refuse("two halves of different texels");
+      out.low_of[k] = low;
+      out.lows.insert(low);
+      low = SIZE_MAX;
+      continue;
+    }
+    if (low != SIZE_MAX) {
+      // between the halves only what makes the high word: nothing that writes, waits, reads the image or ends the block
+      const bool ends = iv.op == OpLabel || iv.op == OpFunctionEnd || iv.op == OpReturn || iv.op == OpReturnValue || iv.op == OpBranch ||
+                        iv.op == OpBranchConditional || iv.op == OpSwitch || iv.op == OpKill || iv.op == OpUnreachable || iv.op == OpSelectionMerge || iv.op == OpLoopMerge;
+      if (ends || atomic || iv.op == OpStore || iv.op == OpCopyMemory || iv.op == OpImageWrite || iv.op == OpImageRead || iv.op == OpFunctionCall ||
+          iv.op == OpControlBarrier || iv.op == OpMemoryBarrier || iv.op == OpDemoteToHelperInvocation)
+        return refuse("a low half without its high one");
+    }
+    // every other use of the image: its size
+    auto names = [&](uint16_t from, const std::unordered_set<uint32_t> &ids) {
+      for (uint16_t j = from; j < iv.wc; ++j)
+        if (ids.count(iv.w[j])) return true;
+      return false;
+    };
+    switch (iv.op) {
+      case OpImageWrite:
+        if (names(1, values)) return refuse("the image is also written");
+        break;
+      case OpImageRead:
+      case OpImageFetch:
+      case OpImageSparseRead:
+      case OpCopyObject:
+      case OpFunctionCall:
+      case OpAccessChain:
+      case OpInBoundsAccessChain:
+      case OpSelect:
+      case OpPhi:
+        if (names(3, values) || names(3, out.images)) return refuse("the image is also read, or passed on");
+        break;
+      default:
+        break;
+    }
+    // the 64-bit atomic gives no result: nothing may use the halves'. The word the ids begin at, in what can take one
+    uint16_t from = 0;
+    if (iv.op == OpStore || iv.op == OpReturnValue || iv.op == OpImageWrite || iv.op == OpAtomicStore) from = 1;
+    else if ((iv.op >= OpConvertFToU && iv.op <= OpFwidthCoarse) || atomic || iv.op == OpPhi || iv.op == OpFunctionCall || iv.op == OpCopyObject || iv.op == OpCompositeConstruct ||
+             iv.op == OpAccessChain || iv.op == OpInBoundsAccessChain) from = 3;
+    if ((from && names(from, results)) || (iv.op == OpSwitch && results.count(iv.w[1]))) return refuse("its result is used");
+  }
+  return low == SIZE_MAX ? 0 : refuse("a low half without its high one");
+}
+
 // Whether every value is still defined on every path to its uses. The branch lower_kill_to_helper adds gives a merge
 // block one more way in, and a value the module could use there, because only the other arm of the `if` reached it, no
 // longer reaches it from everywhere. The translator keeps what crosses blocks in variables, so this is another
@@ -1392,7 +2211,7 @@ bool values_reach_their_uses(const airbc::Function *f) {
 
 int parse_spirv_module(
     const uint32_t *words, size_t word_count,
-    ParsedSpv &out, char *err_buf, size_t err_cap) {
+    ParsedSpv &out, char *err_buf, size_t err_cap, const char *discard_shape = nullptr) {
   if (!words || word_count < 5) {
     set_err(err_buf, err_cap, "invalid arguments to translate_spirv");
     return 1;
@@ -1429,6 +2248,9 @@ int parse_spirv_module(
     i += wc;
   }
   if (int rc = lower_kill_to_helper(out, err_buf, err_cap); rc != 0) return rc;
+  if (discard_shape && *discard_shape) {
+    if (int rc = unify_discards(out, discard_shape, err_buf, err_cap); rc != 0) return rc;
+  }
 
   bool in_function = false;
   uint32_t cur_fn_id = 0;
@@ -1553,6 +2375,7 @@ int parse_spirv_module(
             case Dec_Index: if (iv.wc >= 4) d.index = iv.w[3]; break;
             case Dec_Sample: d.sample = true; break;
             case Dec_NonWritable: d.non_writable = true; break;
+            case Dec_Invariant: d.invariant = true; break;
             default: break;
           }
         }
@@ -1562,6 +2385,8 @@ int parse_spirv_module(
           out.decos[iv.w[1]].member_offsets[iv.w[2]] = iv.w[4];
         } else if (iv.wc >= 5 && iv.w[3] == Dec_BuiltIn) {
           out.decos[iv.w[1]].member_builtins[iv.w[2]] = static_cast<int32_t>(iv.w[4]);
+        } else if (iv.wc >= 4 && iv.w[3] == Dec_Invariant) {
+          out.decos[iv.w[1]].member_invariant.insert(iv.w[2]);
         } else if (iv.wc >= 4 && iv.w[3] == Dec_RowMajor) {
           out.decos[iv.w[1]].member_row_major[iv.w[2]] = true;
         } else if (iv.wc >= 5 && iv.w[3] == Dec_MatrixStride) {
@@ -1684,6 +2509,9 @@ int translate_single_module(
     return it == result_type_ids.end() ? 0u : it->second;
   };
 
+  // tg_spill (cs.rs, dmsh_rewrite.py): a workgroup's shared memory past Metal's 32 KiB lives in the host's dm_tg [[buffer(30)]], a slice for each workgroup
+  const bool tg_spilled = exec_model == EM_GLCompute && side.tg_spill != 0;
+
   // Pass 1: instantiate AIR types/consts/global_vars for this module from parsed decl_insns
   IdTable<SpvType> types(spv_id_bound);
   IdTable<SpvConst> consts(spv_id_bound);
@@ -1733,6 +2561,13 @@ int translate_single_module(
   mtlb::Version lang_v = (air_v.major > 2 || (air_v.major == 2 && air_v.minor >= 7))
                              ? mtlb::Version{3, 2}
                              : mtlb::Version{3, 1};
+  if (side.per_vertex) {
+    if (exec_model != EM_Fragment || air_v.major != 2 || air_v.minor < 8) {
+      set_err(err_buf, err_cap, "vertex_value is a pixel shader's, from iOS 26 and macOS 26 on");
+      return 2;
+    }
+    lang_v = {4, 0};
+  }
   char triple_buf[96];
   mtlb::triple(plat, target.os_version, triple_buf, sizeof(triple_buf));
   m.triple = triple_buf;
@@ -1855,6 +2690,11 @@ int translate_single_module(
       case OpTypeArray: {
         if (!need_wc(iv, 4)) return 1;
         SpvType t; t.kind = SpvType::Array; t.elem_id = iv.w[2];
+        // The type would hold the default length while the shader reads the constant the host may specialize: it keeps its .metal
+        if (consts.count(iv.w[3]) && consts[iv.w[3]].is_spec) {
+          set_err(err_buf, err_cap, "array sized by a spec constant not supported");
+          return 2;
+        }
         uint64_t raw_len = consts.count(iv.w[3]) ? consts[iv.w[3]].raw : 1;
         if (raw_len > (1u << 24)) {
           set_err(err_buf, err_cap, "OpTypeArray count too large");
@@ -2067,6 +2907,7 @@ int translate_single_module(
         t.image_arrayed = iv.w[5];
         t.image_ms = iv.w[6];
         t.image_sampled = iv.w[7];
+        t.image_format = iv.w[8];
         t.air_ty = get_tex_ptr_ty(t);
         types[iv.w[1]] = t;
         break;
@@ -2101,7 +2942,7 @@ int translate_single_module(
                        t.storage_class == SC_PhysicalStorageBuffer ||
                        (t.storage_class == SC_Uniform && is_bb)) ? 1 :
                       (t.storage_class == SC_Uniform || t.storage_class == SC_PushConstant) ? 2 :
-                      (t.storage_class == SC_Workgroup) ? 3 : 0;
+                      (t.storage_class == SC_Workgroup) ? (tg_spilled ? 1 : 3) : 0;
         t.air_ty = m.ptrTy(eit->second.air_ty, as);
         types[iv.w[1]] = t;
         break;
@@ -2563,6 +3404,15 @@ int translate_single_module(
     }
   }
 
+  WideImageAtomics wide_atomics;
+  if (int rc = pair_wide_image_atomics(insns, [&](uint32_t id) {
+        auto git = global_vars.find(id);
+        auto tit = git == global_vars.end() ? types.end() : types.find(git->second.pointee_type_id);
+        return tit != types.end() && tit->second.kind == SpvType::Image && tit->second.image_format == ImgFmt_Rg32ui;
+      }, wide_atomics, err_buf, err_cap)) {
+    return rc;
+  }
+
   auto res_as = [&](const SpvVar *rv) -> unsigned {
     if (rv->storage_class == SC_StorageBuffer) return 1;
     if (rv->storage_class == SC_Uniform) {
@@ -2631,6 +3481,42 @@ int translate_single_module(
         return 2;
       }
     }
+  }
+
+  // per_vertex (pervertex.rs): the translator's flat inputs dm_pv<L>_<v>, at location 64 + 3 L + v, are vertex v's value of attribute L: one vertex_value<float4> argument
+  // for each L, read at the vertex. Checked as the MSL rewrite does
+  struct PerVertexInput { SpvVar *var; uint32_t loc, vertex; };
+  std::vector<PerVertexInput> per_vertex_inputs;
+  if (side.per_vertex) {
+    std::vector<SpvVar *> rest;
+    std::set<uint32_t> attrs;
+    for (auto *v : inputs) {
+      unsigned loc = 0, vertex = 0;
+      int used = 0;
+      if (v->builtin >= 0 || v->name.compare(0, 5, "dm_pv") != 0) {
+        rest.push_back(v);
+        continue;
+      }
+      const auto &pt = types[v->pointee_type_id];
+      if (std::sscanf(v->name.c_str(), "dm_pv%u_%u%n", &loc, &vertex, &used) != 2 || used != static_cast<int>(v->name.size()) || loc > 31 || vertex > 2 ||
+          v->location != static_cast<int32_t>(64 + 3 * loc + vertex) || pt.air_ty != m.vecTy(m.floatTy(), 4)) {
+        set_err(err_buf, err_cap, "per-vertex input " + v->name + " at location " + std::to_string(v->location));
+        return 2;
+      }
+      per_vertex_inputs.push_back({v, loc, vertex});
+      attrs.insert(loc);
+    }
+    if (per_vertex_inputs.empty()) {
+      set_err(err_buf, err_cap, "vertex_value asked for, and the shader has no per-vertex input");
+      return 2;
+    }
+    for (auto *v : rest) {
+      if (v->builtin < 0 && v->location >= 0 && attrs.count(static_cast<uint32_t>(v->location))) {
+        set_err(err_buf, err_cap, "an attribute read both per vertex and interpolated");
+        return 2;
+      }
+    }
+    inputs = std::move(rest);
   }
 
   // Spec constants -> air.fc_initializer globals + CNST metadata
@@ -2726,6 +3612,13 @@ int translate_single_module(
       param_tys.push_back(types[iv->pointee_type_id].air_ty);
     }
     param_attrs.push_back({});
+  }
+  std::map<uint32_t, unsigned> per_vertex_args;  // attribute -> its vertex_value argument
+  auto *per_vertex_ty = per_vertex_inputs.empty() ? nullptr : m.ptrTy(m.structTy("struct._vertex_value_t"), 1);
+  for (const auto &pv : per_vertex_inputs) {
+    if (!per_vertex_args.emplace(pv.loc, static_cast<unsigned>(param_tys.size())).second) continue;
+    param_tys.push_back(per_vertex_ty);
+    param_attrs.push_back({airbc::Attr::get("nocapture"), airbc::Attr::get("readonly")});
   }
   int32_t sample_id_arg_idx = -1;  // the sample_id argument gl_SamplePosition is computed from
   bool synth_sample_id = false;    // ... added for it (the shader has no SampleId input)
@@ -3221,6 +4114,7 @@ int translate_single_module(
     int32_t location = -1;
     uint32_t type_id = 0;
     std::string name;
+    bool invariant = false; // the Invariant decoration, on the variable or on its block member
   };
   bool has_layer_out = pv_accessed_builtins.count(BI_Layer) > 0 || side.layer_from_loc >= 0;
   bool spv_has_layer_out = pv_accessed_builtins.count(BI_Layer) > 0;
@@ -3247,7 +4141,9 @@ int translate_single_module(
         if (mbit == dit->second.member_builtins.end()) continue;
         int32_t bi = mbit->second;
         if (bi == BI_Position) {
-          flat_outputs.push_back({ov, static_cast<int32_t>(mi), bi, -1, pt.members[mi], "gl_Position"});
+          const auto vit = decos.find(ov->id);
+          const bool invariant = dit->second.member_invariant.count(mi) || (vit != decos.end() && vit->second.invariant);
+          flat_outputs.push_back({ov, static_cast<int32_t>(mi), bi, -1, pt.members[mi], "gl_Position", invariant});
         } else if (bi == BI_PointSize) {
           // Metal forbids both [[point_size]] and [[render_target_array_index]] on a vertex function (matches vs_layer in ibuilder-shader);
           // geometry capture (main0_gs) still records gl_PointSize into its flat capture struct.
@@ -3271,7 +4167,8 @@ int translate_single_module(
       }
     } else {
       if (ov->builtin == BI_PointSize && !side.emit_geometry_capture && has_layer_out) continue;
-      flat_outputs.push_back({ov, -1, ov->builtin, ov->location, ov->pointee_type_id, ov->name});
+      const auto vit = decos.find(ov->id);
+      flat_outputs.push_back({ov, -1, ov->builtin, ov->location, ov->pointee_type_id, ov->name, vit != decos.end() && vit->second.invariant});
     }
   }
 
@@ -3361,6 +4258,36 @@ int translate_single_module(
     dm_loop_state_ty = m.literalStructTy({m.ptrTy(m.intTy(32), 1), m.intTy(32)});
     loop_arg_idx = static_cast<unsigned>(param_tys.size());
     param_tys.push_back(m.ptrTy(dm_loop_state_ty, 1));
+    param_attrs.push_back({airbc::Attr::get("nocapture"), airbc::Attr::str("air-buffer-no-alias")});
+  }
+
+  // tg_spill: dm_tg (DMSH_TG_SLOT = 30), and the workgroup's place in the dispatch, which says which slice is its own
+  constexpr int32_t kTgSpillSlot = 30;
+  unsigned tg_arg_idx = UINT32_MAX;
+  int32_t tg_wgid_arg_idx = -1, tg_ntg_arg_idx = -1;      // threadgroup_position_in_grid, threadgroups_per_grid
+  bool synth_tg_wgid = false, synth_tg_ntg = false;       // ... arguments of their own when the shader does not read the builtin
+  if (tg_spilled) {
+    const bool taken = arg_sets.count(kTgSpillSlot) ||
+                       std::any_of(direct_bufs.begin(), direct_bufs.end(), [&](const SpvVar *v) { return v->binding == kTgSpillSlot; });
+    if (binding_mode != 1 || taken) {
+      set_err(err_buf, err_cap, "tg_spill: [[buffer(30)]] is not free");
+      return 2;
+    }
+    auto *uint3 = m.vecTy(m.intTy(32), 3);
+    auto position = [&](int32_t builtin, int32_t &idx, bool &synth) {
+      for (auto *iv : inputs) {
+        if (iv->builtin == builtin && types[iv->pointee_type_id].air_ty == uint3) idx = static_cast<int32_t>(input_arg_idx[iv->id]);
+      }
+      if (idx >= 0) return;
+      synth = true;
+      idx = static_cast<int32_t>(param_tys.size());
+      param_tys.push_back(uint3);
+      param_attrs.push_back({});
+    };
+    position(BI_WorkgroupId, tg_wgid_arg_idx, synth_tg_wgid);
+    position(BI_NumWorkgroups, tg_ntg_arg_idx, synth_tg_ntg);
+    tg_arg_idx = static_cast<unsigned>(param_tys.size());
+    param_tys.push_back(m.ptrTy(m.intTy(8), 1));
     param_attrs.push_back({airbc::Attr::get("nocapture"), airbc::Attr::str("air-buffer-no-alias")});
   }
 
@@ -3867,9 +4794,12 @@ int translate_single_module(
   uint64_t wg_sz = uint64_t(spv_local_size[0]) * uint64_t(spv_local_size[1]) * uint64_t(spv_local_size[2]);
   bool emit_max_wg_size = (exec_model == EM_GLCompute && wg_sz > 384 && wg_sz <= 1024);
   {
+    // Match `xcrun metal -O1`: shader entry points are `convergent nounwind` and NOT `willreturn`.
+    // Marking an entry `willreturn` makes KK9's side-effect-free self-loop (`kk9_dead: br label %kk9_dead`)
+    // LLVM UB; Metal 4's unspecialized 4x MSAA specialization backend then drops the KK9 guard and hangs the GPU.
     std::vector<airbc::Attr> fn_attrs = {
+        airbc::Attr::get("convergent"),
         airbc::Attr::get("nounwind"),
-        airbc::Attr::get("willreturn"),
         airbc::Attr::str("no-builtins"),
     };
     if (emit_max_wg_size) {
@@ -3933,7 +4863,12 @@ int translate_single_module(
       const auto &fo = flat_outputs[oi];
       std::string tname = (fo.type_id != 0) ? msl_type_name(types, fo.type_id) : "uint";
       if (exec_model == EM_Vertex && fo.builtin == BI_Position) {
-        out_mds.push_back(m.mdNode({m.mdString("air.position"), m.mdString("air.arg_type_name"), m.mdString(tname), m.mdString("air.arg_name"), m.mdString(fo.name)}));
+        // `[[position, invariant]]` of the `.metal`: the mark keeps two shaders that compute one position in the same way at the same depth (a depth pass, then an
+        // equal test), and a `.metallib` with a `.metal` neighbour
+        std::vector<airbc::Metadata *> md = {m.mdString("air.position")};
+        if (fo.invariant) md.push_back(m.mdString("air.invariant"));
+        md.insert(md.end(), {m.mdString("air.arg_type_name"), m.mdString(tname), m.mdString("air.arg_name"), m.mdString(fo.name)});
+        out_mds.push_back(m.mdNode(md));
       } else if (exec_model == EM_Vertex && fo.builtin == BI_PointSize) {
         out_mds.push_back(m.mdNode({m.mdString("air.point_size"), m.mdString("air.arg_type_name"), m.mdString(tname), m.mdString("air.arg_name"), m.mdString(fo.name)}));
       } else if (exec_model == EM_Vertex && fo.builtin == BI_Layer) {
@@ -4088,6 +5023,11 @@ int translate_single_module(
       in_mds.push_back(m.mdNode({m.mdValue(m.constInt(i32, synth_lane_arg_idx)), m.mdString("air.thread_index_in_simdgroup"), m.mdString("air.arg_type_name"), m.mdString("uint"), m.mdString("air.arg_name"), m.mdString("sg_lane")}));
     }
   }
+  for (const auto &[loc, ai] : per_vertex_args) {
+    in_mds.push_back(m.mdNode({m.mdValue(m.constInt(i32, ai)), m.mdString("air.fragment_input"), m.mdString("user(locn" + std::to_string(loc) + ")"),
+                               m.mdString("air.vertex_value"), m.mdString("air.arg_type_name"), m.mdString("float4"), m.mdString("air.arg_name"),
+                               m.mdString("dm_pv" + std::to_string(loc))}));
+  }
   if (synth_sample_id) {
     in_mds.push_back(m.mdNode({m.mdValue(m.constInt(i32, sample_id_arg_idx)), m.mdString("air.sample_id"), m.mdString("air.arg_type_name"), m.mdString("uint"), m.mdString("air.arg_name"), m.mdString("gl_SampleID")}));
   }
@@ -4124,7 +5064,7 @@ int translate_single_module(
     uint32_t bind = (override_bind >= 0) ? static_cast<uint32_t>(override_bind)
                                          : static_cast<uint32_t>(std::max(0, rv->binding));
     if (pt.kind == SpvType::Image) {
-      std::string itname = image_msl_name(pt, types);
+      std::string itname = image_msl_name(pt, types, wide_atomics.images.count(rv->id) > 0);
       if (count > 1) itname = "array<" + itname + ", " + std::to_string(count) + ">";
       const char *acc = (pt.image_sampled == 2) ? "air.read_write" : (pt.image_ms || pt.image_dim == Dim_Buffer) ? "air.read" : "air.sample";
       return m.mdNode({m.mdValue(m.constInt(i32, idx)), m.mdString("air.texture"), m.mdString("air.location_index"), m.mdValue(m.constInt(i32, bind)), m.mdValue(m.constInt(i32, count)), m.mdString(acc), m.mdString("air.arg_type_name"), m.mdString(itname), m.mdString("air.arg_name"), m.mdString(rv->name)});
@@ -4305,7 +5245,7 @@ int translate_single_module(
           next_id += cnt;
           continue;
         }
-        std::string tname = (pt.kind == SpvType::Image) ? image_msl_name(pt, types)
+        std::string tname = (pt.kind == SpvType::Image) ? image_msl_name(pt, types, wide_atomics.images.count(rv->id) > 0)
                           : (pt.kind == SpvType::Sampler) ? "sampler" : rv->name;
         if (cnt > 1) tname = "array<" + tname + ", " + std::to_string(cnt) + ">";
         uint32_t field_sz = cnt * 8;
@@ -4502,6 +5442,24 @@ int translate_single_module(
         m.mdString("air.arg_type_align_size"), m.mdValue(m.constInt(i32, 8)),
         m.mdString("air.arg_type_name"), m.mdString("dm_loop_state"),
         m.mdString("air.arg_name"), m.mdString("dm_loop"),
+    }));
+  }
+
+  if (tg_arg_idx != UINT32_MAX) {
+    auto position_md = [&](int32_t idx, const char *what, const char *name) {
+      in_mds.push_back(m.mdNode({m.mdValue(m.constInt(i32, idx)), m.mdString(what), m.mdString("air.arg_type_name"), m.mdString("uint3"),
+                                 m.mdString("air.arg_name"), m.mdString(name)}));
+    };
+    if (synth_tg_wgid) position_md(tg_wgid_arg_idx, "air.threadgroup_position_in_grid", "dm_tgid");
+    if (synth_tg_ntg) position_md(tg_ntg_arg_idx, "air.threadgroups_per_grid", "dm_ntg");
+    in_mds.push_back(m.mdNode({
+        m.mdValue(m.constInt(i32, tg_arg_idx)), m.mdString("air.buffer"),
+        m.mdString("air.location_index"), m.mdValue(m.constInt(i32, kTgSpillSlot)), m.mdValue(m.constInt(i32, 1)),
+        m.mdString("air.read_write"), m.mdString("air.address_space"), m.mdValue(m.constInt(i32, 1)),
+        m.mdString("air.arg_type_size"), m.mdValue(m.constInt(i32, 1)),
+        m.mdString("air.arg_type_align_size"), m.mdValue(m.constInt(i32, 1)),
+        m.mdString("air.arg_type_name"), m.mdString("uchar"),
+        m.mdString("air.arg_name"), m.mdString("dm_tg"),
     }));
   }
 
@@ -4720,8 +5678,11 @@ int translate_single_module(
     return 2;
   }
 
-  // Workgroup global variables -> addrspace(3) globals (declared once per module)
+  // Workgroup global variables -> addrspace(3) globals (declared once per module), or with tg_spill their place in the workgroup's slice of dm_tg
   std::unordered_map<uint32_t, airbc::Value *> workgroup_globals;
+  struct SpilledVar { uint32_t id; airbc::Type *ty; uint64_t off; };
+  std::vector<SpilledVar> spilled_vars;
+  uint64_t tg_bytes = 0;
   for (uint32_t rv_id : global_var_order) {
     const auto &gv = global_vars[rv_id];
     if (gv.storage_class == SC_Workgroup && types.count(gv.pointee_type_id) && types[gv.pointee_type_id].air_ty) {
@@ -4742,9 +5703,25 @@ int translate_single_module(
         set_err(err_buf, err_cap, "bool in threadgroup memory not supported");
         return 2;
       }
+      if (tg_spilled) {
+        const airbc::Type *leaf = wg_ty;
+        while (leaf->kind == airbc::Type::Array) leaf = leaf->elem;
+        if (leaf->kind == airbc::Type::Struct) {  // the MSL path has no layout for it either (cs.rs tg_bytes)
+          set_err(err_buf, err_cap, "tg_spill: a struct in shared memory");
+          return 2;
+        }
+        spilled_vars.push_back({gv.id, wg_ty, tg_bytes});
+        tg_bytes += (uint64_t(air_exact_size(wg_ty)) + 15) & ~uint64_t(15);
+        continue;
+      }
       std::string gname = gv.name.empty() ? ("wg_" + std::to_string(gv.id)) : (gv.name + "_" + std::to_string(gv.id));
       workgroup_globals[gv.id] = m.addGlobal(gname, wg_ty, 3, m.constNull(wg_ty), 16, airbc::Link_Internal);
     }
+  }
+  // The host makes dm_tg from the reflection's count, the MSL path's: a slice of another size would be another workgroup's memory
+  if (tg_spilled && tg_bytes != side.tg_spill) {
+    set_err(err_buf, err_cap, "tg_spill: " + std::to_string(tg_bytes) + " bytes of shared memory, the reflection has " + std::to_string(side.tg_spill));
+    return 2;
   }
 
   // Pre-compute zsnap (gl_FragCoord.z vs texture depth read) pairs on entry_fn_id when requested.
@@ -5207,6 +6184,21 @@ int translate_single_module(
   for (const auto &[wid, wgv] : workgroup_globals) {
     global_values[wid] = wgv;
   }
+  if (tg_spilled) {
+    // dm_tg + ((z * ntg.y + y) * ntg.x + x) * bytes, in 64 bits: a large dispatch passes 4 GiB
+    auto *i64 = m.intTy(64);
+    auto lane = [&](int32_t arg, uint32_t k) {
+      return entry_b.cast(airbc::ZExt, entry_b.extractElement(cur_fn->args[static_cast<size_t>(arg)], m.constInt(i32, k)), i64);
+    };
+    auto *row = entry_b.binop(airbc::Add, entry_b.binop(airbc::Mul, lane(tg_wgid_arg_idx, 2), lane(tg_ntg_arg_idx, 1)), lane(tg_wgid_arg_idx, 1));
+    auto *at = entry_b.binop(airbc::Add, entry_b.binop(airbc::Mul, row, lane(tg_ntg_arg_idx, 0)), lane(tg_wgid_arg_idx, 0));
+    auto *base = entry_b.binop(airbc::Mul, at, m.constInt(i64, static_cast<int64_t>(tg_bytes)));
+    for (const auto &sv : spilled_vars) {
+      auto *off = sv.off ? entry_b.binop(airbc::Add, base, m.constInt(i64, static_cast<int64_t>(sv.off))) : base;
+      auto *p = entry_b.gep(m.intTy(8), cur_fn->args[tg_arg_idx], {off}, true);
+      global_values[sv.id] = entry_b.cast(airbc::BitCast, p, m.ptrTy(sv.ty, 1));
+    }
+  }
   // Whether the host's constant is set and true, once for the function
   auto host_fc_on = [&](airbc::GlobalVariable *gv) -> airbc::Value * {
     if (!gv) return nullptr;
@@ -5338,6 +6330,13 @@ int translate_single_module(
     }
     in_allocas[iv->id] = al;
   }
+  for (const auto &pv : per_vertex_inputs) {
+    auto *v4 = m.vecTy(m.floatTy(), 4);
+    auto *fn_vv = get_or_declare_intrinsic(m, "air.get_vertex_value.v4f32", v4, {per_vertex_ty, i32}, false, /*is_sample=*/true, false, &intrinsic_cache);
+    auto *al = entry_b.allocaInst(v4, 16);
+    entry_b.store(entry_b.call(fn_vv, {cur_fn->args[per_vertex_args[pv.loc]], m.constInt(i32, pv.vertex)}), al, 16);
+    in_allocas[pv.var->id] = al;
+  }
   for (auto *iv : sample_pos_inputs) {
     auto *ty = types[iv->pointee_type_id].air_ty;
     auto *f32 = m.floatTy();
@@ -5412,6 +6411,14 @@ int translate_single_module(
       }
       global_values[gv.id] = al;
     }
+  }
+  // discard_late (dmsh_rewrite.py, blend.rs): the discards of a pixel shader only set this, and its return discards once, after everything the shader reads. Discarded in the
+  // middle, with samples and outputs after it, Apple's compiler leaves the pixel stale tile memory (nxnative #4235)
+  airbc::Instruction *late_alloca = nullptr;
+  size_t late_discards = 0;
+  if (side.discard_late && exec_model == EM_Fragment) {
+    late_alloca = entry_b.allocaInst(m.intTy(8), 1);
+    entry_b.store(m.constInt(m.intTy(8), 0), late_alloca, 1);
   }
   // Geometry capture (main0_gs) stack buffer in entry_bb
   airbc::Instruction *gs_words_alloca = nullptr;
@@ -6382,8 +7389,42 @@ int translate_single_module(
       airbc::Value *sample = nullptr;
       SpvType itype;
       bool is_signed = false;
+      bool wide = false;  // texture<ulong>: the low or the high half of a 64-bit atomic
     };
     std::unordered_map<uint32_t, ImageTexelPtrInfo> image_texel_ptrs;
+    // The images the module writes (a store or an atomic), by descriptor: only a read of one of these can come after a write of its own thread. A fence before
+    // every read of an image that is only read costs two to three times the pass. An image that cannot be followed to its variable counts as any of them.
+    // Looked for at the first read of a storage image (few shaders have one).
+    std::unordered_map<uint32_t, uint32_t> image_id_var;
+    std::unordered_set<uint64_t> images_written;
+    bool unknown_image_written = false, image_writes_known = false;
+    auto image_descriptor = [&](uint32_t id) -> std::optional<uint64_t> {
+      auto at = image_id_var.find(id);
+      auto var = global_vars.find(at == image_id_var.end() ? id : at->second);
+      if (var == global_vars.end()) return std::nullopt;
+      if (var->second.binding < 0) return (uint64_t{1} << 63) | var->first;
+      return (static_cast<uint64_t>(static_cast<uint32_t>(var->second.set)) << 32) | static_cast<uint32_t>(var->second.binding);
+    };
+    auto find_image_writes = [&] {
+      image_writes_known = true;
+      if (std::none_of(insns.begin(), insns.end(), [](const auto &i) { return i.op == OpImageWrite || i.op == OpImageTexelPointer; })) return;
+      for (const auto &i : insns) {
+        if ((i.op == OpLoad || i.op == OpAccessChain || i.op == OpInBoundsAccessChain || i.op == OpCopyObject) && i.wc >= 4) {
+          auto from = image_id_var.find(i.w[3]);
+          const uint32_t root = from == image_id_var.end() ? i.w[3] : from->second;
+          if (global_vars.count(root)) image_id_var[i.w[2]] = root;
+        } else if ((i.op == OpImageWrite && i.wc >= 4) || (i.op == OpImageTexelPointer && i.wc >= 6)) {
+          if (auto image = image_descriptor(i.w[i.op == OpImageWrite ? 1 : 3])) images_written.insert(*image);
+          else unknown_image_written = true;
+        }
+      }
+    };
+    auto image_may_be_written = [&](uint32_t id) {
+      if (!image_writes_known) find_image_writes();
+      if (unknown_image_written) return true;
+      auto image = image_descriptor(id);
+      return image ? images_written.count(*image) != 0 : !images_written.empty();
+    };
     struct ResArraySampledElem { airbc::Value *tex_ptr; airbc::Value *smp_ptr; uint32_t img_tid; };
     std::unordered_map<uint32_t, ResArraySampledElem> res_array_sampled_elems;
     struct PendingPhi {
@@ -6411,6 +7452,7 @@ int translate_single_module(
       airbc::Instruction *counter_alloca = nullptr;
     };
     std::unordered_map<uint32_t, LoopGuardInfo> loop_guard_at_bb;
+    std::unordered_map<size_t, LoopGuardInfo> texel_cas_guards;  // instruction index of an OpAtomicCompareExchange on a texel: its retry is a loop of the text too
     std::unordered_map<uint32_t, std::vector<airbc::Instruction *>> barrier_reset_allocas;
     if (loop_arg_idx != UINT32_MAX) {
       struct SpvBbInfo {
@@ -6465,6 +7507,8 @@ int translate_single_module(
         sb.store(m.constInt(i32, 0), al, 4);
         return al;
       };
+      // An execution barrier, as the text's guard sees one (cs.rs has_barrier): threads that wait for each other leave the loop together, so its guard has a counter of its own and does not read
+      // the abort word. A fence is not one (OpMemoryBarrier, the translator's dmsh_tg_fence), and a loop taken for one by mistake is a loop nothing stops
       std::unordered_map<uint32_t, bool> fn_barrier_memo;
       std::unordered_set<uint32_t> fn_barrier_active;
       auto fn_contains_barrier = [&](auto &self_fb, uint32_t target_fid) -> bool {
@@ -6474,8 +7518,7 @@ int translate_single_module(
         if (auto fit = spv_funcs.find(target_fid); fit != spv_funcs.end()) {
           for (size_t kk = fit->second.start; kk < fit->second.end && !found; ++kk) {
             const auto &liv = insns[kk];
-            if (liv.op == OpControlBarrier ||
-                (liv.op == OpFunctionCall && liv.wc >= 4 && has_name_eq(names, liv.w[3], "dmsh_tg_fence"))) {
+            if (liv.op == OpControlBarrier) {
               found = true;
             } else if (liv.op == OpFunctionCall && liv.wc >= 4) {
               if (self_fb(self_fb, liv.w[3])) found = true;
@@ -6486,8 +7529,19 @@ int translate_single_module(
         fn_barrier_memo[target_fid] = found;
         return found;
       };
+      std::unordered_set<uint32_t> texel_ptrs;
+      for (size_t k = fspan.start; k < fspan.end; ++k)
+        if (insns[k].op == OpImageTexelPointer) texel_ptrs.insert(insns[k].w[2]);
       for (uint32_t hdr_bb : bb_order) {
         const auto &hinfo = bb_info[hdr_bb];
+        for (size_t k = hinfo.start; !texel_ptrs.empty() && k < hinfo.end; ++k) {
+          if (insns[k].op != OpAtomicCompareExchange || !texel_ptrs.count(insns[k].w[3])) continue;
+          if (!fn_lg_alloca) fn_lg_alloca = make_counter_alloca();
+          LoopGuardInfo lgi;
+          lgi.site = ++loop_site_counter;
+          lgi.counter_alloca = fn_lg_alloca;
+          texel_cas_guards[k] = lgi;
+        }
         if (!hinfo.has_loop_merge) continue;
         bool has_bar = false;
         std::unordered_set<uint32_t> vis;
@@ -6501,7 +7555,6 @@ int translate_single_module(
           for (size_t kk = bit->second.start; kk < bit->second.end; ++kk) {
             const auto &liv = insns[kk];
             if (liv.op == OpControlBarrier ||
-                (liv.op == OpFunctionCall && liv.wc >= 4 && has_name_eq(names, liv.w[3], "dmsh_tg_fence")) ||
                 (liv.op == OpFunctionCall && liv.wc >= 4 && fn_contains_barrier(fn_contains_barrier, liv.w[3]))) {
               has_bar = true;
               break;
@@ -6708,9 +7761,11 @@ int translate_single_module(
       // Check each OpAtomicCompareExchange result: safe iff inside a loop and every use of res_id is an equality compare against its cmp operand that directly controls a loop exit/continue OpBranchConditional.
       std::unordered_map<uint32_t, uint32_t> cas_cmp;
       uint32_t cb_scan = 0;
+      std::unordered_set<uint32_t> fn_vars;   // OpVariable %type %id Function
       for (size_t kk = fspan.start; kk < fspan.end; ++kk) {
         const auto &liv = insns[kk];
         if (liv.op == OpLabel && liv.wc >= 2) { cb_scan = liv.w[1]; continue; }
+        if (liv.op == OpVariable && liv.wc >= 4 && liv.w[3] == 7) fn_vars.insert(liv.w[2]);
         if (liv.op == OpAtomicCompareExchange && liv.wc >= 9 && in_loop_bbs.count(cb_scan)) {
           cas_cmp[liv.w[2]] = liv.w[8];
           safe_fadd_cas_ids.insert(liv.w[2]);
@@ -6736,7 +7791,7 @@ int translate_single_module(
                            ((liv.w[3] == u && liv.w[4] == cit->second) || (liv.w[4] == u && liv.w[3] == cit->second)));
             if (ok_use) {
               cmp_cond_to_cas[liv.w[2]] = u;
-            } else if (liv.op == OpStore && liv.wc >= 3 && liv.w[2] == u) {
+            } else if (liv.op == OpStore && liv.wc >= 3 && liv.w[2] == u && fn_vars.count(liv.w[1])) {   // a local only: a store anywhere else is a use of the old value
               cas_store_vars.insert(liv.w[1]);
               ok_use = true;
             }
@@ -7006,7 +8061,9 @@ int translate_single_module(
           uint32_t ret_tid = iv.w[1], res_id = iv.w[2], callee_id = iv.w[3];
           if (has_name_eq(names, callee_id, "dmsh_tg_fence")) {
             auto *fn_f = get_or_declare_intrinsic(m, "air.atomic.fence", m.voidTy(), {i32, i32, i32}, false, false, true, &intrinsic_cache);
-            b.call(fn_f, {m.constInt(i32, 2), m.constInt(i32, 5), m.constInt(i32, 4)});
+            // mem_device | mem_threadgroup: with mem_threadgroup alone Apple's compiler emits no instruction on the M1, M2 and A14 to A16 (the engine's TG_FENCE, which
+            // the `.metal` path writes)
+            b.call(fn_f, {m.constInt(i32, 3), m.constInt(i32, 5), m.constInt(i32, 4)});
             break;
           }
           if (int ss_bits = match_dmsh_shared_store_bits(names, callee_id); ss_bits != 0) {
@@ -9041,6 +10098,14 @@ int translate_single_module(
               return 2;
             }
           }
+          // A thread does not see its own earlier write of a `read_write` texture without a texture fence between (MSL: texture::fence); SPIRV-Cross writes one before
+          // every read of such a texture, so does this for the images the shader writes. A cache of the texture's own, not a memory barrier: the other threads are not concerned.
+          if (itype.image_sampled == 2 && itype.image_depth != 1 && !itype.image_ms && image_may_be_written(img_id)) {
+            const char *form = (itype.image_dim == Dim_Buffer) ? "buffer_1d" : (itype.image_dim == Dim_1D) ? "1d" : (itype.image_dim == Dim_3D) ? "3d"
+                             : (itype.image_dim == Dim_Cube) ? (itype.image_arrayed ? "cube_array" : "cube") : (itype.image_arrayed ? "2d_array" : "2d");
+            auto *fn_f = get_or_declare_intrinsic(m, std::string("air.fence_texture_") + form, m.voidTy(), {tex->type}, false, false, true, &intrinsic_cache);
+            b.call(fn_f, {tex});
+          }
           airbc::Value *raw_v4 = nullptr;
           if (itype.image_depth == 1) { // depth2d / depth2d_array / depth2d_ms / depth2d_ms_array
             auto *xy = add_fetch_offset(trim_coord(b, coord, 2, i32), 2);
@@ -9657,6 +10722,7 @@ int translate_single_module(
           if (spv_sem & (MemSem_WorkgroupMemory | MemSem_CrossWorkgroupMemory)) flags |= 2u;                      // mem_threadgroup
           if (spv_sem & MemSem_ImageMemory) flags |= 4u;                                                          // mem_texture
           if (flags == 0) flags = 3u;
+          if (tg_spilled && (flags & 2u)) flags |= 1u;  // the shared memory is device memory
           // Acquire / Release / AcquireRelease / SequentiallyConsistent -> seq_cst (5), else relaxed (0).
           uint32_t order = (spv_sem & (MemSem_Acquire | MemSem_Release | MemSem_AcquireRelease | MemSem_SequentiallyConsistent))
                                ? 5u : 0u;
@@ -9695,6 +10761,13 @@ int translate_single_module(
             set_err(err_buf, err_cap, "OpImageTexelPointer requires 32-bit integer storage image");
             return 2;
           }
+          // Two 32-bit atomics on an RG32 image are one 64-bit atomic (pair_wide_image_atomics). Metal has none of a signed one, and an image of an array is not followed:
+          // run as they stand they compare each word alone, so the shader stays as Metal source.
+          const bool wide = wide_atomics.images.count(img_ptr_id) > 0;
+          if ((itype.image_format == ImgFmt_Rg32ui && !wide) || itype.image_format == ImgFmt_Rg32i || (wide && itype.image_dim != Dim_2D && itype.image_dim != Dim_3D)) {
+            set_err(err_buf, err_cap, "64-bit image atomic: not on one unsigned RG32 image");
+            return 2;
+          }
           unsigned want_lanes = (itype.image_dim == Dim_1D || itype.image_dim == Dim_Buffer) ? 1u : (itype.image_dim == Dim_3D) ? 3u : 2u;
           if (itype.image_arrayed) want_lanes += 1u;
           if (!coord_matches(coord, want_lanes, i32)) {
@@ -9708,7 +10781,7 @@ int translate_single_module(
             coord = apply_buf_bias(b, tex, trim_coord(b, coord, 1, i32));
           }
           bool is_signed = types[itype.elem_id].is_signed;
-          image_texel_ptrs[res_id] = {tex, coord, smp, itype, is_signed};
+          image_texel_ptrs[res_id] = {tex, coord, smp, itype, is_signed, wide};
           break;
         }
         case OpAtomicLoad:
@@ -9728,10 +10801,7 @@ int translate_single_module(
           uint32_t ptr_word = (iv.op == OpAtomicStore) ? iv.w[1] : iv.w[3];
           if (auto tpit = image_texel_ptrs.find(ptr_word); tpit != image_texel_ptrs.end()) {
             const auto &tp = tpit->second;
-            if (iv.op == OpAtomicCompareExchange) {
-              set_err(err_buf, err_cap, "atomic cmpxchg on image texel pointer not supported");
-              return 2;
-            }
+            if (tp.wide && wide_atomics.lows.count(k)) break;  // written with its high half
             std::string sfx = image_air_suffix(tp.itype);
             char sign_ch = tp.is_signed ? 's' : 'u';
             if (iv.op == OpAtomicSMin || iv.op == OpAtomicSMax) {
@@ -9769,6 +10839,66 @@ int translate_single_module(
               for (unsigned l = 0; l < 4; ++l) v = b.insertElement(v, sv, m.constInt(i32, l));
               return v;
             };
+            if (tp.wide) {
+              auto lit = wide_atomics.low_of.find(k);
+              auto *lo = lit == wide_atomics.low_of.end() ? nullptr : get_val(b, insns[lit->second].w[6]);
+              auto *hi = get_val(b, iv.w[6]);
+              if (!lo || !hi || lo->type != i32 || hi->type != i32) { set_err(err_buf, err_cap, "64-bit image atomic: missing or non-i32 half"); return 2; }
+              auto *v2 = m.vecTy(i32, 2), *v4i64 = m.vecTy(m.intTy(64), 4);
+              auto *halves = b.insertElement(b.insertElement(m.constUndef(v2), lo, m.constInt(i32, 0)), hi, m.constInt(i32, 1));
+              auto *word = b.cast(airbc::BitCast, halves, m.intTy(64));
+              airbc::Value *words = m.constUndef(v4i64);
+              for (unsigned l = 0; l < 4; ++l) words = b.insertElement(words, word, m.constInt(i32, l));
+              std::vector<airbc::Type *> ptys = {tp.tex->type};
+              std::vector<airbc::Value *> args = {tp.tex};
+              ptys.insert(ptys.end(), ctys.begin(), ctys.end());
+              args.insert(args.end(), cargs.begin(), cargs.end());
+              ptys.insert(ptys.end(), {v4i64, i32, i32});
+              args.insert(args.end(), {words, m.constInt(i32, 0), m.constInt(i32, 3)});
+              const std::string iname = std::string("air.atomic_") + (iv.op == OpAtomicUMax ? "max" : "min") + "_explicit_" + sfx + ".u.v4i64";
+              b.call(get_or_declare_intrinsic(m, iname, m.voidTy(), ptys, false, false, true, &intrinsic_cache), args);
+              break;
+            }
+            if (iv.op == OpAtomicCompareExchange) {
+              // Metal has only the weak exchange, which may fail with the value expected in place: it is tried again then, as SPIRV-Cross writes it. What the texel held
+              // comes back in `expected`, the operation's result.
+              auto *want = get_val(b, iv.w[7]), *cmp = get_val(b, iv.w[8]);
+              if (!want || !cmp || want->type != i32 || cmp->type != i32) { set_err(err_buf, err_cap, "atomic cmpxchg on a texel: missing or non-i32 value"); return 2; }
+              airbc::Builder eb(m, entry_bb);
+              auto *expected = eb.allocaInst(v4i32, 16);
+              entry_bb->insts.pop_back();
+              hoisted_allocas.push_back(expected);
+              auto *want4 = splat4(want), *cmp4 = splat4(cmp);
+              auto *try_bb = m.addBlock(cur_fn, "tex_cas"), *done_bb = m.addBlock(cur_fn, "tex_cas_done");
+              b.br(try_bb);
+              b.setInsertBlock(try_bb);
+              b.store(cmp4, expected, 16);
+              std::vector<airbc::Type *> ptys = {tp.tex->type};
+              std::vector<airbc::Value *> args = {tp.tex};
+              ptys.insert(ptys.end(), ctys.begin(), ctys.end());
+              args.insert(args.end(), cargs.begin(), cargs.end());
+              ptys.insert(ptys.end(), {expected->type, v4i32, i32, i32, i32});
+              args.insert(args.end(), {expected, want4, m.constInt(i32, 0), m.constInt(i32, 0), m.constInt(i32, 3)});
+              const std::string iname = "air.atomic_compare_exchange_weak_explicit_" + sfx + "." + sign_ch + ".v4i32";
+              auto *ok = b.call(get_or_declare_intrinsic(m, iname, i1, ptys, false, false, true, &intrinsic_cache), args);
+              auto *old = b.extractElement(b.load(v4i32, expected, 16), m.constInt(i32, 0));
+              auto *again = b.binop(airbc::And, b.binop(airbc::Xor, ok, m.constInt(i1, 1)), b.icmp(32 /*EQ*/, old, cmp));
+              if (auto git = texel_cas_guards.find(k); git != texel_cas_guards.end()) {
+                auto *guard_bb = m.addBlock(cur_fn, "tex_cas_guard");
+                b.condBr(again, guard_bb, done_bb);
+                cur_bb = guard_bb;
+                b.setInsertBlock(guard_bb);
+                auto *go = emit_loop_guard(git->second);
+                b.condBr(go, try_bb, done_bb);
+              } else {
+                b.condBr(again, try_bb, done_bb);
+              }
+              cur_bb = done_bb;
+              if (cur_spv_bb_id != 0) block_end_bb[cur_spv_bb_id] = cur_bb;
+              b.setInsertBlock(done_bb);
+              values[iv.w[2]] = old;
+              break;
+            }
             const char *op_name = nullptr;
             airbc::Value *val4 = nullptr;
             if (iv.op == OpAtomicLoad) {
@@ -10328,10 +11458,22 @@ int translate_single_module(
           break;
         }
       case OpKill: {
+        if (parsed.kill_ends && depth == 0) {
+          b.call(get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/false, /*is_sample=*/false,
+                                          /*is_side_effect_willreturn=*/true, &intrinsic_cache), {});
+          if (ret_ty->kind == airbc::Type::Void) b.retVoid();
+          else b.ret(m.constNull(ret_ty));
+          break;
+        }
         b.unreachable();  // lower_kill_to_helper left it: no path reaches this block
         break;
       }
       case OpDemoteToHelperInvocation: {
+        if (late_alloca) {
+          b.store(m.constInt(m.intTy(8), 1), late_alloca, 1);
+          ++late_discards;
+          break;
+        }
         auto *disc = get_or_declare_intrinsic(
             m, "air.discard_fragment", m.voidTy(), {},
             /*is_noreturn=*/false, /*is_sample=*/false, /*is_side_effect_willreturn=*/true, &intrinsic_cache);
@@ -11225,11 +12367,15 @@ int translate_single_module(
               auto *pass_bb = alpha_done_bb ? alpha_done_bb : m.addBlock(cur_fn);
               b.condBr(pass, pass_bb, disc_bb);
               b.setInsertBlock(disc_bb);
-              // the call returns, as OpDemoteToHelperInvocation's of the same declaration: with `unreachable` after it LLVM
-              // would take the test for always passed
-              auto *disc_fn = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/false, false,
-                                                       /*is_side_effect_willreturn=*/true, &intrinsic_cache);
-              b.call(disc_fn, {});
+              if (late_alloca) {
+                b.store(m.constInt(m.intTy(8), 1), late_alloca, 1);
+              } else {
+                // the call returns, as OpDemoteToHelperInvocation's of the same declaration: with `unreachable` after it LLVM
+                // would take the test for always passed
+                auto *disc_fn = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/false, false,
+                                                         /*is_side_effect_willreturn=*/true, &intrinsic_cache);
+                b.call(disc_fn, {});
+              }
               b.br(pass_bb);
               cur_bb = pass_bb;
               if (cur_spv_bb_id != 0) block_end_bb[cur_spv_bb_id] = cur_bb;
@@ -11237,6 +12383,24 @@ int translate_single_module(
             }
           }
 
+          // the entry's return: `if (dm_late) { discard_fragment(); return out; } return out;` with discard_late
+          auto ret_out = [&](airbc::Value *rv) {
+            if (late_alloca) {
+              auto *on = b.icmp(33 /*NE*/, b.load(m.intTy(8), late_alloca, 1), m.constInt(m.intTy(8), 0));
+              auto *late_bb = m.addBlock(cur_fn);
+              auto *live_bb = m.addBlock(cur_fn);
+              b.condBr(on, late_bb, live_bb);
+              b.setInsertBlock(late_bb);
+              auto *disc_fn = get_or_declare_intrinsic(m, "air.discard_fragment", m.voidTy(), {}, /*is_noreturn=*/false, false,
+                                                       /*is_side_effect_willreturn=*/true, &intrinsic_cache);
+              b.call(disc_fn, {});
+              b.ret(rv);
+              cur_bb = live_bb;
+              if (cur_spv_bb_id != 0) block_end_bb[cur_spv_bb_id] = cur_bb;
+              b.setInsertBlock(live_bb);
+            }
+            b.ret(rv);
+          };
           auto pad_to_4 = [&](airbc::Value *v, airbc::Type *elem_ty, airbc::Constant *zero_elem) -> airbc::Value * {
             if (v->type->kind == airbc::Type::Vector && v->type->n == 4) return v;
             auto *v4 = m.vecTy(elem_ty, 4);
@@ -11436,7 +12600,7 @@ int translate_single_module(
                 agg = b.insertValue(agg, vf, {field_idx++});
               }
             }
-            b.ret(agg);
+            ret_out(agg);
           } else if (side.mode == SideMode::Fetch) {
             airbc::Value *agg = m.constUndef(ret_ty);
             for (size_t j = 0; j < side.fo_count; ++j) {
@@ -11445,9 +12609,9 @@ int translate_single_module(
                 agg = b.insertValue(agg, ov, {static_cast<uint32_t>(j * 8 + q)});
               }
             }
-            b.ret(agg);
+            ret_out(agg);
           } else if (scalar_ret) {
-            b.ret(out_vals[0]);
+            ret_out(out_vals[0]);
           } else {
             airbc::Value *agg = m.constUndef(ret_ty);
             for (uint32_t oi = 0; oi < out_vals.size(); ++oi) {
@@ -11462,7 +12626,7 @@ int translate_single_module(
             for (size_t pi = 0; pi < extra_pad_locs.size(); ++pi) {
               agg = b.insertValue(agg, pad_v, {static_cast<uint32_t>(out_vals.size() + clip_count + pi)});
             }
-            b.ret(agg);
+            ret_out(agg);
           }
         }
         break;
@@ -11487,6 +12651,10 @@ int translate_single_module(
     }
   }
 
+  if (depth == 0 && late_alloca && late_discards == 0) {
+    set_err(err_buf, err_cap, "discard_late requested but the fragment shader has no discard");
+    return 2;
+  }
   // Resolve Phis (using post-split block_end_bb and full get_val lookup)
   for (const auto &pp : pending_phis) {
     for (auto [vid, bid] : pp.incoming) {
@@ -11559,6 +12727,7 @@ int translate_single_module(
   spirv2air::promoteAllocas(m, cur_fn);
   spirv2air::budget_check();
   spirv2air::simplifyInstructions(m, cur_fn);
+  write_bit0_masks(m, cur_fn);
   spirv2air::budget_check();
   spirv2air::cleanupFunction(m, cur_fn);
   size_t total_ir_insts = 0;
@@ -11707,6 +12876,7 @@ int translate_spirv_impl(
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
     const uint32_t *vs_pad_locs, size_t vs_pad_count,
+    uint32_t tg_spill, const char *discard_shape, uint8_t typed_mask,
     uint8_t **out_buf, size_t *out_len,
     char *err_buf, size_t err_cap) {
   if (!words || word_count < 5 || !out_buf || !out_len) {
@@ -11741,13 +12911,14 @@ int translate_spirv_impl(
   SideConfig main_cfg = make_base_side_config(flags);
   main_cfg.early_fragment_tests = emit_ps_early_variant ? false : early_fragment_tests;
   main_cfg.honor_spv_early_fragment_tests = !emit_ps_early_variant;
+  main_cfg.tg_spill = tg_spill;
 
   ParsedSpv parsed;
-  int rc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap);
+  int rc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap, discard_shape);
   if (rc != 0) return rc;
 
-  std::vector<uint8_t> bc0, bc1, bc2, bc3, bc_l, bc_lz, bc_disc;
-  VariantMetaOut meta0, meta1, meta2, meta3, meta_l, meta_lz, meta_disc;
+  std::vector<uint8_t> bc0, bc1, bc2, bc3, bc_l, bc_lz, bc_disc, bc_u;
+  VariantMetaOut meta0, meta1, meta2, meta3, meta_l, meta_lz, meta_disc, meta_u;
   EarlyOut early_out;
   early_out.name = fn_early_name;
   EarlyOut z_out;
@@ -11783,6 +12954,17 @@ int translate_spirv_impl(
   if (has_early) {
     bc3 = std::move(early_out.bc);
     meta3 = std::move(early_out.meta);
+  }
+
+  // main0_u beside main0 (`<key>_bpv`, one library where a pixel shader usually has `_b` and `_bx`)
+  const bool has_typed = (typed_mask & 0x04u) != 0 && meta0.ftype == mtlb::FunctionType::Fragment;
+  if (has_typed) {
+    rc = translate_single_module(
+        parsed, platform, min_major, min_minor,
+        "main0_u", binding_mode, /*gl_depth_rewrite=*/false,
+        enable_border_emu, enable_blend_zero, argbuf0,
+        nullptr, 0, bc_u, meta_u, err_buf, err_cap, typed_side_config(flags, typed_mask));
+    if (rc != 0) return rc;
   }
 
   bool has_layer = (layer_from_loc >= 0 && meta0.ftype == mtlb::FunctionType::Vertex);
@@ -11836,6 +13018,7 @@ int translate_spirv_impl(
   if (has_z) fn_metas.push_back(make_meta(fn_z_name, bc1, meta1));
   if (has_gs) fn_metas.push_back(make_meta(fn_gs_name, bc2, meta2));
   if (has_early) fn_metas.push_back(make_meta(fn_early_name, bc3, meta3));
+  if (has_typed) fn_metas.push_back(make_meta("main0_u", bc_u, meta_u));
   if (has_layer) {
     fn_metas.push_back(make_meta(fn_l_name, bc_l, meta_l));
     if (has_z) fn_metas.push_back(make_meta(fn_lz_name, bc_lz, meta_lz));
@@ -11867,6 +13050,7 @@ extern "C" int air_ffi_translate_spirv_ex(
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
     const uint32_t *vs_pad_locs, size_t vs_pad_count,
+    uint32_t tg_spill, const char *discard_shape, uint8_t typed_mask,
     uint8_t **out_buf, size_t *out_len,
     char *err_buf, size_t err_cap) {
   try {
@@ -11875,7 +13059,7 @@ extern "C" int air_ffi_translate_spirv_ex(
         words, word_count, platform, min_major, min_minor,
         entry_name, binding_mode, flags, layer_from_loc, layer_from_comp,
         expected_argbuf0_slots, argbuf0_layout, argbuf0_layout_count,
-        vs_pad_locs, vs_pad_count, out_buf, out_len, err_buf, err_cap);
+        vs_pad_locs, vs_pad_count, tg_spill, discard_shape, typed_mask, out_buf, out_len, err_buf, err_cap);
   } catch (...) {
     return status_of_current_exception(err_buf, err_cap);
   }
@@ -11890,7 +13074,7 @@ extern "C" int air_ffi_translate_spirv(
     char *err_buf, size_t err_cap) {
   return air_ffi_translate_spirv_ex(
       words, word_count, platform, min_major, min_minor,
-      entry_name, binding_mode, 0, -1, 0, -1, nullptr, -1, nullptr, 0,
+      entry_name, binding_mode, 0, -1, 0, -1, nullptr, -1, nullptr, 0, 0, nullptr, 0,
       out_buf, out_len, err_buf, err_cap);
 }
 
@@ -11901,6 +13085,7 @@ extern "C" int air_ffi_translate_ps_bx(
     uint8_t bx_mask,
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
+    const char *discard_shape,
     uint8_t **out_buf, size_t *out_len,
     char *err_buf, size_t err_cap) {
   try {
@@ -11931,22 +13116,16 @@ extern "C" int air_ffi_translate_ps_bx(
     if (bx_mask & 0x02u) {
       SideConfig cfg = make_base_side_config(flags);
       cfg.mode = SideMode::Logic;
+      cfg.early_fragment_tests = (flags & 0x20u) != 0;
       cfg.honor_spv_early_fragment_tests = true;
       specs.push_back({"main0_l", cfg, {}, {}});
     }
     if (bx_mask & 0x04u) {
-      SideConfig cfg = make_base_side_config(flags);
-      cfg.mode = SideMode::Typed;
-      cfg.u_alpha = (bx_mask & 0x08u) != 0;
-      cfg.u_logic = (bx_mask & 0x10u) != 0;
-      cfg.u_dual = (bx_mask & 0x20u) != 0;
-      cfg.u_depth = (bx_mask & 0x40u) != 0;
-      cfg.honor_spv_early_fragment_tests = (bx_mask & 0x08u) == 0;
-      specs.push_back({"main0_u", cfg, {}, {}});
+      specs.push_back({"main0_u", typed_side_config(flags, bx_mask), {}, {}});
     }
 
     ParsedSpv parsed;
-    int prc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap);
+    int prc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap, discard_shape);
     if (prc != 0) return prc;
     for (auto &sp : specs) {
       int rc = translate_single_module(
@@ -11992,6 +13171,7 @@ extern "C" int air_ffi_translate_ps_bf(
     uint32_t flags,
     int32_t expected_argbuf0_slots,
     const AirArgSlotC *argbuf0_layout, int32_t argbuf0_layout_count,
+    const char *discard_shape,
     const AirFetchCallC *calls, size_t call_count,
     const uint32_t *fo_colors, size_t fo_count,
     uint8_t **out_buf, size_t *out_len,
@@ -12009,10 +13189,11 @@ extern "C" int air_ffi_translate_ps_bf(
     mtlb::Target target = mtlb::make_target(to_platform(platform), {min_major, min_minor});
 
     ParsedSpv parsed;
-    int prc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap);
+    int prc = parse_spirv_module(words, word_count, parsed, err_buf, err_cap, discard_shape);
     if (prc != 0) return prc;
     SideConfig cfg = make_base_side_config(flags);
     cfg.mode = SideMode::Fetch;
+    cfg.early_fragment_tests = (flags & 0x20u) != 0;
     cfg.fetch_calls = calls;
     cfg.fetch_call_count = call_count;
     cfg.fo_colors = fo_colors;

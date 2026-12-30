@@ -1,0 +1,266 @@
+# 1041-vk-vi-swapchain-layer-etc2-astc-formats-and-helper-names
+#
+# Port upstream commit 9bfceb43f (seedds/nxnative, MIT): vk/games: port Space Marshals 3 (0100FC10159EC000).
+#
+# The engine half (the reader of the game's .bar archives is in crates/ibuilder-glvk). What the Vulkan layer answers a game now:
+#    - vkEnumerateInstanceLayerProperties lists VK_LAYER_NN_vi_swapchain, the instance layer of Nintendo's own Vulkan driver, and the two extension queries take its name. The
+#      game looks for it before it makes its instance; without it, it goes on with no device and ends in vkAllocateCommandBuffers;
+#    - the 10 ETC2 / EAC formats and the 20 ASTC formats that were missing (5x4, 6x5, 8x5 ... 12x12), and textureCompressionETC2. Every Apple GPU has them;
+#    - A2B10G10R10_SNORM_PACK32 as a vertex format.
+# vk_spirv.cpp: a module translated while the game runs loses the debug names of its functions first, as crates/ibuilder-glvk does for the library: a helper called length_squared
+# is ambiguous with Metal's own (the game makes 50 modules of its own at boot, with other input locations).
+#
+# Difference with upstream: none in hle_vk.m and vk_spirv.cpp. The tests stand at the end of ours, which stop earlier (t_vk_spirv: number 8, not 9).
+#
+# Tests BEFORE -> AFTER (M1 Pro, Metal's validation layer): t_vk_cmds: with the new cases on the old hle_vk.m, 8 of 121 checks failed -> 0. t_vk_spirv: 1 of 74 failed
+#   ("call to 'length_squared' is ambiguous") -> 0. hle_vk.m and vk_spirv.cpp: iOS arm64 -fsyntax-only -Wall OK. No real game: not tried on Space Marshals 3.
+
+diff --git a/dm/gfx/tests/t_vk_cmds.m b/dm/gfx/tests/t_vk_cmds.m
+--- a/dm/gfx/tests/t_vk_cmds.m
++++ b/dm/gfx/tests/t_vk_cmds.m
+@@ -1068,6 +1068,52 @@ int main(void) {
+         h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
+         h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
+     }
++    // ---- Switch VI swapchain instance layer, A2B10G10R10_SNORM vertex format, and ETC2/EAC + full ASTC texture formats ----
++    {
++        uint32_t nl = 0;
++        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, NULL) == VK_SUCCESS && nl == 1,
++              "vkEnumerateInstanceLayerProperties reports 1 layer (got %u)", nl);
++        VkLayerProperties lp = {0};
++        uint32_t zero = 0;
++        CHECK(h_vkEnumerateInstanceLayerProperties(&zero, &lp) == VK_INCOMPLETE,
++              "vkEnumerateInstanceLayerProperties with count 0 returns VK_INCOMPLETE");
++        CHECK(h_vkEnumerateInstanceLayerProperties(&nl, &lp) == VK_SUCCESS && nl == 1 && !strcmp(lp.layerName, "VK_LAYER_NN_vi_swapchain"),
++              "vkEnumerateInstanceLayerProperties lists VK_LAYER_NN_vi_swapchain (got '%s')", lp.layerName);
++        uint32_t n_ext = 99;
++        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
++              "vkEnumerateInstanceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
++        CHECK(h_vkEnumerateInstanceExtensionProperties("VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
++              "vkEnumerateInstanceExtensionProperties rejects unknown layer");
++        n_ext = 99;
++        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_NN_vi_swapchain", &n_ext, NULL) == VK_SUCCESS && n_ext == 0,
++              "vkEnumerateDeviceExtensionProperties accepts VK_LAYER_NN_vi_swapchain");
++        CHECK(h_vkEnumerateDeviceExtensionProperties(&g_pdev, "VK_LAYER_UNKNOWN", &n_ext, NULL) == VK_ERROR_LAYER_NOT_PRESENT,
++              "vkEnumerateDeviceExtensionProperties rejects unknown layer");
++
++        VkPhysicalDeviceFeatures feats = {0};
++        h_vkGetPhysicalDeviceFeatures(&g_pdev, &feats);
++        CHECK(feats.textureCompressionETC2 == VK_TRUE && feats.textureCompressionASTC_LDR == VK_TRUE,
++              "physical device advertises ETC2 and ASTC_LDR compression");
++
++        VkFormatProperties fp = {0};
++        h_vkGetPhysicalDeviceFormatProperties(&g_pdev, VK_FORMAT_A2B10G10R10_SNORM_PACK32, &fp);
++        CHECK((fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0,
++              "VK_FORMAT_A2B10G10R10_SNORM_PACK32 supports VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT");
++        const VkFormat comp_fmts[] = {
++            VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8_SRGB_BLOCK,
++            VK_FORMAT_ETC2_R8G8B8A1_UNORM_BLOCK, VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK,
++            VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK, VK_FORMAT_EAC_R11_UNORM_BLOCK,
++            VK_FORMAT_EAC_R11G11_SNORM_BLOCK, VK_FORMAT_ASTC_5x4_UNORM_BLOCK,
++            VK_FORMAT_ASTC_6x5_UNORM_BLOCK, VK_FORMAT_ASTC_12x12_SRGB_BLOCK,
++        };
++        int all_sampled = 1;
++        for (size_t i = 0; i < sizeof comp_fmts / sizeof *comp_fmts; i++) {
++            memset(&fp, 0, sizeof fp);
++            h_vkGetPhysicalDeviceFormatProperties(&g_pdev, comp_fmts[i], &fp);
++            all_sampled &= (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0;
++        }
++        CHECK(all_sampled, "ETC2/EAC and non-square/large ASTC formats advertise SAMPLED_IMAGE_BIT");
++    }
+     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
+     return fails != 0;
+ }
+diff --git a/dm/gfx/tests/t_vk_spirv.m b/dm/gfx/tests/t_vk_spirv.m
+--- a/dm/gfx/tests/t_vk_spirv.m
++++ b/dm/gfx/tests/t_vk_spirv.m
+@@ -217,6 +217,30 @@ void svc_thread_dump(void) {}
+     0x00010038u,
+ };
+ 
++// Fragment shader with a helper OpFunction named "length_squared(vf3;" (collides with metal::length_squared unless stripped).
++static const uint32_t k_fs_length_squared[] = {
++    0x07230203u, 0x00010000u, 0x0008000bu, 0x0000001cu, 0x00000000u, 0x00020011u, 0x00000001u, 0x0006000bu,
++    0x00000001u, 0x4c534c47u, 0x6474732eu, 0x3035342eu, 0x00000000u, 0x0003000eu, 0x00000000u, 0x00000001u,
++    0x0006000fu, 0x00000004u, 0x00000004u, 0x6e69616du, 0x00000000u, 0x00000014u, 0x00030010u, 0x00000004u,
++    0x00000007u, 0x00030003u, 0x00000002u, 0x000001c2u, 0x00040005u, 0x00000004u, 0x6e69616du, 0x00000000u,
++    0x00070005u, 0x0000000bu, 0x676e656cu, 0x735f6874u, 0x72617571u, 0x76286465u, 0x003b3366u, 0x00030005u,
++    0x0000000au, 0x00000076u, 0x00030005u, 0x00000014u, 0x0000006fu, 0x00040005u, 0x00000018u, 0x61726170u,
++    0x0000006du, 0x00040047u, 0x00000014u, 0x0000001eu, 0x00000000u, 0x00020013u, 0x00000002u, 0x00030021u,
++    0x00000003u, 0x00000002u, 0x00030016u, 0x00000006u, 0x00000020u, 0x00040017u, 0x00000007u, 0x00000006u,
++    0x00000003u, 0x00040020u, 0x00000008u, 0x00000007u, 0x00000007u, 0x00040021u, 0x00000009u, 0x00000006u,
++    0x00000008u, 0x00040017u, 0x00000012u, 0x00000006u, 0x00000004u, 0x00040020u, 0x00000013u, 0x00000003u,
++    0x00000012u, 0x0004003bu, 0x00000013u, 0x00000014u, 0x00000003u, 0x0004002bu, 0x00000006u, 0x00000015u,
++    0x3f000000u, 0x0004002bu, 0x00000006u, 0x00000016u, 0x00000000u, 0x0006002cu, 0x00000007u, 0x00000017u,
++    0x00000015u, 0x00000015u, 0x00000016u, 0x0004002bu, 0x00000006u, 0x0000001au, 0x3f800000u, 0x00050036u,
++    0x00000002u, 0x00000004u, 0x00000000u, 0x00000003u, 0x000200f8u, 0x00000005u, 0x0004003bu, 0x00000008u,
++    0x00000018u, 0x00000007u, 0x0003003eu, 0x00000018u, 0x00000017u, 0x00050039u, 0x00000006u, 0x00000019u,
++    0x0000000bu, 0x00000018u, 0x00070050u, 0x00000012u, 0x0000001bu, 0x00000019u, 0x00000016u, 0x00000016u,
++    0x0000001au, 0x0003003eu, 0x00000014u, 0x0000001bu, 0x000100fdu, 0x00010038u, 0x00050036u, 0x00000006u,
++    0x0000000bu, 0x00000000u, 0x00000009u, 0x00030037u, 0x00000008u, 0x0000000au, 0x000200f8u, 0x0000000cu,
++    0x0004003du, 0x00000007u, 0x0000000du, 0x0000000au, 0x0004003du, 0x00000007u, 0x0000000eu, 0x0000000au,
++    0x00050094u, 0x00000006u, 0x0000000fu, 0x0000000du, 0x0000000eu, 0x000200feu, 0x0000000fu, 0x00010038u,
++};
++
+ static VkDevice dev; static VkQueue queue; static VkCommandPool cmd_pool; static VkDescriptorPool desc_pool;
+ static VkDeviceMemory memory; static VkDeviceSize mem_top;
+ 
+@@ -510,6 +534,11 @@ int main(void) {
+     VkShaderModule mbad = make_mod(bad, sizeof bad);
+     CHECK(mbad->rt == NULL && mbad->fn == nil, "malformed SPIR-V rejected cleanly");
+ 
++    // 8. Helper OpFunction named length_squared compiles cleanly at runtime (OpName stripped before SPIRV-Cross).
++    VkShaderModule fsls = make_mod(k_fs_length_squared, sizeof k_fs_length_squared);
++    CHECK(fsls->rt != NULL && fsls->fn != nil, "runtime shader with length_squared helper compiles cleanly");
++    h_vkDestroyShaderModule(dev, fsls, NULL);
++
+     h_vkDestroyBuffer(dev, u_vs, NULL);
+     h_vkDestroyBuffer(dev, u_fs, NULL);
+     h_vkDestroyBuffer(dev, ssbo, NULL);
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -111,9 +111,25 @@
+     FB(BC4_SNORM_BLOCK, BC4_RSnorm, 8, 4, 4), FB(BC5_UNORM_BLOCK, BC5_RGUnorm, 16, 4, 4), FB(BC5_SNORM_BLOCK, BC5_RGSnorm, 16, 4, 4),
+     FB(BC6H_UFLOAT_BLOCK, BC6H_RGBUfloat, 16, 4, 4), FB(BC6H_SFLOAT_BLOCK, BC6H_RGBFloat, 16, 4, 4), FB(BC7_UNORM_BLOCK, BC7_RGBAUnorm, 16, 4, 4),
+     FB(BC7_SRGB_BLOCK, BC7_RGBAUnorm_sRGB, 16, 4, 4),
+-    FB(ASTC_4x4_UNORM_BLOCK, ASTC_4x4_LDR, 16, 4, 4), FB(ASTC_4x4_SRGB_BLOCK, ASTC_4x4_sRGB, 16, 4, 4), FB(ASTC_5x5_UNORM_BLOCK, ASTC_5x5_LDR, 16, 5, 5),
+-    FB(ASTC_5x5_SRGB_BLOCK, ASTC_5x5_sRGB, 16, 5, 5), FB(ASTC_6x6_UNORM_BLOCK, ASTC_6x6_LDR, 16, 6, 6), FB(ASTC_6x6_SRGB_BLOCK, ASTC_6x6_sRGB, 16, 6, 6),
++    FB(ETC2_R8G8B8_UNORM_BLOCK, ETC2_RGB8, 8, 4, 4), FB(ETC2_R8G8B8_SRGB_BLOCK, ETC2_RGB8_sRGB, 8, 4, 4),
++    FB(ETC2_R8G8B8A1_UNORM_BLOCK, ETC2_RGB8A1, 8, 4, 4), FB(ETC2_R8G8B8A1_SRGB_BLOCK, ETC2_RGB8A1_sRGB, 8, 4, 4),
++    FB(ETC2_R8G8B8A8_UNORM_BLOCK, EAC_RGBA8, 16, 4, 4), FB(ETC2_R8G8B8A8_SRGB_BLOCK, EAC_RGBA8_sRGB, 16, 4, 4),
++    FB(EAC_R11_UNORM_BLOCK, EAC_R11Unorm, 8, 4, 4), FB(EAC_R11_SNORM_BLOCK, EAC_R11Snorm, 8, 4, 4),
++    FB(EAC_R11G11_UNORM_BLOCK, EAC_RG11Unorm, 16, 4, 4), FB(EAC_R11G11_SNORM_BLOCK, EAC_RG11Snorm, 16, 4, 4),
++    FB(ASTC_4x4_UNORM_BLOCK, ASTC_4x4_LDR, 16, 4, 4), FB(ASTC_4x4_SRGB_BLOCK, ASTC_4x4_sRGB, 16, 4, 4),
++    FB(ASTC_5x4_UNORM_BLOCK, ASTC_5x4_LDR, 16, 5, 4), FB(ASTC_5x4_SRGB_BLOCK, ASTC_5x4_sRGB, 16, 5, 4),
++    FB(ASTC_5x5_UNORM_BLOCK, ASTC_5x5_LDR, 16, 5, 5), FB(ASTC_5x5_SRGB_BLOCK, ASTC_5x5_sRGB, 16, 5, 5),
++    FB(ASTC_6x5_UNORM_BLOCK, ASTC_6x5_LDR, 16, 6, 5), FB(ASTC_6x5_SRGB_BLOCK, ASTC_6x5_sRGB, 16, 6, 5),
++    FB(ASTC_6x6_UNORM_BLOCK, ASTC_6x6_LDR, 16, 6, 6), FB(ASTC_6x6_SRGB_BLOCK, ASTC_6x6_sRGB, 16, 6, 6),
++    FB(ASTC_8x5_UNORM_BLOCK, ASTC_8x5_LDR, 16, 8, 5), FB(ASTC_8x5_SRGB_BLOCK, ASTC_8x5_sRGB, 16, 8, 5),
++    FB(ASTC_8x6_UNORM_BLOCK, ASTC_8x6_LDR, 16, 8, 6), FB(ASTC_8x6_SRGB_BLOCK, ASTC_8x6_sRGB, 16, 8, 6),
+     FB(ASTC_8x8_UNORM_BLOCK, ASTC_8x8_LDR, 16, 8, 8), FB(ASTC_8x8_SRGB_BLOCK, ASTC_8x8_sRGB, 16, 8, 8),
++    FB(ASTC_10x5_UNORM_BLOCK, ASTC_10x5_LDR, 16, 10, 5), FB(ASTC_10x5_SRGB_BLOCK, ASTC_10x5_sRGB, 16, 10, 5),
++    FB(ASTC_10x6_UNORM_BLOCK, ASTC_10x6_LDR, 16, 10, 6), FB(ASTC_10x6_SRGB_BLOCK, ASTC_10x6_sRGB, 16, 10, 6),
++    FB(ASTC_10x8_UNORM_BLOCK, ASTC_10x8_LDR, 16, 10, 8), FB(ASTC_10x8_SRGB_BLOCK, ASTC_10x8_sRGB, 16, 10, 8),
++    FB(ASTC_10x10_UNORM_BLOCK, ASTC_10x10_LDR, 16, 10, 10), FB(ASTC_10x10_SRGB_BLOCK, ASTC_10x10_sRGB, 16, 10, 10),
++    FB(ASTC_12x10_UNORM_BLOCK, ASTC_12x10_LDR, 16, 12, 10), FB(ASTC_12x10_SRGB_BLOCK, ASTC_12x10_sRGB, 16, 12, 10),
++    FB(ASTC_12x12_UNORM_BLOCK, ASTC_12x12_LDR, 16, 12, 12), FB(ASTC_12x12_SRGB_BLOCK, ASTC_12x12_sRGB, 16, 12, 12),
+     // Vertex-only formats: integers read as unnormalized floats (USCALED / SSCALED, Metal converts the integer formats to the shader's float type) and three components.
+     // Super Mario Galaxy's GX vertex data is mostly these (positions as R16G16B16_SSCALED, colours as R8G8B8A8_USCALED…)
+     FV(R8_USCALED, UChar, 1), FV(R8_SSCALED, Char, 1), FV(R8G8_USCALED, UChar2, 2), FV(R8G8_SSCALED, Char2, 2),
+@@ -123,6 +139,7 @@
+     FV(R16G16B16_UNORM, UShort3Normalized, 6), FV(R16G16B16_SNORM, Short3Normalized, 6), FV(R16G16B16_USCALED, UShort3, 6), FV(R16G16B16_SSCALED, Short3, 6),
+     FV(R16G16B16_UINT, UShort3, 6), FV(R16G16B16_SINT, Short3, 6), FV(R16G16B16_SFLOAT, Half3, 6),
+     FV(R16G16B16A16_USCALED, UShort4, 8), FV(R16G16B16A16_SSCALED, Short4, 8),
++    FV(A2B10G10R10_SNORM_PACK32, Int1010102Normalized, 4),
+ };
+ static const fmt_t *g_fmt_by[VK_FORMAT_ASTC_12x12_SRGB_BLOCK + 1];
+ // VK_EXT_4444_formats: enum values are 1000340000 and up, past the dense table above indexed by VkFormat.
+@@ -779,10 +796,25 @@ static void join_names(char *out, size_t n, const char *const *names, uint32_t c
+     if (!count) strlcpy(out, "none", n);
+ }
+ 
++static const char k_vi_swapchain_layer[] = "VK_LAYER_NN_vi_swapchain";
++
+ VK(vkEnumerateInstanceVersion, VkResult, uint32_t *v) { *v = VK_API_VERSION_1_1; return VK_SUCCESS; }
+-VK(vkEnumerateInstanceLayerProperties, VkResult, uint32_t *n, VkLayerProperties *p) { (void)p; *n = 0; return VK_SUCCESS; }
++VK(vkEnumerateInstanceLayerProperties, VkResult, uint32_t *n, VkLayerProperties *p) {
++    if (!p) { *n = 1; return VK_SUCCESS; }
++    if (!*n) return VK_INCOMPLETE;
++    memset(&p[0], 0, sizeof p[0]);
++    strlcpy(p[0].layerName, k_vi_swapchain_layer, sizeof p[0].layerName);
++    p[0].specVersion = VK_API_VERSION_1_1;
++    p[0].implementationVersion = 1;
++    strlcpy(p[0].description, "Nintendo VI swapchain layer", sizeof p[0].description);
++    *n = 1;
++    return VK_SUCCESS;
++}
+ VK(vkEnumerateInstanceExtensionProperties, VkResult, const char *layer, uint32_t *n, VkExtensionProperties *p) {
+-    if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
++    if (layer) {
++        *n = 0;
++        return !strcmp(layer, k_vi_swapchain_layer) ? VK_SUCCESS : VK_ERROR_LAYER_NOT_PRESENT;
++    }
+     return fill_names(g_inst_ext, sizeof g_inst_ext / sizeof *g_inst_ext, n, p);
+ }
+ VK(vkCreateInstance, VkResult, const VkInstanceCreateInfo *ci, const VkAllocationCallbacks *a, VkInstance *out) {
+@@ -846,7 +878,7 @@ static void pdev_feats(VkPhysicalDeviceFeatures *f) {
+     memset(f, 0, sizeof *f);
+     f->robustBufferAccess = f->fullDrawIndexUint32 = f->imageCubeArray = f->independentBlend = f->sampleRateShading = f->dualSrcBlend = 1;
+     f->multiDrawIndirect = f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
+-    f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
++    f->textureCompressionETC2 = f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
+     f->shaderImageGatherExtended = f->shaderClipDistance = f->shaderResourceMinLod = 1;
+     f->multiViewport = max_viewports() > 1;
+ }
+@@ -1012,7 +1044,11 @@ static int image_view_formats_supported(const void *next) {
+ // ---------- Device and queue ----------
+ VK(vkEnumerateDeviceLayerProperties, VkResult, VkPhysicalDevice pd, uint32_t *n, VkLayerProperties *p) { (void)pd; (void)p; *n = 0; return VK_SUCCESS; }
+ VK(vkEnumerateDeviceExtensionProperties, VkResult, VkPhysicalDevice pd, const char *layer, uint32_t *n, VkExtensionProperties *p) {
+-    (void)pd; if (layer) { *n = 0; return VK_ERROR_LAYER_NOT_PRESENT; }
++    (void)pd;
++    if (layer) {
++        *n = 0;
++        return !strcmp(layer, k_vi_swapchain_layer) ? VK_SUCCESS : VK_ERROR_LAYER_NOT_PRESENT;
++    }
+     VkResult r = fill_names(g_dev_ext, sizeof g_dev_ext / sizeof *g_dev_ext, n, p);
+     if (p && *n == sizeof g_dev_ext / sizeof *g_dev_ext) p[*n - 1].specVersion = VK_KHR_PUSH_DESCRIPTOR_SPEC_VERSION;
+     return r;
+diff --git a/dm/gfx/vk/vk_spirv.cpp b/dm/gfx/vk/vk_spirv.cpp
+--- a/dm/gfx/vk/vk_spirv.cpp
++++ b/dm/gfx/vk/vk_spirv.cpp
+@@ -24,9 +24,11 @@
+ namespace {
+ 
+ constexpr uint32_t SPIRV_MAGIC = 0x07230203u;
++constexpr uint32_t OP_NAME = 5;
+ constexpr uint32_t OP_TYPE_ARRAY = 28;
+ constexpr uint32_t OP_TYPE_RTARRAY = 29;
+ constexpr uint32_t OP_TYPE_STRUCT = 30;
++constexpr uint32_t OP_FUNCTION = 54;
+ constexpr uint32_t OP_DECORATE = 71;
+ constexpr uint32_t OP_MEMBER_DECORATE = 72;
+ constexpr uint32_t DEC_ARRAY_STRIDE = 6;
+@@ -118,6 +120,34 @@ std::vector<uint32_t> fix_strides(const uint32_t *raw, size_t nwords) {
+     return words;
+ }
+ 
++// Drop OpName debug names on OpFunction IDs so SPIRV-Cross helper functions cannot collide with Metal stdlib names
++// (e.g. metal::length_squared under using namespace metal; matches vk_shaders.py strip_fn_names).
++void strip_fn_names(std::vector<uint32_t> &words) {
++    std::unordered_set<uint32_t> fns;
++    for (size_t i = 5; i < words.size();) {
++        uint32_t op = words[i] & 0xffffu;
++        uint32_t n = words[i] >> 16;
++        if (op == OP_FUNCTION && n >= 3) fns.insert(words[i + 2]);
++        i += n;
++    }
++    if (fns.empty()) return;
++    std::vector<uint32_t> out;
++    out.reserve(words.size());
++    out.insert(out.end(), words.begin(), words.begin() + 5);
++    bool changed = false;
++    for (size_t i = 5; i < words.size();) {
++        uint32_t op = words[i] & 0xffffu;
++        uint32_t n = words[i] >> 16;
++        if (op == OP_NAME && n >= 2 && fns.count(words[i + 1])) {
++            changed = true;
++        } else {
++            out.insert(out.end(), words.begin() + i, words.begin() + i + n);
++        }
++        i += n;
++    }
++    if (changed) words.swap(out);
++}
++
+ bool is_ident_char(char c) {
+     unsigned char u = static_cast<unsigned char>(c);
+     return std::isalnum(u) || u == '_';
+@@ -591,6 +621,7 @@ extern "C" int vk_spirv_translate(const void *code, size_t code_size, const char
+ 
+     try {
+         std::vector<uint32_t> words = fix_strides(raw, nwords);
++        strip_fn_names(words);
+         spirv_cross::CompilerMSL probe(words);
+         auto eps = probe.get_entry_points_and_stages();
+         if (eps.empty()) {

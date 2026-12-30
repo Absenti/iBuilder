@@ -1,0 +1,361 @@
+# 0930-nvn-upload-encoder-end-state-store-clear-and-bounds-fixes
+#
+# Upstream: seedds/nxnative 82e088e95 (MIT license)
+#
+# - m4_end_up: ending an encoder of the upload command buffer no longer resets the
+#   barrier state of the main one.
+# - A storage slot the shader never writes does not force the store of an unwritten
+#   attachment; polygon state no longer makes the pipeline be looked up again.
+# - Bounds: bound_tex / bound_img, vertex attribute and stream counts, address wrap in
+#   nvn_dirty.c.
+# - Waiting clears land before a feedback snapshot of their target, and wait across a
+#   multi-draw unless it reads their target's bytes.
+#
+# Deviation from upstream: the records of a multi-draw are bounded with their signed
+# stride (upstream reads it unsigned; its c341bf3aa, Part G, corrects that with
+# mdx_multi_span, which can replace these lines).
+#
+# For the merge: c4ad2827e (mC2) uses m4_end_up for its own encoder.
+#
+# Tests (GAME=0100000000010000, MTL_DEBUG_LAYER=1):
+# - BEFORE: t_draw_cache stops at its polygon state check, t_unwritten_store 49 checks,
+#   1 failed, t_lazy_clear_order 152, 4 failed.
+# - AFTER: 119/0, 49/0, 152/0 (ENC 0 / 1), 86/0 (DM_NVN_LAZY_CLEAR=legacy).
+
+diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
+--- a/dm/gfx/nvn/nvn_dirty.c
++++ b/dm/gfx/nvn/nvn_dirty.c
+@@ -368,7 +368,7 @@ static int release_pages(range_t *r, uintptr_t p, uintptr_t q, _Atomic uint64_t
+ }
+ static void prep_write(void *addr, size_t len) {
+     uintptr_t a = (uintptr_t)addr, e = a + len; int in = 0;
+-    if (!len) return;
++    if (!len || e < a) return;
+     for (int tries = 0; tries < 1000; tries++) {
+         uint64_t pdone = atomic_load(&g_prot_done);
+         int n = atomic_load(&g_nr), released = 0;
+@@ -510,7 +510,7 @@ void nvn_dirty_open(const void *addr, size_t len) {
+     // Every range's protected pages are hashed and taken before any page is opened, so each hash is of a read-only page: adjacent pools share their first / last host page, and opening one
+     // range's pages before hashing the next let a write to the shared page into that range's first hash, which then matched at the close (the write missed; t_dirty_race open_shared_page).
+     // The taken pages stay BUSY meanwhile: a fault or host write on one waits for the open below, and neither holds a BUSY page of its own while it waits
+-    for (int k = 0; len && k < n; k++) {
++    for (int k = 0; len && e > a && k < n; k++) {
+         range_t *r = rg(k);
+         if (!live_at(k) || e <= rb(r) || a >= re(r)) continue;
+         uintptr_t lo = a > rb(r) ? a : rb(r), hi = e < re(r) ? e : re(r), p = (lo - rb(r)) >> g_shift, q = (hi - 1 - rb(r)) >> g_shift;
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4600,6 +4600,11 @@ static inline void m4_end(id e) {
+     if ([e conformsToProtocol:@protocol(MTL4CommandEncoder)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:vis];
+     [e endEncoding]; if (e == g_cb_enc) g_cb_enc = nil; g_last_end_relaxed = 0; g_prim_pend = 0; g_rp_wrote_buf = 0; rpw_clear(); cm_enc_mark(-1);
+ }
++// Upload command buffer (g_up_cb) encoders do not belong to g_cb: ending them must not clear g_cb's relaxed/barrier/encoder state.
++static inline void m4_end_up(id e) {
++    if ([e conformsToProtocol:@protocol(MTL4CommandEncoder)]) [(id<MTL4CommandEncoder>)e barrierAfterStages:MTLStageAll beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
++    [e endEncoding];
++}
+ // DM_NVN_BARRIER=game (default): draw passes are ordered by the game's own barriers. A draw pass ends with a barrier from its vertex and fragment stages to the fragment, compute and copy stages of
+ // later work, so the next pass's vertex work can overlap this pass's fragments (with DM_NVN_BARRIER=full every pass waited for the previous one to finish completely: about 350 passes a frame in Breath of
+ // the Wild). The next draw pass adds the full consumer barrier when the game's barriers since the last one ordered primitives or indirect data (GAME_BARRIER_FULL: later vertex, task, mesh or indirect
+@@ -8770,7 +8775,7 @@ static void up_flush(void) {
+     up_owner_check("up_flush");
+     if (!g_up_cb) return;
+     if (g_up_ce) {
+-        m4_end(g_up_ce); g_up_ce = nil;
++        m4_end_up(g_up_ce); g_up_ce = nil;
+     }
+     id<MTL4ComputeCommandEncoder> b = (g_nup_blits || g_nup_decs || g_nup_asts) ? g_up_ce = [g_up_cb computeCommandEncoder] : nil;
+     // Order within the upload encoder: zero fills, intra-encoder barrier, GPU bcd/bca dispatches, intra-encoder barrier, content copies.
+@@ -8818,7 +8823,7 @@ static void up_flush(void) {
+         if (x->tsrc != from) { from = x->tsrc; [b barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice]; }
+         enc_b_copy_texture(b, x->tsrc, x->slice, x->level, MTLOriginMake(0, 0, 0), x->size, x->dst, x->slice, x->level, MTLOriginMake(0, 0, 0));
+     }
+-    if (b) { m4_end(b); g_up_ce = nil; }
++    if (b) { m4_end_up(b); g_up_ce = nil; }
+     id<MTL4CommandBuffer> cb = g_up_cb;
+     unsigned slot = (g_up_seq - 1) % 3;
+     // Only this upload batch uses its overflow staging. Retire it on upload
+@@ -10601,7 +10606,7 @@ static void tex_zero_fill(id<MTLTexture> mt, int bc_astc_tex) {
+     }
+     if (depth || stencil || multisample) {
+         up_begin();
+-        if (g_up_ce) { m4_end(g_up_ce); g_up_ce = nil; }
++        if (g_up_ce) { m4_end_up(g_up_ce); g_up_ce = nil; }
+         NSUInteger slices = mt.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+         for (NSUInteger l = 0; l < mt.mipmapLevelCount; l++) for (NSUInteger y = 0; y < slices; y++) {
+             MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
+@@ -10612,7 +10617,7 @@ static void tex_zero_fill(id<MTLTexture> mt, int bc_astc_tex) {
+             if (stencil) { pd.stencilAttachment.texture = mt; pd.stencilAttachment.level = l; pd.stencilAttachment.slice = y;
+                 pd.stencilAttachment.loadAction = MTLLoadActionClear; pd.stencilAttachment.storeAction = MTLStoreActionStore; pd.stencilAttachment.clearStencil = 0; }
+             id<MTL4RenderCommandEncoder> e = [g_up_cb renderCommandEncoderWithDescriptor:pd];
+-            [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; m4_end(e);
++            [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; m4_end_up(e);
+         }
+         g_up_ce = [g_up_cb computeCommandEncoder];
+         [g_up_ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()];
+@@ -19107,8 +19112,14 @@ static inline int bound_tex_id(uint64_t h) {
+     int tid = (int)(h & 0xfffff);
+     return tid ? tid : tex_slot0_id();
+ }
+-static inline uint64_t bound_tex(int stage, int reg) { return bound_handle(tex_slot_h(S.tex[stage], S.img[stage], reg)); }
+-static inline uint64_t bound_img(int stage, int reg) { return bound_handle(S.img[stage][reg]); }
++static inline uint64_t bound_tex(int stage, int reg) {
++    if ((unsigned)stage >= NVN_RESOURCE_STAGES || (unsigned)reg >= NTEX) return 0;
++    return bound_handle(tex_slot_h(S.tex[stage], S.img[stage], reg));
++}
++static inline uint64_t bound_img(int stage, int reg) {
++    if ((unsigned)stage >= NVN_RESOURCE_STAGES || (unsigned)reg >= 32) return 0;
++    return bound_handle(S.img[stage][reg]);
++}
+ // The handle c2 holds at byte b, as encode_args fills the table (DRV2): a combined slot (past slot 31 the image there, tex_slot_h), a separate texture, else none
+ static uint64_t c2_handle(int stage, unsigned b) {
+     if (b >= DMSH_C2_TEX && b < DMSH_C2_SEPTEX && !((b - DMSH_C2_TEX) % DMSH_C2_ROW)) return bound_tex(stage, (b - DMSH_C2_TEX) / DMSH_C2_ROW);
+@@ -19732,6 +19743,7 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
+         for (int st = 0; st < 6; st++) { __unsafe_unretained NvShader *sh = pr->sh[st]; if (!sh) continue;
+             // A writable image, atomic image pointer or storage pointer may alias an attachment. Do not infer its identity from bound texture slots (bindless shaders need not use them).
+             for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i];
++                if (b->kind == NVN_RB_SBUFP && b->reg < 32 && (sh->sb_ro >> b->reg & 1)) continue;
+                 if (b->rw && (b->kind == NVN_RB_IMG || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_IMGQ || b->kind == NVN_RB_IMGP || b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_SBUFQ || b->kind == NVN_RB_GMEM)) { image_write = 1; break; } }
+             if (image_write) break;
+         }
+@@ -31736,19 +31748,21 @@ static inline void state_bind_state(const void *a) {
+         case 1: if (state_ne(&S.color, b->bytes, sizeof S.color)) { memcpy(&S.color, b->bytes, sizeof S.color); PSO_DIRTY(); } break;
+         case 2: if (state_ne(&S.chmask, b->bytes, sizeof S.chmask)) { memcpy(&S.chmask, b->bytes, sizeof S.chmask); PSO_DIRTY(); } break;
+         case 3: if (state_ne(&S.ms, b->bytes, sizeof S.ms)) { memcpy(&S.ms, b->bytes, sizeof S.ms); PSO_DIRTY(); } break;
+-        case 4: if (state_ne(&S.poly, b->bytes, sizeof S.poly)) { memcpy(&S.poly, b->bytes, sizeof S.poly); PSO_DIRTY(); g_ed_dirty |= ED_CULL | ED_WIND | ED_FILL | ED_BIAS | ED_CLIP; } break;
++        case 4: if (state_ne(&S.poly, b->bytes, sizeof S.poly)) { memcpy(&S.poly, b->bytes, sizeof S.poly); g_ed_dirty |= ED_CULL | ED_WIND | ED_FILL | ED_BIAS | ED_CLIP; } break;
+         case 5: if (state_ne(&S.ds, b->bytes, sizeof S.ds)) { memcpy(&S.ds, b->bytes, sizeof S.ds); g_dss_dirty = 1; } break;
+     }
+ }
+ static inline void state_bind_vattr(const void *a) {
+     const p_bind_vattr *b = a;
+-    if (S.nattr != b->n || memcmp(S.attr, b->st, 4 * (size_t)b->n)) { memcpy(S.attr, b->st, 4 * (size_t)b->n); S.nattr = b->n; g_vattr_gen++; PSO_DIRTY_V(); }
++    int n = b->n < 0 ? 0 : b->n > 32 ? 32 : b->n;
++    if (S.nattr != n || memcmp(S.attr, b->st, 4 * (size_t)n)) { memcpy(S.attr, b->st, 4 * (size_t)n); S.nattr = n; g_vattr_gen++; PSO_DIRTY_V(); }
+ }
+ static inline void state_bind_vstream(const void *a) {
+     const p_bind_vstream *b = a;
+-    if (S.nstream != b->n || memcmp(S.stream, b->st, 8 * (size_t)b->n)) {
+-        for (int i = 0; i < (int)b->n && i < 16; i++) if (S.stream[i].stride != b->st[i].stride) g_vbuf_dirty |= 1u << i;
+-        memcpy(S.stream, b->st, 8 * (size_t)b->n); S.nstream = b->n; g_vstream_gen++; PSO_DIRTY_V();
++    int n = b->n < 0 ? 0 : b->n > 16 ? 16 : b->n;
++    if (S.nstream != n || memcmp(S.stream, b->st, 8 * (size_t)n)) {
++        for (int i = 0; i < n; i++) if (S.stream[i].stride != b->st[i].stride) g_vbuf_dirty |= 1u << i;
++        memcpy(S.stream, b->st, 8 * (size_t)n); S.nstream = n; g_vstream_gen++; PSO_DIRTY_V();
+     }
+ }
+ static inline void state_vbuf_range(unsigned slot, NVNbufferRange range) {
+@@ -33672,6 +33686,7 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
+             g_fbd_none++;
+         } else {
+             if (g_enc) g_fb_split++;
++            if (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))) { if (lc_sel_on()) lc_land_tex(R.rt.depth); else lc_land(); }
+             rp_flush();   // the same for a clear still waiting (see fb_snap)
+             id<MTL4ComputeCommandEncoder> bl = blit();
+             if (part && !(pnr > 1 && area * 4 >= (uint64_t)w * h * 3)) {
+@@ -33887,7 +33902,7 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
+     const int changed = target_changed || g_fb_pool_sub != sub;
+     const int in_pass_dirty = g_enc && g_pass.dsrc == (__bridge const void *)root && g_fb_dwrote != 0;
+     const int dirty = g_fb_pool_snap_dw_seq != g_fb_pool_dw_seq || in_pass_dirty;
+-    const int fresh = target_changed || ((g_fb_pool_bar != g_fb_tex_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s;
++    const int fresh = target_changed || ((g_fb_pool_bar != g_fb_tex_bar || g_fb_pool_sub != sub) && dirty) || R.clear_d || R.clear_s || (g_nlc && (!lc_sel_on() || lc_overlaps_tex(depth)));
+     // A barrier or clear changes the pixels copied into the snapshot, not the resource IDs in the table.
+     const int reset_tables = changed || g_fb_pool_reg != reg || g_fb_pool_storage != storage ||
+         g_fb_pool_gen != g_psnap_gen || g_fb_pool_base != S.tex_base;
+@@ -33936,6 +33951,7 @@ static int fb_pool_depth(NvShader *fs, uint32_t dsw) {
+     if (reg != atomic_load(&g_reg_gen) || storage != atomic_load(&g_ser_gen) || sub != g_sub_serial) return 0;
+     g_fb_pool_reg = reg; g_fb_pool_storage = storage; g_fb_pool_gen = g_psnap_gen; g_fb_pool_base = S.tex_base;
+     if (copies && !g_fb_pool_copied) {
++        if (g_nlc && (!lc_sel_on() || lc_overlaps_tex(depth))) { if (lc_sel_on()) lc_land_tex(depth); else lc_land(); }
+         rp_flush();
+         enc_b_copy_texture(blit(), root, 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(root.width, root.height, 1),
+             g_fb_pool_snapshot, 0, 0, MTLOriginMake(0, 0, 0));
+@@ -34138,6 +34154,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
+             id<MTLTexture> snap = e->snap;
+             uint32_t miss = need & ~e->lvm;   // a snapshot taken since the last barrier lacks levels an earlier draw did not reach: copy those too
+             if (miss) {
++                if (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.color[k]))) { if (lc_sel_on()) lc_land_tex(R.rt.color[k]); else lc_land(); }
+                 rp_flush();   // ends the pass, or lands a clear still waiting to be its load action: the snapshot holds the cleared content (fb_snap)
+                 if (!fam_is_valid(base)) { fam_clear_whole(snap); }
+                 else {
+@@ -35956,7 +35973,7 @@ static void lc_take(NvProg *pr) {
+ // The operations a waiting clear can wait across: they neither read nor write textures (in selective mode, dispatch and copy_t2t resolve their own conflicting clears)
+ static int lc_keeps(uint32_t op) {
+     switch (op) {
+-        case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_BEGIN: case OP_JUMP: case OP_CALL:
++        case OP_SET_RT: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_BEGIN: case OP_JUMP: case OP_CALL:
+         case OP_SCISSOR: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
+         case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL:
+         case OP_POLY_OFFSET: case OP_VIEWPORTS: case OP_DEPTH_RANGE: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_BLEND_COLOR: case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_COPY_STRIDE:
+@@ -37127,6 +37144,17 @@ static uint32_t draw_color_writes(__unsafe_unretained NvProg *pr) {
+ static void draw_multi(const p_multi_draw *m) {
+     if (!m->cnt) return;
+     ubd_land();   // a deferred inline update can feed the count or any record in the range
++    if (__builtin_expect(g_nlc != 0, 0)) {
++        if (m->cnt <= UINT64_MAX - 4) lc_land_storage_range(m->cnt, m->cnt + 4);
++        else lc_land_storage_backed();
++        if (m->ind) {   // every record the range can read; the stride is signed
++            uint64_t step = m->stride < 0 ? 0ull - (uint64_t)m->stride : (uint64_t)m->stride, back = 0;
++            int fits = m->max > 0 && !__builtin_mul_overflow((uint64_t)m->max - 1, step, &back) && back <= (uint64_t)INT64_MAX;
++            uint64_t lo = m->stride < 0 ? m->ind - back : m->ind, hi = lo + back + (m->itype < 0 ? 16 : 20);
++            if (fits && lo <= m->ind && hi > m->ind) lc_land_storage_range(lo, hi);
++            else lc_land_storage_backed();
++        }
++    }
+     p_draw arr = {.prim = m->prim, .instances = 1, .ind = m->ind, .mdi_cnt = m->cnt};
+     p_draw_idx idx = {.prim = m->prim, .itype = m->itype, .instances = 1, .ibuf = m->ibuf, .ind = m->ind, .mdi_cnt = m->cnt};
+     p_draw *dw = m->itype < 0 ? &arr : NULL;
+diff --git a/dm/gfx/tests/t_draw_cache.m b/dm/gfx/tests/t_draw_cache.m
+--- a/dm/gfx/tests/t_draw_cache.m
++++ b/dm/gfx/tests/t_draw_cache.m
+@@ -273,12 +273,21 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
+     draw_(&tri, NULL);
+     CHECK(g_stat_draw == d0 + 1 && g_ed.sc.x == 1 && g_ed.sc.y == 1 && g_ed.sc.width == 2 && g_ed.sc.height == 2 && g_ed_dirty == 0, "valid scissor updated g_ed.sc and drew");
+ 
+-    // 6. Front+back cull skips draw without clearing g_ed_dirty; restoring NONE draws.
++    // 6. Front+back cull skips draw without clearing g_ed_dirty; polygon state is dynamic and does not dirty PSOs.
+     p_bind_state st_poly = {.kind = 4};
+     poly_st ps_fb = {.cull = NVN_FACE_FRONT_AND_BACK, .front = NVN_FRONT_FACE_CCW, .mode = NVN_POLYGON_MODE_FILL};
+     memcpy(st_poly.bytes, &ps_fb, sizeof ps_fb);
+     state_op(OP_BIND_STATE, &st_poly);
+-    CHECK(g_pso_st_sgen > stgen0 && g_mpso_sgen > mgen0, "OP_BIND_STATE(poly) bumps g_pso_st_sgen and g_mpso_sgen");
++    CHECK(g_pso_st_sgen == stgen0 && g_mpso_sgen == mgen0 && (g_ed_dirty & ED_CULL) != 0, "OP_BIND_STATE(poly) dirties dynamic state without bumping PSO gens");
++    CHECK(bound_tex(-1, 0) == 0 && bound_tex(NVN_RESOURCE_STAGES, 0) == 0 && bound_tex(0, NTEX) == 0, "bound_tex rejects out-of-range stage/reg");
++    CHECK(bound_img(-1, 0) == 0 && bound_img(NVN_RESOURCE_STAGES, 0) == 0 && bound_img(0, 32) == 0, "bound_img rejects out-of-range stage/reg");
++    {
++        int prev_nattr = S.nattr, prev_nstream = S.nstream;
++        p_bind_vattr va_neg = {.n = -1}; p_bind_vstream vs_neg = {.n = -1};
++        state_bind_vattr(&va_neg); state_bind_vstream(&vs_neg);
++        CHECK(S.nattr == 0 && S.nstream == 0, "negative vattr/vstream counts clamp to 0");
++        S.nattr = prev_nattr; S.nstream = prev_nstream;
++    }
+     d0 = g_stat_draw;
+     draw_(&tri, NULL);
+     CHECK(g_stat_draw == d0 && g_ed_dirty != 0, "front+back cull skipped draw without clearing g_ed_dirty");
+@@ -679,6 +688,30 @@ static void test_storage_tests_on_with_software_bias(void) {
+     }
+ }
+ 
++static void test_m4_end_up_preserves_cb_state(void) {
++    // Ending encoders on the separate upload command buffer (g_up_cb) must not clear g_cb's barrier/relaxed state.
++    g_last_end_relaxed = 1;
++    g_prim_pend = 1;
++    g_rp_wrote_buf = 1;
++    up_begin();
++    up_flush();
++    CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
++          "up_flush (m4_end_up) preserves g_cb relaxed/prim/wrote state");
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float width:8 height:8 mipmapped:NO];
++    td.storageMode = MTLStorageModePrivate;
++    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
++    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:td];
++    CHECK(dt != nil, "created depth texture for tex_zero_fill check");
++    if (dt) {
++        tex_zero_fill(dt, 0);
++        CHECK(g_last_end_relaxed == 1 && g_prim_pend == 1 && g_rp_wrote_buf == 1,
++              "tex_zero_fill render clear on g_up_cb preserves g_cb relaxed/prim/wrote state");
++    }
++    g_last_end_relaxed = 0;
++    g_prim_pend = 0;
++    g_rp_wrote_buf = 0;
++}
++
+ int main(void) {
+     @autoreleasepool {
+         char pso_user_tmp[] = "/tmp/t_draw_cache_pso_user.XXXXXX";
+@@ -700,6 +733,7 @@ int main(void) {
+             test_pso_dyn_vbuf_border_udc(pool);
+             test_probe_split_depth();
+             test_storage_tests_on_with_software_bias();
++            test_m4_end_up_preserves_cb_state();
+             mtl_drain();
+             mtl_pool_del(pool);
+             munmap(pool, plen);
+diff --git a/dm/gfx/tests/t_lazy_clear_order.m b/dm/gfx/tests/t_lazy_clear_order.m
+--- a/dm/gfx/tests/t_lazy_clear_order.m
++++ b/dm/gfx/tests/t_lazy_clear_order.m
+@@ -561,6 +561,43 @@ static void pending_clear_before_clear_tex_and_b2t(void) {
+     munmap(mem, 0x10000);
+ }
+ 
++// (iBuilderNX) A waiting clear waits across a multi-draw, unless its target's bytes hold the count or a record the range can read (the stride is signed).
++static void multi_draw_waiting_clears(void) {
++    void *mem = mmap(NULL, 0x10000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++    CHECK(mem != MAP_FAILED, "multi-draw pool allocates");
++    if (mem == MAP_FAILED) return;
++    pool_t pool = {.magic = MAGIC('P','O','O','L'), .mem = mem, .size = 0x10000, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    mtl_pool_add(mem, 0x10000);
++    tex_t lin = {.magic = MAGIC('T','E','X',0), .serial = 99940, .mem = (uint8_t *)mem + 0x4000, .pool = &pool, .off = 0x4000,
++        .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1,
++              .flags = NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET, .stride = 256}};
++    nvn_tex_layout(&lin.d, &lin.L);
++    mtl_tex_init(&lin);
++    uint64_t base = (uint64_t)(uintptr_t)mem;
++    CHECK(lc_keeps(OP_MULTI_DRAW), "a multi-draw does not land every waiting clear");
++    static const struct { uint64_t cnt, ind; int32_t stride, max; int waits; const char *label; } cases[] = {
++        {0x1000, 0x2000, 32, 4, 1, "a multi-draw that reads other memory leaves the clear waiting"},
++        {0x1000, 0x7000, -32, 4, 1, "so does one that walks back beside the target"},
++        {0x4000, 0x2000, 32, 4, 0, "its count in the target's bytes lands the clear"},
++        {0x1000, 0x3ff0, 32, 4, 0, "a record in the target's bytes lands the clear"},
++        {0x1000, 0x7000, -0x1000, 4, 0, "a record reached with a negative stride lands the clear"},
++    };
++    for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
++        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
++        R.rt = (p_set_rt){.n = 1, .color = {&lin}}; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1, 0, 0, 1);
++        lc_push(); R.rt = (p_set_rt){0};
++        CHECK(g_nlc == 1, "storage-backed clear queued before the multi-draw");
++        p_multi_draw m = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = -1, .cnt = base + cases[i].cnt, .ind = base + cases[i].ind, .stride = cases[i].stride, .max = cases[i].max};
++        draw_multi(&m);
++        CHECK(g_nlc == cases[i].waits, cases[i].label);
++        CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "multi-draw submission completes");
++    }
++    mtl_tex_release(&lin);
++    mtl_alias_drop_pool(&pool);
++    mtl_pool_del(mem);
++    munmap(mem, 0x10000);
++}
++
+ static void rt_dims_defers_materialization(void) {
+     static pool_t pl = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE};
+     tex_t mip = {.magic = MAGIC('T','E','X',0), .serial = 99930, .pool = &pl,
+@@ -730,6 +767,7 @@ int main(void) { @autoreleasepool {
+     pass_split_tail_lookahead();
+     storage_buffer_op_hazards();
+     pending_clear_before_clear_tex_and_b2t();
++    multi_draw_waiting_clears();
+     rt_dims_defers_materialization();
+     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+diff --git a/dm/gfx/tests/t_unwritten_store.m b/dm/gfx/tests/t_unwritten_store.m
+--- a/dm/gfx/tests/t_unwritten_store.m
++++ b/dm/gfx/tests/t_unwritten_store.m
+@@ -14,7 +14,7 @@ void svc_thread_dump(void) {}
+ static prog_t program = {.serial=99503};
+ static prog_t remapped_program = {.serial=99504};
+ static prog_t no_color_program = {.serial=99505};
+-enum { MASKED_COLOR = 8, REMAPPED_COLOR, NO_COLOR_OUTPUT, MODE_COUNT };
++enum { MASKED_COLOR = 8, REMAPPED_COLOR, NO_COLOR_OUTPUT, READONLY_SBUFP, MODE_COUNT };
+ static void seed(void) {
+     MTL4RenderPassDescriptor *p=[MTL4RenderPassDescriptor new];
+     p.colorAttachments[0].texture=tex_mtl(&color);
+@@ -63,6 +63,10 @@ static result run(int mode) {
+             alias->sh[1]->rf.color_mask=1; alias->sh[1]->rf.nb=1;
+             int kinds[]={NVN_RB_IMG,NVN_RB_SBUFP,NVN_RB_SBUFU};
+             alias->sh[1]->rf.b[0]=(nvn_rbind){.kind=kinds[(mode-4)%3],.rw=1}; udc_note_draw(alias, 1);
++        } else if (mode==READONLY_SBUFP) { // Read-only SBUFP (sb_ro bit set) must not force unwritten plane stores.
++            NvProg *ro=[NvProg new]; ro->sh[1]=[NvShader new];
++            ro->sh[1]->rf.color_mask=1; ro->sh[1]->rf.nb=1; ro->sh[1]->sb_ro=1u;
++            ro->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.reg=0,.rw=1}; udc_note_draw(ro, 1);
+         }
+         rp_end();
+     }
+@@ -105,7 +109,7 @@ int main(int argc,char **argv) { @autoreleasepool {
+             good &= on.stencil[i]==(mode==2?0x36:mode==3?0x63:0x2d);
+         }
+         CHECK(good,"all 64 pixels match hand-computed color/depth/stencil");
+-        static const uint8_t saved_per_pixel[MODE_COUNT]={5,1,4,[MASKED_COLOR]=5,[REMAPPED_COLOR]=5,[NO_COLOR_OUTPUT]=9};
++        static const uint8_t saved_per_pixel[MODE_COUNT]={5,1,4,[MASKED_COLOR]=5,[REMAPPED_COLOR]=5,[NO_COLOR_OUTPUT]=9,[READONLY_SBUFP]=5};
+         uint64_t want=(uint64_t)width*height*repeats*saved_per_pixel[mode];
+         CHECK(on.saved==want,"only provably unchanged planes skip their store");
+         printf("mode %d: saved %llu bytes, expected %llu\n",mode,(unsigned long long)on.saved,(unsigned long long)want);

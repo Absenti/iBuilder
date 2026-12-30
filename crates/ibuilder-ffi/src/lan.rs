@@ -1,20 +1,10 @@
-//! Réseau local (HyperForge LAN): the app's door to `hc-forge-lan`'s client, for « Réglages › Sources ».
+//! Réseau local (HyperForge LAN): the app's door to `hc-forge-lan`'s client, for « Réglages › Sources » (contract: `ibuilder.h`).
 //!
-//! Opt-in on the app side (nothing here runs unless the user typed an address and pressed a button) and
-//! it talks to ONE address, the one it is given: no discovery, no multicast, no broadcast.  The protocol
-//! (IBFL0001) has no authentication and no encryption: the app says so on screen.
+//! It talks to ONE address, the one it is given: no discovery, no broadcast. The protocol (IBFL0001) has no authentication and no
+//! encryption: the app says so on screen. The calls block: the caller runs them on a worker thread.
 //!
-//! * [`ibuilder_lan_list_cancellable`] `HELLO` + `LIST`: one game per line, `title_id TAB name TAB version TAB payload TAB size`
-//!   (tabs and line breaks inside a field are replaced by a blank).  Returns the length the whole text needs.
-//! * [`ibuilder_lan_download_cancellable`] `HELLO` + `LIST` + `GET`s into `<dest>/<TitleID>/<payload>.part`, renamed once
-//!   the SHA-256 of `LIST` matches; a part left by a cut connection is resumed.  The path of the finished file
-//!   is copied into `out_path`.  Blocking: the caller runs it on a worker thread and reads the size of the
-//!   `.part` to show progress.
-//! * [`ibuilder_lan_list`] / [`ibuilder_lan_download`]: the same with no cancel flag.
-//!
-//! The cancel flag (an `int` the caller sets to non-zero from another thread) is honoured at every step: the name resolution and the
-//! TCP connect, the `HELLO` exchange, `LIST`, every chunk and blocked read, and the hashes; the call then returns [`E_CANCELLED`].
-//! A failure that is not the cancel's doing (a full disk, a hash mismatch, a file in the way) keeps its own code and message.
+//! The cancel flag (an `int` the caller sets to non-zero from another thread) is honoured at every step, down to each blocked read
+//! and hash; the call then returns [`E_CANCELLED`]. A failure that is not the cancel's doing keeps its own code and message.
 
 use std::os::raw::{c_char, c_int};
 use std::path::Path;

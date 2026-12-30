@@ -29,6 +29,8 @@ zstd = { version = "0.14", default-features = false }
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 # Oodle (Mermaid/Kraken) decompression for Trinity's main.blua (trinity_steps.rs)
 ibuilder-ooz = { path = "../ibuilder-ooz" }
+# the compressed text files of a library image: read by the preparation, taken out of their records by an export (src/packtar.rs)
+ibuilder-libpack = { path = "../ibuilder-libpack" }
 
 [dev-dependencies]
 ibuilder-testkit = { path = "../ibuilder-testkit" }
@@ -38,6 +40,10 @@ ibuilder-pipeline = { path = ".", features = ["mock"] }
 [[test]]
 name = "all"
 path = "tests/all.rs"
+
+[[test]] # crashes a copy of itself
+name = "crash_place_spec"
+path = "tests/crash_place_spec.rs"
 
 [[test]] # sets an environment variable
 name = "air_emit_spec"

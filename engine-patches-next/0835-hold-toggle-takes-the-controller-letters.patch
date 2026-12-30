@@ -1,0 +1,137 @@
+# iBuilderNX (Claude) 2026-12-25: with an Xbox or PlayStation controller, the A, B, X or Y button set to stay held by one press is now the one that was ticked, not its neighbour.
+diff --git a/dm/host/input_map.h b/dm/host/input_map.h
+index 8edd91b..b278c53 100644
+--- a/dm/host/input_map.h
++++ b/dm/host/input_map.h
+@@ -221,6 +221,7 @@ static inline int pad_map_is_default(const pad_map *m) {
+ 
+ // iBuilderNX (0822): two aids for a player who holds a controller with one hand or cannot keep a button down, on top of the button map: what the game receives, on every controller.
+ // DM_PAD_ONE_HAND=left: ZL sends R, so the left hand has L and R; =right: ZR sends L. DM_PAD_HOLD_TOGGLE=<button>,... (names above): one press keeps the button down until the next one.
++// The A, B, X and Y named are the pad's letters: on a pad read by position the caller turns them into the game's first (pad_apple.h dm_pad_named).
+ typedef struct { uint64_t toggle; int hand; } pad_assist;            // the choices: fixed for the run; hand -1 left, 1 right, 0 off
+ typedef struct { uint64_t down, on; } pad_assist_state;              // one per controller: the toggle buttons held at its last report, and those kept down
+ 
+diff --git a/dm/host/pad_apple.h b/dm/host/pad_apple.h
+index d1d6582..38a0e5d 100644
+--- a/dm/host/pad_apple.h
++++ b/dm/host/pad_apple.h
+@@ -13,11 +13,15 @@ static inline int dm_pad_labelled(GCController *c) {
+     NSString *k = c.productCategory;
+     return [k isEqualToString:@"Switch Pro Controller"] || [k containsString:@"Joy-Con"];
+ }
++// Read by position: a pad whose letters are not the Switch's (any but Nintendo's), unless DM_PAD_LETTERS asks for the letters
++static inline int dm_pad_by_position(GCController *c) { return !dm_pad_labelled(c) && !dm_pad_letters(); }
++// Buttons the player names by the letters on their pad (DM_PAD_HOLD_TOGGLE), as the game's buttons this pad presses with them: read by position, its A is the game's B
++static inline uint64_t dm_pad_named(GCController *c, uint64_t named) { return dm_pad_by_position(c) ? dm_face_by_letter(named) : named; }
+ // DM_BTN_A / B / X / Y of the pad's pressed face buttons
+ static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {
+     GCControllerButtonInput *a = g.buttonA, *b = g.buttonB, *x = g.buttonX, *y = g.buttonY;
+     // by position: right A, bottom B, top X, left Y; with DM_PAD_LETTERS, by the letters GameController names them by, as an Xbox pad's (dm_input.h)
+-    if (!dm_pad_labelled(g.controller) && !dm_pad_letters()) { GCControllerButtonInput *t = a; a = b; b = t; t = x; x = y; y = t; }
++    if (dm_pad_by_position(g.controller)) { GCControllerButtonInput *t = a; a = b; b = t; t = x; x = y; y = t; }
+     return (a.isPressed ? DM_BTN_A : 0) | (b.isPressed ? DM_BTN_B : 0) | (x.isPressed ? DM_BTN_X : 0) | (y.isPressed ? DM_BTN_Y : 0);
+ }
+ // Player lights (a Switch Pro Controller's LEDs, a DualSense's) for player p (0-based), through GameController's playerIndex. It has only players 1-4, so 5-8 and a free
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 17f25de..8d13514 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -465,7 +465,7 @@ run: $(B)/t_motion_apple
+ $(B)/t_motion_apple: t_motion_apple.m ../motion_apple.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_motion_apple.m -framework Foundation -framework GameController
+ run: $(B)/t_pad_apple
+-$(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../dm_input.h | $(B)
++$(B)/t_pad_apple: t_pad_apple.m ../pad_apple.h ../input_map.h ../dm_input.h | $(B)
+ 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_pad_apple.m -framework Foundation -framework GameController
+ run: $(B)/t_account
+ $(B)/t_account: t_account.c ../hle_account.c ../hle_account_users.c ../account_users.h ../front.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+diff --git a/dm/host/tests/t_pad_apple.m b/dm/host/tests/t_pad_apple.m
+index ef821f6..6a1d3fc 100644
+--- a/dm/host/tests/t_pad_apple.m
++++ b/dm/host/tests/t_pad_apple.m
+@@ -1,6 +1,7 @@
+ // Face buttons and player lights of the shared GameController adapter (pad_apple.h) with fake pads: by position on most pads (by letter with DM_PAD_LETTERS), by label
+-// on a Nintendo pad; no physical controller is needed.
++// on a Nintendo pad; no physical controller is needed. And the button kept down by one press (DM_PAD_HOLD_TOGGLE) is the one with the letter the player named.
+ #import "../pad_apple.h"
++#include "../input_map.h"
+ #include <assert.h>
+ #include <stdio.h>
+ 
+@@ -31,8 +32,34 @@ static uint64_t face(NSString *category, char pressed) {
+     return dm_pad_face((GCExtendedGamepad *)(id)g);
+ }
+ 
++// DM_PAD_HOLD_TOGGLE=<letter> on a pad of this category: one press of the button with that letter, let go, and what the game receives, as DmGamepad.m's pad_assist_for
++static uint64_t kept(NSString *category, const char *letter, char pressed) {
++    TestController *c = [TestController new]; c.productCategory = category;
++    pad_assist a; pad_assist_state st = {0}; pad_assist_parse(&a, NULL, letter);
++    a.toggle = dm_pad_named((GCController *)(id)c, a.toggle);
++    pad_assist_apply(&a, &st, face(category, pressed));
++    return pad_assist_apply(&a, &st, 0);
++}
++// Whatever the pad, the button of the letter named stays down and no other one does
++static void check_kept(void) {
++    for (NSString *k in @[@"Xbox One", @"DualSense", @"HID", @"Switch Pro Controller", @"Nintendo Switch Joy-Con (L/R)"]) {
++        const char *names[4] = {"A", "B", "X", "Y"};
++        for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) {   // "A".."Y" are the pad's own buttonA..buttonY by name (the app's card and menu call them so)
++            uint64_t got = kept(k, names[i], "ABXY"[j]);
++            assert(got == (i == j ? face(k, "ABXY"[j]) : 0));
++        }
++    }
++}
++
+ int main(void) { @autoreleasepool {
+     unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
++    check_kept();
++    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
++    check_kept();
++    TestController *any = [TestController new]; any.productCategory = @"Xbox One";
++    assert(dm_pad_named((GCController *)(id)any, DM_BTN_ZL | DM_BTN_L | DM_BTN_A) == (DM_BTN_ZL | DM_BTN_L | DM_BTN_A));
++    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
++    assert(dm_pad_named((GCController *)(id)any, DM_BTN_ZL | DM_BTN_L | DM_BTN_A | DM_BTN_Y) == (DM_BTN_ZL | DM_BTN_L | DM_BTN_B | DM_BTN_X));
+     for (NSString *k in @[@"Xbox One", @"DualSense", @"HID"]) {   // by position: buttonA bottom (B), buttonB right (A), buttonX left (Y), buttonY top (X)
+         assert(face(k, 'A') == DM_BTN_B); assert(face(k, 'B') == DM_BTN_A); assert(face(k, 'X') == DM_BTN_Y); assert(face(k, 'Y') == DM_BTN_X);
+     }
+diff --git a/dm/ios/Sources/DmGamepad.m b/dm/ios/Sources/DmGamepad.m
+index 8ad91c5..d88537c 100644
+--- a/dm/ios/Sources/DmGamepad.m
++++ b/dm/ios/Sources/DmGamepad.m
+@@ -1351,15 +1351,16 @@ - (void)windowResignedKey:(NSNotification *)note {
+ // gyro; the phone's gyro is player 1's. With DM_PAD_MERGE=1 every controller is player 1, as before (the last one moved wins). With DM_PAD_PRESS_TO_JOIN=1 a controller is
+ // no player until one of its buttons is pressed, then it is the lowest player free (pad_slot_take_lowest), as on the Mac: the players choose their order
+ // iBuilderNX (0822): DM_PAD_ONE_HAND and DM_PAD_HOLD_TOGGLE (input_map.h), the last step before the game. The state is the controller's own: with DM_PAD_MERGE two of them report as player 1.
+-// Main queue, as every report
++// Main queue, as every report. `named`: the GameController pad whose letters name the buttons kept down; nil for a Switch 2 pad, whose letters are the game's
+ static pad_assist g_assist; static struct { const void *owner; pad_assist_state st; } g_assist_of[16];
+-static uint64_t pad_assist_for(const void *owner, uint64_t m) {
++static uint64_t pad_assist_for(const void *owner, uint64_t m, GCController *named) {
+     if (!pad_assist_on(&g_assist)) return m;
+     int at = -1;
+     for (int i = 0; i < 16; i++) { if (g_assist_of[i].owner == owner) { at = i; break; } if (at < 0 && !g_assist_of[i].owner) at = i; }
+     if (at < 0) return m;
+     g_assist_of[at].owner = owner;
+-    return pad_assist_apply(&g_assist, &g_assist_of[at].st, m);
++    pad_assist a = g_assist; if (named) a.toggle = dm_pad_named(named, a.toggle);
++    return pad_assist_apply(&a, &g_assist_of[at].st, m);
+ }
+ // What a controller kept down is let go: it left (gone), or nothing may stay pressed (NULL: every one)
+ static void pad_assist_forget(const void *gone) { for (int i = 0; i < 16; i++) if (!gone || g_assist_of[i].owner == gone) memset(&g_assist_of[i], 0, sizeof g_assist_of[i]); }
+@@ -1392,7 +1393,7 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
+     int32_t st[4];
+     stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+     stick_deadzone_stick_f(rx, ry, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
+-    dm_pad_set_player(p, pad_assist_for((__bridge const void *)c, m), st[0], st[1], st[2], st[3]);
++    dm_pad_set_player(p, pad_assist_for((__bridge const void *)c, m, c), st[0], st[1], st[2], st[3]);
+ }
+ // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
+ // Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
+@@ -1748,7 +1749,7 @@ static void s2pad_read(s2_pad *d) {
+     }
+     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
+     if (m) merge_rumble_to_s2(1);
+-    uint64_t am = pad_assist_for(d, m); if (g_merge) dm_pad_set(am, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, am, st[0], st[1], st[2], st[3]);
++    uint64_t am = pad_assist_for(d, m, nil); if (g_merge) dm_pad_set(am, st[0], st[1], st[2], st[3]); else dm_pad_set_player(p, am, st[0], st[1], st[2], st[3]);
+ }
+ static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its first button press); 0: no free player (pad_switch2_apple.h)
+     if (g_press_to_join && !g_merge) { LOG("controller '%s' (Bluetooth) connected: press a button to play (DM_PAD_PRESS_TO_JOIN)", d->name); [g_view padsChanged:nil]; cp_poll(); return 1; }

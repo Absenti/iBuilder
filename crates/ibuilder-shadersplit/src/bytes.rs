@@ -9,6 +9,16 @@ pub fn short(what: &str) -> Failure {
     ))
 }
 
+/// `_range(offset, size, end, what)`: the text of the `ValueError` of an extent that runs past `end`
+pub(crate) fn range(offset: u64, size: u64, end: u64, what: &str) -> Result<(), String> {
+    if offset > end || size > end - offset {
+        return Err(format!(
+            "{what}: range {offset:#x}+{size:#x} exceeds {end:#x} bytes"
+        ));
+    }
+    Ok(())
+}
+
 macro_rules! rd {
     ($name:ident, $t:ty, $n:expr, $from:ident) => {
         pub fn $name(d: &[u8], o: usize) -> Res<$t> {
@@ -60,12 +70,16 @@ pub fn span<'a>(d: &'a [u8], a: usize, n: usize, wh: &str) -> Res<&'a [u8]> {
 
 /// `field(d, fmt, at, where)` for the sizes the readers ask: check that `n` bytes at `a` are inside d (the unpack follows with the `rd!` readers)
 pub fn field_ok(d: &[u8], a: usize, n: usize, wh: &str) -> Res<()> {
-    if a <= d.len() && n <= d.len() - a {
+    field_in(d.len(), a, n, wh)
+}
+
+/// [`field_ok`] for data of `len` bytes that is not all in memory
+pub fn field_in(len: usize, a: usize, n: usize, wh: &str) -> Res<()> {
+    if a <= len && n <= len - a {
         Ok(())
     } else {
         Err(Failure::Red(format!(
-            "{wh}: {n:#x} bytes at {a:#x} lie outside the {:#x} bytes there are",
-            d.len()
+            "{wh}: {n:#x} bytes at {a:#x} lie outside the {len:#x} bytes there are"
         )))
     }
 }

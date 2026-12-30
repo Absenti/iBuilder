@@ -1,14 +1,12 @@
 //! `dm/tools/nso.py` `load()`: an NSO (ExeFS code module) -> its memory image of text + ro + data, bss not included.
 //!
-//! It accepts what Horizon accepts and checks it the same way, before anything the header claims is allocated:
-//! memory offsets on pages, text at 0, then ro, then data, none overlapping; sizes below 2 GiB; a compressed
-//! segment no larger stored than loaded, at most what LZ4 can produce from its stored bytes, and decompressing to
-//! exactly its size; a segment whose check-hash flag is set must match its SHA-256 in the header; and the image no
-//! larger than what the whole file can fill. A damaged or truncated file is an [`Error::Format`].
+//! It accepts what Horizon accepts and checks it the same way, before anything the header claims is allocated: memory
+//! offsets on pages, text at 0, then ro, then data, none overlapping; sizes below 2 GiB; a compressed segment
+//! decompressing to exactly its size; its SHA-256 when the check-hash flag is set; the image no larger than what the
+//! whole file can fill. A damaged file is an [`Error::Format`].
 //!
-//! ZBIC segments (NSO flag bit 7, system 22.0.0+: Nintendo's zstd variant) go through `ibuilder_nso::zbic`, the one
-//! decoder of the toolchain. Not ported: NRO modules (a clear error instead of a wrong image). Segments are read with
-//! positional reads one at a time, so the compressed file is never held whole in memory.
+//! ZBIC segments (NSO flag bit 7, system 22.0.0+) go through `ibuilder_nso::zbic`. Not ported: NRO modules (a clear
+//! error). Segments are read one at a time: the compressed file is never held whole in memory.
 use crate::error::{Error, Result, fmt_err};
 use sha2::{Digest, Sha256};
 use std::fs::File;

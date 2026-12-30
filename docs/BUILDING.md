@@ -12,7 +12,7 @@ A Mac with:
 * A .NET SDK, for the NativeAOT shader bridge (`shader-bridge/`, `net9.0`; the runtime pack is downloaded on first
   publish). No iOS workload is needed.
 * `cmake`, `ldid` and `xcodegen` (`brew install cmake ldid xcodegen`), plus Python 3.
-* **Standalone build (default)**: `scripts/fetch-deps.sh device --app-only` downloads and verifies the third-party sources (`zsign` + `app/patches/zsign-inapp.patch`, `OpenSSL.xcframework`, `zstd`, `SPIRV-Cross`, `glslang`) and `scripts/fetch-engine-inputs.sh` the prebuilt engine half (host dylib, shader bridge, game tables and host sources, freely licensed shared fonts: the archive pinned by `sidestore/engine-inputs.env`), into gitignored `target/` and `dist/` folders. No private checkout or `scripts/local.env` is required.
+* **Standalone build (default)**: `scripts/fetch-deps.sh device --app-only` downloads and verifies the third-party sources (`zsign` + `app/patches/zsign-inapp.patch`, `OpenSSL.xcframework`, `SPIRV-Cross`, `glslang`) and `scripts/fetch-engine-inputs.sh` the prebuilt engine half (host dylib, shader bridge, game tables and host sources, freely licensed shared fonts: the archive pinned by `sidestore/engine-inputs.env`), into gitignored `target/` and `dist/` folders. No private checkout or `scripts/local.env` is required.
 * Xcode 27: the app does not compile with Xcode 26.6, the newest on GitHub's macOS runners today (see [IPA on GitHub](#ipa-on-github-releases)).
 * **Maintainer / host-rebuild setup (optional)**: if you also rebuild the engine host dylibs from scratch (`scripts/build-host.sh`), point `IBUILDER_HOST_WORKTREE` in `scripts/local.env` at a host build worktree (read-only). Nothing in this repository writes there.
 
@@ -38,7 +38,7 @@ Without `--app-only`, `fetch-deps.sh` also prepares the previous engine (`IBUILD
 
 `.github/workflows/build-ipa.yml` builds the release IPA on a macOS runner: `gh workflow run build-ipa.yml -f tag=v<version>` (or push the tag). It builds the app half from source (`scripts/fetch-deps.sh device --app-only`, then `scripts/package-ipa.sh device`), takes the prebuilt engine half (host dylib, shader bridge, engine tables and host sources, fonts) from the archive pinned in `sidestore/engine-inputs.env` (`scripts/fetch-engine-inputs.sh`), names the result `iBuilder-<version>.ipa` + `.sha256`, attaches both to the release (a draft's notes are kept), publishes it and starts `release.yml`. `MARKETING_VERSION` in `ios-app/project.yml` must equal the tag's version.
 
-Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.7 are built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
+Today the runner's newest Xcode (26.6) does not compile the app, so this workflow fails at `package-ipa.sh`. 0.2.2 to 0.2.8 are built on the maintainer's Mac with Xcode 27 and attached by hand: see [Releasing](#releasing-and-the-sidestore--altstore-source), "By hand".
 
 When the engine host is rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new `engine-inputs-*` pre-release, and update the three lines of `sidestore/engine-inputs.env` in a pull request.
 
@@ -75,7 +75,7 @@ The device IPA is ad hoc signed; SideStore or AltStore re-sign it with the user'
 
 1. builds the Rust core (`scripts/build-ios-ffi.sh`, `--features real-stages`; its cache is keyed on the sources);
 2. builds the C shim when `build/shim/<kind>/` has none (`scripts/build-app.sh <kind>`): zsign + OpenSSL, the
-   SPIRV-Cross wrapper (`app/c/spvc_cli.c`), the glslang wrapper (`app/c/glslang_cli.cpp`), the NSZ converter and zstd,
+   SPIRV-Cross wrapper (`app/c/spvc_cli.c`), the glslang wrapper (`app/c/glslang_cli.cpp`),
    checked against the functions `ios-app/HyperCore/Support/gameapp_shim.h` declares;
 3. builds the shader bridge when `dist/frameworks/` has none (`scripts/build-shader-bridge.sh`);
 4. generates the Xcode project with XcodeGen and builds the app;
@@ -111,7 +111,7 @@ host on those files. Such a game stays « Jouer » (pill « Prêt · moteur pré
   calls in the host changes its meaning**, so that older games are rebuilt instead of booted;
 * the library of its own chain is still in `Documents/shaders/<profile>/<id>/`: the stamp's `shader_chain=`, or for a stamp written
   before that line, the one chain the pack holds (two: refused). A game with no shader (`<id>.none`) or a GL / Vulkan layer pack needs
-  none, whatever chain its stamp names.
+  none, whatever chain its stamp names. A library whose text is compressed also needs the stamp's `shader_lib_pack=1` (an engine that reads it).
 
 The boot (`boot_only`) and the shelf (`ibuilder_framework_previous_engine`) apply the same function, on the same facts: « Jouer » first
 brings `gameapp.config` (written by the last build) to this app's identity and chain and to the played game's pack folder, the cache
@@ -147,6 +147,19 @@ A device IPA without stand-ins is refused (a game that waits for `GetSharedFontL
 « Préparation du jeu » for ever); `ALLOW_NO_FONTS=1` packages it anyway. A licence file beside the fonts (`LICENSE*`) goes into the
 bundle with them.
 
+### Licences
+
+`licenses/` holds the licence text of everything the app embeds and `components.tsv` lists it (file, name, version, licence); [../NOTICE.md](../NOTICE.md) says what each piece is for.
+`scripts/bundle-data.sh` copies both to `Licenses/` in the app, which « Réglages › Licences » reads offline, an exported game too (it is the same app bundle).
+`scripts/gate-licenses.sh` (in `gate-all.sh`), `verify-ipa.sh` and `verify-export-ipa.sh` fail when a text is missing. After `Cargo.lock` changed, `scripts/licenses.py lock` says which crates
+the list of Rust licences lacks. A new component needs its text, taken from the source that is really embedded, and its row.
+
+### Seed lists
+
+The seed lists of the games leave the app: `bundle-data.sh` writes them to `dist/seed-lists/pso-lists-<sha>.bin`, to be published **before** the IPA when it is new
+([RELEASE-PIPELINE.md](RELEASE-PIPELINE.md), « Les listes de départ »). `SEED_LISTS_IN_IPA=1` keeps them in the app. Outside CI they stay in it by themselves when the
+published file does not answer.
+
 ## The engine host: shipped, or next (`IBUILDER_ENGINE_NEXT`)
 
 The app grafts each game onto a prebuilt engine host (`host-prebuilt-loadable-{ios,sim}.dylib`). Two engines can make it, chosen by **one variable**:
@@ -155,7 +168,7 @@ The app grafts each game onto a prebuilt engine host (`host-prebuilt-loadable-{i
 | --- | --- | --- |
 | engine | nxnative `9f59267e` + the 44 NX2Apple `v1.5.5` `c2a619b3` patches re-cut in `engine-patches-next/fork/` (`scripts/make-next-base.sh`) | the previous engine: nxnative a3663659 + the 54 NX2Apple patches + base engine patches |
 | patches | `engine-patches-next/` with its `fork/`, `base/`, `host/` and `load/` (`PORTING.tsv` says patch by patch what became of the previous series) | `engine-patches/` and host patches `0006..0013` |
-| shader chain | `bfe61e92d46e` | `6c53446391cc` |
+| shader chain | `e2490ba328fe` (nxnative's own is `bfe61e92d46e`; `engine-patches-next/0950` to `0993` change it) | `6c53446391cc` |
 | host written to | `dist/host-next/` (`dist/host` is never touched) | `dist/host/` |
 | work folder | `target/host-work-next` | `target/host-work` |
 | data of the IPA (game tables, host sources, chain id) | the patched tree the host build left in `target/host-work-next/engine` (`IBUILDER_ENGINE_NEXT_DM` names another) | `$IBUILDER_ENGINE_DM`, else `target/deps/engine` |
@@ -168,7 +181,6 @@ scripts/make-next-base.sh                                   # once, with the net
 scripts/build-host.sh device                                # dist/host-next/host-prebuilt-loadable-ios.dylib, HOST-MANIFEST.txt (about a minute)
 HOST_TESTS=1 scripts/build-host.sh device                   # + the engine's own self-tests on this Mac (about 45 minutes)
 scripts/package-ipa.sh device                               # the IPA with that host and the patched tree's data
-scripts/build-host-next.sh device                           # the same as the second line, kept for the commands written before the default moved
 ```
 
 What stops a build, by name:
@@ -182,7 +194,7 @@ What stops a build, by name:
   The assembler (`ibuilder-macho`) reads the gap from the host and refuses overlaps, a game that reaches the high segments, and a host that overlaps itself; its tests cover the next host's layout;
 * **a switch the app sets that the new host no longer reads** (`HOST_ENV_CHECK=1`, the switch sets it): every `DM_*` name in `crates/`, `ios-app/`, `app/` that the old host read must be in the new one; `HOST_ENV_ALLOW_LOST` names the ones given up on purpose;
 * **an export lost** (`HOST_EXPORTS_ALLOW_LOST` names the nine internal ones that went), a symbol the app resolves (`host_symbol`, the shim) not exported, a missing marker of a patch of the series;
-* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `bfe61e92d46e`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
+* **package-ipa.sh**: the Rust stage 3 builds libraries for the chain in `scripts/rust-shader-chain.txt` (today `e2490ba328fe`). It names and stamps them with the chain it is given, the host's, so with a host of another chain it would
   make libraries the host accepts and reads wrong: `package-ipa.sh` refuses such a host. When the engine's chain moves, port it to the Rust crates first ([SHADER-CHAIN-PORT.md](SHADER-CHAIN-PORT.md)), then change that file and `EXPECT_CHAIN` in
   `scripts/lib-engine-next.sh`. `IBUILDER_NEXT_OLD_RUST_CHAIN_OK=1` packages anyway, for verification only (the artifact says so: `HyperBuild.plist` `rust_shader_chain`). The host itself refuses a library of another chain by name and does
   not crash (`t_chain_refuse`, and the two texts `build-host.sh` checks in the dylib).
@@ -229,7 +241,7 @@ To release:
 1. `scripts/release-local.sh --repo Absenti/iBuilder` runs the gates, the tests, the host build, `package-ipa.sh device`
    and `verify-ipa.sh`, leaves the IPA and its `.sha256` in `dist/release/` and adds the version to
    `apps.json` (nothing is committed or pushed). Set `FONT_STANDINS_DIR` to free stand-ins first (see Fonts).
-2. Publish a GitHub release (not a pre-release) with the IPA and its `.sha256`.
+2. Publish the seed lists when their release does not exist yet (« Les listes de départ » of [RELEASE-PIPELINE.md](RELEASE-PIPELINE.md)), then a GitHub release (not a pre-release) with the IPA and its `.sha256`.
 3. `.github/workflows/release.yml` runs on `release: published`: it downloads the IPA, checks it against the `.sha256`
    asset and GitHub's digest, runs `scripts/verify-ipa.sh` (from the tagged tree) and `scripts/check-no-spawn.sh`, then
    runs `scripts/update-source.py` (version, build and minimum iOS read from the IPA's `Info.plist`; the date from the
@@ -239,7 +251,7 @@ To release:
 By hand, the way releases are made since 0.2.2:
 
 1. Set `MARKETING_VERSION`. When the engine host was rebuilt: `scripts/make-engine-inputs.sh`, upload the archive to a new pre-release `engine-inputs-<chain>`, update `sidestore/engine-inputs.env`.
-2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).
+2. `scripts/package-ipa.sh device` on a Mac with Xcode 27; publish `dist/seed-lists/pso-lists-<sha>.bin` when its release does not exist yet ([RELEASE-PIPELINE.md](RELEASE-PIPELINE.md), « Les listes de départ »); copy the result as `iBuilder-<version>.ipa` and write `iBuilder-<version>.ipa.sha256` beside it (`shasum -a 256`).
 3. Create the release `v<version>` as a draft on the commit the IPA was built from, attach the two files, publish it as the latest. The new tag also starts `build-ipa.yml`: cancel that run (it never overwrites a published IPA).
 4. `release.yml` then checks the IPA and opens the `apps.json` pull request, as in steps 3 and 4 above.
 

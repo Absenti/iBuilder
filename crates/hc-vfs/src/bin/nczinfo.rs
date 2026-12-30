@@ -1,14 +1,6 @@
-//! `nczinfo <conteneur.nsz|.xcz|.ncz> [prod.keys]`: what a compressed NCA says about itself — the spans
-//! it tiles the NCA with, where each one sits, how the body is stored, and whether the NCA's own
-//! header agrees with it.
-//!
-//! ```text
-//! cargo run -p hc-vfs --release --bin nczinfo -- game.nsz prod.keys
-//! ```
-//!
-//! With keys, the header (the `.ncz`'s first 0x4000 bytes are the NCA's own, still encrypted) is
-//! decrypted and its size compared with the length the section spans imply: the two must be equal,
-//! or [`hc_vfs::ncz`] would be reading a different NCA than the one the header describes.
+//! `nczinfo <conteneur.nsz|.xcz|.ncz> [prod.keys]`: what a compressed NCA says about itself: the spans
+//! it tiles the NCA with and how the body is stored. With keys, the size in the NCA's own header is
+//! compared with the length the spans imply: the two must be equal.
 use std::fs::File;
 use std::path::Path;
 

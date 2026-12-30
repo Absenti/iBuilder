@@ -4,8 +4,7 @@ import Foundation
 /// gives the same files and each one is scrubbed by `LogRedactor` before it leaves the device.
 enum DiagnosticLogs {
     /// The decisions journal (`hc_core::decisions`, 256 KiB per file, the `.1` the previous generation) is « Pourquoi ? »'s source.
-    static let logNames = ["gameapp.chain.log", "pipeline.stages.log", "gameapp.guest.log", "gameapp.ui.log",
-                           "gameapp.decisions.tsv.1", "gameapp.decisions.tsv"]
+    static let logNames = ["gameapp.chain.log", "pipeline.stages.log", "gameapp.guest.log", "gameapp.decisions.tsv.1", "gameapp.decisions.tsv"]
     /// The bytes of each log that are shared (the share sheet does not need megabytes): its head and its tail above that.
     static let tailBytes = 512 * 1024
 
@@ -79,49 +78,10 @@ enum DiagnosticLogs {
     }
 
     /// The whole log when it fits `tailBytes`, else its head (the boot), any critical lines from the skipped middle, and its tail (`LogExcerptLogic`).
+    /// For `gameapp.guest.log`, focuses the excerpt on the last 2 launches so older sessions do not displace the current run.
     private static func tail(of url: URL) -> Data? {
-        guard let h = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? h.close() }
-        let size = (try? h.seekToEnd()) ?? 0
-        let plan = LogExcerptLogic.plan(size: size, budget: UInt64(tailBytes))
-        try? h.seek(toOffset: 0)
-        if plan.whole { return (try? h.read(upToCount: tailBytes)) ?? Data() }
-        let head = (try? h.read(upToCount: Int(plan.head))) ?? Data()
-        try? h.seek(toOffset: plan.tailFrom)
-        let tailCount = Int(min(size - plan.tailFrom, UInt64(tailBytes)))
-        let tail = (try? h.read(upToCount: tailCount)) ?? Data()
-        let middle = LogExcerptLogic.skippedRange(head: head, tail: tail, tailFrom: plan.tailFrom, size: size)
-        var scanner = LogExcerptLogic.CriticalLineScanner()
-        if !middle.isEmpty {
-            let chunkSize = 64 * 1024
-            let maxScan: UInt64 = 16 * 1024 * 1024
-            let headCap: UInt64 = 2 * 1024 * 1024
-            let span = middle.upperBound - middle.lowerBound
-            let ranges: [Range<UInt64>] = span <= maxScan
-                ? [middle]
-                : [
-                    middle.lowerBound..<(middle.lowerBound + headCap),
-                    (middle.upperBound - (maxScan - headCap))..<middle.upperBound,
-                ]
-            for (idx, r) in ranges.enumerated() {
-                if idx > 0 { scanner.feed(Data([0x0a])) }
-                try? h.seek(toOffset: r.lowerBound)
-                var remaining = r.upperBound - r.lowerBound
-                while remaining > 0 {
-                    let toRead = Int(min(UInt64(chunkSize), remaining))
-                    let readBytes: Int = autoreleasepool {
-                        guard let chunk = try? h.read(upToCount: toRead), !chunk.isEmpty else { return 0 }
-                        scanner.feed(chunk)
-                        return chunk.count
-                    }
-                    if readBytes == 0 { break }
-                    remaining -= UInt64(readBytes)
-                }
-            }
-            scanner.finish()
-        }
-        return LogExcerptLogic.join(head: head, tail: tail, size: size,
-                                    criticalLines: scanner.lines, omittedCritical: scanner.omittedCount)
+        let banner = url.lastPathComponent == "gameapp.guest.log" ? LogExcerptLogic.guestRunBanner : nil
+        return LogExcerptLogic.excerptFile(at: url, budget: tailBytes, sessionBanner: banner)
     }
 }
 
@@ -173,13 +133,16 @@ enum AirReportStore {
 
             let summary = AirReportLogic.parsePackAirSummary(packTxt ?? "")
             let parsedTsv = tsvTxt.flatMap { AirReportLogic.parseAirFallbackTsv($0) }
+            let learned = docs.appendingPathComponent("games/\(dir.lastPathComponent)/learned_shaders", isDirectory: true)
+            let refused = AirReportLogic.refusedListName(compilerFP: summary.airCompilerFP)
+                .flatMap { try? String(contentsOf: learned.appendingPathComponent($0), encoding: .utf8) }
             let title = gameTitle(for: titleID, docs: docs)
             results.append(AirReportLogic.GameAirReport(
                 title: title,
                 titleID: titleID,
                 profile: profile,
                 pack: summary,
-                fallbacks: parsedTsv ?? [],
+                fallbacks: (parsedTsv ?? []) + [refused.flatMap(AirReportLogic.refusedRow)].compactMap { $0 },
                 hasFallbackTsv: parsedTsv != nil
             ))
         }
@@ -250,9 +213,9 @@ enum AirReportStore {
 
     private static func gameTitle(for titleID: String, docs: URL) -> String {
         let nameFile = docs.appendingPathComponent("games/\(titleID)/name.txt")
-        if let raw = try? String(contentsOf: nameFile, encoding: .utf8) {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { return trimmed }
+        if let raw = try? String(contentsOf: nameFile, encoding: .utf8),
+           let clean = GameTitleFormatter.validCachedTitle(raw) {
+            return clean
         }
         return titleID
     }

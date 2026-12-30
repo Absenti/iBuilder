@@ -1,0 +1,151 @@
+# iBuilderNX (Gemini) 2026-12-27: upstream seedds/nxnative 685b7007d6 (MIT): read DM_AOC_DIR once via pthread_once when several threads query add-on content.
+# Previously aoc_load() set g_naoc = 0 before scanning DM_AOC_DIR, so a concurrent CountAddOnContent/ListAddOnContent call saw 0 or a partial list, or two threads scanned the folder twice and duplicated every DLC index.
+# Changes: dm/host/hle_misc.c uses pthread_once(&once, aoc_scan); dm/host/tests/t_pctl.c spawns two concurrent threads during the first scan (and forks for DM_AOC_OWNED=0); updates docs/agents/symptoms.md and docs/reference/services.md. Applied verbatim from upstream.
+# Tests: t_pctl (before: 2 concurrent checks failed with 0 of 1250; after: all passed).
+diff --git a/dm/host/hle_misc.c b/dm/host/hle_misc.c
+--- a/dm/host/hle_misc.c
++++ b/dm/host/hle_misc.c
+@@ -11,10 +11,8 @@
+ //   No DM_AOC_DIR: none (on a Switch 2 Mario 1.2.1 uses it to tell whether the upgrade pack is owned, and the user has no Mario add-on content files).
+ //   DM_AOC_OWNED=0: always none (test switch, for runs without the DLC).
+ // Room for every index the scan accepts (1..2000): Super Smash Bros. Ultimate has 99 DLC, and a cap below the folder count dropped whichever readdir returned last (fighters among them).
+-static int g_aoc[2000], g_naoc = -1;
+-static void aoc_load(void) {
+-    if (g_naoc >= 0) return;
+-    g_naoc = 0;
++static int g_aoc[2000], g_naoc;
++static void aoc_scan(void) {
+     const char *e = getenv("DM_AOC_OWNED"), *dir = getenv("DM_AOC_DIR"); const char *why = "no DM_AOC_DIR";
+     if (e && !strcmp(e, "0")) why = "DM_AOC_OWNED=0";
+     else if (dir && *dir) {
+@@ -31,6 +29,8 @@
+     static char list[2000 * 5 + 1]; list[0] = 0; for (int i = 0; i < g_naoc; i++) snprintf(list + strlen(list), sizeof list - strlen(list), "%s%d", i ? "," : "", g_aoc[i]);
+     LOG("aoc: reporting %d add-on contents {%s} (%s)", g_naoc, list, why);
+ }
++// Threads that ask while the first query still reads the folder wait for its list: none of them may see it empty or half filled, or read the folder a second time
++static void aoc_load(void) { static pthread_once_t once = PTHREAD_ONCE_INIT; pthread_once(&once, aoc_scan); }
+ // On the big host stack: the first query lists DM_AOC_DIR and logs, a few KB, and Digimon Story Cyber Sleuth asks from a thread with little stack left (SIGBUS in __vfprintf
+ // under aoc_load, a store right below a page of the guest thread's stack)
+ HLE_FORCE("_ZN2nn3aoc17CountAddOnContentEv", "add-on content count: length of the owned index list (DM_AOC_DIR)", int, h_aoc_Count, void) { aoc_load(); return g_naoc; }
+diff --git a/dm/host/tests/t_pctl.c b/dm/host/tests/t_pctl.c
+--- a/dm/host/tests/t_pctl.c
++++ b/dm/host/tests/t_pctl.c
+@@ -1,11 +1,17 @@
+ // pctl free communication offline policy (hle_misc.c, from PR #38): the hooks are looked up by their mangled names in the real swforce registrations, so a missing or misspelled
+ // takeover fails; no guest module, IPC session or system applet exists in this test
++#include <dirent.h>
++static struct dirent *aoc_readdir(DIR *d);   // the add-on content scan's readdir: a step of the test comes before its first entry
++#define readdir aoc_readdir
+ #include "../hle_misc.c"
++#undef readdir
+ void dm_applet_enter(const char *name) { (void)name; }   // hle_oe.c: the shop and error stand-ins hold the game out of focus
+ void dm_applet_leave(void) {}
+ #include <mach-o/getsect.h>
+ #include <fcntl.h>
++#include <mach/mach.h>
+ #include <sys/stat.h>
++#include <sys/wait.h>
+ #include <unistd.h>
+ 
+ static int unexpected, checks, fails, g_net_on;
+@@ -39,9 +45,35 @@
+     CHECK(count == 1 && fn, name);
+     return count == 1 ? fn : NULL;
+ }
++// Two more threads that ask for the add-on content while the first query is still reading DM_AOC_DIR: one for the count, one for the list
++typedef struct { pthread_t th; int list, n, out[1250]; _Atomic int asking, done; } aoc_asker;
++static aoc_asker aoc_late[2] = {{.list = 0}, {.list = 1}};
++static int aoc_hold;   // the next readdir starts them
++static int (*aoc_count)(void), (*aoc_list)(int *, int, int);
++static void *aoc_ask(void *p) {
++    aoc_asker *a = p;
++    a->asking = 1;
++    a->n = a->list ? aoc_list(a->out, 0, 1250) : aoc_count();
++    a->done = 1;
++    return NULL;
++}
++// The scan goes on only once each of them has its answer or sleeps in its call, waiting for the scan: the order is the same in every run (under
++// ThreadSanitizer, whose pthread_once spins instead of sleeping, the wait for each ends after 1 s)
++static struct dirent *aoc_readdir(DIR *d) {
++    if (aoc_hold) {
++        aoc_hold = 0;
++        for (int i = 0; i < 2; i++) if (pthread_create(&aoc_late[i].th, NULL, aoc_ask, &aoc_late[i])) abort();
++        for (int i = 0; i < 2; i++) for (int ms = 0; ms < 1000 && !aoc_late[i].done; ms++) {
++            thread_basic_info_data_t b; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
++            if (aoc_late[i].asking && !thread_info(pthread_mach_thread_np(aoc_late[i].th), THREAD_BASIC_INFO, (thread_info_t)&b, &n) && b.run_state == TH_STATE_WAITING) break;
++            usleep(1000);
++        }
++    }
++    return readdir(d);
++}
+ static void aoc_checks(void) {
+-    int (*count)(void) = hook("_ZN2nn3aoc17CountAddOnContentEv");
+-    int (*list)(int *, int, int) = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
++    int (*count)(void) = aoc_count = hook("_ZN2nn3aoc17CountAddOnContentEv");
++    int (*list)(int *, int, int) = aoc_list = hook("_ZN2nn3aoc16ListAddOnContentEPiii");
+     if (!count || !list) return;
+     char dir[] = "/tmp/t_aoc.XXXXXX";
+     if (!mkdtemp(dir)) { CHECK(0, "aoc: temp dir"); return; }
+@@ -61,17 +93,28 @@
+         if (fd < 0) made = 0; else close(fd);
+     }
+     CHECK(made, "aoc: 1250 paired directory/image entries and rejected names created");
+-    setenv("DM_AOC_DIR", dir, 1); unsetenv("DM_AOC_OWNED"); g_naoc = -1;
++    setenv("DM_AOC_DIR", dir, 1);
++    int page[4] = {0}, st = -1;
++    // The owned list is fixed at a process's first query, so DM_AOC_OWNED=0 is asked in a process of its own
++    pid_t none = fork();
++    if (!none) { setenv("DM_AOC_OWNED", "0", 1); _exit(count() != 0 || list(page, 0, 2) != 0); }
++    CHECK(none > 0 && waitpid(none, &st, 0) == none && st == 0, "aoc: DM_AOC_OWNED=0 reports none");
++    unsetenv("DM_AOC_OWNED"); aoc_hold = 1;
+     CHECK(count() == 1250, "aoc: 1250 unique indices across 2500 paired entries");
++    CHECK(!aoc_hold, "aoc: the first query read DM_AOC_DIR");
++    for (int i = 0; i < 2 && !aoc_hold; i++) {
++        aoc_asker *a = &aoc_late[i]; pthread_join(a->th, NULL);
++        int whole = a->n == 1250;
++        for (int k = 0; k < 1250 && a->list; k++) whole &= a->out[k] == (k < 1249 ? k + 1 : 2000);
++        CHECK(whole, a->list ? "aoc: a second thread's ListAddOnContent during the scan gets the whole list" : "aoc: a second thread's CountAddOnContent during the scan gets the whole count");
++        if (!whole) fprintf(stderr, "      it got %d of 1250\n", a->n);
++    }
+     int out[1250] = {0}, order = list(out, 0, 1250) == 1250;
+     for (int k = 0; k < 1250 && order; k++) order &= out[k] == (k < 1249 ? k + 1 : 2000);
+     CHECK(order, "aoc: sorted 1..1249 and 2000, rejected names excluded");
+-    int page[4] = {0};
+     CHECK(list(page, 1248, 4) == 2 && page[0] == 1249 && page[1] == 2000, "aoc: pagination past end");
+     CHECK(list(page, -5, 2) == 2 && page[0] == 1 && page[1] == 2, "aoc: negative offset starts at 0");
+-    setenv("DM_AOC_OWNED", "0", 1); g_naoc = -1;
+-    CHECK(count() == 0 && list(page, 0, 2) == 0, "aoc: DM_AOC_OWNED=0 reports none");
+-    unsetenv("DM_AOC_DIR"); unsetenv("DM_AOC_OWNED"); g_naoc = -1;
++    unsetenv("DM_AOC_DIR");
+     for (int k = 0; k < 1250; k++) {
+         int idx = k < 1249 ? k + 1 : 2000;
+         snprintf(path, sizeof path, "%s/%d.img", dir, idx); unlink(path);
+diff --git a/docs/agents/symptoms.md b/docs/agents/symptoms.md
+--- a/docs/agents/symptoms.md
++++ b/docs/agents/symptoms.md
+@@ -498,6 +498,7 @@
+ - DLC the player owns is not unlocked. → [Add-on content from `DM_AOC_DIR`](../reference/services.md#add-on-content-from-dm_aoc_dir)
+ - a loose-file mod for an add-on content (DLC) changes nothing when placed in `DM_ROMFS_OVERLAY`: the game reads that file from a mount created by `nn::fs::MountAddOnContent`, which had no overlay layer. → [Mod folders for add-on content](../reference/services.md#mod-folders-for-add-on-content)
+ - some owned DLC is missing, and `aoc: reporting` stops at 64 add-on contents. → [Owned add-on content lists beyond 64 entries](../reference/services.md#owned-add-on-content-lists-beyond-64-entries)
++- owned DLC is missing, or listed twice, in some starts of a game and not in others. The log has `aoc: reporting` twice, the last or both with every index doubled (`4 add-on contents {1,2,1,2}` for two DLC), or once with the right list while one thread was told there is none. → [Two threads ask for the add-on content at the same moment](../reference/services.md#two-threads-ask-for-the-add-on-content-at-the-same-moment)
+ - SIGSEGV at address 0 in `sdk+0x34fb44` at start-up, in `nn::fs::GetCacheStorageMax(int*, long*)` (SDK 14), which reads the SDK's service object and dereferences it. Separately, cache storage the game made on an earlier run (or a player copied in) is not found: the list reported none. → [Cache storage limits and the cache storage list](../reference/services.md#cache-storage-limits-and-the-cache-storage-list)
+ - SIGSEGV in `crypto::detail::CbcModeAes128Helper::DecryptBlocks` with a null destination (`main+0x8737e8`, right after `aoc:` is mounted). → [Add-on content mount cache sized as RomFS working memory](../reference/services.md#add-on-content-mount-cache-sized-as-romfs-working-memory)
+ - SIGBUS in `__vfprintf` under `aoc_load`, from `h_aoc_Count` (a store to `0x…67ff0`, right below a page of the guest thread's stack). → [Add-on content queries on a small guest stack](../reference/services.md#add-on-content-queries-on-a-small-guest-stack)
+diff --git a/docs/reference/services.md b/docs/reference/services.md
+--- a/docs/reference/services.md
++++ b/docs/reference/services.md
+@@ -517,6 +517,14 @@
+ - **Resolved:** more than 2000 accepted folder/image entries no longer fill the array before deduplication: `aoc_load` marks a seen-set over 1..2000 as `readdir` returns entries and emits the sorted list from it (checked in `t_pctl`).
+ - **Open:** the existing 1..2000 acceptance range is retained; it is not established here as Horizon's full legal range.
+ - **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (13.0.5, 99 DLC licences; PR #441).
++
++### Two threads ask for the add-on content at the same moment
++
++- **Symptom:** owned DLC is missing, or listed twice, in some starts of a game and not in others. The log has `aoc: reporting` twice, the last or both with every index doubled (`4 add-on contents {1,2,1,2}` for two DLC), or once with the right list while one thread was told there is none.
++- **Cause:** `aoc_load` (`hle_misc.c`) marked the list as read (`g_naoc = 0`) before it read `DM_AOC_DIR`. A thread that asked meanwhile got no DLC, or a part of the list. Two threads that both came before the mark each read the folder and added every index to the same array, so the list held each add-on twice for the rest of the run.
++- **Fix:** `pthread_once` reads the folder. A thread that asks during the first query waits for its list. The scan still runs on the big host stack ([Add-on content queries on a small guest stack](#add-on-content-queries-on-a-small-guest-stack)): both takeovers switch to it before `pthread_once` calls the scan.
++- **Check:** `t_pctl` (`make -C dm/host/tests GAME=<id> build/t_pctl`) lets two more threads call `CountAddOnContent` and `ListAddOnContent` before the scan reads its first entry; both must get all 1250 indices.
++- **Found on:** reading the code; no game is known to ask from two threads at once.
+ 
+ ### Cache storage limits and the cache storage list
+ 

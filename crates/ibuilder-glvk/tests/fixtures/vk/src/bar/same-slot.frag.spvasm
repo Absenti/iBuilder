@@ -1,0 +1,30 @@
+; two inputs at location 0, component 0: Metal refuses such a stage_in, the module has no row
+OpCapability Shader
+OpMemoryModel Logical GLSL450
+OpEntryPoint Fragment %main "main" %in0 %in1 %out_c
+OpExecutionMode %main OriginUpperLeft
+OpDecorate %in0 Location 0
+OpDecorate %in1 Location 0
+OpDecorate %out_c Location 0
+%void = OpTypeVoid
+%fn = OpTypeFunction %void
+%f32 = OpTypeFloat 32
+%v2f = OpTypeVector %f32 2
+%v4f = OpTypeVector %f32 4
+%p_in = OpTypePointer Input %v2f
+%p_out = OpTypePointer Output %v4f
+%in0 = OpVariable %p_in Input
+%in1 = OpVariable %p_in Input
+%out_c = OpVariable %p_out Output
+%main = OpFunction %void None %fn
+%entry = OpLabel
+%a = OpLoad %v2f %in0
+%b = OpLoad %v2f %in1
+%ax = OpCompositeExtract %f32 %a 0
+%ay = OpCompositeExtract %f32 %a 1
+%bx = OpCompositeExtract %f32 %b 0
+%by = OpCompositeExtract %f32 %b 1
+%c = OpCompositeConstruct %v4f %ax %ay %bx %by
+OpStore %out_c %c
+OpReturn
+OpFunctionEnd

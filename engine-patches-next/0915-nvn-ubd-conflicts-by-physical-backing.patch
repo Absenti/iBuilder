@@ -1,0 +1,1071 @@
+# 0915-nvn-ubd-conflicts-by-physical-backing
+#
+# Upstream: seedds/nxnative 5d0e6ab6b (MIT)
+# (nvn/ubd: detect deferred-write conflicts by physical backing)
+#
+# Inline uniform updates and small copies deferred inside a pass (g_ubd) were
+# compared with what a draw reads by guest address only. When the same physical
+# memory was read at another address (two sparse mappings, or a mapping and the
+# pool behind it), the draw ran before the update landed and read the old bytes.
+# The other way round, a buffer texture or an unsized storage buffer in sparse
+# memory ended the pass even with nothing in common.
+#
+# Changes:
+# - Each deferred entry records its physical span(s); every conflict check goes
+#   through ubd_overlaps_phys() / ubd_alias_hits(), memoized, keyed on the mapping
+#   generation, and reduced to the old address check when no entry aliases.
+# - vpt_walk_locked() gives run_backing_hits exact bytes, not whole pages.
+# - ub_snap() and mtl_ubq_take() no longer copy a uniform range whose memory is
+#   behind a sparse mapping: the copy would miss a write at the other address.
+# - An index buffer is checked over the bytes its type gives, not count * 4.
+#
+# Deviations from upstream:
+# - ubd_sparse_span(): what nvn_sparse_read_alias / nvn_sparse_backing_span answer
+#   is kept per range until the next mapping request. Upstream asks both again,
+#   under the sparse pools' lock and walking the page table, for every range read
+#   after every deferral; games that keep their scene in a sparse pool (Monster
+#   Hunter Rise) ask thousands of times a frame. No game measured.
+# - mtl_ubq_take(): upstream drops the submit-time copies of a whole pool as soon
+#   as part of it backs a mapping, which would give up the protection of
+#   DM_NVN_UB_SNAP=2 for unrelated blocks. Only the ranges behind the mapping are
+#   left out here.
+# - msf_ubd_clear() / msf_ubo_word() (MSAA resolve fusion proof), not touched
+#   upstream, ask the same question and use the same checks.
+# - The quad strip indirect path uses ubd_overlaps_phys() directly (upstream's
+#   sub_haz_* helpers, 50e45f200, are not in this tree).
+# - Not in this tree, not taken: vpool_outside_bbox (4ceb4384a), b9fda1c60's check of
+#   an indirect draw's index buffer (part G will touch the same lines of
+#   ubd_conflict_slow / ubd_conflict: keep both), 2c53cfb8e (its cause, SBUFU in
+#   args_cbuf_only, is not here).
+# - ubd_dirty()'s aliased slots cannot change a picture today: argument blocks are
+#   reused inside one pass only and a conflict ends it. Kept because 6ad97d093
+#   (part C) and 65ef5cb16 (part H) reuse them across passes; tested directly.
+# - Teardown: list, filter, physical state and ubd_sparse_span's table reset. The
+#   mapping generation itself never goes back.
+#
+# Locks: the callbacks run under g_vp_mu (ubd_phys_cb, ubd_prun_collect,
+# buffer_copy_note) take no lock and call no nvn_sparse_* function.
+#
+# Later upstream commits checked (git log 5d0e6ab6b.. -G'ubd_|g_ubd'): none.
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1 MTL_DEBUG_LAYER=1):
+# - BEFORE: t_ubd_alias 80 checks, 21 failed, 8 of them wrong pixels.
+# - AFTER: t_ubd_alias 92/92 (12 added for the deviations; DM_NVN_ENC_THREAD=0
+#   too), t_ubd_pf 60, t_scan_cache 143, t_sparse_copy 130, t_binding_lists 25,
+#   t_image_usage 56, t_ub_snap (4 modes), t_ubp_running 33, t_args_gen 75,
+#   t_draw_cache 113, t_sparse_shadow 138, t_sparse_pool_cache 182,
+#   t_sparse_tiles 4425, t_sparse_seg 210, t_pool_notes 215, t_feedback (4 modes),
+#   t_primitive_restart 281, t_vbuf 217, t_loop_state 17, t_copy_alias 1155: 0
+#   failed. t_pool_chunks 289 and t_tbuf_live 224 with the fixtures of 0916.
+# - t_geometry 1930 checks, 2 failed: the same at 77abef3, before part B. t_geometry_feedback
+#   110, t_geometry_mesh 107 + 113, t_geometry_hazards 116: 0 failed.
+# - t_transform_feedback and t_ms_fuse do not compile since before part B (their
+#   static bind() clashes with sys/socket.h). t_ms_fuse with the name changed:
+#   314 checks, 1 failed, the same one as at 5ae5a23. The change in
+#   nvn_feedback.inc is compiled, not exercised.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -4747,7 +4747,8 @@ static struct vpool *vpool_find_locked(uint64_t a) {   // caller holds g_vp_mu:
+     int i = vpool_first_ending_after(a);
+     return (i < g_nvp && a >= (uint64_t)(uintptr_t)g_vp[i]->base) ? g_vp[i] : NULL;
+ }
+-static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
++_Atomic uint64_t g_nvn_vp_gen;   // bumped per mapping request (also read inline from nvn_mtl.m)
++#define g_vp_gen g_nvn_vp_gen
+ // Physical pages that have backed a sparse mapping. Retain them across unmaps,
+ // since submitted work can still use the old Metal buffer. Grow dynamically so
+ // titles with hundreds of sparse mapping runs do not fall back to the
+@@ -6270,9 +6271,10 @@ uint64_t nvn_sparse_copy(const void *pool, void *dst, uint64_t a, uint64_t n) {
+     os_unfair_lock_unlock(&g_vp_mu); return miss;
+ }
+ // Runs of consecutive physical pages behind [a, a+n): fn on each (nonzero stops the walk and is returned), or 1 at the first page mapped after gen (gen ~0 = do not look).
+-// run_buffer_range gets the bytes of [a, a+n) alone, not the rest of its first and last page
++// run_buffer_range and run_backing_hits get the bytes of [a, a+n) alone, not the rest of its first and last page
+ static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp);
+ static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg);
++static int run_backing_hits(const uint8_t *p, uint64_t n, uint64_t arg);
+ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64_t gen, int (*fn)(const uint8_t *, uint64_t, uint64_t), uint64_t arg) {
+     int r = 0;
+     const uint8_t *rs = NULL, *re = NULL; uint64_t o = a - (uint64_t)(uintptr_t)v->base;
+@@ -6283,7 +6285,7 @@ static int vpt_walk_locked(const struct vpool *v, uint64_t a, uint64_t n, uint64
+         if (!e->phys) continue;
+         if (e->shadow) { if (fn == run_written && e->wst > arg) { r = 1; break; } continue; }   // shadow copy: its own stamp, not under physical dirty protection
+         uint64_t b = 0, k = 0x1000;
+-        if (fn == run_buffer_range) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
++        if (fn == run_buffer_range || fn == run_backing_hits) { if (at < o) b = o - at; if (k > o + n - at) k = o + n - at; }
+         if (rs && e->phys + b == re) { re += k - b; continue; }
+         if (rs) r = fn(rs, (uint64_t)(re - rs), arg);
+         rs = e->phys + b; re = e->phys + k;
+@@ -6308,7 +6310,7 @@ int nvn_sparse_backing_hits(const void *pool, uint64_t a, uint64_t n, nvn_buffer
+ // writes. The caller rejects writes through virtual mappings, and a shadow
+ // mapping retains the conservative wait.
+ int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
+-    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
++    if (!n || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+     int found = 0;
+     os_unfair_lock_lock(&g_vp_mu);
+     int i = vpool_first_ending_after(a);
+diff --git a/dm/gfx/nvn/nvn_feedback.inc b/dm/gfx/nvn/nvn_feedback.inc
+--- a/dm/gfx/nvn/nvn_feedback.inc
++++ b/dm/gfx/nvn/nvn_feedback.inc
+@@ -124,7 +124,7 @@ static int tf_job_cpu(NvShader *vs, uint32_t count, uint32_t primitive, const p_
+ // storage buffer, a uniform binding the shadows cannot give) or writes over one does not join: the pass ends and the updates land before it, as before every tf_prepare
+ static int tf_update_waits(NvProg *pr, const p_draw *dw, const nvn_tf_job *j) {
+     if (!g_nubd) return 0;
+-    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b]; if (ubd_hits(lo, lo + (uint64_t)j->args[0] * j->stride[b])) return 1; }
++    for (int b = 0; b < 4; b++) if (j->stride[b] && j->args[0]) { uint64_t lo = S.tf[b].addr + j->offset[b], len = (uint64_t)j->args[0] * j->stride[b]; if (len > UINT64_MAX - lo || ubd_overlaps_phys(lo, lo + len)) return 1; }
+     return ubd_conflict(pr, dw, NULL);
+ }
+ // Whether a capture's vertex stage writes memory, or reads it through a binding whose range tf_order does not take from the state (a texture, an image, a buffer texture,
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -989,7 +989,7 @@ static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const
+     // stage-2 bindings or an indexed draw's index buffer. Land conflicting inline updates before encoding, as native task/mesh
+     // draws do for their stages; shadowable uniform reads keep their deferral.
+     __unsafe_unretained NvShader *lean = pr->sh[2]->geo_lean_v[3];
+-    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + ((uint64_t)di->count << di->itype))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
++    if (g_nubd && (g_enc || ubd_lazy()) && (ubd_conflict_sh(lean, 2) || (di && di->ibuf && ubd_overlaps_phys(di->ibuf, di->ibuf + ubd_ib_bytes(di))))) { g_ubd_conflicts++; rp_end(); ubd_land(); }
+     if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+     rt_sub_check(pr);   // check the real program including geometry stage before draw() swaps in raster
+     uint32_t bi = (uint32_t)(dw ? dw->base_instance : di->base_instance);
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -5198,9 +5198,17 @@ static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
+ // The real copies are encoded in order when the pass ends (rp_end), so later passes and the CPU see them as before. The pass still ends before a draw that would need more: a partly covered binding
+ // whose rest memory cannot give, or a read of the deferred data through a vertex, index, indirect or storage buffer (ubd_conflict). DM_NVN_UB_DEFER=0 turns it off
+ static size_t arena_alloc(size_t n, __strong id<MTLBuffer> *buf); static inline void args_dirty_all(void); static void ubd_dirty(uint64_t lo, uint64_t hi);
+-typedef struct { uint64_t lo, hi, gpu; size_t off; __unsafe_unretained id<MTLBuffer> buf; } ubd_ent;   // data at buf + off (the ubs ring; a ring block replaced meanwhile lives until this submission completes)
+-enum { UBD_MAX = 512 };
++extern _Atomic uint64_t g_nvn_vp_gen;
++static inline __attribute__((always_inline)) uint64_t nvn_sparse_gen_fast(void) { return atomic_load_explicit(&g_nvn_vp_gen, memory_order_acquire); }
++typedef struct { uint64_t lo, hi, plo, phi, gpu; size_t off; __unsafe_unretained id<MTLBuffer> buf; } ubd_ent;   // data at buf + off (the ubs ring; a ring block replaced meanwhile lives until this submission completes); [plo, phi): physical backing span when aliased and contiguous
++enum { UBD_MAX = 512, UBD_PRUN_MAX = 128 };
++typedef struct { uint64_t lo, hi; } ubd_prun_ent;   // extra physical backing runs for multi-run sparse deferred updates
+ static ubd_ent g_ubd[UBD_MAX]; static int g_nubd, g_ubd_has_copy;   // g_ubd_has_copy: at least one entry came from sub_copy_defer_ub (landed before sub_cut commits g_cb so it stays in the g_cbgen b2b_note recorded)
++static ubd_prun_ent g_ubd_prun[UBD_PRUN_MAX]; static int g_ubd_nprun;
++static int g_ubd_has_alias, g_ubd_phys_unknown;   // g_ubd_has_alias: any deferred entry touches sparse virtual or sparse-backed physical memory; g_ubd_phys_unknown: shadow/unmapped/overflowed runs
++static uint64_t g_ubd_sparse_gen;                 // nvn_sparse_gen_fast() when g_ubd was populated
++static uint64_t g_ubd_penv_lo = UINT64_MAX, g_ubd_penv_hi;   // physical backing envelope of all aliased g_ubd entries
++static inline int ubd_sparse_fast_ok(void) { return !g_ubd_has_alias && g_ubd_sparse_gen == nvn_sparse_gen_fast(); }
+ static uint64_t g_ubd_deferred, g_ubd_conflicts;   // updates deferred, passes ended before a draw that needed more (the residency set line)
+ static int ubd_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UB_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UB_DEFER=0: uniform updates inside a pass end the pass as before"); } return v; }
+ void mtl_ubd_stats(uint64_t *deferred, uint64_t *conflicts) { *deferred = g_ubd_deferred; *conflicts = g_ubd_conflicts; }
+@@ -5285,6 +5293,50 @@ static void ubd_pf_reset(void) {
+     ubd_bm_clear();
+     if (g_ubd_pf_n) { memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_pf_n = 0; }
+     g_ubd_pf_full = 0; g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
++    g_ubd_has_alias = 0; g_ubd_phys_unknown = 0; g_ubd_nprun = 0;
++    g_ubd_penv_lo = UINT64_MAX; g_ubd_penv_hi = 0;
++    g_ubd_sparse_gen = nvn_sparse_gen_fast();
++}
++// Whether [lo, hi) is sparse virtual memory or memory behind it (nvn_sparse_read_alias), and in *span where its one physical run starts (nvn_sparse_backing_span; 0: several runs, unmapped or
++// shadow pages). The answers are kept until the next mapping request: each update deferred asks again about every range the draws after it read, and both lookups take the sparse pools' lock,
++// the second walking the range's page table (Monster Hunter Rise keeps its scene in such a pool). The generation is read first, so an answer a request overtakes is asked again
++static struct { uint64_t lo, hi, gen, span; int alias; } g_ubd_sp[512];
++static int ubd_sparse_span(uint64_t lo, uint64_t hi, uint64_t *span) {
++    uint64_t gen = nvn_sparse_gen_fast(); *span = 0;
++    if (!gen || hi <= lo) return 0;
++    __typeof__(&g_ubd_sp[0]) e = &g_ubd_sp[((lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full)) >> 55];
++    if (e->gen != gen || e->lo != lo || e->hi != hi) {
++        e->alias = nvn_sparse_read_alias(lo, hi); e->span = e->alias ? nvn_sparse_backing_span(lo, hi - lo) : 0;
++        e->lo = lo; e->hi = hi; e->gen = gen;
++    }
++    *span = e->span; return e->alias;
++}
++static int ubd_prun_collect(uint64_t p, uint64_t n) {
++    if (!n) return 0;
++    if (n > UINT64_MAX - p || g_ubd_nprun >= UBD_PRUN_MAX) return 1;
++    uint64_t phi = p + n;
++    g_ubd_prun[g_ubd_nprun++] = (ubd_prun_ent){p, phi};
++    if (p < g_ubd_penv_lo) g_ubd_penv_lo = p;
++    if (phi > g_ubd_penv_hi) g_ubd_penv_hi = phi;
++    return 0;
++}
++static void ubd_note_phys(uint64_t lo, uint64_t hi, int was_empty, uint64_t *plo_out, uint64_t *phi_out) {
++    *plo_out = 0; *phi_out = 0;
++    uint64_t sgen = nvn_sparse_gen_fast(), plo;
++    if (!sgen) return;
++    if (was_empty) g_ubd_sparse_gen = sgen;
++    else if (g_ubd_sparse_gen != sgen) { g_ubd_has_alias = 1; g_ubd_phys_unknown = 1; return; }
++    if (!ubd_sparse_span(lo, hi, &plo)) return;
++    g_ubd_has_alias = 1;
++    uint64_t n = hi - lo;
++    if (plo && n <= UINT64_MAX - plo) {
++        uint64_t phi = plo + n;
++        *plo_out = plo; *phi_out = phi;
++        if (plo < g_ubd_penv_lo) g_ubd_penv_lo = plo;
++        if (phi > g_ubd_penv_hi) g_ubd_penv_hi = phi;
++        return;
++    }
++    if (nvn_sparse_backing_address_hits(lo, n, ubd_prun_collect)) g_ubd_phys_unknown = 1;
+ }
+ static int ubd_hits_scan(uint64_t lo, uint64_t hi) {
+     if (hi <= lo || !ubd_pf_hit(lo, hi)) return 0;
+@@ -5302,14 +5354,15 @@ static int ubd_covers_scan(uint64_t lo, uint64_t hi) {
+ // 29,000 times a frame in Breath of the Wild, and consecutive draws bind mostly the same ranges between two updates: the scans of the list (up to 160 updates kept across passes) and its
+ // page filter were about 8% of the submit thread's cycles. A small table remembers the last answers per range.
+ static uint64_t g_ubd_ver = 1;
+-static uint64_t g_ubd_hitn;   // incremented on nonzero ubd_hits (ubd_conflict_sh caches clean only when every lookup returned 0)
+-static uint64_t g_vbuf_ubd_ver; static uint16_t g_vbuf_ubd_clean;   // vertex stream slots (bit s) proven outside g_ubd for g_vbuf_ubd_ver
+-typedef struct { uint64_t lo, hi, ver, shadow; int8_t hits, covers; } ubd_memo_ent;   // shadow: ubd_shadow's GPU address (frame arena, kept until the submission ends, when the list is landed), 0 = not made
++static uint64_t g_ubd_hitn;   // incremented on nonzero ubd_hits / ubd_overlaps_phys / ubd_alias_hits (ubd_conflict_sh caches clean only when every lookup returned 0)
++static uint64_t g_vbuf_ubd_ver, g_vbuf_ubd_sgen; static uint16_t g_vbuf_ubd_clean;   // vertex stream slots (bit s) proven outside g_ubd for (g_vbuf_ubd_ver, g_vbuf_ubd_sgen)
++typedef struct { uint64_t lo, hi, ver, sgen, shadow; int8_t hits, covers, phits, ahits; } ubd_memo_ent;   // shadow: ubd_shadow's GPU address (frame arena, kept until the submission ends, when the list is landed), 0 = not made
+ enum { UBD_MEMO = 512 };
+ static ubd_memo_ent g_ubd_memo[UBD_MEMO];
+ static inline ubd_memo_ent *ubd_memo(uint64_t lo, uint64_t hi) {
++    uint64_t sgen = nvn_sparse_gen_fast();
+     ubd_memo_ent *m = &g_ubd_memo[(unsigned)(((lo * 0x9E3779B97F4A7C15ull) ^ (hi * 0xC2B2AE3D27D4EB4Full)) >> 55) & (UBD_MEMO - 1)];
+-    if (m->ver != g_ubd_ver || m->lo != lo || m->hi != hi) { m->lo = lo; m->hi = hi; m->ver = g_ubd_ver; m->hits = m->covers = -1; m->shadow = 0; }
++    if (m->ver != g_ubd_ver || m->sgen != sgen || m->lo != lo || m->hi != hi) { m->lo = lo; m->hi = hi; m->ver = g_ubd_ver; m->sgen = sgen; m->hits = m->covers = m->phits = m->ahits = -1; m->shadow = 0; }
+     return m;
+ }
+ static int ubd_hits(uint64_t lo, uint64_t hi) {
+@@ -5318,6 +5371,62 @@ static int ubd_hits(uint64_t lo, uint64_t hi) {
+     g_ubd_hitn += (uint64_t)r;
+     return r;
+ }
++static int ubd_phys_run_scan(uint64_t plo, uint64_t phi, int alias_only, uint64_t v_delta, int v_delta_valid) {
++    if (phi <= plo || phi <= g_ubd_penv_lo || plo >= g_ubd_penv_hi) return 0;
++    for (int i = 0; i < g_nubd; i++) {
++        const ubd_ent *e = &g_ubd[i];
++        if (!e->plo || plo >= e->phi || e->plo >= phi) continue;
++        // For CBUF/UBO shadow checks (alias_only), ignore an entry mapped with the exact same virtual-to-physical
++        // offset as this single-run reader: ubd_hits/ubd_shadow already serve same-virtual writes without splitting.
++        if (alias_only && v_delta_valid && (uint64_t)(e->plo - e->lo) == v_delta) continue;
++        return 1;
++    }
++    for (int i = 0; i < g_ubd_nprun; i++) {
++        if (plo < g_ubd_prun[i].hi && g_ubd_prun[i].lo < phi) return 1;
++    }
++    return 0;
++}
++static int g_ubd_phys_alias_only;
++static int ubd_phys_cb(uint64_t p, uint64_t n) {   // runs under the sparse pools' lock (nvn_sparse_backing_address_hits): reads the lists alone
++    if (!n) return 0;
++    uint64_t hi = n > UINT64_MAX - p ? UINT64_MAX : p + n;
++    return ubd_phys_run_scan(p, hi, g_ubd_phys_alias_only, 0, 0);
++}
++static int ubd_phys_scan_(uint64_t lo, uint64_t hi, int alias_only) {
++    uint64_t sgen = nvn_sparse_gen_fast(), blo;
++    if (!g_ubd_has_alias && g_ubd_sparse_gen == sgen) return 0;
++    if (!ubd_sparse_span(lo, hi, &blo)) return 0;
++    if (g_ubd_phys_unknown || g_ubd_sparse_gen != sgen) return 1;
++    uint64_t n = hi - lo;
++    if (blo && n <= UINT64_MAX - blo)
++        return ubd_phys_run_scan(blo, blo + n, alias_only, (uint64_t)(blo - lo), 1);
++    g_ubd_phys_alias_only = alias_only;
++    return nvn_sparse_backing_address_hits(lo, n, ubd_phys_cb);
++}
++// Shared physical-overlap check for deferred uniform/copy writes (g_ubd).
++// Falls straight through to virtual ubd_hits when no deferred entry aliases sparse memory; otherwise
++// checks both virtual overlap and physical-backing overlap across all alias directions (V1<->V2, P<->V)
++// while preserving deferral whenever physical memory genuinely does not overlap.
++static int ubd_overlaps_phys(uint64_t lo, uint64_t hi) {
++    if (!g_nubd || hi <= lo) return 0;
++    if (__builtin_expect(ubd_sparse_fast_ok(), 1)) return ubd_hits(lo, hi);
++    if (ubd_hits(lo, hi)) return 1;
++    ubd_memo_ent *m = ubd_memo(lo, hi);
++    if (m->phits < 0) m->phits = (int8_t)ubd_phys_scan_(lo, hi, 0);
++    int r = m->phits != 0;
++    g_ubd_hitn += (uint64_t)r;
++    return r;
++}
++// Whether any deferred write at a different virtual mapping aliases [lo, hi)'s physical memory
++// (used by CBUF/UBO readers that can shadow same-virtual deferred updates but must land cross-alias ones).
++static int ubd_alias_hits(uint64_t lo, uint64_t hi) {
++    if (!g_nubd || hi <= lo || __builtin_expect(ubd_sparse_fast_ok(), 1)) return 0;
++    ubd_memo_ent *m = ubd_memo(lo, hi);
++    if (m->ahits < 0) m->ahits = (int8_t)ubd_phys_scan_(lo, hi, 1);
++    int r = m->ahits != 0;
++    g_ubd_hitn += (uint64_t)r;
++    return r;
++}
+ static int ubd_covers(uint64_t lo, uint64_t hi) {
+     if (hi <= lo) return 1;
+     ubd_memo_ent *m = ubd_memo(lo, hi); if (m->covers < 0) m->covers = (int8_t)ubd_covers_scan(lo, hi); return m->covers;
+@@ -5556,9 +5665,9 @@ void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) {
+     }
+     if (addr < t->plo || addr + size > t->phi) {
+         if (!mtl_pool_span(addr, &t->plo, &t->phi) || addr + size > t->phi) { t->plo = t->phi = 0; t->plo_sparse = 0; return; }
+-        t->plo_sparse = (uint8_t)(nvn_sparse_alias(t->plo, t->phi) != 0);
++        t->plo_sparse = (uint8_t)(nvn_sparse_read_alias(t->plo, t->phi) != 0);
+     }
+-    if (t->plo_sparse) return;
++    if (t->plo_sparse && nvn_sparse_read_alias(addr, addr + size)) return;   // sparse memory, or the part of a pool behind it: a write at its other address would not be seen
+     uint64_t copy_len = addr + len <= t->phi ? len : t->phi - addr;
+     ubq_slab *s = t->cur_slab;
+     if (!s || s->used + len > s->len) { s = ubq_slab_take(t, (size_t)len); if (!s) return; }
+@@ -6546,9 +6655,12 @@ void mtl_sub_update(const void *data, uint64_t dst, uint64_t n) {
+     if (defer) {
+         // A deferred update this one covers whole never needs to land: the same landing writes these bytes after it, and the draws that read it hold its ring copy (ubd_shadow).
+         // Games rewrite one block before every draw group (Breath of the Wild: the same 64 bytes), so the list stays short: every lookup below scans it, for most bindings of most draws
++        int was_empty = (g_nubd == 0);
++        uint64_t plo = 0, phi = 0;
++        ubd_note_phys(dst, dst + n, was_empty, &plo, &phi);
+         int k = 0; for (int i = 0; i < g_nubd; i++) if (!(dst <= g_ubd[i].lo && g_ubd[i].hi <= dst + n)) g_ubd[k++] = g_ubd[i];
+         g_nubd = k;
+-        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; ubd_dirty(dst, dst + n); }   // see ubd_shadow
++        g_ubd[g_nubd++] = (ubd_ent){dst, dst + n, plo, phi, g_ubs_buf.gpuAddress + g_ubs_off, g_ubs_off, g_ubs_buf}; ubd_pf_add(dst, dst + n); g_ubd_ver++; g_ubd_deferred++; ubd_dirty(dst, dst + n); }   // see ubd_shadow
+     else enc_b_copy_buffer(blit_buf(0, 0, dst, dst + n), g_ubs_buf, g_ubs_off, (__bridge id<MTLBuffer>)db, dof, n);
+     g_ubs_off += need;
+ }
+@@ -15265,7 +15377,7 @@ @interface NvShader : NSObject { @public
+     uint32_t *cb_ext;   // 16 uniform read-extent entries when cb_extent.tsv bounds this shader (NULL otherwise)
+     uint8_t *lists_buf, *buf_idx, *tex_idx;   // compact per-shader buffer/texture binding index lists (sh_lists_make)
+     uint64_t ubdt_agen, ubdt_fgen;   // per-shader negative cache for ubd_conflict_textures (no bound buffer texture at g_args_gen[st] and g_fbc_gen)
+-    uint64_t ubsc_ver, ubsc_agen, ubsc_ugen, ubsc_fgen;   // per-shader negative cache for ubd_conflict_sh (no deferred-update hit at g_ubd_ver)
++    uint64_t ubsc_ver, ubsc_sgen, ubsc_agen, ubsc_ugen, ubsc_fgen;   // per-shader negative cache for ubd_conflict_sh (no deferred-update hit at g_ubd_ver and sparse gen)
+     uint64_t fbd_agen, fbd_fgen, fbd_dser;   // per-shader negative cache for fb_depth_rule (no depth-attachment read at g_args_gen[1], g_fbc_gen, R.rt.depth->serial)
+     uint64_t fb_c_pass, fb_c_setrt, fb_c_agen, fb_c_fgen, fb_c_spass;   // per-shader negative fast path for fb_prepare within an open pass
+     uint64_t cbs_seen;   // the command buffer that listed this shader last (cbs_note)
+@@ -18884,12 +18996,16 @@ static uint64_t c2_handle(int stage, unsigned b) {
+ // Only those: marking every stage made each later draw encode all of its blocks again, which with the updates kept across passes cost about 1.5 ms a frame in Breath of the Wild.
+ // Only the uniform slots change, so it marks them as a binding change does (args_dirty_ubo): a block whose shader reads its uniforms only as uniforms is patched (encode_args_)
+ static void ubd_dirty(uint64_t lo, uint64_t hi) {
++    uint64_t plo; const int sparse = ubd_sparse_span(lo, hi, &plo);
+     for (int st = 0; st < NVN_RESOURCE_STAGES; st++) {
+         uint64_t seq = 0;
+         for (int r = 0; r < 16; r++) {
+             const p_bind_buf *u = &S.ubo[st][r];
+             uint64_t sz = u->size ? (u->size + 255ull) & ~UINT64_C(255) : 1ull;
+-            if (u->addr && (sz > UINT64_MAX - u->addr || (lo < u->addr + sz && u->addr < hi))) {
++            if (!u->addr) continue;
++            int ov = sz > UINT64_MAX - u->addr || (lo < u->addr + sz && u->addr < hi); uint64_t ub;
++            if (!ov && sparse && ubd_sparse_span(u->addr, u->addr + sz, &ub)) ov = !plo || !ub || (plo < ub + sz && ub < plo + (hi - lo));   // the same memory at another address
++            if (ov) {
+                 if (!seq) { seq = ++g_args_seq; g_args_ugen[st] = seq; g_args_ubd_ugen[st] = seq; }
+                 g_ubo_sgen[st][r] = seq;
+             }
+@@ -30192,12 +30308,12 @@ static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, u
+         if (pend_hits(addr, qs->copy_len) || sbw_hits(addr, addr + qs->copy_len)) { g_ubs_direct++; return direct; }
+         g_ubs_sub++; *use = (__bridge id<MTLBuffer>)qs->buf; return qs->gpu;
+     }
+-    uint64_t copy_len = need, plo, phi; const int plain = ub_pool_plain(addr, &phi);
++    uint64_t copy_len = need, plo, phi, span; const int plain = ub_pool_plain(addr, &phi);
+     if (need > u_size) {
+         if ((plain || mtl_pool_span(addr, &plo, &phi)) && addr < phi) copy_len = MIN(need, phi - addr);
+         else copy_len = u_size;
+     }
+-    if (pend_hits(addr, copy_len) || sbw_hits(addr, addr + copy_len) || gw_live(addr, addr + copy_len) || (!(plain && copy_len <= phi - addr) && (nvn_sparse_alias(addr, addr + copy_len) || !nvn_host_readable(addr, copy_len)))) {
++    if (pend_hits(addr, copy_len) || sbw_hits(addr, addr + copy_len) || gw_live(addr, addr + copy_len) || ubd_sparse_span(addr, addr + copy_len, &span) || (!(plain && copy_len <= phi - addr) && !nvn_host_readable(addr, copy_len))) {   // sparse memory or memory behind it: the GPU may write it at its other address
+         g_ubs_direct++; return direct;
+     }
+     unsigned h = (unsigned)((addr >> 8) ^ (addr >> 21) ^ (need << 3)) & (UBS_N - 1);
+@@ -31311,7 +31427,7 @@ static inline void state_vbuf_range(unsigned slot, NVNbufferRange range) {
+     g_vbuf_dirty |= bit;
+     if (g_vbuf_ubd_ver == g_ubd_ver) {
+         uint64_t a = range.address, n = range.size;
+-        int clean = !a || !n || (n <= UINT64_MAX - a && (a + n <= g_ubd_env_lo || a >= g_ubd_env_hi));
++        int clean = !a || !n || (ubd_sparse_fast_ok() && n <= UINT64_MAX - a && (a + n <= g_ubd_env_lo || a >= g_ubd_env_hi));
+         if (clean) g_vbuf_ubd_clean |= (uint16_t)bit; else g_vbuf_ubd_clean &= (uint16_t)~bit;
+     }
+     if (__builtin_expect(!(g_vbuf_unaligned_mask & 0x10000u), 1)) {
+@@ -31333,7 +31449,7 @@ static inline void state_bind_ubo_small(const void *a) {
+             d->stage = (int32_t)st; d->index = (int32_t)idx; d->addr = b->addr; d->size = b->size;
+             args_dirty_ubo_reg((int)st, (int)idx);
+             uint64_t sz = b->size ? (uint64_t)b->size : 1ull;
+-            if (__builtin_expect(g_nubd > 0 && b->addr && (sz > UINT64_MAX - b->addr || (b->addr + sz > g_ubd_env_lo && b->addr < g_ubd_env_hi)), 0))
++            if (__builtin_expect(g_nubd > 0 && b->addr && (!ubd_sparse_fast_ok() || sz > UINT64_MAX - b->addr || (b->addr + sz > g_ubd_env_lo && b->addr < g_ubd_env_hi)), 0))
+                 g_args_ubd_ugen[st] = g_args_seq;
+         }
+     }
+@@ -31348,7 +31464,7 @@ static inline void state_bind_ubo(const void *a) {
+             *d = *b;
+             args_dirty_ubo_reg(b->stage, b->index);
+             uint64_t sz = b->size ? b->size : 1ull;
+-            if (__builtin_expect(g_nubd > 0 && b->addr && (sz > UINT64_MAX - b->addr || (b->addr + sz > g_ubd_env_lo && b->addr < g_ubd_env_hi)), 0))
++            if (__builtin_expect(g_nubd > 0 && b->addr && (!ubd_sparse_fast_ok() || sz > UINT64_MAX - b->addr || (b->addr + sz > g_ubd_env_lo && b->addr < g_ubd_env_hi)), 0))
+                 g_args_ubd_ugen[b->stage] = g_args_seq;
+         }
+     }
+@@ -31414,7 +31530,7 @@ static int state_op(uint32_t op, const void *a) {
+                 uint32_t bit = 1u << s_; uint64_t va = b->r[k].address, vsz = b->r[k].size;
+                 g_vbuf_dirty |= bit;
+                 if (g_vbuf_ubd_ver == g_ubd_ver) {
+-                    int clean = !va || !vsz || (vsz <= UINT64_MAX - va && (va + vsz <= g_ubd_env_lo || va >= g_ubd_env_hi));
++                    int clean = !va || !vsz || (ubd_sparse_fast_ok() && vsz <= UINT64_MAX - va && (va + vsz <= g_ubd_env_lo || va >= g_ubd_env_hi));
+                     if (clean) g_vbuf_ubd_clean |= (uint16_t)bit; else g_vbuf_ubd_clean &= (uint16_t)~bit;
+                 }
+                 if (!(g_vbuf_unaligned_mask & 0x10000u)) {
+@@ -34256,7 +34372,7 @@ static void ubp_check(uint64_t lo, uint64_t hi, const uint8_t *sh) {
+     if (is_tbuf) *is_tbuf = 1;
+     int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+     uint64_t lo = (uint64_t)(uintptr_t)t->mem, n = (uint64_t)t->d.width * (uint64_t)bpb;
+-    return ubd_hits(lo, lo + n) || nvn_sparse_alias(lo, lo + n);
++    return n > UINT64_MAX - lo || ubd_overlaps_phys(lo, lo + n);
+ }
+ static int ubd_conflict_textures(__unsafe_unretained NvShader *sh, int st) {
+     if (!g_nubd || (unsigned)st >= NVN_RESOURCE_STAGES) return 0;
+@@ -34300,13 +34416,7 @@ static int ubd_sbuf_addr_hit(uint64_t addr) {
+     if (!addr) return 0;
+     uint64_t plo = 0, phi = 0;
+     if (!mtl_pool_span(addr, &plo, &phi) || phi <= addr) return 0;
+-    if (ubd_hits(addr, phi)) return 1;
+-    if (!nvn_sparse_alias(addr, phi)) return 0;
+-    // A deferred destination outside the sparse reservations and all
+-    // their backing cannot overlap this virtual storage binding.
+-    for (int i = 0; i < g_nubd; i++)
+-        if (nvn_sparse_read_alias(g_ubd[i].lo, g_ubd[i].hi)) return 1;
+-    return 0;
++    return ubd_overlaps_phys(addr, phi);
+ }
+ static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretained NvShader *sh, int st, const nvn_rbind *b) {   // one binding of ubd_conflict_sh_
+     if (b->kind == NVN_RB_GMEM) { if (ubd_hits(0, UINT64_MAX)) return 1; return 0; }   // reads any pool
+@@ -34319,21 +34429,25 @@ static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretai
+     const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[st][b->reg] : &S.ubo[st][b->reg];
+     if (!u->addr) return 0;
+     if (b->kind == NVN_RB_CBUF) { uint64_t g, ul = cb_len(sh, b->reg, u->size); const uint8_t *c;
++        if (ul > UINT64_MAX - u->addr || ubd_alias_hits(u->addr, u->addr + ul)) return 1;
+         if (ubd_hits(u->addr, u->addr + ul) && !ubd_covers(u->addr, u->addr + ul)) {
+             if (!ubp_get(u->addr, u->addr + ul, &g, &c)) { g_ubp_refused++; return 1; }
+             if (ubp_check_on()) { ubp_check(u->addr, u->addr + ul, c); return 1; } } }
+     else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU) { uint64_t h = u->addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4; uint64_t g; const uint8_t *c;   // an array: its handles at 8k
++        if (n > UINT64_MAX - h || ubd_alias_hits(h, h + n)) return 1;
+         if (ubd_hits(h, h + n) && !ubd_covers(h, h + n) && !ubp_get(h, h + n, &g, &c)) { g_ubp_refused++; return 1; }
+-        if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } }
++        if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u);
++            if (4ull > UINT64_MAX - h2 || ubd_alias_hits(h2, h2 + 4)) return 1;
++            if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } }
+         if (b->kind == NVN_RB_SBUFU) {
+             if (b->n) { if (ubd_hits(0, UINT64_MAX)) return 1; }
+             else { uint64_t addr; ubo_read(st, b->reg, b->off, 8, &addr); if (ubd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1; }
+         } }
+     else if (b->kind == NVN_RB_SBUFP) {
+-        if (u->size) { if (ubd_hits(u->addr, u->addr + u->size)) return 1; }
++        if (u->size) { if (u->size > UINT64_MAX - u->addr || ubd_overlaps_phys(u->addr, u->addr + u->size)) return 1; }
+         else if (ubd_sbuf_addr_hit(u->addr)) return 1;
+     }
+-    else if (b->kind == NVN_RB_UBOP) { if (u->size && ubd_hits(u->addr, u->addr + u->size)) return 1; }
++    else if (b->kind == NVN_RB_UBOP) { if (u->size && (u->size > UINT64_MAX - u->addr || ubd_overlaps_phys(u->addr, u->addr + u->size))) return 1; }
+     return 0;
+ }
+ static int ubd_conflict_sh_(__unsafe_unretained NvShader *sh, int st) {
+@@ -34365,9 +34479,10 @@ static int ubd_conflict_ubo(__unsafe_unretained NvShader *sh, int st, uint64_t k
+ }
+ static int ubd_conflict_sh(__unsafe_unretained NvShader *sh, int st) {   // one stage's bindings (encode_args binds the vertex, fragment and compute stages)
+     if ((unsigned)st >= NVN_RESOURCE_STAGES) return ubd_conflict_sh_(sh, st);
+-    uint64_t fgen = fbc_gen_load();
+-    if (sh->ubsc_ver == g_ubd_ver && sh->ubsc_agen == g_args_gen[st] && sh->ubsc_fgen == fgen) {
+-        uint64_t cur_ugen = sh->ubsc_use_env ? g_args_ubd_ugen[st] : g_args_ugen[st];
++    uint64_t fgen = fbc_gen_load(), sgen = nvn_sparse_gen_fast();
++    int env_ok = !g_ubd_has_alias && g_ubd_sparse_gen == sgen;
++    if (sh->ubsc_ver == g_ubd_ver && sh->ubsc_sgen == sgen && sh->ubsc_agen == g_args_gen[st] && sh->ubsc_fgen == fgen) {
++        uint64_t cur_ugen = sh->ubsc_use_env && env_ok ? g_args_ubd_ugen[st] : g_args_ugen[st];
+         if (sh->ubsc_ugen == cur_ugen) return 0;
+         if (sh->ubd_nu != 0xff) {
+             uint64_t h0 = g_ubd_hitn; int r = ubd_conflict_ubo(sh, st, sh->ubsc_ugen);
+@@ -34377,40 +34492,46 @@ static int ubd_conflict_sh(__unsafe_unretained NvShader *sh, int st) {   // one
+     }
+     uint64_t h0 = g_ubd_hitn; int r = ubd_conflict_sh_(sh, st);
+     if (!r && g_ubd_hitn == h0 && sh->ubdt_agen == g_args_gen[st] && sh->ubdt_fgen == fgen) {
+-        int use_env = args_cbuf_only(sh);
+-        sh->ubsc_agen = g_args_gen[st]; sh->ubsc_ver = g_ubd_ver; sh->ubsc_fgen = fgen; sh->ubsc_use_env = (uint8_t)use_env;
++        int use_env = env_ok && args_cbuf_only(sh);
++        sh->ubsc_agen = g_args_gen[st]; sh->ubsc_ver = g_ubd_ver; sh->ubsc_sgen = sgen; sh->ubsc_fgen = fgen; sh->ubsc_use_env = (uint8_t)use_env;
+         sh->ubsc_ugen = use_env ? g_args_ubd_ugen[st] : g_args_ugen[st];
+     } else sh->ubsc_ver = 0;
+     return r;
+ }
++static inline uint64_t ubd_ib_bytes(const p_draw_idx *di) { return di->count > 0 ? (uint64_t)di->count << ((unsigned)di->itype <= 2 ? (unsigned)di->itype : 2u) : 0; }   // the indices a draw reads
+ static __attribute__((noinline)) int ubd_conflict_slow(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+-    if (g_vbuf_ubd_ver != g_ubd_ver) { g_vbuf_ubd_clean = 0; g_vbuf_ubd_ver = g_ubd_ver; }
++    uint64_t sgen = nvn_sparse_gen_fast();
++    if (g_vbuf_ubd_ver != g_ubd_ver || g_vbuf_ubd_sgen != sgen) { g_vbuf_ubd_clean = 0; g_vbuf_ubd_ver = g_ubd_ver; g_vbuf_ubd_sgen = sgen; }
+     unsigned vm = pr && pr->sh[0] ? vs_streams(&pr->sh[0]->rf) : 0xffffu;
+     for (unsigned m = vm & ~(unsigned)g_vbuf_ubd_clean; m; m &= m - 1) {
+         int s_ = __builtin_ctz(m);
+         uint64_t va = S.vbuf[s_].address, vsz = S.vbuf[s_].size;
+-        if (va && vsz && (vsz > UINT64_MAX - va || ubd_hits(va, va + vsz))) return 1;
++        if (va && vsz && (vsz > UINT64_MAX - va || ubd_overlaps_phys(va, va + vsz))) return 1;
+         g_vbuf_ubd_clean |= (uint16_t)(1u << s_);
+     }
+-    if (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 1;
+-    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && ubd_hits(ind, ind + 32)) return 1;
++    uint64_t ib = di && di->ibuf ? ubd_ib_bytes(di) : 0;
++    if (ib && (ib > UINT64_MAX - di->ibuf || ubd_overlaps_phys(di->ibuf, di->ibuf + ib))) return 1;
++    uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
++    if (ind && (32ull > UINT64_MAX - ind || ubd_overlaps_phys(ind, ind + 32))) return 1;
+     for (int st = 0; pr && st < 2; st++) if (pr->sh[st] && ubd_conflict_sh(pr->sh[st], st)) return 1;
+     return 0;
+ }
+ static inline __attribute__((always_inline)) int ubd_conflict(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
+-    if (__builtin_expect(pr && g_vbuf_ubd_ver == g_ubd_ver, 1)) {
++    uint64_t sgen = nvn_sparse_gen_fast();
++    if (__builtin_expect(pr && g_vbuf_ubd_ver == g_ubd_ver && g_vbuf_ubd_sgen == sgen, 1)) {
+         __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+         unsigned vm = vs ? vs_streams(&vs->rf) : 0xffffu;
+         if (__builtin_expect(!(vm & ~(unsigned)g_vbuf_ubd_clean), 1)) {
+-            uint64_t ib = di ? di->ibuf : 0, ib_bytes = di ? (uint64_t)di->count * 4 : 0;
++            uint64_t ib = di ? di->ibuf : 0, ib_bytes = di ? ubd_ib_bytes(di) : 0;
+             uint64_t ind = dw ? dw->ind : di ? di->ind : 0;
+-            if (__builtin_expect((!ib || !ib_bytes || (ib_bytes <= UINT64_MAX - ib && (ib + ib_bytes <= g_ubd_env_lo || ib >= g_ubd_env_hi))) &&
+-                                 (!ind || (32ull <= UINT64_MAX - ind && (ind + 32ull <= g_ubd_env_lo || ind >= g_ubd_env_hi))), 1)) {
++            int env_ok = !g_ubd_has_alias && g_ubd_sparse_gen == sgen;
++            if (__builtin_expect((!ib || !ib_bytes || (env_ok && ib_bytes <= UINT64_MAX - ib && (ib + ib_bytes <= g_ubd_env_lo || ib >= g_ubd_env_hi))) &&
++                                 (!ind || (env_ok && 32ull <= UINT64_MAX - ind && (ind + 32ull <= g_ubd_env_lo || ind >= g_ubd_env_hi))), 1)) {
+                 uint64_t ver = g_ubd_ver, fgen = fbc_gen_load();
+-                int vs_ok = !vs || (vs->ubsc_ver == ver && vs->ubsc_agen == g_args_gen[0] && vs->ubsc_fgen == fgen &&
+-                                    vs->ubsc_ugen == (vs->ubsc_use_env ? g_args_ubd_ugen[0] : g_args_ugen[0]));
+-                int fs_ok = !fs || (fs->ubsc_ver == ver && fs->ubsc_agen == g_args_gen[1] && fs->ubsc_fgen == fgen &&
+-                                    fs->ubsc_ugen == (fs->ubsc_use_env ? g_args_ubd_ugen[1] : g_args_ugen[1]));
++                int vs_ok = !vs || (vs->ubsc_ver == ver && vs->ubsc_sgen == sgen && vs->ubsc_agen == g_args_gen[0] && vs->ubsc_fgen == fgen &&
++                                    vs->ubsc_ugen == (vs->ubsc_use_env && env_ok ? g_args_ubd_ugen[0] : g_args_ugen[0]));
++                int fs_ok = !fs || (fs->ubsc_ver == ver && fs->ubsc_sgen == sgen && fs->ubsc_agen == g_args_gen[1] && fs->ubsc_fgen == fgen &&
++                                    fs->ubsc_ugen == (fs->ubsc_use_env && env_ok ? g_args_ubd_ugen[1] : g_args_ugen[1]));
+                 if (__builtin_expect(vs_ok && fs_ok, 1)) return 0;
+             }
+         }
+@@ -34419,7 +34540,7 @@ static inline __attribute__((always_inline)) int ubd_conflict(__unsafe_unretaine
+ }
+ // The same for a dispatch: updates kept past their pass (DM_NVN_UB_LAZY) land before a dispatch that reads or writes their memory through a storage buffer or its indirect arguments, or reads a
+ // part of a uniform binding the shadows cannot give (else they would land after it, at the next copy into the encoder it shares, dispatch_enc). Uniform reads they cover take shadows (encode_args)
+-static int ubd_conflict_cs(NvShader *cs, uint64_t ind) { return (ind && ubd_hits(ind, ind + 12)) || ubd_conflict_sh(cs, 5); }
++static int ubd_conflict_cs(NvShader *cs, uint64_t ind) { return (ind && (12ull > UINT64_MAX - ind || ubd_overlaps_phys(ind, ind + 12))) || ubd_conflict_sh(cs, 5); }
+ // Whether a draw or dispatch can read or overwrite backing storage with deferred rt_mirror writes (g_rtmd).
+ static int rtmd_sbuf_addr_hit(uint64_t addr) {
+     if (!addr) return 0;
+@@ -36934,8 +37055,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
+         if (ia) {
+             uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
+             uint64_t arg_bytes = dw ? 16 : 20;
+-            if (g_nubd && ((cnt && (ubd_hits(cnt, cnt + 4) || nvn_sparse_alias(cnt, cnt + 4)))
+-                           || ubd_hits(ia, ia + arg_bytes) || nvn_sparse_alias(ia, ia + arg_bytes))) {
++            if (g_nubd && ((cnt && ubd_overlaps_phys(cnt, cnt + 4)) || ubd_overlaps_phys(ia, ia + arg_bytes))) {
+                 g_ubd_conflicts++; rp_end(); ubd_land();
+             }
+             if (g_nrtmd && ((cnt && rtmd_hits_range(cnt, cnt + 4)) || rtmd_hits_range(ia, ia + arg_bytes)))
+@@ -45245,7 +45365,7 @@ static int msf_ubo_word(int st, int reg, int off, uint32_t *h) {
+     if ((unsigned)st >= NVN_RESOURCE_STAGES || (unsigned)reg >= 16 || off < 0) return 1;
+     const p_bind_buf *u = &S.ubo[st][reg]; uint64_t a = u->addr + (uint64_t)off;
+     if (!u->addr || (uint64_t)off + 4 > u->size) return 1;
+-    if ((g_nubd && ubd_hits(a, a + 4)) || pend_hits(a, 4)) return 0;
++    if ((g_nubd && ubd_overlaps_phys(a, a + 4)) || pend_hits(a, 4)) return 0;
+     void *mb; uint64_t mo; if (!mtl_addr(a, 4, &mb, &mo)) return 1;
+     memcpy(h, (const void *)(uintptr_t)a, 4); return 1;
+ }
+@@ -45267,9 +45387,9 @@ static int msf_tid(const msf_ctx *x, int tid) {
+ }
+ // ubd_conflict as a proof: 1 when no deferred inline update overlaps a buffer the draw reads, but uniform bindings they cover whole (those take shadows). Partly covered = conflict
+ static int msf_ubd_clear(__unsafe_unretained NvShader *const sh[5], const p_draw *dw, const p_draw_idx *di) {
+-    for (int s_ = 0; s_ < 16; s_++) if (S.vbuf[s_].address && ubd_hits(S.vbuf[s_].address, S.vbuf[s_].address + S.vbuf[s_].size)) return 0;
+-    if (di && di->ibuf && ubd_hits(di->ibuf, di->ibuf + (uint64_t)di->count * 4)) return 0;
+-    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && ubd_hits(ind, ind + 32)) return 0;
++    for (int s_ = 0; s_ < 16; s_++) if (S.vbuf[s_].address && ubd_overlaps_phys(S.vbuf[s_].address, S.vbuf[s_].address + S.vbuf[s_].size)) return 0;
++    if (di && di->ibuf && ubd_overlaps_phys(di->ibuf, di->ibuf + ubd_ib_bytes(di))) return 0;
++    uint64_t ind = dw ? dw->ind : di ? di->ind : 0; if (ind && ubd_overlaps_phys(ind, ind + 32)) return 0;
+     for (int st = 0; st < 2; st++) { __unsafe_unretained NvShader *s = sh[st]; if (!s) continue;
+         for (int i = 0; i < s->rf.nb; i++) { const nvn_rbind *b = &s->rf.b[i]; int tid = -1;
+             switch (b->kind) {
+@@ -45277,12 +45397,12 @@ static int msf_ubd_clear(__unsafe_unretained NvShader *const sh[5], const p_draw
+                 case NVN_RB_TEX: case NVN_RB_TBUF: tid = (int)(bound_tex(st, b->reg) & 0xfffff); break;
+                 case NVN_RB_IMG: tid = b->reg < 32 ? (int)(bound_img(st, b->reg) & 0xfffff) : 0; break;
+                 case NVN_RB_CBUF: if (b->reg < 16 && S.ubo[st][b->reg].addr) { const p_bind_buf *u = &S.ubo[st][b->reg]; uint64_t ul = cb_len(s, b->reg, u->size);
+-                    if (ubd_hits(u->addr, u->addr + ul) && !ubd_covers(u->addr, u->addr + ul)) return 0; } break;
++                    if (ubd_alias_hits(u->addr, u->addr + ul) || (ubd_hits(u->addr, u->addr + ul) && !ubd_covers(u->addr, u->addr + ul))) return 0; } break;
+                 case NVN_RB_SBUFP: case NVN_RB_UBOP: if (b->reg < 16) { const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[st][b->reg] : &S.ubo[st][b->reg];
+-                    if (u->addr && ubd_hits(u->addr, u->addr + (u->size ? u->size : 1))) return 0; } break;
++                    if (u->addr && ubd_overlaps_phys(u->addr, u->addr + (u->size ? u->size : 1))) return 0; } break;
+                 case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: if (b->reg < 16 && S.ubo[st][b->reg].addr) { uint64_t h = S.ubo[st][b->reg].addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4;
+-                    if (ubd_hits(h, h + n) && !ubd_covers(h, h + n)) return 0;
+-                    if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4)) return 0; }
++                    if (ubd_alias_hits(h, h + n) || (ubd_hits(h, h + n) && !ubd_covers(h, h + n))) return 0;
++                    if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_alias_hits(h2, h2 + 4) || (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4))) return 0; }
+                     if (b->kind == NVN_RB_TEXU) for (int k = 0, n2 = b->n ? b->n : 1; k < n2; k++) { uint32_t w; if (!msf_ubo_word(st, b->reg, b->n ? b->off + 8 * k : b->off, &w)) return 0;
+                         int is_tbuf = 0; os_unfair_lock_lock(&g_rmu); int hit = ubd_buffer_texture_hit(ubo_tex_id(w), &is_tbuf); os_unfair_lock_unlock(&g_rmu); if (hit) return 0; } }
+                     break;
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -416,6 +416,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     free(g_pend_lo); free(g_pend_hi); free(g_pend_kind); free(g_pend_upd); free(g_upd);
+     g_pend_lo = NULL; g_pend_hi = NULL; g_pend_kind = NULL; g_pend_upd = NULL; g_upd = NULL;
+     g_npend = g_pend_over = g_pend_cap = g_nupd = 0;
++    g_nubd = g_ubd_has_copy = 0; g_ubd_ver++; ubd_pf_reset(); memset(g_ubd_sp, 0, sizeof g_ubd_sp);
+     free(g_pend_node); free(g_ubp_idx);
+     g_pend_node = NULL; g_ubp_idx = NULL;
+     g_npnode = g_pnode_cap = 0;
+diff --git a/dm/gfx/tests/Makefile b/dm/gfx/tests/Makefile
+--- a/dm/gfx/tests/Makefile
++++ b/dm/gfx/tests/Makefile
+@@ -1598,6 +1598,9 @@ check_t_sparse_pool_cache: RUN_ENV = MTL_DEBUG_LAYER=1
+ t_sparse_copy: $(OBJ_DIR)/t/t_sparse_copy.m.o $(MTL_T_NOHLE_OBJ)
+ 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+ check_t_sparse_copy: RUN_ENV = MTL_DEBUG_LAYER=1
++t_ubd_alias: $(OBJ_DIR)/t/t_ubd_alias.m.o $(MTL_T_NOHLE_OBJ)
++	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
++check_t_ubd_alias: RUN_ENV = MTL_DEBUG_LAYER=1
+ 
+ # Depth bounds (t_depth_bounds.m): real Apple10+ hardware rejection/pass + encoder-call caching, on and off the encode thread
+ t_depth_bounds: $(OBJ_DIR)/t/t_depth_bounds.m.o $(MTL_T_NOHLE_OBJ)
+diff --git a/dm/gfx/tests/t_ubd_alias.m b/dm/gfx/tests/t_ubd_alias.m
+new file mode 100644
+--- /dev/null
++++ b/dm/gfx/tests/t_ubd_alias.m
+@@ -0,0 +1,462 @@
++// Deferred inline updates (g_ubd) across aliased virtual/physical memory:
++// verifies real Metal rendering (direct vertex buffers, direct index buffers, CBUF, sized SSBO)
++// across all alias directions (V1<->V2, P->V, V->P) including explicit ordering barriers and cached
++// fast paths (g_vbuf_ubd_clean, ubd_conflict inline checks, g_args_ubd_ugen, sh->ubsc_*, ubd_dirty,
++// g_ubd_memo), mid-submission MapVirtual invalidation, multi-run non-contiguous mappings, and
++// deferral preservation whenever physical memory genuinely does not overlap.
++#define nvn_game_fps nvn_game_fps_mtl_default
++#include "../nvn/nvn_mtl.m"
++#undef nvn_game_fps
++#define g_ft g_ft_hle
++#include "../nvn/hle_nvn.c"
++#undef g_ft
++
++uint64_t g_t0_ns;
++void *front_metal_layer(void) { return NULL; }
++module_t *module_of(const void *p) { (void)p; return NULL; }
++module_t *g_mod; int g_nmod;
++void svc_thread_dump(void) {}
++uint64_t now_ns(void) { return bp_now(); }
++
++static int checks, failed;
++#define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL line %d: %s\n", __LINE__, label); } } while (0)
++
++typedef struct { float pos[4]; float col[4]; } vtx_t;
++
++static int map(pool_t *virt, pool_t *phys, uint64_t voff, uint64_t poff, uint64_t size) {
++    map_req req = {.phys = (NVNmemoryPool *)phys, .voff = (int64_t)voff, .poff = (int64_t)poff, .size = size};
++    return h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)virt, 1, (const NVNmappingRequest *)&req);
++}
++
++static void set_quad_vtx(vtx_t *v, float r, float g, float b, float a) {
++    const float p[3][4] = {{-1.f, -1.f, 0.f, 1.f}, {3.f, -1.f, 0.f, 1.f}, {-1.f, 3.f, 0.f, 1.f}};
++    for (int i = 0; i < 3; i++) {
++        memcpy(v[i].pos, p[i], sizeof p[i]);
++        v[i].col[0] = r; v[i].col[1] = g; v[i].col[2] = b; v[i].col[3] = a;
++    }
++}
++
++static uint32_t read_pixel(const tex_t *rt) {
++    id<MTLBuffer> px = [g_dev newBufferWithLength:256 options:MTLResourceStorageModeShared];
++    id<MTL4ComputeCommandEncoder> e = blit();
++    enc_b_copy_texture_buffer(e, tex_mtl(rt), 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(1, 1, 1), px, 0, 256, 256);
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completed");
++    CHECK(!mtl_last_commit_error(), "no Metal command buffer error");
++    mtl_drain();
++    return *(const uint32_t *)px.contents;
++}
++
++static void bind_vbuf1(int slot, uint64_t addr, uint64_t size) {
++    p_bind_vbuf1 b = {.index = (uint32_t)slot, .addr = addr, .size = size};
++    state_op(OP_BIND_VBUF1, &b);
++}
++static void bind_ubo(int st, int idx, uint64_t addr, uint64_t size) {
++    p_bind_buf b = {.stage = st, .index = idx, .addr = addr, .size = size};
++    state_op(OP_BIND_UBO, &b);
++}
++static void bind_ssbo(int st, int idx, uint64_t addr, uint64_t size) {
++    p_bind_buf b = {.stage = st, .index = idx, .addr = addr, .size = size};
++    state_op(OP_BIND_SSBO, &b);
++}
++
++static void begin_pass_state(const tex_t *rt, const prog_t *prog, int has_vattr) {
++    state_reset(); memset(&R, 0, sizeof R);
++    R.rt.n = 1; R.rt.color[0] = rt; R.has_rt = 1;
++    S.has_vp = 1; S.vp[0][2] = 8.f; S.vp[0][3] = 8.f; S.dr[1] = 1.f;
++    p_bind_program bp = {prog, 3};
++    state_op(OP_BIND_PROGRAM, &bp);
++    if (has_vattr) {
++        S.nattr = 2;
++        S.attr[0] = (va_st){.fmt = NVN_FORMAT_RGBA32F, .offset = 0, .stream = 0};
++        S.attr[1] = (va_st){.fmt = NVN_FORMAT_RGBA32F, .offset = 16, .stream = 0};
++        S.nstream = 1;
++        S.stream[0] = (vs_st){.stride = sizeof(vtx_t), .divisor = 0};
++        g_vattr_gen++; g_vstream_gen++; PSO_DIRTY_V();
++    }
++}
++
++static void emit_barrier(void) {
++    uint8_t buf[16];
++    op_hdr h = {OP_BARRIER, 12};
++    uint32_t bits = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_INDIRECT_DATA_BIT;
++    memcpy(buf, &h, 8); memcpy(buf + 8, &bits, 4);
++    op_hdr end = {OP_END, 8};
++    uint8_t cmd[24];
++    memcpy(cmd, buf, 12); memset(cmd + 12, 0, 4); memcpy(cmd + 16, &end, 8);
++    h.size = 16; memcpy(cmd, &h, 8);
++    mtl_exec(cmd);
++}
++
++int main(void) { @autoreleasepool {
++    setenv("DM_NVN_UB_DEFER", "1", 1);
++    setenv("DM_NVN_UB_LAZY", "160", 1);
++    mtl_init();
++
++    NSError *err = nil;
++    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
++        "struct VIn { float4 pos [[attribute(0)]]; float4 col [[attribute(1)]]; };\n"
++        "struct VOut { float4 pos [[position]]; float4 col; };\n"
++        "vertex VOut vs_vtx(VIn in [[stage_in]]) { return {in.pos, in.col}; }\n"
++        "fragment float4 fs_vtx(VOut in [[stage_in]]) { return in.col; }\n"
++        "struct CbArgs { constant float4 *c0 [[id(0)]]; };\n"
++        "struct SbArgs { device float4 *s0 [[id(0)]]; };\n"
++        "vertex float4 vs_tri(uint vid [[vertex_id]]) {\n"
++        "    float2 p[3] = {float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0)};\n"
++        "    return float4(p[vid % 3], 0.0, 1.0);\n"
++        "}\n"
++        "fragment float4 fs_cb(constant CbArgs &a [[buffer(0)]]) { return a.c0[0]; }\n"
++        "fragment float4 fs_sb(constant SbArgs &a [[buffer(0)]]) { return a.s0[0]; }\n"
++        options:nil error:&err];
++    CHECK(lib != nil, "test Metal library compiles");
++    if (!lib) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return 1; }
++
++    // Program 0: direct vertex / index fetch (2 attributes on stream 0)
++    NvProg *pr_vtx = [NvProg new];
++    pr_vtx->sh[0] = [NvShader new]; pr_vtx->sh[0]->stage = 0; pr_vtx->sh[0]->fn = [lib newFunctionWithName:@"vs_vtx"];
++    snprintf(pr_vtx->sh[0]->key, sizeof pr_vtx->sh[0]->key, "ubda000000000001_b");
++    pr_vtx->sh[0]->rf.nv = 2;
++    pr_vtx->sh[0]->rf.v[0].loc = pr_vtx->sh[0]->rf.v[0].nvn = 0; memset(pr_vtx->sh[0]->rf.v[0].sh, 0xff, 3);
++    pr_vtx->sh[0]->rf.v[1].loc = pr_vtx->sh[0]->rf.v[1].nvn = 1; memset(pr_vtx->sh[0]->rf.v[1].sh, 0xff, 3);
++    pr_vtx->sh[1] = [NvShader new]; pr_vtx->sh[1]->stage = 1; pr_vtx->sh[1]->fn = [lib newFunctionWithName:@"fs_vtx"];
++    snprintf(pr_vtx->sh[1]->key, sizeof pr_vtx->sh[1]->key, "ubda000000000002_b");
++
++    // Program 1: fragment CBUF
++    NvProg *pr_cb = [NvProg new];
++    pr_cb->sh[0] = [NvShader new]; pr_cb->sh[0]->stage = 0; pr_cb->sh[0]->fn = [lib newFunctionWithName:@"vs_tri"];
++    snprintf(pr_cb->sh[0]->key, sizeof pr_cb->sh[0]->key, "ubda000000000003_b");
++    pr_cb->sh[1] = [NvShader new]; pr_cb->sh[1]->stage = 1; pr_cb->sh[1]->fn = [lib newFunctionWithName:@"fs_cb"];
++    snprintf(pr_cb->sh[1]->key, sizeof pr_cb->sh[1]->key, "ubda000000000004_b");
++    pr_cb->sh[1]->ae = [pr_cb->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    pr_cb->sh[1]->arg_len = pr_cb->sh[1]->ae.encodedLength;
++    pr_cb->sh[1]->rf.nb = 1;
++    pr_cb->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
++
++    // Program 2: fragment sized SSBO (NVN_RB_SBUFP)
++    NvProg *pr_sb = [NvProg new];
++    pr_sb->sh[0] = pr_cb->sh[0];
++    pr_sb->sh[1] = [NvShader new]; pr_sb->sh[1]->stage = 1; pr_sb->sh[1]->fn = [lib newFunctionWithName:@"fs_sb"];
++    snprintf(pr_sb->sh[1]->key, sizeof pr_sb->sh[1]->key, "ubda000000000005_b");
++    pr_sb->sh[1]->ae = [pr_sb->sh[1]->fn newArgumentEncoderWithBufferIndex:0];
++    pr_sb->sh[1]->arg_len = pr_sb->sh[1]->ae.encodedLength;
++    pr_sb->sh[1]->rf.nb = 1;
++    pr_sb->sh[1]->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 0};
++
++    prog_t prog_vtx = {.serial = 97001}, prog_cb = {.serial = 97002}, prog_sb = {.serial = 97003};
++    serial_put(prog_vtx.serial, pr_vtx); serial_put(prog_cb.serial, pr_cb); serial_put(prog_sb.serial, pr_sb);
++
++    tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 97100};
++    rt.d = (nvn_texdesc){.width = 8, .height = 8, .depth = 1, .samples = 1, .levels = 1, .target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8};
++
++    // Allocate 4 MiB physical backing + sparse virtual pool (vmode 2) + whole-aliased virtual pool (vmode 1)
++    const size_t PSZ = 4u << 20;
++    const uint64_t PG = 0x4000;   // 16 KiB host page
++    uint8_t *pmem = NULL;
++    if (posix_memalign((void **)&pmem, PG, PSZ)) abort();
++    memset(pmem, 0, PSZ);
++
++    pool_t phys = {0}, virt = {0}, whole = {0};
++    pool_builder_t pb = {.mem = pmem, .size = PSZ, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_PHYSICAL};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&phys, (NVNmemoryPoolBuilder *)&pb), "physical pool init");
++
++    pb = (pool_builder_t){.size = PSZ, .flags = NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_VIRTUAL};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&whole, (NVNmemoryPoolBuilder *)&pb), "whole-aliased virtual pool init");
++    CHECK(map(&whole, &phys, 0, 0, PSZ), "whole-aliased pool maps directly onto phys");
++    CHECK(whole.mem == pmem && !nvn_sparse_pool(&whole), "whole-aliased pool uses vmode 1 (backing address)");
++
++    pb = (pool_builder_t){.size = DM_GAME_APP_POOL + (1ull << 32), .flags = NVN_MEMORY_POOL_FLAGS_GPU_CACHED | NVN_MEMORY_POOL_FLAGS_VIRTUAL};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt, (NVNmemoryPoolBuilder *)&pb), "sparse virtual pool init");
++
++    // Map two distinct virtual addresses onto P0 (poff = 0x10000), one onto disjoint P1 (poff = 0x20000),
++    // and a 2-page non-contiguous span splitV onto P2 (poff = 0x30000) + P0 (poff = 0x10000).
++    const uint64_t P0 = 0x10000, P1 = 0x20000, P2 = 0x30000, P3 = 0x40000;
++    const uint64_t VO_A = 0x100000, VO_B = 0x200000, VO_DISJ = 0x300000, VO_SPLIT = 0x400000, VO_REMAP = 0x500000;
++    CHECK(map(&virt, &phys, VO_A, P0, PG), "map aliasA -> P0");
++    CHECK(map(&virt, &phys, VO_B, P0, PG), "map aliasB -> P0");
++    CHECK(map(&virt, &phys, VO_DISJ, P1, PG), "map disjointV -> P1");
++    CHECK(map(&virt, &phys, VO_SPLIT, P2, PG), "map splitV page 0 -> P2");
++    CHECK(map(&virt, &phys, VO_SPLIT + PG, P0, PG), "map splitV page 1 -> P0");
++    CHECK(map(&virt, &phys, VO_REMAP, P3, PG), "map remapV -> P3");
++
++    const uint64_t aliasA = (uint64_t)(uintptr_t)virt.mem + VO_A;
++    const uint64_t aliasB = (uint64_t)(uintptr_t)virt.mem + VO_B;
++    const uint64_t disjV  = (uint64_t)(uintptr_t)virt.mem + VO_DISJ;
++    const uint64_t splitV = (uint64_t)(uintptr_t)virt.mem + VO_SPLIT;
++    const uint64_t remapV = (uint64_t)(uintptr_t)virt.mem + VO_REMAP;
++    const uint64_t backP0 = (uint64_t)(uintptr_t)whole.mem + P0;
++    const uint64_t backP1 = (uint64_t)(uintptr_t)whole.mem + P1;
++
++    const uint32_t RGBA_RED    = 0xff0000ffu;
++    const uint32_t RGBA_GREEN  = 0xff00ff00u;
++    const uint32_t RGBA_BLUE   = 0xffff0000u;
++    const uint32_t RGBA_YELLOW = 0xff00ffffu;
++    const uint32_t RGBA_CYAN   = 0xffffff00u;
++
++    // -----------------------------------------------------------------------
++    // 1. Direct vertex buffer: V1 -> V2 alias, explicit ordering barrier,
++    //    and primed g_vbuf_ubd_clean fast path (OP_BIND_VBUF1 rebind).
++    // -----------------------------------------------------------------------
++    {
++        vtx_t red_v[3], green_v[3];
++        set_quad_vtx(red_v, 1, 0, 0, 1);
++        set_quad_vtx(green_v, 0, 1, 0, 1);
++        memcpy(pmem + P0, red_v, sizeof red_v);
++        memcpy(pmem + P1, red_v, sizeof red_v);
++
++        mtl_sub_begin();
++        begin_pass_state(&rt, &prog_vtx, 1);
++        bind_vbuf1(0, disjV, sizeof red_v);
++        p_draw dw = {.prim = 4, .first = 0, .count = 3, .instances = 1};
++        draw(&dw, NULL);   // opens render pass and primes g_vbuf_ubd_clean for stream 0
++        mtl_sub_update(green_v, aliasA, sizeof green_v);   // deferred write to V1 (P0)
++        CHECK(g_nubd > 0, "V1 vertex update deferred inside open pass");
++        emit_barrier();   // explicit ordering barrier must not mask or break conflict detection
++        bind_vbuf1(0, aliasB, sizeof red_v);   // V2 aliases P0, outside virtual envelope of aliasA
++        draw(&dw, NULL);
++        uint32_t got = read_pixel(&rt);
++        CHECK(got == RGBA_GREEN, "aliased direct vertex buffer (V1->V2 + barrier) renders updated GREEN");
++    }
++
++    // -----------------------------------------------------------------------
++    // 2. Direct index buffer: all 3 alias directions (V1->V2, P->V, V->P),
++    //    exercising ubd_conflict inline fast path.
++    // -----------------------------------------------------------------------
++    {
++        vtx_t pair_v[6];
++        set_quad_vtx(pair_v, 1, 0, 0, 1);       // indices 0,1,2 -> RED
++        set_quad_vtx(pair_v + 3, 0, 0, 1, 1);   // indices 3,4,5 -> BLUE
++        memcpy(pmem + P1, pair_v, sizeof pair_v);
++
++        const uint16_t idx_red[3] = {0, 1, 2}, idx_blue[3] = {3, 4, 5};
++        const struct { uint64_t wr, rd; const char *name; } cases[3] = {
++            {aliasA, aliasB, "aliased direct index buffer (V1->V2) renders updated BLUE"},
++            {backP0, aliasB, "aliased direct index buffer (P->V) renders updated BLUE"},
++            {aliasA, backP0, "aliased direct index buffer (V->P) renders updated BLUE"},
++        };
++        for (int c = 0; c < 3; c++) {
++            memcpy(pmem + P0, idx_red, sizeof idx_red);
++            mtl_sub_begin();
++            begin_pass_state(&rt, &prog_vtx, 1);
++            bind_vbuf1(0, disjV, sizeof pair_v);
++            p_draw_idx di0 = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = cases[c].rd};
++            draw(NULL, &di0);   // opens pass, primes g_vbuf_ubd_clean and sh->ubsc_*
++            mtl_sub_update(idx_blue, cases[c].wr, sizeof idx_blue);
++            CHECK(g_nubd > 0, "index update deferred inside open pass");
++            emit_barrier();
++            draw(NULL, &di0);   // must detect physical overlap despite virtual-envelope fast path
++            uint32_t got = read_pixel(&rt);
++            CHECK(got == RGBA_BLUE, cases[c].name);
++        }
++    }
++
++    // -----------------------------------------------------------------------
++    // 3. Aliased NVN_RB_CBUF (V1->V2, V->P) + same-virtual CBUF deferral (V1->V1)
++    //    and aliased sized NVN_RB_SBUFP (V1->V2, V->P).
++    // -----------------------------------------------------------------------
++    {
++        const float col_red[4] = {1, 0, 0, 1}, col_yellow[4] = {1, 1, 0, 1}, col_cyan[4] = {0, 1, 1, 1};
++        const struct { uint64_t wr, rd; const char *name; } cb_cases[2] = {
++            {aliasA, aliasB, "aliased CBUF (V1->V2) renders updated YELLOW"},
++            {aliasA, backP0, "aliased CBUF (V->P) renders updated YELLOW"},
++        };
++        for (int c = 0; c < 2; c++) {
++            memcpy(pmem + P0, col_red, sizeof col_red);
++            memcpy(pmem + P1, col_red, sizeof col_red);
++            mtl_sub_begin();
++            begin_pass_state(&rt, &prog_cb, 0);
++            bind_ubo(1, 0, cb_cases[c].rd, 256);
++            p_draw dw = {.prim = 4, .first = 0, .count = 3, .instances = 1};
++            draw(&dw, NULL);   // caches argument block and sh->ubsc_*
++            mtl_sub_update(col_yellow, cb_cases[c].wr, sizeof col_yellow);
++            CHECK(g_nubd > 0, "CBUF update deferred inside open pass");
++            draw(&dw, NULL);   // ubd_dirty + ubd_alias_hits must land g_ubd and update pixels
++            uint32_t got = read_pixel(&rt);
++            CHECK(got == RGBA_YELLOW, cb_cases[c].name);
++        }
++
++        // Same-virtual CBUF on sparse pool (V1 -> V1) preserves deferral and uses shadow.
++        memcpy(pmem + P0, col_red, sizeof col_red);
++        mtl_sub_begin();
++        begin_pass_state(&rt, &prog_cb, 0);
++        bind_ubo(1, 0, aliasA, 256);
++        p_draw dw = {.prim = 4, .first = 0, .count = 3, .instances = 1};
++        draw(&dw, NULL);
++        uint64_t c0 = g_ubd_conflicts;
++        float full_cb[64] = {0}; memcpy(full_cb, col_cyan, sizeof col_cyan);
++        mtl_sub_update(full_cb, aliasA, sizeof full_cb);
++        draw(&dw, NULL);
++        CHECK(g_nubd > 0 && g_ubd_conflicts == c0, "same-virtual CBUF on sparse pool stays deferred via shadow");
++        uint32_t got = read_pixel(&rt);
++        CHECK(got == RGBA_CYAN, "same-virtual CBUF on sparse pool renders updated CYAN");
++
++        // A block that already points at V1's shadow, then a write of the same memory through V2: the shadow is stale, so the block must be written again (ubd_dirty).
++        memcpy(pmem + P0, col_red, sizeof col_red);
++        mtl_sub_begin();
++        begin_pass_state(&rt, &prog_cb, 0);
++        bind_ubo(1, 0, aliasA, 256);
++        draw(&dw, NULL);
++        mtl_sub_update(full_cb, aliasA, sizeof full_cb);
++        draw(&dw, NULL);
++        CHECK(g_nubd > 0, "the V1 update stays deferred behind its shadow");
++        mtl_sub_update(col_yellow, aliasB, sizeof col_yellow);
++        draw(&dw, NULL);
++        got = read_pixel(&rt);
++        CHECK(got == RGBA_YELLOW, "a V2 write after a V1 shadow renders updated YELLOW");
++
++        // A write marks the uniform slots bound to the same memory at another address, and those alone (an argument block kept across passes reads the slot again).
++        bind_ubo(1, 0, aliasA, 256); bind_ubo(1, 1, disjV, 256); bind_ubo(1, 2, (uint64_t)(uintptr_t)pmem + 0x80000, 256);
++        const uint64_t from[3] = {aliasB, backP0, splitV + PG};
++        for (int k = 0; k < 3; k++) {
++            uint64_t s0 = g_ubo_sgen[1][0], s1 = g_ubo_sgen[1][1], s2 = g_ubo_sgen[1][2];
++            ubd_dirty(from[k] + 16, from[k] + 32);
++            CHECK(g_ubo_sgen[1][0] > s0 && g_ubo_sgen[1][1] == s1 && g_ubo_sgen[1][2] == s2, "ubd_dirty marks the slot over the same memory alone");
++            s0 = g_ubo_sgen[1][0]; ubd_dirty(from[k] + 256, from[k] + 512);
++            CHECK(g_ubo_sgen[1][0] == s0, "ubd_dirty keeps the byte bounds");
++        }
++
++        // Sized NVN_RB_SBUFP (V1 -> V2 and V -> P).
++        const struct { uint64_t wr, rd; const char *name; } sb_cases[2] = {
++            {aliasA, aliasB, "aliased sized SSBO (V1->V2) renders updated YELLOW"},
++            {aliasA, backP0, "aliased sized SSBO (V->P) renders updated YELLOW"},
++        };
++        for (int c = 0; c < 2; c++) {
++            memcpy(pmem + P0, col_red, sizeof col_red);
++            mtl_sub_begin();
++            begin_pass_state(&rt, &prog_sb, 0);
++            bind_ssbo(1, 0, sb_cases[c].rd, 256);
++            draw(&dw, NULL);
++            mtl_sub_update(col_yellow, sb_cases[c].wr, sizeof col_yellow);
++            CHECK(g_nubd > 0, "SSBO update deferred inside open pass");
++            draw(&dw, NULL);
++            got = read_pixel(&rt);
++            CHECK(got == RGBA_YELLOW, sb_cases[c].name);
++        }
++    }
++
++    // -----------------------------------------------------------------------
++    // 4. Disjoint sparse memory preserves deferral across vbuf, ibuf, SSBO,
++    //    unsized storage (ubd_sbuf_addr_hit), CBUF and buffer texture.
++    // -----------------------------------------------------------------------
++    {
++        vtx_t red_v[3], green_v[3];
++        set_quad_vtx(red_v, 1, 0, 0, 1);
++        set_quad_vtx(green_v, 0, 1, 0, 1);
++        memcpy(pmem + P1, red_v, sizeof red_v);
++        uint16_t idx[3] = {0, 1, 2};
++        memcpy(pmem + P1 + 512, idx, sizeof idx);
++
++        mtl_sub_begin();
++        begin_pass_state(&rt, &prog_vtx, 1);
++        bind_vbuf1(0, disjV, sizeof red_v);
++        p_draw_idx di_disj = {.prim = 4, .itype = 1, .count = 3, .instances = 1, .ibuf = disjV + 512};
++        draw(NULL, &di_disj);
++        uint64_t c0 = g_ubd_conflicts;
++        mtl_sub_update(green_v, aliasA, sizeof green_v);   // P0 only
++        CHECK(g_nubd > 0, "P0 update deferred");
++        draw(NULL, &di_disj);   // reads P1 (disjoint sparse page!)
++        CHECK(g_nubd > 0 && g_ubd_conflicts == c0, "disjoint sparse vertex + index draw preserves deferral");
++        CHECK(!ubd_sbuf_addr_hit(disjV), "disjoint sparse unsized storage buffer preserves deferral");
++        CHECK(!ubd_sbuf_addr_hit(backP1), "disjoint backing-side unsized storage buffer preserves deferral");
++        CHECK(ubd_sbuf_addr_hit(aliasB), "aliased sparse unsized storage (V1->V2) conflicts");
++        CHECK(ubd_sbuf_addr_hit(backP0), "aliased backing-side unsized storage (V->P) conflicts");
++        uint32_t got = read_pixel(&rt);
++        CHECK(got == RGBA_RED, "disjoint draw still renders its own RED vertices");
++    }
++
++    // Submit-time uniform copies: the part of a pool behind a sparse mapping is left out, the rest of that pool keeps them.
++    {
++        mtl_ubq *q = mtl_ubq_begin();
++        const uint64_t plain = (uint64_t)(uintptr_t)pmem + 0x80000;
++        mtl_ubq_take(q, backP0, 256); mtl_ubq_take(q, aliasA, 256);
++        CHECK(q->n == 0, "sparse memory and the memory behind it are not copied at submit");
++        mtl_ubq_take(q, plain, 256);
++        CHECK(q->n == 1, "the rest of the same pool is");
++        mtl_ubq_release(q, 0);
++    }
++
++    // -----------------------------------------------------------------------
++    // 5. Multi-run non-contiguous sparse reader (splitV: P2 + P0) and
++    //    multi-run deferred update (straddling P2 + P0 boundary).
++    // -----------------------------------------------------------------------
++    {
++        uint32_t val = 0x12345678u;
++        mtl_sub_begin();
++        state_reset(); memset(&R, 0, sizeof R);
++        mtl_sub_update(&val, aliasA + 64, sizeof val);   // writes P0 + 64
++        CHECK(!ubd_overlaps_phys(splitV, splitV + PG), "multi-run reader page 0 (P2) is disjoint from P0");
++        CHECK(ubd_overlaps_phys(splitV, splitV + 2 * PG), "multi-run reader spanning P2+P0 detects overlap on page 1 (P0)");
++        CHECK(!ubd_overlaps_phys(aliasB, aliasB + 64), "sub-page byte range before P0+64 is disjoint");
++        CHECK(ubd_overlaps_phys(aliasB + 64, aliasB + 68), "sub-page byte range at P0+64 overlaps");
++        ubd_land();
++        if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++
++        // Multi-run deferred update crossing splitV page boundary (end of P2 -> start of P0).
++        uint8_t cross[64]; memset(cross, 0x5A, sizeof cross);
++        mtl_sub_update(cross, splitV + PG - 32, sizeof cross);   // [P2+PG-32, P2+PG) and [P0, P0+32)
++        CHECK(g_nubd > 0, "multi-run sparse update deferred");
++        CHECK(ubd_overlaps_phys(aliasB, aliasB + 16), "multi-run deferred update detected via second backing page (P0)");
++        CHECK(ubd_overlaps_phys((uint64_t)(uintptr_t)whole.mem + P2 + PG - 16, (uint64_t)(uintptr_t)whole.mem + P2 + PG),
++              "multi-run deferred update detected via first backing page (P2)");
++        CHECK(!ubd_overlaps_phys(disjV, disjV + 64), "multi-run deferred update preserves deferral on disjoint page (P1)");
++        CHECK(!ubd_overlaps_phys(aliasB + 64, aliasB + 128), "multi-run deferred update preserves byte-exact gap on P0");
++        mtl_sub_commit(); mtl_drain();
++    }
++
++    // -----------------------------------------------------------------------
++    // 6. Mid-submission MapVirtual invalidates cached clean masks/memo,
++    //    plus indirect args (draw & compute) and buffer textures.
++    // -----------------------------------------------------------------------
++    {
++        uint32_t word = 0xCAFEBABEu;
++        mtl_sub_begin();
++        begin_pass_state(&rt, &prog_vtx, 1);
++        bind_vbuf1(0, remapV, 256);   // currently maps P3
++        mtl_sub_update(&word, aliasA, sizeof word);   // writes P0
++        p_draw dw = {.prim = 4, .first = 0, .count = 3, .instances = 1};
++        CHECK(ubd_conflict(pr_vtx, &dw, NULL) == 0, "remapV (P3) does not conflict with P0 before remap");
++        CHECK((g_vbuf_ubd_clean & 1u) != 0, "remapV stream 0 cached clean before remap");
++
++        // Indirect draw args & compute indirect args (before remap so g_ubd_sparse_gen matches)
++        p_draw dw_ind_disj = {.prim = 4, .ind = disjV};
++        p_draw dw_ind_hit  = {.prim = 4, .ind = aliasB};
++        p_draw dw_ind_back = {.prim = 4, .ind = backP0};
++        bind_vbuf1(0, disjV, 256);
++        CHECK(ubd_conflict(pr_vtx, &dw_ind_disj, NULL) == 0, "disjoint indirect draw args preserve deferral");
++        CHECK(ubd_conflict(pr_vtx, &dw_ind_hit, NULL) == 1, "aliased indirect draw args (V1->V2) conflict");
++        CHECK(ubd_conflict(pr_vtx, &dw_ind_back, NULL) == 1, "aliased indirect draw args (V->P) conflict");
++
++        NvShader *cs_empty = [NvShader new]; cs_empty->stage = 5;
++        CHECK(ubd_conflict_cs(cs_empty, disjV) == 0, "disjoint compute indirect args preserve deferral");
++        CHECK(ubd_conflict_cs(cs_empty, aliasB) == 1, "aliased compute indirect args (V1->V2) conflict");
++        CHECK(ubd_conflict_cs(cs_empty, backP0) == 1, "aliased compute indirect args (V->P) conflict");
++
++        // Buffer texture (ubd_buffer_texture_hit)
++        tex_t tb_disj = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 97201, .mem = (void *)(uintptr_t)disjV};
++        tb_disj.d = (nvn_texdesc){.width = 16, .height = 1, .depth = 1, .samples = 1, .levels = 1, .target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA32F};
++        tex_t tb_alias = tb_disj; tb_alias.serial = 97202; tb_alias.mem = (void *)(uintptr_t)aliasB;
++        tex_t tb_back  = tb_disj; tb_back.serial  = 97203; tb_back.mem  = (void *)(uintptr_t)backP0;
++        mtl_reg_tex(10, &tb_disj, NULL);
++        mtl_reg_tex(11, &tb_alias, NULL);
++        mtl_reg_tex(12, &tb_back, NULL);
++        os_unfair_lock_lock(&g_rmu);
++        CHECK(!ubd_buffer_texture_hit(10, NULL), "disjoint sparse buffer texture preserves deferral");
++        CHECK(ubd_buffer_texture_hit(11, NULL), "aliased sparse buffer texture (V1->V2) conflicts");
++        CHECK(ubd_buffer_texture_hit(12, NULL), "aliased backing buffer texture (V->P) conflicts");
++        os_unfair_lock_unlock(&g_rmu);
++
++        // Remap remapV -> P0 mid-submission (must invalidate g_vbuf_ubd_clean, sh->ubsc_*, and g_ubd_memo)
++        bind_vbuf1(0, remapV, 256);
++        CHECK(ubd_conflict(pr_vtx, &dw, NULL) == 0 && (g_vbuf_ubd_clean & 1u) != 0, "remapV re-cached clean before remap");
++        CHECK(map(&virt, &phys, VO_REMAP, P0, PG), "remap remapV -> P0");
++        CHECK(g_nubd > 0 && ubd_conflict(pr_vtx, &dw, NULL) == 1, "mid-submission MapVirtual invalidates clean cache and detects conflict");
++
++        mtl_sub_commit(); mtl_drain();
++    }
++
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&whole);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
++    free(pmem);
++
++    printf("ubd alias: %d checks, %d failed\n", checks, failed);
++    return failed != 0;
++} }

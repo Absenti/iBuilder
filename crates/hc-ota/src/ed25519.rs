@@ -1,17 +1,10 @@
-//! Ed25519 (RFC 8032), pur Rust: `ed25519-dalek` fait le calcul, ce module est la seule porte
-//! d'entrée du crate et fixe la politique de vérification.
+//! Ed25519 (RFC 8032) par `ed25519-dalek` (pur Rust): la seule porte d'entrée du crate, qui fixe la politique de vérification.
 //!
-//! * **`verify_strict`**, pas `verify` : refuse les points d'ordre faible et une `S` non
-//!   canonique (malléabilité), donc une signature valide pour un message ne l'est que d'une
-//!   seule façon.
-//! * un pack de profils ne fournit pas la clé qui le vérifie: l'appelant la donne (les éditeurs de confiance de l'utilisateur,
-//!   `crate::trusted`). (Un pack moteur, lui, porte la clé de son éditeur: c'est à l'utilisateur de lui faire confiance, voir
-//!   `host::trust`.)
-//! * aucune clé privée n'est utilisée hors de [`sign`], appelée seulement par l'outil de
-//!   production de packs.
-//!
-//! `ed25519-dalek` est en Rust pur (aucune dépendance C, aucun `unsafe` dans ce crate); les
-//! vecteurs de la RFC 8032 §7.1 sont dans `tests/` et rejoués à chaque `cargo test`.
+//! * **`verify_strict`**, pas `verify`: refuse les points d'ordre faible et une `S` non canonique (malléabilité), donc une
+//!   signature valide pour un message ne l'est que d'une seule façon;
+//! * un pack de profils ne fournit pas la clé qui le vérifie: l'appelant la donne (`crate::trusted`). Un pack moteur porte
+//!   celle de son éditeur (`host::trust`);
+//! * aucune clé privée n'est utilisée hors de [`sign`], appelée seulement par l'outil de production de packs.
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 

@@ -9,12 +9,13 @@
 //! - render scale: anchored on the uking_dynamic_resolution_ratio shader uniform string.
 
 use crate::fde::Rel;
-use crate::matching::{Function, Image, MatchError};
+use crate::matching::{Function, Image, MatchError, adrp_add_target, adrp_of, pc_relative};
 use crate::stubs::{Found, RulePort, StubCtx};
+use crate::stubs_games::totk::{overwrites_reg, regs_of};
 use crate::stubs_games::{GamePort, word_hex};
 use crate::{Fail, Res, hx};
 use ibuilder_a64::asm::{self, b, bl, cbnzw, ldrx};
-use ibuilder_a64::cs;
+use ibuilder_a64::bits::{branch_target, sx as signed};
 use std::collections::{HashMap, HashSet};
 
 pub static PORT: GamePort = GamePort {
@@ -39,72 +40,6 @@ pub static PORT: GamePort = GamePort {
         }],
     )],
 };
-
-fn signed(n: u32, bits: u32) -> i64 {
-    let n = n as i64;
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn fn_of(starts: &[i64], functions: &HashMap<i64, i64>, addr: i64) -> Option<i64> {
-    let pos = starts.partition_point(|&s| s <= addr);
-    if pos > 0 {
-        let s = starts[pos - 1];
-        if s <= addr && addr < functions[&s] {
-            return Some(s);
-        }
-    }
-    None
-}
-
-fn relative(w: u32) -> Option<(u32, i64)> {
-    if w & 0x7c00_0000 == 0x1400_0000 {
-        return Some((0x03ff_ffff, signed(w & 0x3ff_ffff, 26) * 4));
-    }
-    if w & 0xff00_0010 == 0x5400_0000 || w & 0x7e00_0000 == 0x3400_0000 {
-        return Some((0x00ff_ffe0, signed((w >> 5) & 0x7_ffff, 19) * 4));
-    }
-    if w & 0x7e00_0000 == 0x3600_0000 {
-        return Some((0x0007_ffe0, signed((w >> 5) & 0x3fff, 14) * 4));
-    }
-    None
-}
-
-fn pc_relative(w: u32) -> bool {
-    relative(w).is_some() || w & 0x1f00_0000 == 0x1000_0000 || w & 0x3b00_0000 == 0x1800_0000
-}
-
-fn adrp_decode(w: u32, pc: i64) -> Option<(u32, i64)> {
-    if (w & 0x9f00_0000) != 0x9000_0000 {
-        return None;
-    }
-    let imm = (((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3);
-    Some((w & 31, (pc & !0xfff) + (signed(imm, 21) << 12)))
-}
-
-fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
-    let o = usize::try_from(at).ok()?;
-    let b = img.get(o..o.checked_add(8)?)?;
-    let w0 = u32::from_le_bytes(b[0..4].try_into().unwrap());
-    let w1 = u32::from_le_bytes(b[4..8].try_into().unwrap());
-    if (w0 & 0x9f00_0000) != 0x9000_0000 || (w1 & 0xff80_0000) != 0x9100_0000 {
-        return None;
-    }
-    let rd = w0 & 0x1f;
-    if (w1 & 0x1f) != rd || ((w1 >> 5) & 0x1f) != rd {
-        return None;
-    }
-    let imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3);
-    let page = (at & !0xfff) + (signed(imm, 21) << 12);
-    let mut off = ((w1 >> 10) & 0xfff) as i64;
-    if ((w1 >> 22) & 1) != 0 {
-        off <<= 12;
-    }
-    Some(page + off)
-}
 
 fn read_u32(img: &[u8], at: i64) -> Result<u32, MatchError> {
     let o = usize::try_from(at).map_err(|_| MatchError(format!("BotW: bad offset {}", hx(at))))?;
@@ -137,32 +72,6 @@ fn clock_branch(module: &Image, at: i64, opcode: u32) -> Result<i64, MatchError>
         )));
     }
     Ok(target)
-}
-
-fn regs_of(op: &cs::Ins) -> Result<(Vec<&'static str>, Vec<&'static str>), MatchError> {
-    let Some((read, written)) = &op.regs else {
-        return Err(MatchError(format!(
-            "cannot read the registers of {} at {}",
-            op.mn(),
-            hx(op.address)
-        )));
-    };
-    Ok((
-        read.iter().map(|&r| cs::reg_name(r)).collect(),
-        written.iter().map(|&r| cs::reg_name(r)).collect(),
-    ))
-}
-
-fn overwrites_reg(module: &Image, addr: i64, names: &[&str]) -> Result<bool, MatchError> {
-    let lo = (addr.max(0) as usize).min(module.image.len());
-    let hi = ((addr + 4).max(0) as usize).min(module.image.len());
-    let ins = cs::disasm(&module.image[lo..hi], addr);
-    if ins.len() != 1 {
-        return Ok(false);
-    }
-    let (read, written) = regs_of(&ins[0])?;
-    let any = |v: &[&str]| v.iter().any(|r| names.contains(r));
-    Ok(any(&written) && !any(&read))
 }
 
 fn reg_dead_before_read(
@@ -274,7 +183,7 @@ fn adrp_mem_target(
     low_opcode: u32,
     scale: i64,
 ) -> Option<(i64, usize, u32)> {
-    let (rd, base) = adrp_decode(words[idx], start + 4 * idx as i64)?;
+    let (rd, base) = adrp_of(words[idx], start + 4 * idx as i64)?;
     for (j, &u) in words
         .iter()
         .enumerate()
@@ -788,7 +697,6 @@ fn resolve_vfr_in_caller(
 fn find_vfr_update(
     module: &Image,
     text: &[u32],
-    starts: &[i64],
     relocated: &Rel,
 ) -> Result<(i64, i64, u32), MatchError> {
     let mut v138_targets: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -869,7 +777,7 @@ fn find_vfr_update(
 
     let mut vfrs = HashSet::new();
     for c in call_sites {
-        let Some(cs) = fn_of(starts, &module.functions, c) else {
+        let Some((cs, _)) = module.fn_of(c) else {
             return Err(MatchError(format!(
                 "BotW: VFR caller at {} is not inside a verified function",
                 hx(c)
@@ -983,7 +891,6 @@ type WorldHit = (i64, i64, u32, i64);
 fn find_havok_worlds(
     module: &Image,
     text: &[u32],
-    starts: &[i64],
     relocated: &Rel,
 ) -> Result<(WorldHit, WorldHit), MatchError> {
     let mut hits = Vec::new();
@@ -1030,10 +937,10 @@ fn find_havok_worlds(
             continue;
         }
         let site = 4 * i as i64;
-        let Some(fn_start) = fn_of(starts, &module.functions, site) else {
+        let Some((fn_start, fn_end)) = module.fn_of(site) else {
             continue;
         };
-        if skip_target >= module.functions[&fn_start] {
+        if skip_target >= fn_end {
             continue;
         }
         let f = module.function(fn_start, Vec::new());
@@ -1042,10 +949,7 @@ fn find_havok_worlds(
             if site <= pc && pc < skip_target {
                 return false;
             }
-            relative(u).is_some_and(|(_, disp)| {
-                let t = pc + disp;
-                site < t && t < skip_target
-            })
+            branch_target(u, pc).is_some_and(|t| site < t && t < skip_target)
         });
         if lands_inside {
             continue;
@@ -1079,11 +983,7 @@ fn find_havok_worlds(
 
 type BodyHit = (i64, i64, u32, u32, i64);
 
-fn find_havok_bodies(
-    module: &Image,
-    text: &[u32],
-    starts: &[i64],
-) -> Result<(BodyHit, BodyHit), MatchError> {
+fn find_havok_bodies(module: &Image, text: &[u32]) -> Result<(BodyHit, BodyHit), MatchError> {
     let mut hits = Vec::new();
     for i in 0..text.len().saturating_sub(8) {
         let w0 = text[i];
@@ -1108,10 +1008,10 @@ fn find_havok_bodies(
         if !(0x100..=0x300).contains(&skip_off) {
             continue;
         }
-        let Some(fn_start) = fn_of(starts, &module.functions, site) else {
+        let Some((fn_start, fn_end)) = module.fn_of(site) else {
             continue;
         };
-        if skip_target + 8 > module.functions[&fn_start] {
+        if skip_target + 8 > fn_end {
             continue;
         }
         let skip_i = (skip_target / 4) as usize;
@@ -1199,19 +1099,17 @@ fn find_havok_bodies(
 
 fn find_clock(module: &mut Image, f: &Function) -> Result<Found, MatchError> {
     let text: Vec<u32> = f.text_words().collect();
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort();
     let relocated = crate::fde::try_got_values(module.image)
         .map_err(|e| MatchError(format!("BotW: cannot read relocations: {e}")))?;
 
     let gpu_cuts = find_interval_gpu(module, f)?;
     let (_, floor, setter, setter_w0) = find_vtable_and_setter(module, f.start, &relocated)?;
     let floor_cuts = find_interval_floor_cuts(module, floor, &relocated)?;
-    let (update, vfr, update_w0) = find_vfr_update(module, &text, &starts, &relocated)?;
+    let (update, vfr, update_w0) = find_vfr_update(module, &text, &relocated)?;
     let (menu_start, menu_off, menu_orig, menu_base, menu_step) =
         find_menu_repeat(module, &relocated)?;
-    let (world_st, world_mt) = find_havok_worlds(module, &text, &starts, &relocated)?;
-    let (body_free, body_constr) = find_havok_bodies(module, &text, &starts)?;
+    let (world_st, world_mt) = find_havok_worlds(module, &text, &relocated)?;
+    let (body_free, body_constr) = find_havok_bodies(module, &text)?;
 
     let powf = crate::detect::ue_region::plt_stubs(module.image, module.text_end, "powf");
     if powf.len() != 1 {
@@ -1576,14 +1474,12 @@ fn locate_render_scale(module: &mut Image) -> Result<(i64, Found), MatchError> {
         .iter()
         .map(|c| u32::from_le_bytes(*c))
         .collect();
-    let mut starts: Vec<i64> = module.functions.keys().copied().collect();
-    starts.sort();
     let mut hits = Vec::new();
     for i in 0..text.len().saturating_sub(1) {
         if text[i] & 0x9f00_0000 != 0x9000_0000 || adrp_add_target(img, 4 * i as i64) != Some(pos) {
             continue;
         }
-        let Some(fn_start) = fn_of(&starts, &module.functions, 4 * i as i64) else {
+        let Some((fn_start, _)) = module.fn_of(4 * i as i64) else {
             continue;
         };
         let f = module.function(fn_start, Vec::new());

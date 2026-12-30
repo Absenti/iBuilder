@@ -19,16 +19,11 @@
 //!       ...  données des blobs, contiguës, dans l'ordre de l'index
 //! ```
 //!
-//! Le manifeste porte les empreintes qui font foi; l'index les **répète** et `verify` exige
-//! l'égalité des deux, plus la contiguïté exacte des blobs (aucun trou, aucun octet après le
-//! dernier blob). Un pack dont l'index et le manifeste divergent est refusé même si la
-//! signature est valide — c'est le cas d'un assembleur bricolé ou d'un octet changé dans
-//! l'index.
-//!
-//! Ordre de [`verify_bytes`], qui est la seule porte d'entrée d'un pack non fiable:
-//! structure → CRC d'en-tête → CRC du manifeste → **signature** → désérialisation → règles du
-//! manifeste → cohérence index/manifeste → SHA-256 et CRC de chaque blob. Le JSON n'est donc
-//! jamais interprété avant d'être authentifié.
+//! Le manifeste porte les empreintes qui font foi; l'index les **répète** et doit leur être égal,
+//! et les blobs sont exactement contigus. [`verify_bytes`] est la seule porte d'entrée d'un pack
+//! non fiable: structure → CRC d'en-tête → CRC du manifeste → **signature** → désérialisation (le
+//! JSON n'est jamais interprété avant d'être authentifié) → règles du manifeste → cohérence
+//! index/manifeste → SHA-256 et CRC de chaque blob.
 
 use std::path::Path;
 

@@ -466,64 +466,6 @@ pub fn promote_llsc_to_lse(code: &mut [u8]) -> TurboReport {
     rep
 }
 
-/// Candidate guest `ZSTD_*` decompression export that can be hooked to the host's native ARM64
-/// `libzstd` for faster RomFS asset streaming.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ZstdHookCandidate {
-    pub symbol: String,
-    pub offset: u64,
-}
-
-/// Scans an NSO/ELF symbol table `(name, offset)` for standard libzstd decompression symbols.
-pub fn detect_zstd_exports(symbols: &[(&str, u64)]) -> Vec<ZstdHookCandidate> {
-    const TARGETS: [&str; 4] = [
-        "ZSTD_decompress",
-        "ZSTD_decompressDCtx",
-        "ZSTD_decompress_usingDDict",
-        "ZSTD_decompressStream",
-    ];
-    symbols
-        .iter()
-        .filter(|(name, _)| TARGETS.contains(name))
-        .map(|(name, off)| ZstdHookCandidate {
-            symbol: (*name).to_string(),
-            offset: *off,
-        })
-        .collect()
-}
-
-/// Hot 16 KiB code pages sorted by hit count descending for PGO / boot-time `madvise` prefetch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HotPagePlan {
-    pub page_size: u64,
-    pub pages: Vec<u64>,
-}
-
-/// Aggregates `<pc_hex>\t<hits>` sample lines into 16 KiB pages sorted from hottest to coldest.
-pub fn build_hot_page_plan(pcs_tsv: &str, page_size: u64) -> HotPagePlan {
-    use std::collections::HashMap;
-    let ps = page_size.max(4096);
-    let mut counts: HashMap<u64, u64> = HashMap::new();
-    for line in pcs_tsv.lines() {
-        let mut it = line.split('\t');
-        let Some(pc_str) = it.next() else { continue };
-        let hits = it
-            .next()
-            .and_then(|s| s.trim().parse::<u64>().ok())
-            .unwrap_or(1);
-        let hex = pc_str.trim().trim_start_matches("0x");
-        if let Ok(pc) = u64::from_str_radix(hex, 16) {
-            *counts.entry(pc / ps).or_insert(0) += hits;
-        }
-    }
-    let mut ranked: Vec<(u64, u64)> = counts.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    HotPagePlan {
-        page_size: ps,
-        pages: ranked.into_iter().map(|(p, _)| p).collect(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1074,21 +1016,6 @@ mod tests {
         assert_eq!(branch_target(0x3600_0060, 0x20), Some(0x2C)); // tbz w0, #0, +12
         assert_eq!(branch_target(0x35FF_FFA9, 0x0C), Some(0)); // cbnz w9, -12
         assert_eq!(branch_target(0x97FF_FFFF, 8), Some(4)); // bl -4
-    }
-
-    #[test]
-    fn detects_zstd_exports_and_ranks_hot_pages() {
-        let syms = [
-            ("main", 0x1000u64),
-            ("ZSTD_decompress", 0x42000),
-            ("ZSTD_decompressDCtx", 0x43000),
-        ];
-        let found = detect_zstd_exports(&syms);
-        assert_eq!(found.len(), 2);
-        assert_eq!(found[0].symbol, "ZSTD_decompress");
-
-        let plan = build_hot_page_plan("0x4004\t10\n0x4010\t5\n0x8000\t30\n", 16384);
-        assert_eq!(plan.pages, vec![2, 1]);
     }
 
     #[test]

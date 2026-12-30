@@ -1,8 +1,7 @@
-//! The stack-free rewrite of a conditional select with an x18 source (engine patch 0409, upstream nxnative 0b5fd602; `src/select.rs`) against the real Python: synthetic modules
-//! (`tools/selecttest.py`: random CSEL / CSINC / CSINV / CSNEG with x18 as Rn, Rm, both, neither or Rd, wzr / xzr, every condition, followed by the instructions the liveness proof
-//! reads: writes and reads of x9..x17, branches both ways, calls, `ret`, a search longer than its budget) rewritten by `ibuilder-rewrite` and compared with the SHA-256 of every file
-//! the engine's `patch_nso.py` with 0409 wrote for them and of what it printed. Each module here took the new path at least once; the corpus the tool ran (300 modules, 810 new-path
-//! sites, 709 selects that kept the old path for want of a proof, 3,000 other x18 conditional selects) is in docs/crates/REWRITE-RUST.md. No game code is in the fixtures.
+//! The stack-free rewrite of a conditional select with an x18 source (engine patch 0409; `src/select.rs`) against the real Python: synthetic modules
+//! (`tools/selecttest.py`: random CSEL / CSINC / CSINV / CSNEG with x18 in every position, every condition, followed by the instructions the liveness proof
+//! reads) rewritten and compared with the SHA-256 of every file the engine's `patch_nso.py` wrote for them and of what it printed. Each module here takes the
+//! new path at least once; the larger corpus is in docs/crates/REWRITE-RUST.md.
 
 use ibuilder_rewrite::{Options, rewrite};
 use ibuilder_testkit::sha256_hex;

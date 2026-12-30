@@ -3,7 +3,7 @@
 //!
 //! The decision is the part of `shader_sources` that `main` alone answers:
 //! * **vulkan**: `main` imports a `vk*` function other than `vkGetInstanceProcAddr`, or imports only that loader with no `eglCreateWindowSurface` and the RomFS
-//!   holds SPIR-V; and `main` does not import `nvnBootstrapLoader`;
+//!   holds SPIR-V (bare, or in a container [`vk::has_modules`] opens); and `main` does not import `nvnBootstrapLoader`;
 //! * **gl**: not vulkan, `main` imports `eglCreateWindowSurface` and not `nvnBootstrapLoader`.
 //!
 //! Not decided here (the Python needs inputs the phone's chain does not gather): Vulkan looked up through `nn::ro` (`vk_named`), the NROs' imports (Portal: an NVN
@@ -14,8 +14,6 @@ use crate::walk::{self, Root};
 use crate::{Api, Fatal, Layer, LayerTools, gl, vk};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-
-const SPIRV_MAGIC: [u8; 4] = 0x07230203u32.to_le_bytes();
 
 /// The undefined dynamic symbols of an NSO (`nso_syms.dynsyms(...)` with `defined` false)
 pub fn imports(main: &Path) -> Result<BTreeSet<String>, Fatal> {
@@ -29,18 +27,6 @@ pub fn imports(main: &Path) -> Result<BTreeSet<String>, Fatal> {
         .filter(|s| !s.defined)
         .map(|s| s.name)
         .collect())
-}
-
-/// Whether any file of the root starts with the SPIR-V magic
-pub fn has_spirv(root: &Path) -> Result<bool, Fatal> {
-    for d in walk::walk(root)? {
-        for f in &d.files {
-            if f.len() >= 4 && f.head(4).map(|h| h == SPIRV_MAGIC).unwrap_or(false) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
 
 /// `shader_sources(...)['graphics']` for what `main` imports (see the module docs): `None` is nvn
@@ -112,13 +98,13 @@ pub fn build_for_game_as(
         Some(api) => api,
         None => {
             let imp = imports(main)?;
-            let mut spirv = matches!(walk::root(romfs)?, Root::Tree(_)) && has_spirv(romfs)?;
-            if !spirv
-                && let Some(cap) = vk_capture
-                && cap.is_dir()
-            {
-                spirv = has_spirv(cap)?;
-            }
+            // the RomFS is searched only when the answer turns on it (the loader alone): the containers are opened for it
+            let spirv = graphics(&imp, false) != graphics(&imp, true)
+                && ((matches!(walk::root(romfs)?, Root::Tree(_)) && vk::has_modules(romfs)?)
+                    || match vk_capture {
+                        Some(cap) if cap.is_dir() => vk::has_modules(cap)?,
+                        _ => false,
+                    });
             let Some(api) = graphics(&imp, spirv) else {
                 return Ok(None);
             };
@@ -213,6 +199,8 @@ mod tests {
         assert!(build(Some(&cap)).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    const SPIRV_MAGIC: [u8; 4] = 0x07230203u32.to_le_bytes();
 
     fn set(names: &[&str]) -> BTreeSet<String> {
         names.iter().map(|s| s.to_string()).collect()

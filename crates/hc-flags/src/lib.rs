@@ -162,14 +162,6 @@ pub fn verdict(bit: u32) -> Verdict {
     }
 }
 
-/// The reason a flag is closed, if it is.
-pub fn discarded_reason(bit: u32) -> Option<&'static str> {
-    DISCARDED
-        .iter()
-        .find(|(b, _, _)| *b == bit)
-        .map(|(_, _, why)| *why)
-}
-
 /// The flag word of one game.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct Flags(pub u32);
@@ -223,11 +215,6 @@ impl Flags {
             }
         }
         out
-    }
-
-    /// Whether this single flag drives at least one engine switch (the Build screen's "wired" test).
-    pub fn has_engine_env(self) -> bool {
-        !self.engine_env().is_empty()
     }
 
     /// A flag whose cost is only paid when the user asks for it, in the order the UI lists them.
@@ -422,7 +409,6 @@ mod tests {
                 Flags::new(*bit).engine_env().is_empty(),
                 "{name} is closed, so it must set no engine switch"
             );
-            assert_eq!(discarded_reason(*bit), Some(*why));
         }
     }
 

@@ -77,6 +77,11 @@ enum CompanionChoiceLogic {
         version(in: e.name) ?? (e.display.isEmpty ? nil : version(in: e.display))
     }
 
+    /// `names` and, for each file the app converted (« U [blocs].nsz »), the name its source still gives it (« U.nsz »).
+    static func withOriginalNames(_ names: [String]) -> Set<String> {
+        Set(names + names.filter { $0.hasSuffix(" [blocs].nsz") }.map { $0.dropLast(" [blocs].nsz".count) + ".nsz" })
+    }
+
     /// The updates and DLCs of `baseTitleId` among `candidates` that can be offered: not in games/ (`localNames`, compared without case), not
     /// downloading nor queued (`busyIds`).  `sourceId`: only that source's files (a base game's download takes its companions from its own
     /// source); nil: every source, the first one listed keeping a file name found on several.
@@ -322,6 +327,12 @@ enum CompanionChoiceLogic {
 /// game are labeled so the user can tell them apart, and which remote copy backs a built game whose local file was removed.
 /// Pure: compiled and tested in `scripts/gate-swift-tests.sh`.
 enum RemoteBaseShelfLogic {
+    /// The files of the sources, those of the sources whose last listing failed behind the others: the Library keeps one card a file name, the first,
+    /// and a source that does not answer cannot give the file another one has too.
+    static func failingLast<File>(_ files: [File], failing: Set<String>, sourceId: (File) -> String) -> [File] {
+        files.filter { !failing.contains(sourceId($0)) } + files.filter { failing.contains(sourceId($0)) }
+    }
+
     struct RemoteBase: Equatable {
         let id: String
         let name: String
@@ -355,11 +366,8 @@ enum RemoteBaseShelfLogic {
         localNames: Set<String>,
         localGames: [LocalGame]
     ) -> Set<String> {
-        let localNamesLower = Set(localNames.map { $0.lowercased() })
-        let builtSourceNamesLower = Set(
-            localGames.compactMap { $0.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
-                .filter { !$0.isEmpty }
-        )
+        let builtSourceNames = localGames.compactMap { $0.sourceName?.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let hereLower = Set(CompanionChoiceLogic.withOriginalNames(localNames + builtSourceNames).map { $0.lowercased() })
         let localTids = Set(localGames.map { $0.titleId.uppercased() }.filter { !$0.isEmpty })
         var localDottedVersionsByTid: [String: Set<String>] = [:]
         for g in localGames {
@@ -386,7 +394,7 @@ enum RemoteBaseShelfLogic {
                 continue
             }
             let lowerName = r.name.lowercased()
-            if localNamesLower.contains(lowerName) || builtSourceNamesLower.contains(lowerName) { continue }
+            if hereLower.contains(lowerName) { continue }
             if !seenRemoteNames.insert(lowerName).inserted { continue }
 
             if let t = r.titleId?.uppercased(), !t.isEmpty, localTids.contains(t) {
@@ -425,7 +433,7 @@ enum RemoteBaseShelfLogic {
     static func preferredFallback(candidates: [RemoteBase], builtSourceName: String?) -> String? {
         guard !candidates.isEmpty else { return nil }
         if let src = builtSourceName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !src.isEmpty,
-           let exact = candidates.first(where: { $0.name.lowercased() == src }) {
+           case let names = CompanionChoiceLogic.withOriginalNames([src]), let exact = candidates.first(where: { names.contains($0.name.lowercased()) }) {
             return exact.id
         }
         return candidates.min { a, b in
@@ -445,5 +453,24 @@ enum RemoteBaseShelfLogic {
                 return a.name.localizedStandardCompare(b.name) == .orderedAscending
             }
         }?.id
+    }
+}
+
+/// What « Retirer cette source » says before it does it (pure: in the logic tests).
+enum SourceRemovalLogic {
+    /// `lost`: the size already received of the downloads under way or paused from this source, which the removal erases (nil: none).
+    /// `sending`: a file is being sent to it.
+    static func message(name: String, sftp: Bool, lost: String?, sending: Bool) -> String {
+        var parts: [String] = []
+        if let lost {
+            parts.append(String(localized: "\(name) n'apparaît plus dans la bibliothèque. Rien n'est supprimé là-bas."))
+            parts.append(String(localized: "Les téléchargements commencés depuis cette source sont abandonnés, et ce qui était déjà reçu (\(lost)) est effacé."))
+            if sftp { parts.append(String(localized: "Le mot de passe ou la clé est effacé du Trousseau.")) }
+        } else {
+            parts.append(sftp ? String(localized: "\(name) n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici. Le mot de passe ou la clé est effacé du Trousseau.")
+                              : String(localized: "\(name) n'apparaît plus dans la bibliothèque. Rien n'est supprimé, ni là-bas ni ici."))
+        }
+        if sending { parts.append(String(localized: "Les envois en cours vers cette source sont arrêtés.")) }
+        return parts.joined(separator: " ")
     }
 }

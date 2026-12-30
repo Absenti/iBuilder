@@ -886,9 +886,22 @@ fn a_symlink_in_the_app_is_kept_as_a_symlink() {
     assert_eq!(z.read(&format!("{APP}link.plist")), b"HyperBuild.plist");
 }
 
-/// The ZIP64 records with a low limit (a real 4 GiB archive is the ignored test below, and the real game's 4.6 GB IPA in the docs): sizes, offsets and
-/// the end records are written in their ZIP64 form for entries and an archive of a few hundred bytes, then read by this crate's reader and by the
-/// tools an installer uses (`unzip -t`, `bsdtar` = libarchive = what LiveContainer unpacks with, Python's `zipfile`) when they exist.
+/// A link in the shader library is left out: the archive would hold the file it points at under the link's own size.
+#[test]
+fn a_symlink_in_the_shader_library_stays_behind() {
+    let f = fixture("pack-symlink", "sparse");
+    let plain = plan(&request(&f, Romfs::Reference)).unwrap().sizes;
+    std::os::unix::fs::symlink("b-6c53446391cc.img", f.pack.join("link.img")).unwrap();
+    let r = request(&f, Romfs::Reference);
+    assert_eq!(plan(&r).unwrap().sizes.shaders, plain.shaders);
+    let rep = run(&r, &Signing::Adhoc).unwrap();
+    let z = Zip::open(&rep.ipa);
+    assert!(
+        z.entries.keys().any(|k| k.ends_with("/b-6c53446391cc.img"))
+            && !z.entries.keys().any(|k| k.ends_with("/link.img"))
+    );
+}
+
 /// iBuilderNX as a LiveContainer guest: what LiveContainer wrote into the app must not follow the game, whose IPA would then reuse iBuilderNX's data folder.
 #[test]
 fn live_container_files_stay_behind() {
@@ -917,6 +930,8 @@ fn live_container_files_stay_behind() {
     assert!(z.entries.contains_key(&format!("{APP}PkgInfo")));
 }
 
+/// The ZIP64 form of sizes, offsets and end records on an archive of a few hundred bytes, read by this crate's reader and by the tools an
+/// installer uses (`unzip -t`, `bsdtar` = libarchive = what LiveContainer unpacks with, Python's `zipfile`) when they exist.
 #[test]
 fn zip64_records_with_a_low_limit_are_read_by_the_real_tools() {
     use ibuilder_export::zip::{Content, ZipWriter};
@@ -1183,6 +1198,7 @@ fn the_shaders_learned_in_play_travel() {
     ] {
         write(g.join(n), "x");
     }
+    write(g.parent().unwrap().join("name.auto"), "Titre\nTitle\n");
     let (_, names) = carried(&f, false);
     let has = |n: &str| names.contains(&format!("documents/games/{TID}/learned_shaders/{n}"));
     assert!(
@@ -1191,6 +1207,7 @@ fn the_shaders_learned_in_play_travel() {
             && has("raw/k.ctl")
             && has("raw/k.code")
     );
+    assert!(!names.iter().any(|n| n.ends_with("/name.auto")));
     assert!(
         !has("translating.txt") && !has("translator_first.txt") && !has("work/pkg/vs_live.bin")
     );
@@ -1271,6 +1288,25 @@ fn a_collection_carries_its_first_programs_tag() {
     let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(rows, ["0\tDM_EMBED_TAG=p0"]);
     assert!(!names.iter().any(|n| n.contains("flat_multi")));
+}
+
+/// A collection's one library travels with the layer libraries of its programs in it; what stage 2 and stage 1 left for the other programs (they do not start in the
+/// exported app) stays.
+#[test]
+fn a_collection_s_layer_libraries_travel_with_the_pack_and_the_programs_folders_stay() {
+    let f = fixture("collection-layers", "sparse");
+    write(f.pack.join("vk/vk_shaders.tsv"), "# t\n");
+    write(f.pack.join("vk/msl/0123456789abcdef.metal"), "x");
+    write(f.docs.join("extract/program/1/romfs-defaults/a.ini"), "x");
+    write(f.docs.join("extract/program/1/html/html0/a.html"), "x");
+    let (_, names) = carried(&f, false);
+    for want in [
+        "pack/vk/vk_shaders.tsv",
+        "pack/vk/msl/0123456789abcdef.metal",
+    ] {
+        assert!(names.iter().any(|n| n == want), "{want}: {names:?}");
+    }
+    assert!(!names.iter().any(|n| n.starts_with("extract/program/")));
 }
 
 /// C2-C-3.4 and C2-C-2.13: the offline pages and the game files the build changed travel; the latter from their old place too.

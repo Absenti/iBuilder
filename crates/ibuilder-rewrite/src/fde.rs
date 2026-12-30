@@ -2,7 +2,6 @@
 //! (`nso_code.py`), the module's defined dynamic symbols (`nso_syms.defined`) and its relative relocations
 //! (`loader_census.got_values`). All of them read the module image only.
 
-use ibuilder_a64::bits::rd32;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 
@@ -375,25 +374,45 @@ pub fn data_blocks(img: &[u8], text_end: i64) -> Result<Vec<(i64, i64)>, String>
         gaps.push((last, text_end));
     }
     let mut out = if nro { vec![(8, 0x80)] } else { vec![] };
-    for (s, e) in gaps {
-        let (s, e) = ((s + 3) & !3, e & !3);
-        if e - s < DATA_MIN {
-            continue;
-        }
-        // tens of MiB in a module whose functions have no FDEs: the words are counted on every core
-        let undecodable = (0..((e - s) / 4) as usize)
-            .into_par_iter()
-            .with_min_len(1024)
-            .filter(|&i| {
-                let a = s + 4 * i as i64;
-                !ibuilder_a64::cs::decodes(rd32(img, a as usize), a)
-            })
-            .count() as i64;
-        if undecodable * 4 > (e - s) / 4 {
+    let gaps: Vec<(i64, i64)> = gaps
+        .into_iter()
+        .map(|(s, e)| ((s + 3) & !3, e & !3))
+        .filter(|(s, e)| e - s >= DATA_MIN)
+        .collect();
+    for (&(s, e), undecodable) in gaps.iter().zip(undecodable_words(img, &gaps)) {
+        if undecodable as i64 * 4 > (e - s) / 4 {
             out.push((s, e));
         }
     }
     Ok(out)
+}
+
+/// How many words of each of the `gaps` (word-aligned, inside `img`) do not decode as instructions.  In a module whose functions have no FDEs they are tens of MiB, and Capstone, which answers
+/// by preparing the instruction's text, was most of the rewrite of some games.  Code repeats itself (3 million different words among the 30 million of one game's `main`): each different word is
+/// asked once, whatever its place, since Capstone's AArch64 decoder never reads the address it is given (`ibuilder_a64`'s `decodes_ignores_the_address`).
+fn undecodable_words(img: &[u8], gaps: &[(i64, i64)]) -> Vec<usize> {
+    let words = |&(s, e): &(i64, i64)| img[s as usize..e as usize].as_chunks::<4>().0;
+    let mut bad: Vec<u32> = Vec::with_capacity(gaps.iter().map(|g| words(g).len()).sum());
+    for g in gaps {
+        bad.extend(words(g).iter().map(|w| u32::from_le_bytes(*w)));
+    }
+    bad.par_sort_unstable();
+    bad.dedup();
+    // sorted still: a parallel filter keeps the order
+    let bad: Vec<u32> = bad
+        .into_par_iter()
+        .with_min_len(1024)
+        .filter(|&w| !ibuilder_a64::cs::decodes(w, 0))
+        .collect();
+    gaps.iter()
+        .map(|g| {
+            words(g)
+                .par_iter()
+                .with_min_len(1024)
+                .filter(|w| bad.binary_search(&u32::from_le_bytes(**w)).is_ok())
+                .count()
+        })
+        .collect()
 }
 
 /// The dynamic table tags of the module (`DT_*` -> value), first occurrence wins; `Err` when not readable
@@ -622,4 +641,49 @@ pub fn out_store(img: &[u8], start: i64, size: i64) -> Result<(i64, u32), String
         .parse()
         .map_err(|_| format!("the store at {:#x} has no register number", st[0].address))?;
     Ok((st[0].address, reg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The count of a gap is that of a word-by-word reading at the words' own addresses, over code, data, words that stand in several gaps, and what no gap holds.
+    #[test]
+    fn a_gap_counts_the_words_capstone_refuses_whatever_repeats() {
+        let mut x: u32 = 0x1234_5678;
+        let mut img = Vec::new();
+        for i in 0..40_000u32 {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            let w = match i % 5 {
+                0 => 0xD503_201F,                    // nop
+                1 => 0x0000_0000, // udf: a word Capstone knows or not, the same everywhere
+                2 => 0xFFFF_FFFF, // never an instruction
+                3 => 0x1400_0000 | (x & 0x3FF_FFFF), // b: its text names the address
+                _ => x,
+            };
+            img.extend_from_slice(&w.to_le_bytes());
+        }
+        let gaps = [
+            (0x10, 0x4010),
+            (0x5000, 0x5004),
+            (0x6000, 0x27000),
+            (0x27000, 0x27100),
+        ];
+        let naive: Vec<usize> = gaps
+            .iter()
+            .map(|&(s, e)| {
+                (s..e)
+                    .step_by(4)
+                    .filter(|&a| {
+                        !ibuilder_a64::cs::decodes(ibuilder_a64::bits::rd32(&img, a as usize), a)
+                    })
+                    .count()
+            })
+            .collect();
+        assert!(naive[0] > 0x1000 / 5 && naive[2] > 0x8000 / 5);
+        assert_eq!(undecodable_words(&img, &gaps), naive);
+        assert_eq!(undecodable_words(&img, &[]), Vec::<usize>::new());
+    }
 }

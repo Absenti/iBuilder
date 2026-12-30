@@ -158,19 +158,32 @@ enum SessionHistory {
 
     // MARK: Battery
 
+    /// Minimum cumulative percentage lost per frame-cap group before `batteryByFps` shows a drain rate (iOS steps by 5 %).
+    static let minBatteryLossPct = 10.0
+
     /// Percent per hour lost, from a session long enough, on battery all along, that lost at least one step; nil otherwise.
     static func batteryPerHour(_ s: SessionSummary) -> Double? {
         guard !s.charging, s.paused != true, s.durationSec >= minBatterySec, let a = s.batteryStart, let b = s.batteryEnd, a > b else { return nil }
         return (a - b) * 100 / (Double(s.durationSec) / 3600)
     }
 
-    /// The measured drain by frame cap (`fps` row; « auto » when the game decides), each with its number of sessions.
+    /// Measured drain by frame cap (`fps` row; « auto » when the game decides): total percent lost (including 0 %-loss sessions)
+    /// over total hours, shown only once the group lost at least `minBatteryLossPct`.
     static func batteryByFps(_ list: [SessionSummary]) -> [(fps: String, perHour: Double, sessions: Int)] {
-        var acc: [String: [Double]] = [:]
-        for s in list { if let d = batteryPerHour(s) { acc[s.fpsEffective ?? s.settings["fps"] ?? "auto", default: []].append(d) } }
-        return acc.keys.sorted().map { k in
-            let v = acc[k]!
-            return (k, v.reduce(0, +) / Double(v.count), v.count)
+        var acc: [String: (lostPct: Double, durationSec: Int, sessions: Int)] = [:]
+        for s in list {
+            guard !s.charging, s.paused != true, s.durationSec >= minBatterySec,
+                  let a = s.batteryStart, let b = s.batteryEnd, a >= b else { continue }
+            let key = s.fpsEffective ?? s.settings["fps"] ?? "auto"
+            var entry = acc[key] ?? (0, 0, 0)
+            entry.lostPct += (a - b) * 100
+            entry.durationSec += s.durationSec
+            entry.sessions += 1
+            acc[key] = entry
+        }
+        return acc.keys.sorted().compactMap { k in
+            guard let v = acc[k], v.durationSec > 0, v.lostPct + 1e-6 >= minBatteryLossPct else { return nil }
+            return (k, v.lostPct / (Double(v.durationSec) / 3600), v.sessions)
         }
     }
 
@@ -189,7 +202,6 @@ enum SessionHistory {
         let changes: [Change]
         var fpsDelta: Double { after.avgFps - before.avgFps }
         var gpuDelta: Double? { (after.avgGpuMs != nil && before.avgGpuMs != nil) ? after.avgGpuMs! - before.avgGpuMs! : nil }
-        var thermalDelta: Int { after.peakThermalRaw - before.peakThermalRaw }
         var batteryDelta: Double? {
             guard let a = SessionHistory.batteryPerHour(after), let b = SessionHistory.batteryPerHour(before) else { return nil }
             return a - b

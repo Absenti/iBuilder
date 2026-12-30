@@ -1,18 +1,13 @@
-//! Un journal de décisions borné : « pourquoi cette partie, ce moteur, cet arrêt ? ».
+//! Un journal de décisions borné: « pourquoi cette partie, ce moteur, cet arrêt ? ». Une ligne par
+//! décision, en TSV (`<unix>\t<kind>\t<clé>=<valeur>\t…`), dans `Documents/gameapp.decisions.tsv`.
 //!
-//! Une ligne par décision, en TSV : `<unix>\t<kind>\t<clé>=<valeur>\t…`, dans
-//! `Documents/gameapp.decisions.tsv` — à côté des journaux que l'app montre déjà.
+//! Borné par construction: [`MAX_BYTES`] par fichier et **une seule** rotation (`<nom>.1`), donc au
+//! plus 512 Kio; [`MAX_FIELDS`] champs par ligne, [`MAX_FIELD_CHARS`] caractères par valeur, coupés
+//! sur une frontière de caractère.
 //!
-//! Borné par construction, parce qu'il vit sur un iPhone et que rien ne garantit qu'on reviendra le
-//! lire : [`MAX_BYTES`] par fichier et **une seule** rotation (`<nom>.1`), donc au plus 512 Kio sur
-//! le disque quel que soit le nombre de lancements. Une ligne est bornée aussi : [`MAX_FIELDS`]
-//! champs, [`MAX_FIELD_CHARS`] caractères par valeur, coupés sur une frontière de caractère (jamais
-//! au milieu d'un `é`, jamais un octet nu).
-//!
-//! C'est un journal de diagnostic, pas une donnée : `record` ne fait pas de `fsync` (une dernière
-//! ligne perdue dans un plantage est acceptable) et **ne doit jamais faire échouer l'appelant** — un
-//! disque plein ou un dossier en lecture seule ne peut pas empêcher un lancement. Les appelants
-//! ignorent donc le `Result` ; il existe pour les tests.
+//! C'est un diagnostic: `record` ne fait pas de `fsync` et **ne doit jamais faire échouer
+//! l'appelant** (un disque plein ne peut pas empêcher un lancement). Les appelants ignorent donc le
+//! `Result`; il existe pour les tests.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -98,21 +93,6 @@ pub fn path_in(docs: &Path) -> PathBuf {
 /// La génération précédente, `Documents/gameapp.decisions.tsv.1`.
 pub fn backup_in(docs: &Path) -> PathBuf {
     docs.join(format!("{FILE_NAME}.1"))
-}
-
-static CONTEXT: std::sync::Mutex<Option<(String, String)>> = std::sync::Mutex::new(None);
-
-/// La version de l'app et le modèle de l'appareil (« 1.0 (12) », « iPhone17,1 »), donnés une fois par l'app au lancement : les lignes
-/// qui en ont besoin (`launch`) les portent, pour qu'un journal partagé dise d'où il vient.
-pub fn set_context(app: &str, device: &str) {
-    if let Ok(mut c) = CONTEXT.lock() {
-        *c = Some((app.to_string(), device.to_string()));
-    }
-}
-
-/// Ce que [`set_context`] a reçu ; `None` avant (le CLI, les tests).
-pub fn context() -> Option<(String, String)> {
-    CONTEXT.lock().ok().and_then(|c| c.clone())
 }
 
 /// Ajoute une décision. Tourne le fichier quand il est plein, puis écrit.

@@ -133,3 +133,33 @@ fn fixed_function_and_empty_inputs() {
     assert_eq!(e.0, format!("[RED] no GLSL shaders in {}", empty.display()));
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn desktop_420pack_brace_initializer() {
+    let Some(tools) = tools_or_skip() else {
+        return;
+    };
+    // NVIDIA accepts C-style `{ ... }` aggregate initializers before GLSL 4.20 without an explicit extension directive (River City Girls Zero's modelview.fs).
+    let frag = b"#version 410\nstruct Material { vec3 diffuse; float reflectivity; };\nuniform Material material = {vec3(0.75f, 0.25f, 0.0f), 32};\nout vec4 fragColor;\nvoid main() { fragColor = vec4(material.diffuse, material.reflectivity); }\n";
+    let work = std::env::temp_dir().join(format!("glvk-420pack-oracle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+    let res = ibuilder_glvk::gl::translate(frag, "frag", "0000000000000012", &work, &tools)
+        .unwrap()
+        .expect("desktop 410 brace initializer should translate");
+    let _ = std::fs::remove_dir_all(&work);
+    assert!(
+        res.fields
+            .iter()
+            .any(|f| f == "u:material.diffuse=0:vec3:0:0"),
+        "{:?}",
+        res.fields
+    );
+    assert!(
+        res.fields
+            .iter()
+            .any(|f| f == "u:material.reflectivity=12:float:0:0"),
+        "{:?}",
+        res.fields
+    );
+}

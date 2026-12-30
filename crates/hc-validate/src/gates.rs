@@ -87,19 +87,13 @@ impl Default for Thresholds {
     }
 }
 
-/// Les chiffres que le crate **ne peut pas** mesurer lui-même.
+/// Les chiffres que le crate **ne peut pas** mesurer lui-même: les compteurs du moteur. `P1` les
+/// exige non ambigus: la passe `.memoryless` doit avoir tourné dans B, avoir économisé des octets,
+/// et ne pas avoir tourné dans A1.
 ///
-/// Ils viennent des compteurs du moteur. `P1` les exige non ambigus : la passe `.memoryless` doit
-/// avoir tourné dans B au moins une fois, avoir économisé des octets, et ne pas avoir tourné dans
-/// A1 (sinon A1 n'est pas la référence `.private`).
-///
-/// Depuis `engine-patches/0547`, le journal sépare aussi les plans : `memless_depth_passes` (les
-/// attachements de profondeur qui ont tourné memoryless dans la frame), `memless_stencil_passes`
-/// (stencil) et `depth_scope_passes` (les passes de la frame qui attachaient une cible de profondeur
-/// dans le périmètre de 0543, promue ou non : « la cible a de la profondeur »). Un journal d'avant
-/// 0547 n'en a pas : `None`, et `P1` retombe sur les trois conditions de toujours. Sans cette
-/// séparation, `memless_passes >= 1` pouvait n'être qu'une passe couleur MSAA memoryless : le
-/// protocole n'aurait rien dit de la profondeur.
+/// Depuis `engine-patches/0547`, le journal sépare la profondeur et le stencil des passes couleur
+/// MSAA, sans quoi `memless_passes >= 1` ne dit rien de la profondeur. Un journal d'avant n'en a
+/// pas: `None`, et `P1` retombe sur les trois conditions ci-dessus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Coverage {
     /// `memoryless_passes_in_B` — doit être `>= 1`.
@@ -241,18 +235,6 @@ impl TileScan {
     /// mauvais diagnostic. En dessous de la moitié, c'est bien une zone.
     pub fn localized(&self) -> bool {
         self.windows == 0 || self.failing * 2 < self.windows
-    }
-
-    /// Fenêtres en échec, de la pire à la moins pire (utile à un futur mode `--dump`).
-    pub fn failing_tiles(&self, limit: u32) -> Vec<&Tile> {
-        let mut v: Vec<&Tile> = self.tiles.iter().filter(|t| t.net_bad > limit).collect();
-        v.sort_by(|a, b| {
-            b.net_bad
-                .cmp(&a.net_bad)
-                .then(a.wy.cmp(&b.wy))
-                .then(a.wx.cmp(&b.wx))
-        });
-        v
     }
 }
 

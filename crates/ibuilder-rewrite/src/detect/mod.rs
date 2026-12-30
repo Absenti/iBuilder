@@ -5,6 +5,7 @@
 
 pub mod aspect_ratio;
 pub mod fps_target;
+pub mod game_quality;
 pub mod monolith;
 pub mod monolith_region;
 pub mod re_engine_region;
@@ -16,6 +17,7 @@ pub mod ue_region;
 pub mod ue_ring;
 pub mod unity_bucket;
 pub mod unity_fps;
+pub mod unity_wide;
 
 use ibuilder_a64::bits::rd32;
 

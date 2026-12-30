@@ -3,7 +3,9 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
+
+pub use hc_core::util::now_secs;
 
 pub const MIB: u64 = 1 << 20;
 
@@ -12,14 +14,6 @@ pub fn mib_bytes(v: i64) -> u64 {
     (v.max(0) as u64).saturating_mul(MIB)
 }
 pub const GIB: u64 = 1 << 30;
-
-/// Seconds since the Unix epoch (0 if the clock is before it).
-pub fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
-}
 
 /// `time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(secs))`
 pub fn utc_iso(secs: i64) -> String {
@@ -103,9 +97,8 @@ pub use hc_core::text::head;
 /// The block `rfind_line` reads at a time, from the end of the file.
 pub const TAIL_BLOCK: u64 = 64 << 10;
 
-/// The lines of a text file from the LAST to the first, read backwards in `TAIL_BLOCK`s (review r4 §6.3: logs that grow across launches were read whole to find one line near their end),
-/// until `want` returns something: that, and the byte offset in the file where its line starts. The lines are exactly `read_text(path)?.lines()`'s (each one decoded on its own: a newline is
-/// never part of a damaged UTF-8 sequence, so `from_utf8_lossy` of a line is that line of the whole text's), and each byte is read once: no match costs one read of the file, as before.
+/// The lines of a text file from the LAST to the first, read backwards in `TAIL_BLOCK`s until `want` returns something: that, and the byte offset where its
+/// line starts. The lines are exactly `read_text(path)?.lines()`'s (a newline is never part of a damaged UTF-8 sequence), and each byte is read once at most.
 pub fn rfind_line<T>(
     path: &Path,
     mut want: impl FnMut(&str) -> Option<T>,
@@ -197,10 +190,7 @@ pub fn rmtree(p: &Path) {
 /// Write `data` to a unique temporary file beside `path`, `fsync` it, rename it over `path`, and `fsync` the parent directory
 /// (via [`hc_core::util::write_atomic`]): two writers never share a temp name and a crash never leaves a half-written file.
 pub fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
-    hc_core::util::write_atomic(path, data).map_err(|e| match e {
-        hc_core::Error::Io { source, .. } => source,
-        other => io::Error::other(other.to_string()),
-    })
+    hc_core::util::write_atomic(path, data).map_err(|hc_core::Error::Io { source, .. }| source)
 }
 
 /// [`write_atomic`] without the `fsync`s, for a file that is only a live view (the stage line the UI polls several times a second): a reader still

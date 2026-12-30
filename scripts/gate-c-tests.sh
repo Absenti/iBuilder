@@ -2,14 +2,13 @@
 # gate-c-tests.sh -- verify the C/C++ shim syntax and run app/c/test/run.sh when its C source inputs exist.
 #
 #   scripts/gate-c-tests.sh
-#   ZSTD_SRC=<zstd/lib> SPVC_INC=<spirv-cross-dir> scripts/gate-c-tests.sh
+#   SPVC_INC=<spirv-cross-dir> scripts/gate-c-tests.sh
 #
 # Always checks:
 #   - `clang++ -std=c++17 -Wall -Wextra -fsyntax-only` on `app/c/inapp_shim.cpp` (the non-zsign build path;
 #     needs clang++, says SKIP if clang++ is not installed).
-# Runs `app/c/test/run.sh` (nsz_decompress + spvc_cli host tests) when both `ZSTD_SRC` (zstd `lib/` sources)
-# and `SPVC_INC` (folder containing `spirv_cross_c.h`) are available via env or standard local/CI locations;
-# prints a clear SKIP line for `run.sh` when those external C source trees are absent.
+# Runs `app/c/test/run.sh` (spvc_cli, relaxed_signing and host_profile host tests) when `SPVC_INC` (folder containing
+# `spirv_cross_c.h`) is available via env or standard local/CI locations; prints a clear SKIP line for `run.sh` when it is absent.
 #
 # Exit status: 0 checks passed (or skipped when tools/inputs are absent), 1 compile/test failure, 2 setup.
 set -uo pipefail
@@ -33,19 +32,7 @@ if ! clang++ -std=c++17 -Wall -Wextra -fsyntax-only -I"$ROOT/app/c" "$ROOT/app/c
 fi
 echo "PASS c-tests: app/c/inapp_shim.cpp syntax check OK"
 
-# Locate zstd sources (lib/) and SPIRV-Cross header (spirv_cross_c.h) if not passed via env.
-ZSTD_DIR="${ZSTD_SRC:-}"
-if [ -z "$ZSTD_DIR" ]; then
-  for cand in \
-    "$ROOT/ext/zstd/lib" \
-    "${DEPS_DIR:-$ROOT/target/deps}/zstd/lib"; do
-    if [ -n "$cand" ] && [ -f "$cand/zstd.h" ] && [ -d "$cand/decompress" ]; then
-      ZSTD_DIR="$cand"
-      break
-    fi
-  done
-fi
-
+# Locate SPIRV-Cross's header (spirv_cross_c.h) if not passed via env.
 SPVC_DIR="${SPVC_INC:-}"
 if [ -z "$SPVC_DIR" ]; then
   for cand in \
@@ -60,15 +47,12 @@ if [ -z "$SPVC_DIR" ]; then
   done
 fi
 
-if [ -z "$ZSTD_DIR" ] || [ -z "$SPVC_DIR" ]; then
-  missing=""
-  [ -z "$ZSTD_DIR" ] && missing="ZSTD_SRC"
-  [ -z "$SPVC_DIR" ] && missing="${missing:+$missing and }SPVC_INC"
-  echo "SKIP c-tests (app/c/test/run.sh): $missing not found (set ZSTD_SRC=<zstd/lib> SPVC_INC=<dir with spirv_cross_c.h>)"
+if [ -z "$SPVC_DIR" ]; then
+  echo "SKIP c-tests (app/c/test/run.sh): SPVC_INC not found (set SPVC_INC=<dir with spirv_cross_c.h>)"
   exit 0
 fi
 
-if ! ZSTD_SRC="$ZSTD_DIR" SPVC_INC="$SPVC_DIR" OUT="$WORK/ctest" sh "$ROOT/app/c/test/run.sh" >"$WORK/run.log" 2>&1; then
+if ! SPVC_INC="$SPVC_DIR" OUT="$WORK/ctest" sh "$ROOT/app/c/test/run.sh" >"$WORK/run.log" 2>&1; then
   echo "FAIL c-tests: app/c/test/run.sh failed"
   sed 's/^/  /' "$WORK/run.log" | head -30
   exit 1

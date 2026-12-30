@@ -1,0 +1,314 @@
+OK
+{"info":{"entry":"dm_pvm","entry_z":"dm_pvm_z","locs":[26],"prims":32,"pull":true,"slot":12},"why":null}
+#include <metal_stdlib>
+#include <simd/simd.h>
+
+using namespace metal;
+
+// Vertex pulling for the <key>_bp variant of a vertex shader (dmsh_pull.py): the attribute words Maxwell's vertex fetch gives the shader, read from a per-draw layout block.
+// The host fills dm_vlayout for each draw (nvn_mtl.m): per stream the base address (kept 4-byte aligned: a base's low bits go into its attributes' offsets), stride (0: every vertex
+// reads element 0) and divisor (0: per vertex; else the element is base instance + (instance - base instance) / divisor, Metal's own rule for a step rate with a base instance;
+// the base instance is the draw's [[base_instance]], so indirect draws, whose arguments the CPU never reads, are right too), and per NVN attribute (all 32 of NVN2's, so an input at attribute 16 or above is pulled too) the raw NVN attribute state word
+// (format 8 bits, offset 19, stream 5).
+// Format 0 reads (0, 0, 0, 1.0) as raw float bits. Unknown formats and streams without a buffer read zeros.
+// The result is four 32-bit register words: float formats as float bits (unorm and snorm through the unpack builtins, which round as Metal's vertex fetch does; a plain division
+// under fast math is a unit in the last place off for some values), integer formats zero- or sign-extended, the int-to-float formats converted, missing components 0, 0, 0 and
+// 1 (1.0 for the float formats). The input then takes them with as_type, whatever type the translator gave it. Bit-identical to Metal's fetch for every format it has (t_pull.m).
+// Table byte per NVN vertex format: (components - 1) | size code << 2 (0: 8, 1: 16, 2: 32 bits) | kind << 4; kinds 1 unorm, 2 snorm, 3 uint, 4 sint, 5 float, 6 / 7 unsigned /
+// signed integer read as float, 8 unorm 10:10:10:2, 9 snorm 10:10:10:2, 10 R11G11B10F, 11 BGRA8 unorm. The codes are those nvn_mtl.m vfmt knows (t_pull.m checks every one)
+struct dm_vstream { device const uchar *base; uint stride; uint divisor; };
+struct dm_vlayout { dm_vstream s[16]; uint attr[32]; };
+constant uchar dm_ftab[256] = {
+      0,  16,  32,  48,  64,  84,  20,  36,  52,  68,  88,  56,  72,  17,  33,  49,
+     65,  85,  21,  37,  53,  69,  89,  57,  73,  18,  34,  50,  66,  86,  22,  38,
+     54,  70,  90,  58,  74,  19,  35,  51,  67,  87,  23,  39,  55,  71,  91,  59,
+     75,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 139,   0, 170,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,  96, 112, 100, 116, 104, 120,  97, 113, 101, 117, 105, 121,  98, 114, 102,
+    118, 106, 122,  99, 115, 103, 119, 107, 123, 155,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 179,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
+      0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0
+};
+// R11G11B10F component: 5-bit exponent, mb-bit mantissa, no sign; a NaN comes out as the canonical one, as from Metal's fetch
+static inline uint dm_uf(uint m, uint mb) {
+    uint e = m >> mb, mm = m & ((1u << mb) - 1u);
+    return e == 31u ? (mm ? 0x7fc00000u : 0x7f800000u) : e == 0u ? as_type<uint>(float(mm) * exp2(-14.0f - float(mb))) : (((e + 112u) << 23) | (mm << (23u - mb)));
+}
+// p: the element; al: its address is a multiple of 4 (a whole-word read then stays inside the vertex's stride)
+static inline uint4 dm_decode(device const uchar *p, uint fmt, bool al) {
+    if (fmt == 0x3eu) {   // RGB10A2UI has no native Metal vertex format. Preserve the four unsigned register values.
+        uint v = *(device const uint *)p;
+        return uint4(v & 1023u, (v >> 10) & 1023u, (v >> 20) & 1023u, v >> 30);
+    }
+    uint t = dm_ftab[fmt], kind = t >> 4, n = (t & 3u) + 1u, sz = (t >> 2) & 3u;
+    if (kind == 0u) return uint4(0u);
+    uint4 w = uint4(0u);   // 32-bit components, or the packed bytes / halves: w.x = components 0-3 (8-bit) or 0-1 (16-bit), w.y = 2-3 (16-bit)
+    if (kind >= 8u && kind <= 10u) w.x = *(device const uint *)p;
+    else if (sz == 2u) {
+        if (n == 4u) w = uint4(*(device const packed_uint4 *)p);
+        else if (n == 3u) w.xyz = uint3(*(device const packed_uint3 *)p);
+        else if (n == 2u) w.xy = uint2(*(device const packed_uint2 *)p);
+        else w.x = *(device const uint *)p;
+    } else if (al) {
+        if (sz == 1u && n > 2u) w.xy = uint2(*(device const packed_uint2 *)p); else w.x = *(device const uint *)p;
+    } else if (sz == 1u) {
+        device const ushort *q = (device const ushort *)p;
+        w.x = uint(q[0]) | (n > 1u ? uint(q[1]) << 16 : 0u); if (n > 2u) w.y = uint(q[2]) | (n > 3u ? uint(q[3]) << 16 : 0u);
+    } else {
+        w.x = uint(p[0]) | (n > 1u ? uint(p[1]) << 8 : 0u) | (n > 2u ? uint(p[2]) << 16 : 0u) | (n > 3u ? uint(p[3]) << 24 : 0u);
+    }
+    if (kind >= 8u && kind <= 10u) {
+        uint v = w.x;
+        if (kind == 8u) return as_type<uint4>(unpack_unorm10a2_to_float(v));
+        if (kind == 9u) {
+            int4 s = int4(int(v << 22) >> 22, int(v << 12) >> 22, int(v << 2) >> 22, int(v) >> 30);
+            return as_type<uint4>(max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f));
+        }
+        return uint4(dm_uf(v & 2047u, 6u), dm_uf((v >> 11) & 2047u, 6u), dm_uf(v >> 22, 5u), 0x3f800000u);
+    }
+    uint4 c = sz == 2u ? w : sz == 1u ? uint4(w.x & 0xffffu, w.x >> 16, w.y & 0xffffu, w.y >> 16) : uint4(w.x & 0xffu, (w.x >> 8) & 0xffu, (w.x >> 16) & 0xffu, w.x >> 24);
+    uint sh = 32u - (8u << sz);
+    uint4 r;
+    switch (kind) {
+        case 1u: r = as_type<uint4>(sz == 0u ? unpack_unorm4x8_to_float(w.x) : float4(unpack_unorm2x16_to_float(w.x), unpack_unorm2x16_to_float(w.y))); break;
+        case 2u: r = as_type<uint4>(sz == 0u ? unpack_snorm4x8_to_float(w.x) : float4(unpack_snorm2x16_to_float(w.x), unpack_snorm2x16_to_float(w.y))); break;
+        case 4u: r = as_type<uint4>(as_type<int4>(c << sh) >> sh); break;
+        case 5u: r = sz == 1u ? as_type<uint4>(float4(as_type<half4>(ushort4(c)))) : c; break;
+        case 6u: r = as_type<uint4>(float4(c)); break;
+        case 7u: r = as_type<uint4>(float4(as_type<int4>(c << sh) >> sh)); break;
+        case 11u: r = as_type<uint4>(unpack_unorm4x8_to_float(w.x).zyxw); break;
+        default: r = c; break;   // 3: uint
+    }
+    return select(uint4(0u, 0u, 0u, kind == 3u || kind == 4u ? 1u : 0x3f800000u), r, uint4(0u, 1u, 2u, 3u) < uint4(n));
+}
+// NVN attribute a of this draw, for vertex vid of instance iid ([[vertex_id]] and [[instance_id]], which include the base vertex and base instance; bi: [[base_instance]])
+static inline uint4 dm_fetch(constant dm_vlayout &L, uint a, uint vid, uint iid, uint bi) {
+    uint w = L.attr[a], off = (w >> 8) & 0x7ffffu, st = w >> 27;
+    if ((w & 0xffu) == 0u) return uint4(0u, 0u, 0u, 0x3f800000u);
+    if (st >= 16u || L.s[st].base == nullptr) return uint4(0u);
+    uint stride = L.s[st].stride, div = L.s[st].divisor;
+    uint idx = stride == 0u ? 0u : div != 0u ? (iid - bi) / div + bi : vid;
+    uint rel = idx * stride + off;
+    return dm_decode(L.s[st].base + rel, w & 0xffu, (rel & 3u) == 0u);
+}
+struct dm_wline { device const uchar* ib; float2 vp; float width; uint prim; uint count; int base; uint isz; uint restart; uint ri; uint zclip; uint rect; };   // nvn_wline.inc wl_block
+static inline uint dm_wl_vid(constant dm_wline& L, uint i, thread bool& cut)
+{
+    if (L.isz == 0u) return uint(L.base) + i;
+    uint v = L.isz == 1u ? uint(L.ib[i]) : L.isz == 2u ? uint(((device const ushort*)L.ib)[i]) : ((device const uint*)L.ib)[i];
+    cut = cut || (L.restart != 0u && v == L.ri);
+    return v + uint(L.base);
+}
+static inline uint3 dm_wl_ends(constant dm_wline& L, uint c, thread bool& cut)   // corner c: (its endpoint's vertex ID, the other endpoint's, its side | 2 at the second endpoint)
+{
+    uint s = c / 6u, k = c - 6u * s;
+    uint i0 = L.prim == 1u ? 2u * s : s, i1 = L.prim == 2u && s + 1u == L.count ? 0u : i0 + 1u;
+    uint a = dm_wl_vid(L, i0, cut), b = dm_wl_vid(L, i1, cut);
+    bool at_b = k == 1u || k == 2u || k == 4u;
+    return uint3(at_b ? b : a, at_b ? a : b, (k == 2u || k == 4u || k == 5u ? 1u : 0u) | (at_b ? 2u : 0u));
+}
+static inline float2 dm_wl_cut(float4 p, float4 q, constant dm_wline& L)   // how far each endpoint moves towards the other to enter w >= e (and z >= 0); 2: none of it is in
+{
+    float e = 1e-6f * max(abs(p.w), abs(q.w));
+    float2 t = float2(0.0f);
+    for (uint k = 0u; k < (L.zclip != 0u ? 2u : 1u); k++)
+    {
+        float dp = k != 0u ? p.z : p.w - e, dq = k != 0u ? q.z : q.w - e;
+        if (dp < 0.0f && dq < 0.0f) return float2(2.0f);
+        if (dp < 0.0f) t.x = max(t.x, dp / (dp - dq));
+        if (dq < 0.0f) t.y = max(t.y, dq / (dq - dp));
+    }
+    return t.x + t.y >= 1.0f ? float2(2.0f) : t;
+}
+static inline float4 dm_wl_offset(float4 p, float4 q, constant dm_wline& L, uint side)
+{
+    float2 d = (q.xy / q.w - p.xy / p.w) * L.vp * ((side & 2u) != 0u ? -1.0f : 1.0f);   // from the first endpoint to the second at both ends
+    float s = (side & 1u) != 0u ? 0.5f : -0.5f;
+    float2 o = abs(d.x) >= abs(d.y) ? float2(0.0f, s * L.width) : float2(s * L.width, 0.0f);
+    if (L.rect != 0u) o = all(d == 0.0f) ? float2(0.0f) : normalize(float2(-d.y, d.x)) * (s * L.width);   // multisampled: across the segment (a point draws nothing)
+    p.xy += o / L.vp * p.w;
+    return p;
+}
+
+
+struct spvDescriptorSetBuffer0
+{
+    constant _16* vp_c4 [[id(0)]];
+};
+
+struct main0_out
+{
+    float4 gl_Position;
+    float gl_PointSize;
+    float4 m_30;
+};
+struct dm_pv_vout
+{
+    float4 gl_Position [[position, invariant]];
+    float4 m_30 [[user(locn1)]];
+};
+struct dm_pv_prim
+{
+    bool dm_culled [[primitive_culled]];
+    float4 dm_pv26_0 [[user(locn142)]];
+    float4 dm_pv26_1 [[user(locn143)]];
+    float4 dm_pv26_2 [[user(locn144)]];
+};
+struct dm_pv_draw
+{
+    device const uchar* ib;
+    device const uint* ind;
+    uint itype;
+    uint prim;
+    uint first;
+    uint count;
+    int base_vertex;
+    uint base_instance;
+    uint restart;
+    uint ri;
+};
+
+struct main0_in
+{
+    uint4 m_3;
+};
+
+static inline main0_out dm_vs_main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0, constant dm_vlayout& dm_lay, uint dm_vid, uint dm_iid, uint dm_bi)
+{
+    main0_in in;
+    in.m_3 = as_type<uint4>(dm_fetch(dm_lay, 0u, dm_vid, dm_iid, dm_bi));
+    main0_out out = {};
+    float _100 = in.m_3.x;
+    uint _110 = as_type<uint>(_100);
+    out.gl_Position.x = 0.0;
+    return out;
+}
+
+
+static inline main0_out dm_vs_main0_z(constant spvDescriptorSetBuffer0& spvDescriptorSet0, constant dm_vlayout& dm_lay, uint dm_vid, uint dm_iid, uint dm_bi)
+{
+    main0_in in;
+    in.m_3 = as_type<uint4>(dm_fetch(dm_lay, 0u, dm_vid, dm_iid, dm_bi));
+    main0_out out = {};
+    float _100 = in.m_3.x;
+    uint _110 = as_type<uint>(_100);
+    out.gl_Position.x = 0.0;
+    return out;
+}
+
+
+
+[[mesh]] void dm_pvm(metal::mesh<dm_pv_vout, dm_pv_prim, 96, 32, metal::topology::triangle> dm_m, constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], constant dm_vlayout& dm_lay [[buffer(16)]],
+    constant dm_pv_draw& dm_d [[buffer(12)]],
+    uint dm_t [[thread_index_in_threadgroup]], uint3 dm_tg [[threadgroup_position_in_grid]])
+{
+    threadgroup uint4 dm_s26[96];
+    threadgroup uchar dm_cut[96];
+    uint dm_cnt = dm_d.ind ? dm_d.ind[0] : dm_d.count;
+    uint dm_first = dm_d.ind ? dm_d.ind[2] : dm_d.first;
+    int dm_bv_i = dm_d.ind ? (dm_d.itype != 0u ? int(dm_d.ind[3]) : 0) : dm_d.base_vertex;
+    uint dm_bi = dm_d.ind ? (dm_d.itype != 0u ? dm_d.ind[4] : dm_d.ind[3]) : dm_d.base_instance;
+    uint dm_nprims = dm_d.prim == 4u ? dm_cnt / 3u
+                   : (dm_d.prim == 5u || dm_d.prim == 6u) ? (dm_cnt >= 2u ? dm_cnt - 2u : 0u)
+                   : (dm_cnt / 4u) * 2u;
+    uint dm_p0 = dm_tg.x * 32u;
+    uint dm_np = dm_p0 < dm_nprims ? min(32u, dm_nprims - dm_p0) : 0u;
+    if (dm_t < dm_np * 3u)
+    {
+        uint dm_tri = dm_p0 + dm_t / 3u;
+        uint dm_c = dm_t - (dm_t / 3u) * 3u;
+        uint dm_pos = dm_d.prim == 4u ? (dm_tri * 3u + dm_c)
+                    : dm_d.prim == 5u ? ((dm_tri & 1u) != 0u ? (dm_tri + (dm_c == 0u ? 0u : 3u - dm_c)) : (dm_tri + dm_c))
+                    : dm_d.prim == 6u ? (dm_c == 0u ? 0u : dm_tri + dm_c)
+                    : ((dm_tri >> 1u) * 4u + (dm_c == 0u ? 0u : (dm_tri & 1u) + dm_c));
+        uint dm_i = dm_first + dm_pos;
+        uint dm_raw = dm_d.itype == 0u ? dm_i
+                    : dm_d.itype == 1u ? uint(dm_d.ib[dm_i])
+                    : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i])
+                    : ((device const uint*)dm_d.ib)[dm_i];
+        bool dm_r = dm_d.itype != 0u && dm_d.restart != 0u && dm_raw == dm_d.ri;
+        dm_cut[dm_t] = uchar(dm_r);
+        uint dm_vid = dm_r ? 0u : (dm_raw + uint(dm_bv_i));
+        uint dm_bv = dm_d.itype != 0u ? uint(dm_bv_i) : dm_first;
+        uint dm_iid = dm_bi + dm_tg.y;
+        (void)dm_vid; (void)dm_bv; (void)dm_iid;
+        main0_out dm_o = dm_r ? main0_out{} : dm_vs_main0(spvDescriptorSet0, dm_lay, dm_vid, dm_iid, dm_bi);
+        dm_pv_vout dm_vo{};
+        dm_vo.gl_Position = dm_o.gl_Position;
+        dm_vo.m_30 = dm_o.m_30;
+        dm_m.set_vertex(dm_t, dm_vo);
+        dm_s26[dm_t] = uint4(0u, 0u, 0u, 0x3f800000u);
+    }
+    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (dm_t < dm_np)
+    {
+        uint dm_b = dm_t * 3u;
+        bool dm_c0 = (dm_cut[dm_b] | dm_cut[dm_b + 1u] | dm_cut[dm_b + 2u]) != 0u;
+        dm_m.set_index(dm_b, dm_b);
+        dm_m.set_index(dm_b + 1u, dm_b + 1u);
+        dm_m.set_index(dm_b + 2u, dm_b + 2u);
+        dm_m.set_primitive(dm_t, dm_pv_prim{dm_c0, as_type<float4>(dm_s26[dm_b]), as_type<float4>(dm_s26[dm_b + 1u]), as_type<float4>(dm_s26[dm_b + 2u])});
+    }
+}
+
+[[mesh]] void dm_pvm_z(metal::mesh<dm_pv_vout, dm_pv_prim, 96, 32, metal::topology::triangle> dm_m, constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], constant dm_vlayout& dm_lay [[buffer(16)]],
+    constant dm_pv_draw& dm_d [[buffer(12)]],
+    uint dm_t [[thread_index_in_threadgroup]], uint3 dm_tg [[threadgroup_position_in_grid]])
+{
+    threadgroup uint4 dm_s26[96];
+    threadgroup uchar dm_cut[96];
+    uint dm_cnt = dm_d.ind ? dm_d.ind[0] : dm_d.count;
+    uint dm_first = dm_d.ind ? dm_d.ind[2] : dm_d.first;
+    int dm_bv_i = dm_d.ind ? (dm_d.itype != 0u ? int(dm_d.ind[3]) : 0) : dm_d.base_vertex;
+    uint dm_bi = dm_d.ind ? (dm_d.itype != 0u ? dm_d.ind[4] : dm_d.ind[3]) : dm_d.base_instance;
+    uint dm_nprims = dm_d.prim == 4u ? dm_cnt / 3u
+                   : (dm_d.prim == 5u || dm_d.prim == 6u) ? (dm_cnt >= 2u ? dm_cnt - 2u : 0u)
+                   : (dm_cnt / 4u) * 2u;
+    uint dm_p0 = dm_tg.x * 32u;
+    uint dm_np = dm_p0 < dm_nprims ? min(32u, dm_nprims - dm_p0) : 0u;
+    if (dm_t < dm_np * 3u)
+    {
+        uint dm_tri = dm_p0 + dm_t / 3u;
+        uint dm_c = dm_t - (dm_t / 3u) * 3u;
+        uint dm_pos = dm_d.prim == 4u ? (dm_tri * 3u + dm_c)
+                    : dm_d.prim == 5u ? ((dm_tri & 1u) != 0u ? (dm_tri + (dm_c == 0u ? 0u : 3u - dm_c)) : (dm_tri + dm_c))
+                    : dm_d.prim == 6u ? (dm_c == 0u ? 0u : dm_tri + dm_c)
+                    : ((dm_tri >> 1u) * 4u + (dm_c == 0u ? 0u : (dm_tri & 1u) + dm_c));
+        uint dm_i = dm_first + dm_pos;
+        uint dm_raw = dm_d.itype == 0u ? dm_i
+                    : dm_d.itype == 1u ? uint(dm_d.ib[dm_i])
+                    : dm_d.itype == 2u ? uint(((device const ushort*)dm_d.ib)[dm_i])
+                    : ((device const uint*)dm_d.ib)[dm_i];
+        bool dm_r = dm_d.itype != 0u && dm_d.restart != 0u && dm_raw == dm_d.ri;
+        dm_cut[dm_t] = uchar(dm_r);
+        uint dm_vid = dm_r ? 0u : (dm_raw + uint(dm_bv_i));
+        uint dm_bv = dm_d.itype != 0u ? uint(dm_bv_i) : dm_first;
+        uint dm_iid = dm_bi + dm_tg.y;
+        (void)dm_vid; (void)dm_bv; (void)dm_iid;
+        main0_out dm_o = dm_r ? main0_out{} : dm_vs_main0_z(spvDescriptorSet0, dm_lay, dm_vid, dm_iid, dm_bi);
+        dm_pv_vout dm_vo{};
+        dm_vo.gl_Position = dm_o.gl_Position;
+        dm_vo.m_30 = dm_o.m_30;
+        dm_m.set_vertex(dm_t, dm_vo);
+        dm_s26[dm_t] = uint4(0u, 0u, 0u, 0x3f800000u);
+    }
+    if (dm_t == 0u) dm_m.set_primitive_count(dm_np);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (dm_t < dm_np)
+    {
+        uint dm_b = dm_t * 3u;
+        bool dm_c0 = (dm_cut[dm_b] | dm_cut[dm_b + 1u] | dm_cut[dm_b + 2u]) != 0u;
+        dm_m.set_index(dm_b, dm_b);
+        dm_m.set_index(dm_b + 1u, dm_b + 1u);
+        dm_m.set_index(dm_b + 2u, dm_b + 2u);
+        dm_m.set_primitive(dm_t, dm_pv_prim{dm_c0, as_type<float4>(dm_s26[dm_b]), as_type<float4>(dm_s26[dm_b + 1u]), as_type<float4>(dm_s26[dm_b + 2u])});
+    }
+}

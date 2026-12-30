@@ -1,0 +1,1077 @@
+# 0912-nvn-cross-sub-write-shadow-wb-compressible
+#
+# Upstream: seedds/nxnative (MIT)
+# - f1f3af7f1 (gfx/nvn: fix cross-submission GPU write, shadow writeback, and bindless COMPRESSIBLE coherence)
+# - 7555ea309 (gfx/nvn: read g_sub_open before g_fence in mtl_active_fence)
+#
+# Changes:
+# - Add range-scoped GPU-write fence queries and waits (gw_fence_since with
+#   eviction watermark g_gw_evict_fence, cb_write_pending, mtl_active_fence,
+#   mtl_gpu_write_fence_since, mtl_gpu_write_pending_range,
+#   mtl_gpu_write_wait_fence, mtl_gpu_write_wait_tex).
+# - Read g_sub_open before g_fence behind a seq_cst fence in mtl_active_fence()
+#   (7555ea309) so a commit landing between reads cannot skip vshadow_map's
+#   map_check or weaken off-submit-thread write-pending checks.
+# - Drain overlapping in-flight GPU writes in nvn_shadow_sync() (dropping
+#   g_vp_mu while waiting) and track freshly mapped shadow entries (map_check /
+#   g_sh_map_check) for submit-thread recheck.
+# - Call nvn_dirty_gpu_written() from wb_locked() for modified physical spans.
+# - Preserve WATCH_SPARSE / WATCH_SHADOW bits while keeping PG_PROT in
+#   nvn_dirty_gpu_written() and nvn_dirty_close(), and serialize PG_BUSY /
+#   stamp PG_NONE in nvn_dirty_gpu_written().
+# - Defer nvn_ft_poll() entries overlapping queued or in-flight GPU writes via
+#   MTL_REWRITE_PENDING (g_ft_pend) and wait on demand in nvn_ft_written(),
+#   tex_cpu_content(), and tex_init_fill().
+# - Require !tex_from_storage(t) before skipping unmade COMPRESSIBLE textures
+#   in pool_unwritten_target(), pool_seen_scan(), and pool_entry().
+#
+# iBuilderNX adaptations & teardown:
+# - Preserved file-scope nvn_ft_poll state variables (g_ft_hit/chit/checked_dirty/
+#   dlog_cur/poll_seq/full_left) in hle_nvn.c.
+# - Freed g_ft_pend and reset g_nft_pend/g_cft_pend/g_ft_pend_n and
+#   g_sh_map_check in hle_nvn_teardown.inc; reset g_gw_evict_fence in
+#   nvn_teardown.inc.
+#
+# Later upstream commits checked (git -C r log --oneline f1f3af7f1.. / 7555ea309..):
+# - 7555ea309 fixes mtl_active_fence() from f1f3af7f1 and is folded directly
+#   into this patch. No later bugfixes to 7555ea309 or f1f3af7f1 remain.
+#
+# Tests (GAME=0100000000010000 CHAIN_ANY=1 MTL_DEBUG_LAYER=1):
+# - BEFORE f1f3af7f1: t_dirty_slots 4 failed (watch preservation + PG_NONE
+#   stamp), t_pool_notes 215 checks / 2 failed (COMPRESSIBLE bindless),
+#   t_sparse_shadow 130/133 (wb_locked propagation), t_cpu_tex --metal 4 new
+#   inflight_b2b failures (+1 pre-existing retire_after_completion from 0906).
+# - AFTER f1f3af7f1 / BEFORE 7555ea309: t_sparse_shadow 137/138 (failed
+#   commit-between-mtl_active_fence-reads check).
+# - AFTER f1f3af7f1 + 7555ea309: t_dirty_slots 0 failed, t_dirty_race all
+#   passed, t_pool_notes 215/215, t_sparse_pool_cache 137/137, t_sparse_shadow
+#   138/138 (DM_NVN_ENC_THREAD=0 and 1), t_sparse_shadow TSan (halt_on_error=1)
+#   138/138 (0 races), t_cpu_tex --metal all inflight_b2b checks passed
+#   (355/356; 1 pre-existing retire_after_completion failure from 0906),
+#   t_mtl_teardown passed.
+
+diff --git a/dm/gfx/nvn/hle_nvn.c b/dm/gfx/nvn/hle_nvn.c
+--- a/dm/gfx/nvn/hle_nvn.c
++++ b/dm/gfx/nvn/hle_nvn.c
+@@ -586,6 +586,7 @@ typedef struct {
+     uint32_t all_pos;
+     uint32_t aux_pos;
+     uint32_t hot_pos;
++    uint32_t pend_pos;
+     uint8_t edged;
+     uint8_t edge_skips[2];
+     uint8_t hot_edge;
+@@ -597,8 +598,9 @@ static flush_tex **g_ft; static size_t g_nft, g_cft;
+ static flush_tex **g_ft_large; static size_t g_nft_large, g_cft_large;
+ static flush_tex **g_ft_nospan; static size_t g_nft_nospan, g_cft_nospan;
+ static flush_tex **g_ft_hot; static size_t g_nft_hot, g_cft_hot;
++static flush_tex **g_ft_pend; static size_t g_nft_pend, g_cft_pend;
+ static nvn_hmap g_ft_by_ser = {.klen = 8}, g_ft_cells = {.klen = 8};
+-static _Atomic size_t g_ft_n, g_ft_hot_n;
++static _Atomic size_t g_ft_n, g_ft_hot_n, g_ft_pend_n;
+ static pthread_mutex_t g_ft_mu = PTHREAD_MUTEX_INITIALIZER;
+ // Serializes nvn_ft_poll / ft_flush / nvn_ft_written's out-of-lock rewrite pass with nvnMemoryPoolFinalize (ft_drop_pool), so a pass never reads freed pool memory or resurrects g_cpu_pools after finalize. Lock order: g_ft_poll_mu → g_ft_mu / g_smu
+ static pthread_mutex_t g_ft_poll_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -707,8 +709,22 @@ static void ft_cell_del(uint64_t cell, flush_tex *f) {   // g_ft_mu held
+         return;
+     }
+ }
++static void ft_pend_add(flush_tex *f) {   // g_ft_mu held: deferred while an overlapping GPU write is still queued or in flight
++    if (f->pend_pos != UINT32_MAX) return;
++    ft_vec_push(&g_ft_pend, &g_nft_pend, &g_cft_pend, f, &f->pend_pos);
++    atomic_store_explicit(&g_ft_pend_n, g_nft_pend, memory_order_release);
++}
++static void ft_pend_del(flush_tex *f) {   // g_ft_mu held
++    if (f->pend_pos == UINT32_MAX) return;
++    uint32_t p = f->pend_pos;
++    flush_tex *last = g_ft_pend[--g_nft_pend];
++    if (p < g_nft_pend) { g_ft_pend[p] = last; last->pend_pos = p; }
++    f->pend_pos = UINT32_MAX;
++    atomic_store_explicit(&g_ft_pend_n, g_nft_pend, memory_order_release);
++}
+ static void ft_insert_locked(flush_tex *f) {   // g_ft_mu held
+     f->hot_pos = UINT32_MAX;
++    f->pend_pos = UINT32_MAX;
+     f->aux_pos = UINT32_MAX;
+     ft_vec_push(&g_ft, &g_nft, &g_cft, f, &f->all_pos);
+     nvn_hm_put(&g_ft_by_ser, &f->t.serial, f);
+@@ -729,6 +745,7 @@ static void ft_insert_locked(flush_tex *f) {   // g_ft_mu held
+ static void ft_remove_locked(flush_tex *f) {   // g_ft_mu held
+     nvn_hm_del(&g_ft_by_ser, &f->t.serial);
+     ft_hot_del(f);
++    ft_pend_del(f);
+     if (f->aux_kind == 2) {
+         uint32_t p = f->aux_pos;
+         flush_tex *last = g_ft_nospan[--g_nft_nospan];
+@@ -773,6 +790,9 @@ static int ft_written(flush_tex *f) {   // g_ft_mu held: the CPU wrote the textu
+         if (!(f->hot_edge & (1u << i)) && r[i][1] > r[i][0] &&
+             nvn_dirty_since_span(f->span, (const void *)r[i][0], r[i][1] - r[i][0], f->stamp)) d[i] = 1;
+     for (int i = 0; i < 2; i++) if (r[i][1] > r[i][0] && ft_hash(r[i][0], r[i][1]) != f->edge_h[i]) return 1;
++    // Never skip edge pages or advance f->stamp while a queued or in-flight GPU write overlaps f's storage:
++    // ft_hash would read pre-copy bytes and permanently drop the GPU write.
++    if (mtl_gpu_write_pending_range((uint64_t)(uintptr_t)f->mem, f->size)) return 1;
+     for (int i = 0; i < 2; i++) {
+         if (d[i] && ++f->edge_skips[i] >= FT_HOT_EDGE_THRESH) {
+             f->hot_edge |= (uint8_t)(1u << i);
+@@ -830,7 +850,12 @@ static void ft_drop_pool(const void *pool) {
+     pthread_mutex_unlock(&g_ft_poll_mu);
+ }
+ static void ft_apply_rewrite_locked(flush_tex *f, int how, uint64_t st) {   // g_ft_mu held
++    if (how == MTL_REWRITE_PENDING) {
++        ft_pend_add(f);
++        return;
++    }
+     if (how == MTL_REWRITE_GPU_NOW || how == MTL_REWRITE_ZERO) {
++        ft_pend_del(f);
+         if (how == MTL_REWRITE_GPU_NOW) {
+             uintptr_t r[2][2], ia, ie;
+             ft_edge_ranges(f->mem, f->size, r, &ia, &ie);
+@@ -863,6 +888,12 @@ int nvn_ft_written(const tex_t *t) {
+     uint64_t st = nvn_dirty_now();
+     if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);
+     int how = mtl_tex_cpu_rewritten(&snap);
++    if (how == MTL_REWRITE_PENDING) {
++        mtl_gpu_write_wait_tex(&snap);
++        st = nvn_dirty_now();
++        if (phi > plo) nvn_dirty_protect((const void *)plo, phi - plo);
++        how = mtl_tex_cpu_rewritten(&snap);
++    }
+     pthread_mutex_lock(&g_ft_mu);
+     f = nvn_hm_get(&g_ft_by_ser, &t->serial);
+     if (f) ft_apply_rewrite_locked(f, how, st);
+@@ -903,7 +934,8 @@ void nvn_ft_poll(void) {
+     uint64_t dirty = nvn_dirty_now(), log_now = nvn_dirty_log_now();
+     int need_dirty = dirty != g_ft_checked_dirty || log_now != g_ft_dlog_cur || g_ft_full_left != 0;
+     int need_hot = atomic_load_explicit(&g_ft_hot_n, memory_order_acquire) != 0;
+-    if (!need_dirty && !need_hot) return;
++    int need_pend = atomic_load_explicit(&g_ft_pend_n, memory_order_acquire) != 0;
++    if (!need_dirty && !need_hot && !need_pend) return;
+     size_t nhit = 0;
+     enum { FT_DLOG_BATCH = 512 };
+     uintptr_t pgs[FT_DLOG_BATCH];
+@@ -920,6 +952,17 @@ void nvn_ft_poll(void) {
+     }
+     uint64_t seq = ++g_ft_poll_seq;
+     pthread_mutex_lock(&g_ft_mu);
++    // 0. Re-check entries deferred while a GPU write overlapped their storage once that write has landed.
++    if (g_nft_pend) {
++        for (size_t i = 0; i < g_nft_pend; ) {
++            flush_tex *f = g_ft_pend[i];
++            if (mtl_gpu_write_pending_range((uint64_t)(uintptr_t)f->mem, f->size)) { i++; continue; }
++            ft_pend_del(f);
++            if (f->poll_mark == seq) continue;
++            f->poll_mark = seq;
++            if (ft_written(f)) ft_poll_hit_push(&g_ft_hit, &nhit, &g_ft_chit, f);
++        }
++    }
+     // 1. Bounded hash check of demoted hot shared edge slices (zero faults, zero mprotect).
+     if (g_nft_hot) {
+         size_t todo = g_nft_hot;
+@@ -4681,7 +4724,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
+ // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
+ enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
+ typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
+-struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np, snap_n; uint64_t snap_fence, snap_sub; uint8_t untracked; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only while GPU-written, reclaimed once idle behind g_done
++struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np, snap_n; uint64_t snap_fence, snap_sub, map_done, map_active; uint8_t untracked, map_check; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only while GPU-written, reclaimed once idle behind g_done; map_check: recheck src on submit thread when mapped while GPU work was active
+ struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; uint64_t serial, chg, *lchg; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table; serial: one a pool, never reused; chg, lchg: the page table's changes counted, and the last of them in each 2 MB leaf (vpt_changed)
+ struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
+ enum { VLOG_N = 4096 };
+@@ -4985,7 +5028,7 @@ static uint32_t vshadow_npages(const uint8_t *src, uint64_t size) {
+     uintptr_t lo = (uintptr_t)src & ~(uintptr_t)(pg - 1), hi = ((uintptr_t)src + size + pg - 1) & ~(uintptr_t)(pg - 1);
+     return (uint32_t)((hi - lo) / pg);
+ }
+-static _Atomic uint32_t g_sh_untracked;
++static _Atomic uint32_t g_sh_untracked, g_sh_map_check;
+ static void vshadow_snap_drop(struct vshadow *e, uint64_t pg) {   // caller holds g_vp_mu
+     if (!e->snap) return;
+     uint64_t bytes = (uint64_t)e->np * sizeof *e->snap + (uint64_t)e->snap_n * pg;
+@@ -4996,6 +5039,7 @@ static void vshadow_snap_drop(struct vshadow *e, uint64_t pg) {   // caller hold
+ }
+ static void vshadow_free(struct vshadow *e) {
+     if (e->untracked) { atomic_fetch_sub(&g_sh_untracked, 1); e->untracked = 0; }
++    if (e->map_check) { atomic_fetch_sub_explicit(&g_sh_map_check, 1, memory_order_release); e->map_check = 0; }
+     vshadow_snap_drop(e, (uint64_t)getpagesize());
+     if (e->alias_base) { munmap(e->alias_base, e->alias_len); e->alias_base = NULL; e->alias_len = 0; }
+ }
+@@ -5020,7 +5064,8 @@ static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, u
+         if (snap) atomic_fetch_add_explicit(&g_sh_snap_bytes, (uint64_t)np * sizeof *snap + (uint64_t)snap_n * pg, memory_order_relaxed);
+     }
+     if (orig->untracked) atomic_fetch_add(&g_sh_untracked, 1);
+-    return (struct vshadow){voff, size, src, orig->span, abase, alias, alen, orig->stamp, snap, np, snap_n, snap ? orig->snap_fence : 0, snap ? orig->snap_sub : 0, orig->untracked};
++    if (orig->map_check) atomic_fetch_add_explicit(&g_sh_map_check, 1, memory_order_release);
++    return (struct vshadow){voff, size, src, orig->span, abase, alias, alen, orig->stamp, snap, np, snap_n, snap ? orig->snap_fence : 0, snap ? orig->snap_sub : 0, orig->map_done, orig->map_active, orig->untracked, orig->map_check};
+ }
+ // Shadows are disjoint and sorted by virtual offset. Start at the first one
+ // ending past lo so a small GPU write need not scan the whole pool.
+@@ -5113,14 +5158,18 @@ static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) {
+     }
+     vpt_set(v, (uint64_t)r->voff, r->size, src);
+     if (v->nsh) vshadow_cut(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
++    uint64_t done_before = mtl_completed_fence();
+     uint64_t stamp = nvn_dirty_now(); nvn_dirty_protect_shadow(src, r->size);
+     const void *span = nvn_dirty_span(src, r->size);
+     uint8_t untracked = !span && !nvn_dirty_tracked(src, r->size);
+     if (untracked) atomic_fetch_add(&g_sh_untracked, 1);
+     memcpy(to, src, r->size);
++    uint64_t active_after = mtl_active_fence();
++    uint8_t map_check = done_before < active_after ? 1 : 0;
++    if (map_check) atomic_fetch_add_explicit(&g_sh_map_check, 1, memory_order_release);
+     uint8_t *abase = NULL; uint64_t alen = 0;
+     uint8_t *alias = vshadow_phys_alias(src, r->size, &abase, &alen);
+-    vshadow_add(v, (struct vshadow){(uint64_t)r->voff, r->size, src, span, abase, alias, alen, stamp, NULL, vshadow_npages(src, r->size), 0, 0, 0, untracked});
++    vshadow_add(v, (struct vshadow){(uint64_t)r->voff, r->size, src, span, abase, alias, alen, stamp, NULL, vshadow_npages(src, r->size), 0, 0, 0, done_before, active_after, untracked, map_check});
+     atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+     for (uint64_t o = 0; o < r->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, (uint64_t)r->voff + o); if (e) e->shadow = 1; }
+     vshadow_written(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
+@@ -5266,6 +5315,7 @@ static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
+                     c += span;
+                     continue;
+                 }
++                uintptr_t wb_lo = 0, wb_hi = 0;
+                 for (uint64_t pos = 0; pos < span; ) {
+                     uint64_t chunk = 64 - ((in_pg + pos) & 63);
+                     if (chunk > span - pos) chunk = span - pos;
+@@ -5273,10 +5323,14 @@ static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
+                     if (memcmp(base + pos, shadow + pos, chunk)) {
+                         memcpy(e->alias + off + pos, shadow + pos, chunk);
+                         if (snap) memcpy(snap + pos, shadow + pos, chunk);
++                        uintptr_t plo = (uintptr_t)e->src + off + pos, phi = plo + chunk;
++                        if (!wb_hi || plo < wb_lo) wb_lo = plo;
++                        if (phi > wb_hi) wb_hi = phi;
+                         atomic_fetch_add(&g_sh_wb, chunk); touched = 1;
+                     }
+                     pos += chunk;
+                 }
++                if (wb_hi) nvn_dirty_gpu_written(wb_lo, wb_hi - wb_lo);   // publish writeback to other textures / shadows over the same physical page (g_vp_mu -> g_slot_mu)
+                 c += span;
+             }
+         }
+@@ -5298,6 +5352,7 @@ void nvn_shadow_writeback(uint64_t a, uint64_t n) {
+ static uint64_t g_sh_seen_sw, g_sh_seen_adds, g_sh_seen_dirty;
+ int nvn_shadow_pending(void) {
+     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed)) return 0;
++    if (atomic_load_explicit(&g_sh_map_check, memory_order_acquire)) return 1;
+     if (atomic_load_explicit(&g_sh_untracked, memory_order_acquire))
+         return nvn_dirty_now() != g_sh_seen_dirty;
+     return nvn_dirty_shadow_writes() != g_sh_seen_sw || nvn_dirty_adds() != g_sh_seen_adds;
+@@ -5306,26 +5361,69 @@ void nvn_shadow_sync(void) {
+     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed)) return;
+     uint64_t sw = nvn_dirty_shadow_writes(), adds = nvn_dirty_adds();
+     int untracked = atomic_load_explicit(&g_sh_untracked, memory_order_acquire) != 0;
+-    if (!untracked && sw == g_sh_seen_sw && adds == g_sh_seen_adds) return;
++    int mchk = atomic_load_explicit(&g_sh_map_check, memory_order_acquire) != 0;
++    if (!untracked && !mchk && sw == g_sh_seen_sw && adds == g_sh_seen_adds) return;
+     uint64_t pg = (uint64_t)getpagesize(), copied = 0, now = 0;
+     os_unfair_lock_lock(&g_vp_mu);
+-    untracked = atomic_load_explicit(&g_sh_untracked, memory_order_acquire) != 0;
+-    if (untracked) {
+-        now = nvn_dirty_now();
+-        if (now == g_sh_seen_dirty) { os_unfair_lock_unlock(&g_vp_mu); return; }
+-    } else if (sw == g_sh_seen_sw && adds == g_sh_seen_adds) {
+-        os_unfair_lock_unlock(&g_vp_mu); return;
++    for (;;) {
++        sw = nvn_dirty_shadow_writes(); adds = nvn_dirty_adds();
++        untracked = atomic_load_explicit(&g_sh_untracked, memory_order_acquire) != 0;
++        mchk = atomic_load_explicit(&g_sh_map_check, memory_order_acquire) != 0;
++        if (untracked) {
++            now = nvn_dirty_now();
++            if (!mchk && now == g_sh_seen_dirty) { os_unfair_lock_unlock(&g_vp_mu); return; }
++        } else if (!mchk && sw == g_sh_seen_sw && adds == g_sh_seen_adds) {
++            os_unfair_lock_unlock(&g_vp_mu); return;
++        }
++        // Drain any in-flight GPU writes overlapping dirty or freshly mapped shadow sources before
++        // copying e->src and advancing e->stamp. Drop g_vp_mu while waiting so completion writebacks cannot deadlock.
++        uint64_t done = mtl_completed_fence(), wait_fence = 0;
++        for (int i = 0; i < g_nvp; i++) { struct vpool *v = g_vp[i];
++            for (size_t k = 0; k < v->nsh; k++) { struct vshadow *e = &v->sh[k];
++                int dirty = nvn_dirty_since_cached(&e->span, e->src, e->size, e->stamp);
++                if (e->map_check) {
++                    uint64_t mf = mtl_gpu_write_fence_since((uint64_t)(uintptr_t)e->src, e->size, e->map_done);
++                    if (mf > done && mf > wait_fence) wait_fence = mf;
++                }
++                if (dirty) {
++                    uint64_t df = mtl_gpu_write_fence_since((uint64_t)(uintptr_t)e->src, e->size, done);
++                    if (df > done && df > wait_fence) wait_fence = df;
++                    if (e->snap_n < e->np) {
++                        uint64_t vf = mtl_gpu_write_fence_since((uint64_t)(uintptr_t)(v->base + e->voff), e->size, done);
++                        if (vf > done && vf > wait_fence) wait_fence = vf;
++                    }
++                }
++            }
++        }
++        if (!wait_fence) break;
++        os_unfair_lock_unlock(&g_vp_mu);
++        mtl_gpu_write_wait_fence(wait_fence);
++        os_unfair_lock_lock(&g_vp_mu);
+     }
++    uint64_t last_f = mtl_last_fence();
+     for (int i = 0; i < g_nvp; i++) { struct vpool *v = g_vp[i];
+         for (size_t k = 0; k < v->nsh; k++) { struct vshadow *e = &v->sh[k];
+-            if (!nvn_dirty_since_cached(&e->span, e->src, e->size, e->stamp)) continue;
++            int dirty = nvn_dirty_since_cached(&e->span, e->src, e->size, e->stamp);
++            int map_hit = 0;
++            uint64_t map_done = e->map_done;
++            if (e->map_check) {
++                uint64_t mf = mtl_gpu_write_fence_since((uint64_t)(uintptr_t)e->src, e->size, map_done);
++                if (mf > map_done) map_hit = 1;
++                if (e->map_active <= last_f) {
++                    e->map_check = 0;
++                    atomic_fetch_sub_explicit(&g_sh_map_check, 1, memory_order_release);
++                }
++            }
++            if (!dirty && !map_hit) continue;
+             uint64_t old = e->stamp; e->stamp = nvn_dirty_now(); nvn_dirty_protect_shadow(e->src, e->size);
+             uintptr_t sbase = (uintptr_t)e->src & ~(uintptr_t)(pg - 1);
+             for (uint32_t p = 0; p < e->np; p++) {
+                 uintptr_t plo = sbase + (uintptr_t)p * pg;
+                 uintptr_t lo = plo > (uintptr_t)e->src ? plo : (uintptr_t)e->src;
+                 uintptr_t hi = plo + pg < (uintptr_t)e->src + e->size ? plo + pg : (uintptr_t)e->src + e->size;
+-                if (!nvn_dirty_since_span(e->span, (const void *)lo, hi - lo, old)) continue;
++                int p_dirty = dirty && nvn_dirty_since_span(e->span, (const void *)lo, hi - lo, old);
++                int p_map = map_hit && mtl_gpu_write_fence_since((uint64_t)lo, (uint64_t)(hi - lo), map_done) > map_done;
++                if (!p_dirty && !p_map) continue;
+                 uint64_t o0 = lo - (uintptr_t)e->src, o1 = hi - (uintptr_t)e->src;
+                 if (!e->snap || !e->snap[p]) {   // CPU-only host page: direct copy, 0 snapshot RAM
+                     memcpy(v->base + e->voff + o0, e->src + o0, o1 - o0); copied += o1 - o0;
+diff --git a/dm/gfx/nvn/hle_nvn_teardown.inc b/dm/gfx/nvn/hle_nvn_teardown.inc
+--- a/dm/gfx/nvn/hle_nvn_teardown.inc
++++ b/dm/gfx/nvn/hle_nvn_teardown.inc
+@@ -64,7 +64,9 @@ void nvn_hle_teardown(void) {
+     pthread_mutex_lock(&g_ft_poll_mu);
+     pthread_mutex_lock(&g_ft_mu);
+     free(g_ft); g_ft = NULL; g_nft = g_cft = 0;
++    free(g_ft_pend); g_ft_pend = NULL; g_nft_pend = g_cft_pend = 0;
+     atomic_store_explicit(&g_ft_n, 0, memory_order_release);
++    atomic_store_explicit(&g_ft_pend_n, 0, memory_order_release);
+     free(g_ft_hit); g_ft_hit = NULL; g_ft_chit = 0;
+     g_ft_checked_dirty = 0; g_ft_dlog_cur = 0; g_ft_poll_seq = 0;
+     g_ft_full_cur = 0; g_ft_full_left = 0; g_ft_hot_cur = 0;
+@@ -136,6 +138,7 @@ void nvn_hle_teardown(void) {
+     atomic_store(&g_sh_cur_sub, 0);
+     atomic_store(&g_sh_sync, 0);
+     atomic_store(&g_sh_wb, 0);
++    atomic_store(&g_sh_map_check, 0);
+     g_sh_seen_sw = g_sh_seen_adds = g_sh_seen_dirty = 0;
+ 
+     nvn_hle_wait_suspend();
+diff --git a/dm/gfx/nvn/nvn_dirty.c b/dm/gfx/nvn/nvn_dirty.c
+--- a/dm/gfx/nvn/nvn_dirty.c
++++ b/dm/gfx/nvn/nvn_dirty.c
+@@ -285,10 +285,11 @@ static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_o
+ void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
+ uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
+ static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
+-static void watch_note(range_t *r, uintptr_t p) {
++static void watch_signal(range_t *r, uintptr_t p, int clear) {
+     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
+     if (!w) return;
+-    uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
++    uint8_t prev = clear ? atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel)
++                         : atomic_load_explicit(&w[p], memory_order_acquire);
+     if (prev & WATCH_SPARSE) {
+         sp_dlog_record(rb(r) + (p << g_shift));
+         atomic_fetch_add(&g_sparse_writes, 1);
+@@ -296,6 +297,7 @@ static void watch_note(range_t *r, uintptr_t p) {
+     }
+     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
+ }
++static void watch_note(range_t *r, uintptr_t p) { watch_signal(r, p, 1); }
+ static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
+     mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
+     stamp_page(r, p); watch_note(r, p); own_note();
+@@ -540,7 +542,7 @@ void nvn_dirty_close(void) {
+         mp(rb(r) + (g_open[s].p << g_shift), (j - s) << g_shift, PROT_READ);   // protected again first: a write from here on faults as usual, and the bytes stay as hashed below
+         for (size_t k = s; k < j; k++) atomic_store(&r->state[g_open[k].p], PG_PROT);
+         for (size_t k = s; k < j; k++)
+-            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_note(r, g_open[k].p); changed++; }
++            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++; }
+     }
+     if (g_nopen) atomic_fetch_add(&g_prot_done, 1);
+     atomic_fetch_add(&g_open_changed, changed);
+@@ -755,24 +757,36 @@ void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr,
+ uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
+ uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
+ uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((const range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
+-// A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
++// A GPU blit does not fault on CPU page protection. Keep the protection and watch bits in place for later writes.
+ void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
+     if (!len) return;
++    uintptr_t end_a = len > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + len;
+     pthread_mutex_lock(&g_slot_mu);
+     for (int i = 0, n = atomic_load(&g_nr); i < n; i++) {
+         range_t *r = rg(i);
+         if (!live_at(i)) continue;
+         uintptr_t base = rb(r), end = re(r);
+-        uintptr_t lo = addr > base ? addr : base, hi = addr + len < end ? addr + len : end;
++        uintptr_t lo = addr > base ? addr : base, hi = end_a < end ? end_a : end;
+         if (hi <= lo) continue;
+         for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
+-            // A writable page has no clean reader. A CPU writer that has taken a protected page
+-            // already publishes its stamp. Serialize with it so the generation cannot move back.
+-            uint8_t state = PG_PROT;
+-            if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
++            // Serialize with any in-flight unprotect (PG_BUSY) so the generation cannot move back.
++            // Keep PG_PROT and its WATCH_SPARSE / WATCH_SHADOW bits intact for later CPU or GPU writes
++            // on the same host page, and also stamp PG_NONE pages so readers stamped while writable see it.
++            for (;;) {
++                uint8_t state = PG_PROT;
++                if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
++                    stamp_page(r, p);
++                    watch_signal(r, p, 0);
++                    atomic_store(&r->state[p], PG_PROT);
++                    break;
++                }
++                if (state == PG_BUSY) {
++                    if (busy_wait(r, p)) continue;
++                    break;
++                }
+                 stamp_page(r, p);
+-                watch_note(r, p);
+-                atomic_store(&r->state[p], PG_PROT);
++                watch_signal(r, p, 0);
++                break;
+             }
+         }
+     }
+diff --git a/dm/gfx/nvn/nvn_mtl.h b/dm/gfx/nvn/nvn_mtl.h
+--- a/dm/gfx/nvn/nvn_mtl.h
++++ b/dm/gfx/nvn/nvn_mtl.h
+@@ -108,6 +108,10 @@ void mtl_sub_coalesce_step(void);                      // advance per-submit enc
+ 
+ uint64_t mtl_completed_fence(void);                 // Completed physical submissions, including CPU-visible post effects
+ uint64_t mtl_last_fence(void);                       // Fence value of the most recent submit (0 = never submitted)
++uint64_t mtl_active_fence(void);                     // Highest committed or currently encoding submission fence
++uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since);   // Highest GPU-write fence > since overlapping [lo, lo+len) (UINT64_MAX if queued in open CB; submit thread only)
++int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len);   // 1 when a queued or in-flight GPU write overlaps [lo, lo+len) (conservative off submit thread)
++void mtl_gpu_write_wait_fence(uint64_t fence);       // Wait for a fence from mtl_gpu_write_fence_since (UINT64_MAX = flush/wait open CB)
+ enum { POOL_STATS = 14 };
+ void mtl_pool_stats(uint64_t s[POOL_STATS]);              // the pool tables' counts for the power line (nvn_mtl.m mtl_pool_stats)
+ int mtl_wait(uint64_t fence, uint64_t timeout_ns);   // Returns 1 when the GPU has completed up to fence, 0 on timeout
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -953,6 +953,7 @@ static void res_name(id cb, id<MTLResidencySet> also) {   // cb: a Metal 4 or cl
+ static _Atomic uint64_t g_fence;                // Highest committed fence value (incremented exclusively by the submit thread)
+ static _Atomic uint64_t g_sub_open;             // the open submission's fence, 0 with none open: from mtl_sub_begin until its commit has taken that fence and encoded everything (pool_gone_release)
+ static void (*g_pool_gone_between)(void);       // test hook (t_pool_retire): runs between pool_gone_release's two reads; the host never sets it
++static void (*g_active_fence_between)(void);    // test hook (t_sparse_shadow): runs between mtl_active_fence's two reads; the host never sets it
+ static int g_cut_copy;                          // a buffer → texture copy was encoded since the last commit: the next pass boundary commits the segment (sub_cut)
+ static os_unfair_lock g_mu = OS_UNFAIR_LOCK_INIT;
+ static pthread_mutex_t g_done_mu = PTHREAD_MUTEX_INITIALIZER;
+@@ -5300,6 +5301,8 @@ static void ubd_read(uint64_t lo, size_t n, void *out) {
+ _Static_assert(sizeof(gw_set) == 128 && _Alignof(gw_set) == 128, "gw_set fits one 128-byte cache line");
+ static gw_set g_gwx[GW_SETS];   // GPU writes of running submissions except inline updates remembered in g_um (um_ent): what a uniform shadow cannot read from memory; gw_live checks g_gwx, g_um and hw_live
+ static uint64_t g_gw_all;                            // every page counts as written until this fence completes (a submission whose writes could not all be listed)
++static uint64_t g_gw_evict_fence;                    // highest completed fence evicted from g_gwx / g_gww / g_um / g_hwr (always <= g_done)
++static inline void gw_note_evict(uint64_t f) { if (f > g_gw_evict_fence) g_gw_evict_fence = f; }
+ static uint64_t g_ubp_made, g_ubp_reused, g_ubp_refused;   // partial shadows made / taken from the cache / refused (the pass ended), for the residency set line
+ static uint64_t g_ubp_why[6];   // why ubp_get refused: 0 too large or off, 1 other GPU writes in this submission (sbw), 2 GPU writes of an earlier submission still running, 3 a copy, fill or feedback write queued, 4 unreadable or too many writes, 5 a report of an earlier submission still to land (hw_live)
+ static inline unsigned gw_slot_b(uint64_t pg, unsigned bits) { return (unsigned)((pg * 0x9E3779B97F4A7C15ull) >> (64 - bits)) & ((1u << bits) - 1); }
+@@ -5311,7 +5314,7 @@ static void ubd_read(uint64_t lo, size_t n, void *out) {
+ static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
+     int free_slot = -1;
+     for (int i = 0; i < GWW_N; i++) { if (g_gww[i].lo == lo && g_gww[i].hi == hi) { if (fence > g_gww[i].fence) g_gww[i].fence = fence; return; } if (free_slot < 0 && g_gww[i].fence <= done) free_slot = i; }
+-    if (free_slot >= 0) { g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
++    if (free_slot >= 0) { gw_note_evict(g_gww[free_slot].fence); g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
+     else if (fence > g_gw_all) g_gw_all = fence;
+ }
+ static int g_memo_mode = -1;
+@@ -6183,7 +6186,7 @@ static void gw_put_pages(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uin
+             if (free_i < 0 && s->fence[w] <= done) free_i = w;
+         }
+         if (hit) continue;
+-        if (free_i >= 0) { s->page[free_i] = pg; s->fence[free_i] = fence; }
++        if (free_i >= 0) { gw_note_evict(s->fence[free_i]); s->page[free_i] = pg; s->fence[free_i] = fence; }
+         else if (fence > s->over_fence) s->over_fence = fence;
+     }
+ }
+@@ -6257,7 +6260,7 @@ static void um_put(uint64_t lo, uint64_t hi, const uint8_t *src, uint64_t fence,
+     if (!g_um) { gw_put_in(g_gwx, GW_BITS, lo, hi, fence, done); return; }
+     for (uint64_t at = lo, end; at < hi; at = end) { uint64_t pg = at >> 12; end = MIN((pg + 1) << 12, hi); um_ent *m = &g_um[um_slot(pg)];
+         if (m->page != pg && m->fence > done) { gw_put_in(g_gwx, GW_BITS, at, end, fence, done); continue; }
+-        if (m->page != pg || fence > m->fence) m->fence = fence;   // a page taken over: all its bytes' fences have finished
++        if (m->page != pg) { gw_note_evict(m->fence); m->fence = fence; } else if (fence > m->fence) m->fence = fence;   // a page taken over: all its bytes' fences have finished
+         m->page = pg;
+         unsigned o = (unsigned)(at & 4095), n = (unsigned)(end - at);
+         memcpy(&m->val[o], src + (at - lo), n); for (unsigned i = 0; i < n; i++) m->f[o + i] = fence; }
+@@ -6281,9 +6284,45 @@ static void gw_commit(uint64_t fence) {
+     int ring = g_nhw_sub <= HW_N && (!g_nhw_sub || g_hwr[(g_nhwr + (uint64_t)g_nhw_sub - 1) % HW_N].fence <= done);   // the slots they take have finished (the farthest is the newest of them)
+     if (!ring) g_hw_overflow_fence = fence;
+     for (int i = 0; i < g_nhw_sub; i++) { uint64_t a = g_hw_sub[i];
+-        if (ring) { unsigned q = (unsigned)(g_nhwr++ % HW_N); g_hwr[q].lo = a; g_hwr[q].fence = fence; gw_put_in(g_gwr, GWR_BITS, a, a + 16, fence, done); }
++        if (ring) { unsigned q = (unsigned)(g_nhwr++ % HW_N); gw_note_evict(g_hwr[q].fence); g_hwr[q].lo = a; g_hwr[q].fence = fence; gw_put_in(g_gwr, GWR_BITS, a, a + 16, fence, done); }
+         else gw_put(a, a + 16, fence, done); }
+ }
++static uint64_t gw_set_fence(const gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64_t since) {
++    uint64_t f = 0;
++    if (hi <= lo) return 0;
++    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
++        const gw_set *s = &t[gw_slot_b(pg, bits)];
++        if (s->over_fence > since && s->over_fence > f) f = s->over_fence;
++        for (int w = 0; w < GW_WAYS; w++)
++            if (s->page[w] == pg && s->fence[w] > since && s->fence[w] > f) f = s->fence[w];
++    }
++    return f;
++}
++static uint64_t gw_fence_since(uint64_t lo, uint64_t hi, uint64_t since) {
++    if (hi <= lo || atomic_load_explicit(&g_fence, memory_order_relaxed) <= since) return 0;
++    uint64_t f = 0;
++    if (g_gw_evict_fence > since) f = g_gw_evict_fence;
++    if (g_gw_all > since && g_gw_all > f) f = g_gw_all;
++    for (int i = 0; i < GWW_N; i++)
++        if (g_gww[i].fence > since && g_gww[i].fence > f && lo < g_gww[i].hi && g_gww[i].lo < hi) f = g_gww[i].fence;
++    uint64_t sf = gw_set_fence(g_gwx, GW_BITS, lo, hi, since);
++    if (sf > f) f = sf;
++    if (g_um) {
++        for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
++            const um_ent *m = &g_um[um_slot(pg)];
++            if (m->page == pg && m->fence > since && m->fence > f) f = m->fence;
++        }
++    }
++    if (g_nhwr && g_hwr[(g_nhwr - 1) % HW_N].fence > since && gw_set_fence(g_gwr, GWR_BITS, lo, hi, since) > since) {
++        uint64_t n0 = g_nhwr > HW_N ? g_nhwr - HW_N : 0;
++        for (uint64_t j = g_nhwr; j-- > n0;) {
++            unsigned q = (unsigned)(j % HW_N);
++            if (g_hwr[q].fence <= since) break;
++            if (lo < g_hwr[q].lo + 16 && g_hwr[q].lo < hi && g_hwr[q].fence > f) { f = g_hwr[q].fence; break; }
++        }
++    }
++    return f;
++}
+ // Whether um_overlay lays a remembered byte over [lo, hi) at completion fence `done`: ubp_get then copies that shadow here, since the overlay writes over it synchronously
+ static int um_hits(uint64_t lo, uint64_t hi, uint64_t done) {
+     if (!g_um) return 0;
+@@ -7185,6 +7224,34 @@ uint64_t mtl_sub_commit(void) {
+ static void sub_commit_wait(uint64_t fence) { if (fence && rec_on()) rec_note_wait(&g_sub_cmt, fence); }
+ uint64_t mtl_completed_fence(void) { return atomic_load_explicit(&g_done,memory_order_acquire); }
+ uint64_t mtl_last_fence(void) { return g_fence; }
++// Same read order as pool_gone_release(): read g_sub_open before g_fence behind a seq_cst fence
++// so a commit (++g_fence then g_sub_open = 0) landing between the two reads cannot return the
++// pre-commit fence while that submission is still in flight.
++uint64_t mtl_active_fence(void) {
++    atomic_thread_fence(memory_order_seq_cst);
++    uint64_t o = atomic_load_explicit(&g_sub_open, memory_order_acquire);
++    if (g_active_fence_between) g_active_fence_between();
++    return o ? o : atomic_load_explicit(&g_fence, memory_order_acquire);
++}
++static int cb_write_pending(uint64_t lo, uint64_t len) {
++    if (!g_cb || !len) return 0;
++    if (g_b2b_pending_gen == g_cbgen && g_b2b_pending_hi && b2b_range_dep(lo, len)) return 1;
++    if (drw_valid()) return drw_hits(lo, len);
++    uint64_t hi = len > UINT64_MAX - lo ? UINT64_MAX : lo + len;
++    return pend_hits(lo, len) || g_sbw_over || sbw_hits(lo, hi);
++}
++uint64_t mtl_gpu_write_fence_since(uint64_t lo, uint64_t len, uint64_t since) {
++    if (!len) return 0;
++    if (cb_write_pending(lo, len)) return UINT64_MAX;
++    uint64_t hi = len > UINT64_MAX - lo ? UINT64_MAX : lo + len;
++    return gw_fence_since(lo, hi, since);
++}
++int mtl_gpu_write_pending_range(uint64_t lo, uint64_t len) {
++    if (!len) return 0;
++    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread())
++        return mtl_completed_fence() < mtl_active_fence();
++    return mtl_gpu_write_fence_since(lo, len, atomic_load_explicit(&g_done, memory_order_acquire)) != 0;
++}
+ int mtl_last_commit_error(void) { return atomic_load(&g_last_commit_error); }
+ 
+ static int fast_wake(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_FAST_WAKE"); v = !(e && !strcmp(e, "0")); MLOG("game SyncWaits wake on the GPU's signal of the fence%s (DM_NVN_FAST_WAKE)", v ? "" : ": off, on the feedback handler"); } return v; }
+@@ -7281,6 +7348,42 @@ static int gpu_read_wait(int site) {
+     g_cb = rec_cb_new(); [g_cb beginCommandBufferWithAllocator:g_alloc4[g_alloc_cur]];
+     return ok;
+ }
++void mtl_gpu_write_wait_fence(uint64_t fence) {
++    if (!fence) return;
++    if (fence == UINT64_MAX) {
++        if (g_cb && !gpu_read_wait(WS_UPALLOC)) MDIE("GPU write wait: the GPU did not finish its storage writes within 10 s");
++        return;
++    }
++    if (!mtl_wait_at(fence, UINT64_MAX, WS_UPALLOC)) MDIE("GPU write wait: the GPU did not finish fence %llu", (unsigned long long)fence);
++}
++static int gpu_write_range_cb_live(uint64_t lo, uint64_t n) { return cb_write_pending(lo, n); }
++static int gpu_write_range_gw_live(uint64_t lo, uint64_t n) {
++    if (!n) return 0;
++    uint64_t hi = n > UINT64_MAX - lo ? UINT64_MAX : lo + n;
++    return gw_live(lo, hi);
++}
++static uint64_t tex_gpu_write_fence(const tex_t *t) {
++    if (!t || !t->mem || !t->L.size) return 0;
++    uint64_t lo = (uint64_t)(uintptr_t)t->mem;
++    if (t->pool && nvn_sparse_pool(t->pool)) {
++        if (nvn_sparse_backing_hits(t->pool, lo, t->L.size, gpu_write_range_cb_live)) return UINT64_MAX;
++        if (nvn_sparse_backing_hits(t->pool, lo, t->L.size, gpu_write_range_gw_live)) return atomic_load_explicit(&g_fence, memory_order_relaxed);
++        return 0;
++    }
++    return mtl_gpu_write_fence_since(lo, t->L.size, atomic_load_explicit(&g_done, memory_order_acquire));
++}
++void mtl_gpu_write_wait_tex(const tex_t *t) {
++    if (!t || !t->mem || !t->L.size) return;
++    if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) {
++        if (mtl_completed_fence() < mtl_active_fence()) mtl_finish_gpu_at(WS_UPALLOC);
++        return;
++    }
++    for (int tries = 0; tries < 2; tries++) {
++        uint64_t f = tex_gpu_write_fence(t);
++        if (!f) break;
++        mtl_gpu_write_wait_fence(f);
++    }
++}
+ void mtl_present_flush(void);
+ // nvnQueueFinish waits for the GPU work submitted so far, not for queued presents to reach the screen: with a window, the display link takes one present per tick, so waiting for them
+ // made every QueueFinish cost one or two display frames. Fire Emblem: Three Houses' loader submits a copy and calls QueueFinish for each resource it uploads, and its first loading screen
+@@ -10373,7 +10476,7 @@ static int tex_init_fill(const tex_t *t, id<MTLTexture> mt) {
+     if (no_cpu && (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
+     if (!no_cpu && !uncached && !nvn_flushed(t->mem, t->L.size)) return 0;
+     if (!atomic_load(&g_sub_thread_set) || !on_sub_thread()) return 0;   // the upload batch belongs to the submit thread
+-    if (b2b_texture_dep(t) && !gpu_read_wait(WS_UPALLOC)) MDIE("initial texture content: the GPU did not finish its storage copy within 10 s");
++    mtl_gpu_write_wait_tex(t);
+     uint8_t *mapped = NULL;
+     if (sparse) {
+         mapped = malloc(t->L.size);
+@@ -10825,7 +10928,9 @@ static int tex_cpu_content(const tex_t *t) {
+     const pool_t *pool = t->pool;
+     if (!pool || !tex_storage_ok(t, unc)) return 0;
+     // not over storage the GPU writes (gws_owned: it takes a lock)
+-    if ((unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) || !mem_any(t->mem, t->L.size)) return 0;
++    if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return 0;
++    mtl_gpu_write_wait_tex(t);
++    if (!mem_any(t->mem, t->L.size)) return 0;
+     if (unc) {
+         cpu_unc_take(t);
+     }
+@@ -10843,11 +10948,12 @@ static int tex_cpu_content(const tex_t *t) {
+ // copies of what its alias was written with (bcp_after_to, an image store's too), so a GPU-written span over it does not make its storage stale (Tears of the Kingdom's BC4 atlas and
+ // ASTC arrays). Without BC formats a texture copy reaches the storage from the source's storage (gsb_copy_blocks), and a GPU write it cannot follow (a clear, a copy from a source
+ // whose storage lacks its bytes) does leave it stale, with a red line (gsb_missed). Any other texture keeps the usage test (MTL_REWRITE_GPU: left to the GPU for good), as before
+-static int tex_cpu_rewrite_or_flush(const tex_t *t) {
++static int tex_cpu_rewrite_or_flush(const tex_t *t, int check_gpu) {
+     int unc = tex_unc(t);
+     if (tex_storage_ok(t, unc)) {
+         if (unc && gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size)) return MTL_REWRITE_GPU_NOW;
+-        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
++        if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size))
++            return (check_gpu && mtl_gpu_write_pending_range((uint64_t)(uintptr_t)t->mem, t->L.size)) ? MTL_REWRITE_PENDING : MTL_REWRITE_ZERO;
+         mtl_tex_cpu_written(t);
+         if (unc) {
+             cpu_unc_take(t);
+@@ -10859,7 +10965,8 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
+     int gpu_owned = mtl_tex_gpu_owned(t->serial);
+     if (gpu_owned || gws_owned((uintptr_t)t->mem, (uintptr_t)t->mem + t->L.size))
+         return gpu_owned ? MTL_REWRITE_GPU : MTL_REWRITE_GPU_NOW;
+-    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size)) return MTL_REWRITE_ZERO;
++    if (!tex_get(t->serial) && !mem_any(t->mem, t->L.size))
++        return (check_gpu && mtl_gpu_write_pending_range((uint64_t)(uintptr_t)t->mem, t->L.size)) ? MTL_REWRITE_PENDING : MTL_REWRITE_ZERO;
+     mtl_tex_cpu_written(t);
+     // IMAGE says only that shaders may store into the texture: Tears of the Kingdom fills its rain streak texture (32x64 R8, IMAGE) from the CPU and only samples it. Any
+     // uncompressed texture taken here (including 3D IMAGE and COMPRESSIBLE) becomes a GPU texture again at the GPU's next write there (cpu_unc_drop); one that already has a
+@@ -10867,8 +10974,8 @@ static int tex_cpu_rewrite_or_flush(const tex_t *t) {
+     if (!fmt_compressed(t->d.format)) cpu_unc_take(t);
+     return MTL_REWRITE_UPLOADED;
+ }
+-int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
+-int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t); }
++int mtl_tex_cpu_rewritten(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 1); }
++int mtl_tex_cpu_flushed(const tex_t *t) { return tex_cpu_rewrite_or_flush(t, 0); }
+ // WriteTexels wrote a linear texture's storage (hle_nvn.c write_texels). One a view on its pool's buffer can take (linear_fit) is that view, which reads the storage itself: made
+ // CPU-written, it would become an upload of the whole texture at each write. Any other is taken from its storage, as tex_mtl_ takes one at its first use (linear_storage_ok), and one the
+ // GPU may render or store into becomes a GPU texture again at the GPU's next write there (cpu_unc_drop)
+@@ -27240,7 +27347,7 @@ static int alias_overlaps_tex(const tex_t *t) {
+     return own_alias_overlaps(&ak);
+ }
+ static int tex_already_made(const tex_t *t) { return own_peek_ref(t->serial) != NULL || pkg_shared(t) != nil || alias_shared(t); }
+-static int pool_unwritten_target(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->serial && !tex_already_made(t); }
++static int pool_unwritten_target(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->serial && !tex_already_made(t) && !tex_from_storage(t); }
+ static int pool_budget_full(void) { return g_dev.currentAllocatedSize >= pool_budget(); }
+ static uint64_t pool_room(void) {   // what this frame may still make: its share of POOL_FRAME_BYTES, within the budget
+     uint64_t f = atomic_load(&g_cur_frame); if (f != g_walk_frame) { g_walk_frame = f; g_walk_spent = 0; g_walk_req = 0; }
+@@ -27540,7 +27647,7 @@ static void pool_seen_scan(void) {
+             int b = __builtin_ctz(bits), id_ = (int)i * 32 + b;
+             if (id_ < 0 || id_ >= g_ntreg || !g_treg[id_].ok || g_treg[id_].gone || (!g_treg[id_].view && !tex_storage_live(&g_treg[id_].t))) { g_seen_todo[i] &= ~(1u << b); continue; } // NOLINT(clang-analyzer-core.BitwiseShift): bits is nonzero, so ctz returns 0..31
+             int made = g_treg[id_].view != NULL || tex_already_made(&g_treg[id_].t);
+-            if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial) { g_seen_todo[i] &= ~(1u << b); continue; }
++            if (!made && (g_treg[id_].t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && g_treg[id_].t.serial && !tex_from_storage(&g_treg[id_].t)) { g_seen_todo[i] &= ~(1u << b); continue; }
+             if (!made) { pool_mark_warm(1); if (g_walk_req >= POOL_REQ_BYTES) { if (ngtouch) own_ghost_touch_batch(gtouch, ngtouch); if (gtouch != gtouch_stack) free(gtouch); return; } g_walk_req += pool_tex_size(&g_treg[id_].t); }
+             g_seen_todo[i] &= ~(1u << b);
+             void *tv = NULL; uint64_t tr = tex_fast_rid(id_, &tv); if (!tv || !tr) continue;
+@@ -27733,7 +27840,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit,
+         const int sparse = r->t.pool && nvn_sparse_pool(r->t.pool);
+         int shared = -1;
+         #define PE_SHARED() (shared >= 0 ? shared : (shared = ((!sparse && pkg_shared(&r->t) != nil) || alias_shared(&r->t))))
+-        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_peek_ref(r->t.serial) && !PE_SHARED()) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
++        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_peek_ref(r->t.serial) && !PE_SHARED() && !tex_from_storage(&r->t)) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
+         if (r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && !tex_from_storage(&r->t) && !fmt_compressed(r->t.d.format) && !own_peek_ref(r->t.serial) && !PE_SHARED() && alias_overlaps_tex(&r->t)) {
+             tex_t pair;
+             if (!bcp_find(&r->t, &pair)) return 0;   // retired descriptor over storage taken by another description: dummy, without spending walk budget
+diff --git a/dm/gfx/nvn/nvn_obj.h b/dm/gfx/nvn/nvn_obj.h
+--- a/dm/gfx/nvn/nvn_obj.h
++++ b/dm/gfx/nvn/nvn_obj.h
+@@ -401,9 +401,10 @@ void mtl_tex_movie_drop(const tex_t *t);   // guest WriteTexels took over storag
+ void mtl_tex_gpu_written(const tex_t *t);   // a GPU write into the texture's storage is recorded: uncompressed textures over it are no longer taken from storage (tex_cpu_content)
+ void mtl_tex_storage_cpu_written(const tex_t *t);   // an explicit CPU write into the texture's storage (WriteTexels / packaged data): clears GPU-written ownership over its range
+ int mtl_tex_gpu_owned(uint64_t serial);                                  // its host texture is a render target or shader-writable: GPU content, never re-uploaded from guest memory
+-enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros
++enum { MTL_REWRITE_UPLOADED, MTL_REWRITE_GPU, MTL_REWRITE_GPU_NOW, MTL_REWRITE_ZERO, MTL_REWRITE_PENDING };     // mtl_tex_cpu_rewritten/flushed: uploaded / left to GPU for good / GPU owns storage now / unresolved storage is all zeros / overlapping GPU write still queued or in flight
+ int mtl_tex_cpu_rewritten(const tex_t *t);                               // nvn_ft_poll: the CPU wrote a registered texture's pages after its first use (MTL_REWRITE_*)
+ int mtl_tex_cpu_flushed(const tex_t *t);                                 // ft_flush: the CPU flushed a registered texture's range (MTL_REWRITE_*)
++void mtl_gpu_write_wait_tex(const tex_t *t);                             // Wait for queued or in-flight GPU writes overlapping t's storage before CPU reads
+ // hle_nvn.c: a texture registered for flush/dirty upload and not resolved yet; what the GPU writes into it is stored into its storage as well (nvn_mtl.m gsb_store)
+ int nvn_ft_tracked(uint64_t serial);
+ int nvn_ft_written(const tex_t *t);
+diff --git a/dm/gfx/nvn/nvn_teardown.inc b/dm/gfx/nvn/nvn_teardown.inc
+--- a/dm/gfx/nvn/nvn_teardown.inc
++++ b/dm/gfx/nvn/nvn_teardown.inc
+@@ -432,6 +432,7 @@ void dm_gfx_teardown(void) { @autoreleasepool {
+     memset(g_gwr, 0, sizeof g_gwr);
+     memset(g_gww, 0, sizeof g_gww);
+     g_gw_all = 0;
++    g_gw_evict_fence = 0;
+     memset(g_mdx, 0, sizeof g_mdx); g_mdx_n = 0; g_mdx_tag = 1; g_mdx_ep = ~0ull; g_mdx_sub = 0;
+     g_mdx_runs = g_mdx_splits = g_mdx_draws = g_mdx_fast = g_mdx_pre = 0; g_mdx_wr = ~0ull; g_mdx_range = NULL; g_mdx_stop = NULL; g_mdx_epoch = 0;
+ 
+diff --git a/dm/gfx/tests/t_cpu_tex.m b/dm/gfx/tests/t_cpu_tex.m
+--- a/dm/gfx/tests/t_cpu_tex.m
++++ b/dm/gfx/tests/t_cpu_tex.m
+@@ -1098,6 +1098,109 @@ static void flush_upload_checks(void) {
+     h_nvnTextureFinalize(&t_live); h_nvnTextureFinalize(&t_gpu); h_nvnTextureFinalize(&t_comp); h_nvnTextureFinalize(&t_bc);
+     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pool); mtl_drain(); munmap(mem, len);
+ }
++// Cross-submission in-flight GPU CopyBufferToBuffer into texture storage:
++// - nvn_ft_poll / ft_written must not swallow edge-only or zero-storage registered textures while the GPU copy is still in flight;
++// - once the copy finishes, g_ft_pend re-checks and promotes them even though dlog_cur already moved past;
++// - on-demand first use (nvn_ft_written / tex_cpu_content / tex_init_fill) waits for the overlapping in-flight copy before reading mem_any.
++static void inflight_b2b_texture_coherence(void) {
++    const size_t pool_len = 256u << 10, big_len = 16u << 20;
++    uint8_t *dst_cpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    uint8_t *dst_nocpu = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    uint8_t *src_mem = mmap(NULL, pool_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    uint8_t *dummy_src = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    uint8_t *dummy_dst = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++    if (dst_cpu == MAP_FAILED || dst_nocpu == MAP_FAILED || src_mem == MAP_FAILED || dummy_src == MAP_FAILED || dummy_dst == MAP_FAILED) abort();
++    memset(dst_cpu, 0, pool_len);
++    memset(dst_nocpu, 0, pool_len);
++    memset(src_mem, 0x7E, pool_len);
++    memset(dummy_src, 0x33, big_len);
++    memset(dummy_dst, 0, big_len);
++    pool_t p_cpu = {0}, p_nocpu = {0}, p_src = {0}, p_dsrc = {0}, p_ddst = {0};
++    pool_builder_t b_cpu = {.mem = dst_cpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    pool_builder_t b_nocpu = {.mem = dst_nocpu, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    pool_builder_t b_src = {.mem = src_mem, .size = pool_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    pool_builder_t b_dsrc = {.mem = dummy_src, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    pool_builder_t b_ddst = {.mem = dummy_dst, .size = big_len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_cpu, (const NVNmemoryPoolBuilder *)&b_cpu), "inflight b2b: CPU pool initialized");
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_nocpu, (const NVNmemoryPoolBuilder *)&b_nocpu), "inflight b2b: CPU_NO_ACCESS pool initialized");
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_src, (const NVNmemoryPoolBuilder *)&b_src), "inflight b2b: src pool initialized");
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_dsrc, (const NVNmemoryPoolBuilder *)&b_dsrc), "inflight b2b: dummy src pool initialized");
++    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&p_ddst, (const NVNmemoryPoolBuilder *)&b_ddst), "inflight b2b: dummy dst pool initialized");
++
++    // t_edge: 4x4 RGBA8 (64 bytes, 100% edge slice, no interior pages); t_demand: 4x4 RGBA8 resolved on-demand; t_nocpu: 16x16 RGBA8 in CPU_NO_ACCESS (tex_init_fill)
++    NVNtextureBuilder tb; h_nvnTextureBuilderSetDefaults(&tb);
++    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
++    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
++    h_nvnTextureBuilderSetSize2D(&tb, 4, 4);
++    NVNtexture t_edge = {0}, t_demand = {0}, t_nocpu = {0};
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x10000);
++    CHECK(h_nvnTextureInitialize(&t_edge, &tb), "inflight b2b: edge-only texture initialized");
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_cpu, 0x20000);
++    CHECK(h_nvnTextureInitialize(&t_demand, &tb), "inflight b2b: on-demand edge-only texture initialized");
++    h_nvnTextureBuilderSetSize2D(&tb, 16, 16);
++    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_nocpu, 0x10000);
++    CHECK(h_nvnTextureInitialize(&t_nocpu, &tb), "inflight b2b: CPU_NO_ACCESS texture initialized");
++    const tex_t *te = (const tex_t *)&t_edge, *td = (const tex_t *)&t_demand, *tn = (const tex_t *)&t_nocpu;
++
++    // Build Sub 1: several 16 MB dummy copies so Sub 1 stays in flight on GPU, followed by OP_COPY_B2B into t_edge, t_demand, t_nocpu.
++    enum { N_DUMMY = 6 };
++    uint8_t cmd[(N_DUMMY + 3) * 32 + 8];
++    size_t pos = 0;
++    op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
++    for (int i = 0; i < N_DUMMY; i++) {
++        uint64_t s = (uint64_t)(uintptr_t)dummy_src, d = (uint64_t)(uintptr_t)dummy_dst, n = big_len;
++        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &s, 8); memcpy(cmd + pos + 16, &d, 8); memcpy(cmd + pos + 24, &n, 8); pos += 32;
++    }
++    struct { uint64_t s, d, n; } copies[3] = {
++        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)te->mem, te->L.size},
++        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)td->mem, td->L.size},
++        {(uint64_t)(uintptr_t)src_mem, (uint64_t)(uintptr_t)tn->mem, tn->L.size},
++    };
++    for (int i = 0; i < 3; i++) {
++        memcpy(cmd + pos, &hc, 8); memcpy(cmd + pos + 8, &copies[i].s, 8); memcpy(cmd + pos + 16, &copies[i].d, 8); memcpy(cmd + pos + 24, &copies[i].n, 8); pos += 32;
++    }
++    memcpy(cmd + pos, &he, 8);
++
++    // Sub 1: commit WITHOUT waiting so the copies are in flight on Metal.
++    mtl_sub_begin();
++    mtl_exec(cmd);
++    uint64_t f1 = mtl_sub_commit();
++
++    // Sub 2 immediately after Sub 1: poll registered textures while Sub 1 is in flight, then resolve t_demand and t_nocpu on-demand.
++    mtl_sub_begin();
++    nvn_ft_poll();
++    id<MTLTexture> mt_demand = tex_mtl(td);
++    id<MTLTexture> mt_nocpu = tex_mtl(tn);
++    CHECK(mt_demand != nil && tex_cpu_written(td), "inflight b2b: on-demand nvn_ft_written waits and promotes texture");
++    CHECK(mt_nocpu != nil, "inflight b2b: CPU_NO_ACCESS texture resolved");
++    // Read back t_nocpu and t_demand into src_mem+0x20000/0x30000 via GPU CopyTextureToBuffer to verify non-zero texels arrived.
++    NVNcommandBuffer cb; CHECK(h_nvnCommandBufferInitialize(&cb, NULL), "inflight b2b: readback cmdbuf initialized");
++    h_nvnCommandBufferAddCommandMemory(&cb, (const NVNmemoryPool *)&p_src, 0x30000, 0x10000);
++    h_nvnCommandBufferBeginRecording(&cb);
++    NVNcopyRegion r4 = {0, 0, 0, 4, 4, 1}, r16 = {0, 0, 0, 16, 16, 1};
++    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_demand, NULL, &r4, (uint64_t)(uintptr_t)(src_mem + 0x20000), 0);
++    h_nvnCommandBufferCopyTextureToBuffer(&cb, &t_nocpu, NULL, &r16, (uint64_t)(uintptr_t)(src_mem + 0x24000), 0);
++    NVNcommandHandle ch = h_nvnCommandBufferEndRecording(&cb);
++    memset(src_mem + 0x20000, 0, 0x8000);
++    mtl_exec(nvn_rec_linear(ch, NULL));
++    uint64_t f2 = mtl_sub_commit();
++    CHECK(mtl_wait(f1, 5000000000ull) && mtl_wait(f2, 5000000000ull), "inflight b2b: Sub 1 and Sub 2 completed");
++    CHECK(src_mem[0x20000] == 0x7E && src_mem[0x20000 + 63] == 0x7E, "inflight b2b: on-demand texture uploaded non-zero GPU-copied pixels");
++    CHECK(src_mem[0x24000] == 0x7E && src_mem[0x24000 + 16 * 16 * 4 - 1] == 0x7E, "inflight b2b: tex_init_fill waited for cross-submission GPU copy");
++
++    // Sub 3 after Sub 1 completed: nvn_ft_poll drains g_ft_pend and promotes t_edge even though dlog_cur already moved past in Sub 2.
++    mtl_sub_begin();
++    nvn_ft_poll();
++    CHECK(tex_cpu_written(te) && !nvn_ft_tracked(te->serial), "inflight b2b: deferred edge-only texture promoted after GPU copy landed");
++    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "inflight b2b: Sub 3 completed");
++
++    h_nvnCommandBufferFinalize(&cb);
++    h_nvnTextureFinalize(&t_edge); h_nvnTextureFinalize(&t_demand); h_nvnTextureFinalize(&t_nocpu);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_cpu); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_nocpu);
++    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_src); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_dsrc); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_ddst);
++    mtl_drain();
++    munmap(dst_cpu, pool_len); munmap(dst_nocpu, pool_len); munmap(src_mem, pool_len); munmap(dummy_src, big_len); munmap(dummy_dst, big_len);
++}
+ int main(int argc, const char **argv) { @autoreleasepool {
+     enum { N = 6442, BASE = 1000 };
+     static tex_t t[N];
+@@ -1140,7 +1243,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
+         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);
+         queued_movie_snapshot(0); queued_movie_snapshot(1); movie_alias_and_lifecycle();
+         upload_tear_stress(stress_n, 0); upload_tear_stress(stress_n, 1);
+-        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks();
++        for (int i=0;i<3;i++) flushed_buffer_upload(i); finalize_during_walk(); poll_asks_again(); copy_finalize_keeps_registration(); pool_finalize_drops_registration(); poll_beside(); hot_edge_demotion(); unresolved_zero_stays_gpu(); gpu_owned_interior_only(); excluded_and_large_dlog(); image_first_use(); handover_holders(); retire_after_completion(); retire_across_threads(); sibling_write_texels_clears_gws(); flush_upload_checks(); inflight_b2b_texture_coherence();
+     }
+     printf("t_cpu_tex: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_dirty_slots.c b/dm/gfx/tests/t_dirty_slots.c
+--- a/dm/gfx/tests/t_dirty_slots.c
++++ b/dm/gfx/tests/t_dirty_slots.c
+@@ -540,5 +540,46 @@ int main(void) {
+     test_adjacent_multi_range_span();
+     test_overlapping_and_shared_page_protect();
+     test_watch_shadow_and_dlog();
++
++    // nvn_dirty_gpu_written() must keep WATCH_SPARSE / WATCH_SHADOW armed while the page stays PG_PROT,
++    // and must also stamp PG_NONE pages. nvn_dirty_close() must similarly keep watch bits armed on PG_PROT.
++    {
++        uint8_t *gp = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (gp == MAP_FAILED) { perror("mmap"); exit(2); }
++        nvn_dirty_add_range(gp, 2 * pg);
++        nvn_dirty_protect_sparse(gp, pg);
++        nvn_dirty_protect_shadow(gp, pg);
++        uint64_t sp0 = nvn_dirty_sparse_writes(), spp0 = nvn_dirty_sparse_phys_writes(), sh0 = nvn_dirty_shadow_writes();
++        nvn_dirty_gpu_written((uintptr_t)gp, 64);
++        EXPECT("first gpu_written bumps sparse/phys/shadow watch counters", 1,
++               nvn_dirty_sparse_writes() == sp0 + 1 && nvn_dirty_sparse_phys_writes() == spp0 + 1 && nvn_dirty_shadow_writes() == sh0 + 1);
++        // Second GPU write on the same PG_PROT host page without re-protecting must still fire all watch counters.
++        nvn_dirty_gpu_written((uintptr_t)gp + 4096, 64);
++        EXPECT("second gpu_written on same PG_PROT page still bumps watch counters", 1,
++               nvn_dirty_sparse_writes() == sp0 + 2 && nvn_dirty_sparse_phys_writes() == spp0 + 2 && nvn_dirty_shadow_writes() == sh0 + 2);
++        // Subsequent CPU fault on the same page must also observe the preserved watch bits.
++        gp[128] = 0x5A;
++        EXPECT("CPU fault after gpu_written still observes preserved watch bits", 1,
++               nvn_dirty_sparse_writes() == sp0 + 3 && nvn_dirty_sparse_phys_writes() == spp0 + 3 && nvn_dirty_shadow_writes() == sh0 + 3);
++        // Now page 0 is PG_NONE (writable): gpu_written must still advance its generation past a stamp taken while PG_NONE.
++        uint64_t st_none = nvn_dirty_now();
++        EXPECT("PG_NONE page starts clean relative to stamp taken after fault", 0, nvn_dirty_since(gp, pg, st_none));
++        nvn_dirty_gpu_written((uintptr_t)gp, 64);
++        EXPECT("gpu_written stamps PG_NONE page", 1, nvn_dirty_since(gp, pg, st_none));
++        // nvn_dirty_open -> modify -> nvn_dirty_close re-protects the page and must keep watch bits armed for a later fault.
++        nvn_dirty_protect_sparse(gp + pg, pg);
++        nvn_dirty_protect_shadow(gp + pg, pg);
++        sp0 = nvn_dirty_sparse_writes(); sh0 = nvn_dirty_shadow_writes();
++        nvn_dirty_open(gp + pg, pg);
++        gp[pg + 16] = 0x3C;
++        nvn_dirty_close();
++        EXPECT("dirty_close on changed page bumps watch counters", 1,
++               nvn_dirty_sparse_writes() == sp0 + 1 && nvn_dirty_shadow_writes() == sh0 + 1);
++        gp[pg + 32] = 0x4D;
++        EXPECT("CPU fault after dirty_close still observes preserved watch bits", 1,
++               nvn_dirty_sparse_writes() == sp0 + 2 && nvn_dirty_shadow_writes() == sh0 + 2);
++        nvn_dirty_remove_range(gp);
++        munmap(gp, 2 * pg);
++    }
+     return g_fail != 0;
+ }
+diff --git a/dm/gfx/tests/t_pool_notes.m b/dm/gfx/tests/t_pool_notes.m
+--- a/dm/gfx/tests/t_pool_notes.m
++++ b/dm/gfx/tests/t_pool_notes.m
+@@ -727,6 +727,50 @@ int main(void) { @autoreleasepool {
+         free(gts); free(gsers); munmap(gm, glen);
+     }
+ 
++    // Bindless-only COMPRESSIBLE textures: unwritten render targets still hold the dummy (avoiding
++    // Ocarina of Time's transient RT bloat), while CPU-written / packaged COMPRESSIBLE textures
++    // resolve in pool_entry and pool_seen_scan instead of staying dummy forever.
++    {
++        uint8_t *cm = pages();
++        pool_t cpool = {0};
++        pool_builder_t cpb = {.mem = cm, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
++        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&cpool, (const NVNmemoryPoolBuilder *)&cpb), "compressible bindless pool initialized");
++        NVNtextureBuilder ctb = {0}; h_nvnTextureBuilderSetDefaults(&ctb);
++        h_nvnTextureBuilderSetFormat(&ctb, NVN_FORMAT_RGBA8);
++        h_nvnTextureBuilderSetWidth(&ctb, 8); h_nvnTextureBuilderSetHeight(&ctb, 8);
++        h_nvnTextureBuilderSetFlags(&ctb, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
++        NVNtexture tc_rt = {0}, tc_cpu = {0}, tc_seen = {0};
++        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 0);
++        CHECK(h_nvnTextureInitialize(&tc_rt, &ctb), "unwritten COMPRESSIBLE texture initialized");
++        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 16384);
++        CHECK(h_nvnTextureInitialize(&tc_cpu, &ctb), "CPU-written COMPRESSIBLE texture initialized");
++        h_nvnTextureBuilderSetStorage(&ctb, (NVNmemoryPool *)&cpool, 32768);
++        CHECK(h_nvnTextureInitialize(&tc_seen, &ctb), "seen-scan CPU-written COMPRESSIBLE texture initialized");
++        uint8_t px[8 * 8 * 4]; memset(px, 0x55, sizeof px);
++        NVNcopyRegion r8 = {0, 0, 0, 8, 8, 1};
++        h_nvnTextureWriteTexels(&tc_cpu, NULL, &r8, px);
++        h_nvnTextureWriteTexels(&tc_seen, NULL, &r8, px);
++        mtl_reg_tex(10, (const tex_t *)&tc_rt, NULL);
++        mtl_reg_tex(11, (const tex_t *)&tc_cpu, NULL);
++        id<MTLBuffer> cb0 = table();
++        CHECK(pool_unwritten_target((const tex_t *)&tc_rt) == 1 && entry(cb0, 10) == dummy_of(cb0),
++              "unwritten COMPRESSIBLE render target still holds dummy in bindless pool table");
++        CHECK(pool_unwritten_target((const tex_t *)&tc_cpu) == 0 && entry(cb0, 11) != dummy_of(cb0),
++              "CPU-written COMPRESSIBLE texture resolves in bindless pool table instead of dummy");
++        // Exercise pool_seen_scan directly on an unmade CPU-written COMPRESSIBLE ID marked seen by a shader.
++        mtl_reg_tex(12, (const tex_t *)&tc_seen, NULL);
++        g_treg[12].evicted = 1;   // prevent initial walk from making it before pool_seen_scan runs
++        (void)pool_seen_gpu();
++        ((uint32_t *)g_seen_buf.contents)[12 / 32] |= 1u << (12 % 32);
++        id<MTLBuffer> cb1 = table();
++        CHECK(entry(cb1, 12) != dummy_of(cb1) && own_peek_ref(((const tex_t *)&tc_seen)->serial) != NULL,
++              "pool_seen_scan resolves CPU-written COMPRESSIBLE texture instead of dropping it");
++        mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(12, NULL, NULL);
++        h_nvnTextureFinalize(&tc_rt); h_nvnTextureFinalize(&tc_cpu); h_nvnTextureFinalize(&tc_seen);
++        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool);
++        munmap(cm, LEN);
++    }
++
+     defer_drain(); munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN); munmap(me, LEN);
+     printf("t_pool_notes: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }
+diff --git a/dm/gfx/tests/t_sparse_shadow.m b/dm/gfx/tests/t_sparse_shadow.m
+--- a/dm/gfx/tests/t_sparse_shadow.m
++++ b/dm/gfx/tests/t_sparse_shadow.m
+@@ -16,6 +16,11 @@ void svc_thread_dump(void) {}
+ 
+ static int checks, failed;
+ #define CHECK(label, c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
++static uint64_t g_race_commit_fence;
++static void commit_between_active_fence_reads(void) {
++    g_active_fence_between = NULL;
++    g_race_commit_fence = mtl_sub_commit();
++}
+ 
+ static void init_pool(NVNdevice *dev, NVNmemoryPool *p, void *mem, size_t size, int flags) {
+     NVNmemoryPoolBuilder b;
+@@ -402,6 +407,105 @@ int main(void) {
+         CHECK("shadow and snap bytes both returned to 0", shb0 == 0 && shs0 == 0);
+     }
+ 
++    // 6d. In-flight GPU write coherence for wb_locked, nvn_shadow_sync, and fresh vshadow_map:
++    //   - wb_locked must call nvn_dirty_gpu_written on modified physical spans so other shadows and non-shadowed readers see it;
++    //   - nvn_shadow_sync must wait for overlapping in-flight GPU writes to e->src before copying and advancing e->stamp;
++    //   - a fresh vshadow_map (over == 0) while a GPU write to src is in flight must sync the completed bytes on the next submission.
++    {
++        // (1) wb_locked propagation to both a non-shadowed dirty span and a second misaligned shadow over phys1
++        map_req twin[2] = {
++            { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 },
++            { &phys1, 0, (int64_t)(6 * pg), pg, 0, 0 },
++        };
++        CHECK("map two misaligned shadows over the same physical page", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)twin));
++        uint64_t st_phys = nvn_dirty_now();
++        nvn_dirty_protect(p1_mem, pg);
++        mtl_sub_begin();
++        mtl_sub_fill((uint64_t)(uintptr_t)(vbase + 2 * pg), 64, 0x42424242u);
++        CHECK("GPU fill to shadow A completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
++        CHECK("wb_locked wrote back to physical memory and dirtied physical page",
++              p1_mem[0] == 0x42 && nvn_dirty_since(p1_mem, pg, st_phys) == 1);
++        mtl_sub_begin();   // nvn_shadow_sync propagates physical writeback to shadow B
++        uint32_t sb_val = 0; memcpy(&sb_val, vbase + 6 * pg, 4);
++        CHECK("wb_locked writeback propagated to second shadow mapping over same physical memory", sb_val == 0x42424242u);
++        CHECK("post-propagation submission completed", mtl_wait(mtl_sub_commit(), 5000000000ull));
++        map_req unmap_twin[2] = {
++            { NULL, 0, (int64_t)(2 * pg), pg, 0, 0 },
++            { NULL, 0, (int64_t)(6 * pg), pg, 0, 0 },
++        };
++        CHECK("unmap twin shadows", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
++
++        // (2) In-flight OP_COPY_B2B into e->src racing nvn_shadow_sync AND racing a fresh vshadow_map (over == 0)
++        const size_t big_len = 16u << 20;
++        uint8_t *dsrc = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        uint8_t *ddst = mmap(NULL, big_len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        uint8_t *ksrc = mmap(NULL, 2 * pg, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
++        CHECK("allocated in-flight B2B test buffers", dsrc != MAP_FAILED && ddst != MAP_FAILED && ksrc != MAP_FAILED);
++        memset(dsrc, 0x11, big_len); memset(ddst, 0, big_len); memset(ksrc, 0xAB, 2 * pg);
++        NVNmemoryPool p_dsrc, p_ddst, p_ksrc;
++        init_pool(&dev, &p_dsrc, dsrc, big_len, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++        init_pool(&dev, &p_ddst, ddst, big_len, NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++        init_pool(&dev, &p_ksrc, ksrc, 2 * pg, NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED);
++
++        // Zero both physical targets; map phys1 BEFORE Sub 1 (tests nvn_shadow_sync), leave phys2 unmapped until AFTER Sub 1 commits (tests fresh vshadow_map).
++        dm_guest_write_prepare(p1_mem, pg); memset(p1_mem, 0, pg);
++        dm_guest_write_prepare(p2_mem, pg); memset(p2_mem, 0, pg);
++        map_req m_p1 = { &phys1, 0, (int64_t)(2 * pg), pg, 0, 0 };
++        map_req m_p2 = { &phys2, 0, (int64_t)(6 * pg), pg, 0, 0 };
++        CHECK("map phys1 shadow before in-flight B2B", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p1));
++        CHECK("phys1 shadow starts zeroed", vbase[2 * pg] == 0);
++
++        enum { N_DUMMY = 6 };
++        uint8_t b2b_cmd[(N_DUMMY + 2) * 32 + 8];
++        size_t pos = 0;
++        op_hdr hc = {.op = OP_COPY_B2B, .size = 32}, he = {.op = OP_END, .size = 8};
++        for (int i = 0; i < N_DUMMY; i++) {
++            uint64_t s = (uint64_t)(uintptr_t)dsrc, d = (uint64_t)(uintptr_t)ddst, n = big_len;
++            memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s, 8); memcpy(b2b_cmd + pos + 16, &d, 8); memcpy(b2b_cmd + pos + 24, &n, 8); pos += 32;
++        }
++        uint64_t s1 = (uint64_t)(uintptr_t)ksrc, d1 = (uint64_t)(uintptr_t)p1_mem, n1 = pg;
++        uint64_t s2 = (uint64_t)(uintptr_t)ksrc, d2 = (uint64_t)(uintptr_t)p2_mem, n2 = pg;
++        memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s1, 8); memcpy(b2b_cmd + pos + 16, &d1, 8); memcpy(b2b_cmd + pos + 24, &n1, 8); pos += 32;
++        memcpy(b2b_cmd + pos, &hc, 8); memcpy(b2b_cmd + pos + 8, &s2, 8); memcpy(b2b_cmd + pos + 16, &d2, 8); memcpy(b2b_cmd + pos + 24, &n2, 8); pos += 32;
++        memcpy(b2b_cmd + pos, &he, 8);
++
++        // Sub 1: commit WITHOUT waiting so the GPU copies into p1_mem and p2_mem are still in flight.
++        mtl_sub_begin();
++        mtl_exec(b2b_cmd);
++        uint64_t f_b2b = mtl_sub_commit();
++
++        // Map phys2 onto a fresh unmapped virtual range (over == 0) while Sub 1 is in flight.
++        CHECK("fresh vshadow_map during in-flight B2B succeeded", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
++
++        // Sub 2 immediately after Sub 1: nvn_shadow_sync must drain the overlapping GPU writes and populate BOTH shadows with 0xAB.
++        mtl_sub_begin();
++        CHECK("nvn_shadow_sync waited for in-flight B2B into existing shadow source", vbase[2 * pg] == 0xAB && vbase[3 * pg - 1] == 0xAB);
++        CHECK("nvn_shadow_sync synced completed B2B bytes into freshly mapped shadow", vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
++        CHECK("Sub 1 and Sub 2 completed", mtl_wait(f_b2b, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
++
++        // (3) Commit landing between mtl_active_fence()'s reads during fresh vshadow_map:
++        // Sub 3 encodes B2B into p2_mem (b2b_flush stamps p2_mem while it still holds 0x00), then commits right inside mtl_active_fence().
++        CHECK("unmap in-flight B2B shadows before commit-between-reads test", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
++        mtl_drain();
++        dm_guest_write_prepare(p1_mem, pg); memset(p1_mem, 0, pg);
++        dm_guest_write_prepare(p2_mem, pg); memset(p2_mem, 0, pg);
++        mtl_sub_begin();
++        mtl_exec(b2b_cmd);
++        g_race_commit_fence = 0;
++        g_active_fence_between = commit_between_active_fence_reads;
++        CHECK("fresh vshadow_map with commit between mtl_active_fence reads succeeded", h_nvnMemoryPoolMapVirtual(&virt, 1, (const NVNmappingRequest *)&m_p2));
++        CHECK("commit-between-reads hook fired during vshadow_map", g_active_fence_between == NULL && g_race_commit_fence != 0);
++        mtl_sub_begin();
++        CHECK("nvn_shadow_sync synced completed B2B bytes after commit between mtl_active_fence reads",
++              p2_mem[0] == 0xAB && vbase[6 * pg] == 0xAB && vbase[7 * pg - 1] == 0xAB);
++        CHECK("commit-between-reads submissions completed", mtl_wait(g_race_commit_fence, 5000000000ull) && mtl_wait(mtl_sub_commit(), 5000000000ull));
++
++        CHECK("unmap in-flight B2B shadows", h_nvnMemoryPoolMapVirtual(&virt, 2, (const NVNmappingRequest *)unmap_twin));
++        h_nvnMemoryPoolFinalize(&p_dsrc); h_nvnMemoryPoolFinalize(&p_ddst); h_nvnMemoryPoolFinalize(&p_ksrc);
++        mtl_drain();
++        munmap(dsrc, big_len); munmap(ddst, big_len); munmap(ksrc, 2 * pg);
++    }
++
+     // 7. bind_handles_ex & BindTexturesDeferred >32 handles (49 handles)
+     NVNcommandBuffer cmd; NVNmemoryPool cpool;
+     uint8_t *cmem = calloc(1, 64 << 10);

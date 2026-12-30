@@ -1,0 +1,25 @@
+#version 450
+// compare-exchange on texels: what the texel held comes back whether or not it is replaced (2D unsigned, 3D signed), and 256 threads each add one to a single texel
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, std430) buffer Out { int data[]; } cp_s0;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D cp_i0_r32ui;
+layout(set = 0, binding = 2, r32i) uniform iimage3D cp_i1_r32i;
+void main()
+{
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    uint t = gl_GlobalInvocationID.y * 16u + gl_GlobalInvocationID.x;
+    uint held = imageLoad(cp_i0_r32ui, p).x;
+    uint a = imageAtomicCompSwap(cp_i0_r32ui, p, held + (t & 1u), 5000u + t);
+    int deep = imageLoad(cp_i1_r32i, ivec3(p, 3)).x;
+    int b = imageAtomicCompSwap(cp_i1_r32i, ivec3(p, 3), deep + int(t % 3u) - 1, -7 - int(t));
+    int c = imageAtomicCompSwap(cp_i1_r32i, ivec3(p, 3), -7 - int(t), int(t));
+    cp_s0.data[4u * t] = int(a);
+    cp_s0.data[4u * t + 1u] = b;
+    cp_s0.data[4u * t + 2u] = c;
+    int seen = 0;
+    for (int i = 0; i < 512; i++) {
+        int was = imageAtomicCompSwap(cp_i1_r32i, ivec3(1, 2, 5), seen, seen + 1);
+        if (was == seen) break;
+        seen = was;
+    }
+}

@@ -265,30 +265,6 @@ fn a_batch_writes_covers_and_says_what_happened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn remote_exefs_prebuild_downloads_only_exefs() {
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("ibuilder-remote-exefs-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let keys = testgen::keys();
-    let rom = testgen::romfs(&[("big.bin", vec![0x77u8; 256 * 1024])], &[]);
-    let nsp_bytes = testgen::pfs0(&[(
-        "00000000000000000000000000000000.nca",
-        testgen::program_nca(testgen::exefs(b"NSO0_MAIN"), &rom),
-    )]);
-    let size = nsp_bytes.len() as u64;
-    let fetch: ibuilder_ffi::remote_cover::Fetch = Box::new(move |off, len| {
-        Ok(nsp_bytes[off as usize..(off as usize + len).min(nsp_bytes.len())].to_vec())
-    });
-    let rep =
-        ibuilder_ffi::remote_cover::fetch_remote_exefs(size, "nsp", &keys, &dir, 1 << 20, fetch)
-            .unwrap();
-    assert!(rep.files.contains(&"main".to_string()));
-    assert!(rep.bytes_fetched < size);
-    assert!(dir.join("ExeFS/main").is_file());
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 /// The LAN door: a real HyperForge server on loopback serves a 30 MB `.nsp`; `ibuilder_lan_covers` reads its icon with ranged `GET`s and writes the cover.
 #[test]
 fn lan_door_reads_a_cover_with_ranged_gets() {
@@ -653,51 +629,8 @@ fn control_with_key(icon: &[u8], key: [u8; 16], rights_id: [u8; 16]) -> Vec<u8> 
     nca
 }
 
-fn program_with_key(
-    main_bytes: &[u8],
-    key: [u8; 16],
-    rights_id: [u8; 16],
-    title_id: u64,
-    generation: u8,
-) -> Vec<u8> {
-    let rom = testgen::romfs(&[("data.bin", vec![0x55u8; 8 * 1024])], &[]);
-    let pad = 0x1000u64;
-    let mut plain = vec![0u8; pad as usize];
-    plain.extend_from_slice(&rom);
-    let sections = [
-        Section {
-            fs_type: 1,
-            encryption: 3,
-            upper: 0,
-            ivfc: None,
-            patch_info: None,
-            compression: None,
-            plain: testgen::exefs(main_bytes),
-        },
-        Section {
-            fs_type: 0,
-            encryption: 3,
-            upper: 0,
-            ivfc: Some(testgen::ivfc(pad, rom.len() as u64)),
-            patch_info: None,
-            compression: None,
-            plain,
-        },
-    ];
-    let mut nca = testgen::nca(0, &sections, &|_, start, buf| {
-        Ctr::decrypt(&key, 0, start, buf);
-    });
-    patch_nca_header(&mut nca, |hdr| {
-        hdr[0x206] = generation;
-        hdr[0x220] = generation;
-        hdr[0x210..0x218].copy_from_slice(&title_id.to_le_bytes());
-        hdr[0x230..0x240].copy_from_slice(&rights_id);
-    });
-    nca
-}
-
 #[test]
-fn multi_ticket_cover_and_exefs_match_rights_id() {
+fn multi_ticket_cover_matches_rights_id() {
     let (keys, tkek) = keys_with_titlekek();
     let enc_good = [0x9Au8; 16];
     let enc_decoy = [0x11u8; 16];
@@ -714,47 +647,22 @@ fn multi_ticket_cover_and_exefs_match_rights_id() {
 
     let icon = jpeg(12_000);
     let ctrl = control_with_key(&icon, good_key, rights_good);
-    let prog = program_with_key(
-        b"NSO0_MATCHED_TIK",
-        good_key,
-        rights_good,
-        testgen::TITLE,
-        1,
-    );
 
     // Put the decoy ticket BEFORE the real ticket: matching by rights id must skip the decoy.
     let container = testgen::pfs0(&[
         (decoy_tik_name, make_ticket(enc_decoy, false)),
         (good_tik_name, make_ticket(enc_good, false)),
         ("control.nca", ctrl),
-        ("program.nca", prog),
     ]);
 
     // 1. Cover succeeds with the second (matching) ticket.
-    let (src, stats) = reader(container.clone(), 4 << 20);
+    let (src, stats) = reader(container, 4 << 20);
     match read_cover(src, &stats, "nsp", Some(&keys)) {
         Outcome::Icon { jpeg: got, .. } => assert_eq!(got, icon),
         other => panic!("expected Icon using matching ticket, got {other:?}"),
     }
 
-    // 2. Remote ExeFS also selects the matching ticket.
-    let dir = std::env::temp_dir().join(format!("ibuilder-multi-tik-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let size = container.len() as u64;
-    let c2 = container.clone();
-    let fetch: ibuilder_ffi::remote_cover::Fetch =
-        Box::new(move |off, len| Ok(c2[off as usize..(off as usize + len).min(c2.len())].to_vec()));
-    let rep =
-        ibuilder_ffi::remote_cover::fetch_remote_exefs(size, "nsp", &keys, &dir, 1 << 20, fetch)
-            .expect("fetch_remote_exefs should pick matching ticket");
-    assert!(rep.files.contains(&"main".to_string()));
-    assert_eq!(
-        std::fs::read(dir.join("ExeFS/main")).unwrap(),
-        b"NSO0_MATCHED_TIK"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-
-    // 3. Two tickets where NEITHER matches rights_id must NOT fall back to an arbitrary ticket.
+    // 2. Two tickets where NEITHER matches rights_id must NOT fall back to an arbitrary ticket.
     let unmatched = testgen::pfs0(&[
         (decoy_tik_name, make_ticket(enc_decoy, false)),
         (
@@ -774,95 +682,25 @@ fn multi_ticket_cover_and_exefs_match_rights_id() {
 }
 
 #[test]
-fn remote_exefs_refuses_personalized_ticket() {
+fn a_personalized_ticket_gives_no_cover() {
     let (keys, tkek) = keys_with_titlekek();
     let enc = [0x55u8; 16];
-    let key = hc_keys::aes_kek(&tkek, &enc);
     let rights: [u8; 16] = [
         0x01, 0x00, 0xDD, 0xDD, 0x00, 0x00, 0x00, 0x00, 0, 0, 0, 0, 0, 0, 0, 4,
     ];
-    let prog = program_with_key(b"NSO0_PERS", key, rights, testgen::TITLE, 1);
+    let ctrl = control_with_key(&jpeg(8_000), hc_keys::aes_kek(&tkek, &enc), rights);
     let container = testgen::pfs0(&[
         (
             "0100dddd000000000000000000000004.tik",
             make_ticket(enc, true),
         ),
-        ("program.nca", prog),
+        ("control.nca", ctrl),
     ]);
-    let dir = std::env::temp_dir().join(format!("ibuilder-pers-tik-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let size = container.len() as u64;
-    let fetch: ibuilder_ffi::remote_cover::Fetch = Box::new(move |off, len| {
-        Ok(container[off as usize..(off as usize + len).min(container.len())].to_vec())
-    });
-    let err =
-        ibuilder_ffi::remote_cover::fetch_remote_exefs(size, "nsp", &keys, &dir, 1 << 20, fetch)
-            .expect_err("personalized ticket must be refused");
-    assert!(err.contains("personnalisé"), "{err}");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn remote_exefs_prefers_update_and_skips_empty_program_nca() {
-    let keys = testgen::keys();
-    let rom = testgen::romfs(&[("data.bin", vec![0x44u8; 4 * 1024])], &[]);
-    let pad = 0x1000u64;
-    let mut plain = vec![0u8; pad as usize];
-    plain.extend_from_slice(&rom);
-
-    // Program NCA 1 (listed FIRST): has ONLY a RomFS section, no ExeFS PartitionFS.
-    let empty_exefs_prog = testgen::nca(
-        0,
-        &[Section {
-            fs_type: 0,
-            encryption: 3,
-            upper: 0,
-            ivfc: Some(testgen::ivfc(pad, rom.len() as u64)),
-            patch_info: None,
-            compression: None,
-            plain: plain.clone(),
-        }],
-        &seal,
-    );
-
-    // Program NCA 2 (base, title_id ...000): older ExeFS.
-    let base_prog = program_with_key(
-        b"NSO0_OLD_BASE",
-        testgen::CONTENT_KEY,
-        [0u8; 16],
-        0x0100_0000_0000_1000,
-        1,
-    );
-
-    // Program NCA 3 (update, title_id ...800): newer ExeFS.
-    let update_prog = program_with_key(
-        b"NSO0_NEW_UPDATE",
-        testgen::CONTENT_KEY,
-        [0u8; 16],
-        0x0100_0000_0000_1800,
-        1,
-    );
-
-    let container = testgen::pfs0(&[
-        ("01_empty.nca", empty_exefs_prog),
-        ("02_base.nca", base_prog),
-        ("03_update.nca", update_prog),
-    ]);
-    let dir = std::env::temp_dir().join(format!("ibuilder-multi-prog-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let size = container.len() as u64;
-    let fetch: ibuilder_ffi::remote_cover::Fetch = Box::new(move |off, len| {
-        Ok(container[off as usize..(off as usize + len).min(container.len())].to_vec())
-    });
-    let rep =
-        ibuilder_ffi::remote_cover::fetch_remote_exefs(size, "nsp", &keys, &dir, 1 << 20, fetch)
-            .expect("should pick update Program NCA over empty/base Program NCAs");
-    assert_eq!(rep.title_id, 0x0100_0000_0000_1800);
-    assert_eq!(
-        std::fs::read(dir.join("ExeFS/main")).unwrap(),
-        b"NSO0_NEW_UPDATE"
-    );
-    let _ = std::fs::remove_dir_all(&dir);
+    let (src, stats) = reader(container, 4 << 20);
+    match read_cover(src, &stats, "nsp", Some(&keys)) {
+        Outcome::NoIcon(msg) => assert!(msg.contains("personnalisé"), "{msg}"),
+        other => panic!("expected NoIcon for a personalized ticket, got {other:?}"),
+    }
 }
 
 #[test]
@@ -946,6 +784,26 @@ fn read_cover_and_arch_detects_arm32_and_arm64() {
         build64, None,
         "the build id is read only for a 32-bit program"
     );
+
+    // The program that runs is the update's, wherever it is in the file.
+    let titled = |is_64bit: bool, title_id: u64| {
+        let mut nca = make_prog(is_64bit);
+        patch_nca_header(&mut nca, |hdr| {
+            hdr[0x210..0x218].copy_from_slice(&title_id.to_le_bytes())
+        });
+        nca
+    };
+    for (base_64, update_64, want) in [(false, true, "arm64"), (true, false, "arm32")] {
+        let both = testgen::pfs0(&[
+            ("control.nca", ctrl.clone()),
+            ("update.nca", titled(update_64, 0x0100_0000_0000_1800)),
+            ("base.nca", titled(base_64, 0x0100_0000_0000_1000)),
+        ]);
+        let (src, stats) = reader(both, 4 << 20);
+        let (_, arch) =
+            ibuilder_ffi::remote_cover::read_cover_and_arch(src, &stats, "nsp", Some(&keys));
+        assert_eq!(arch, Some(want));
+    }
 
     // Mixed container with an uninspected compressed `.ncz` patch must not falsely report `"arm32"`.
     let mixed = testgen::pfs0(&[

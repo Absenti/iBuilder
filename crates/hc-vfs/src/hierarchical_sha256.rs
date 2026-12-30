@@ -1,12 +1,6 @@
-//! `HierarchicalSha256`: the integrity layer of a PartitionFS section (the ExeFS), checked bit for
-//! bit against the master hash Nintendo signs into the NCA's fs-header.
-//!
-//! The RomFS sections carry an `IVFC` tree ([`crate::romfs::verify_ivfc`]); the PartitionFS
-//! sections carry this simpler two-layer scheme instead.  The fs-header says which one through its
-//! `HashType` byte (`FsHeader + 0x3`): `2` = `HierarchicalSha256`, `3` = `HierarchicalIntegrity`
-//! (IVFC).  Its hash data (`FsHeader + 0x8`, 0xF8 bytes) is then, as switchbrew's NCA page,
-//! hactool (`nca_hierarchical_sha256_superblock_t`) and LibHac (`NcaFsIntegrityInfoSha256`) lay it
-//! out:
+//! `HierarchicalSha256`: the integrity layer of a PartitionFS section (the ExeFS), checked against the master hash of the NCA's fs-header. The RomFS
+//! sections carry an `IVFC` tree instead ([`crate::romfs::verify_ivfc`]): the fs-header's `HashType` byte (`FsHeader + 0x3`) is `2` here, `3` for
+//! `HierarchicalIntegrity`. The hash data (`FsHeader + 0x8`, 0xF8 bytes):
 //!
 //! ```text
 //! +0x00  master hash   [u8; 0x20]   SHA-256 over the whole hash table (layer 0)
@@ -14,39 +8,16 @@
 //! +0x24  layer count   u32           2: the hash table, then the data
 //! +0x28  regions       5 * { offset u64, size u64 }   section-relative; only `layer count` used
 //! +0x78  reserved      [u8; 0x80]
-//! ```
 //!
-//! and the chain is:
-//!
-//! ```text
 //! master       = SHA-256(section[region0.offset .. +region0.size])          the table, unpadded
 //! table[i]     = SHA-256(section[region1.offset + i*block .. +min(block, rest)])
-//!                                                       the data, last block **not** padded
 //! ```
 //!
-//! The partial last block is hashed over its real length — the opposite of IVFC, whose blocks are
-//! zero-padded — exactly as hactool (`nca_section_check_hash_table(.., full_block = 0)` for a
-//! PFS0) and LibHac's `HierarchicalSha256Storage` read it.  Nintendo's own reader (Atmosphère's
-//! `NcaFileSystemDriver`) refuses a layer count other than 2 and a block size that is not a power
-//! of two; [`HierarchicalSha256::parse`] refuses the same, by name.
+//! The partial last block is hashed over its real length: the opposite of IVFC, whose blocks are zero-padded. A layer count other than 2 and a block size
+//! that is not a power of two are refused by name, as Nintendo's own reader does ([`HierarchicalSha256::parse`]).
 //!
-//! The data region is where the PFS0 itself starts: [`crate::extract`] cross-checks that the
-//! `PFS0` magic it finds is at `region1.offset`, so the layout read here and the one the extractor
-//! uses are the same, not two guesses that happen to agree.
-//!
-//! # Measured (the `extract` / `extract_update` bins, `Options::verify_exefs`)
-//!
-//! | ExeFS of | block | blocks | table | data (= PFS0) | master |
-//! |---|---|---|---|---|---|
-//! | Grizzy `bee50f01…nca` (`.nsp`, CTR) | 0x10000 | 1293 | 0x0+0xa1a0 | 0xc000+0x50ca35f | `cd30ec8c…a36e6a22` |
-//! | MK8D base `e1ace524…nca` (`.xci`, CTR) | 0x8000 | 474 | 0x0+0x3b40 | 0x4000+0xecaf90 | `0a0471be…ae3ec670` |
-//! | MK8D update `818ae1eb…nca` (same `.xci`, the ExeFS `extract_with_update` writes) | 0x8000 | 554 | 0x0+0x4540 | 0x8000+0x114be27 | `f44c32e0…f23f7805` |
-//! | South Park `d6d00834…ncz` (`.nsz`, zstd stream) | 0x8000 | 495 | 0x0+0x3de0 | 0x4000+0xf732e4 | `d8d9e5e4…12f83b74` |
-//!
-//! On all four the table is exactly `blocks * 32` bytes, the data's last block is partial and
-//! verifies **unpadded**, and the PFS0 magic sits at the data offset.  A one-byte flip in a clone of
-//! Grizzy fails as `couche 1 bloc 700 (offset 0x2bcc000, 0x10000 octets)` in the data and as a
-//! master mismatch in the table.
+//! The data region is where the PFS0 itself starts: [`crate::extract`] cross-checks that the `PFS0` magic it finds is at `region1.offset`. Checked on four
+//! real titles (`.nsp`, `.xci`, `.nsz`, block sizes 0x8000 and 0x10000).
 
 #![deny(unsafe_code)]
 
@@ -58,8 +29,6 @@ use sha2::{Digest, Sha256};
 pub const HASH_TYPE_AT: usize = 0x3;
 /// `HashType = 2`.
 pub const HASH_TYPE_HIERARCHICAL_SHA256: u8 = 2;
-/// `HashType = 3` (IVFC, the RomFS case).
-pub const HASH_TYPE_HIERARCHICAL_INTEGRITY: u8 = 3;
 /// `FsHeader + 0x8`: the hash data.
 pub const HASH_DATA_AT: usize = 0x8;
 const MASTER_LEN: usize = 0x20;
@@ -386,21 +355,14 @@ pub struct Sha256Report {
     pub master_ok: bool,
 }
 
-/// Recomputes the whole chain of one section and compares it with the fs-header.
-///
 /// `read(offset, buf)` fills `buf` with **section-relative** plaintext (the caller decrypts, or
-/// reads a `.ncz` stream that is already plain); `section_len` bounds every layer.  Data is read
-/// one block at a time, so the cost in memory is one block plus the table.
-///
-/// Hash verification reader callback returning a read error message on failure.
+/// reads a `.ncz` stream that is already plain), or returns an error message.
 pub type Sha256Read<'a> = &'a mut dyn FnMut(u64, &mut [u8]) -> Result<(), String>;
 
-/// Checks the full hash hierarchy in two steps: first the master hash over the table, then every
-/// data block against its table entry.
-///
-/// Order: the master hash over the table first (a table that is not Nintendo's is refused before
-/// a single data block is trusted to it), then every data block against its table entry.  The
-/// first mismatch is returned with its layer, block, offset, length and both digests.
+/// Recomputes the whole chain of one section and compares it with the fs-header: the master hash
+/// over the table first (a table that is not Nintendo's is refused before a data block is trusted
+/// to it), then every data block, one at a time. `section_len` bounds every layer. The first
+/// mismatch is returned with its layer, block, offset, length and both digests.
 pub fn verify(
     h: &HierarchicalSha256,
     section_len: u64,
@@ -610,7 +572,7 @@ mod tests {
         let (fs, sec) = section(0x200, 0x400, 0x200);
 
         let mut bad = fs.clone();
-        bad[HASH_TYPE_AT] = HASH_TYPE_HIERARCHICAL_INTEGRITY;
+        bad[HASH_TYPE_AT] = 3; // IVFC, the RomFS case
         assert_eq!(
             HierarchicalSha256::parse(&bad),
             Err(Error::NotHierarchicalSha256 { hash_type: 3 })

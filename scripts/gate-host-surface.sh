@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
 # gate-host-surface.sh [<root>] -- le contrat de la surface hote (contracts/host-surface.tsv) contre le depot.
 #
-#   scripts/gate-host-surface.sh            # verifie ce checkout
-#   scripts/gate-host-surface.sh <root>     # verifie un autre checkout
-#
 # Ce que le gate refuse (chaque cas imprime la liste exacte) :
-#   1. un symbole DEMANDE par le code (hostSym / engineSymbol / resolve / sym / host_symbol / lookup,
-#      et la forme "<nom>".withCString({ ibuilder_host_symbol ... })) qui n'est pas dans le contrat ;
-#   2. une ligne du contrat dont le symbole n'est plus demande nulle part (contrat perime) ;
+#   1. un symbole DEMANDE par le code (hostSym / engineSymbol / resolve / sym / host_symbol / lookup, et la
+#      forme "<nom>".withCString({ ibuilder_host_symbol ... })) qui n'est pas dans le contrat ;
+#   2. une ligne du contrat dont le symbole n'est plus demande nulle part ;
 #   3. une ligne dont un fichier de `requested_by` n'existe pas, ou n'y demande plus ce symbole ;
-#   4. une colonne `verified_by` ou `from_patch` qui ne correspond plus au depot -- c'est-a-dire un
-#      symbole ajoute a scripts/build-host.sh, a crates/hc-ota/src/host/gate.rs ou a un patch du
-#      moteur sans que le contrat suive.
+#   4. une colonne `verified_by` ou `from_patch` qui ne correspond plus au depot (scripts/build-host.sh,
+#      crates/hc-ota/src/host/gate.rs, les patchs du moteur).
 #
-# Il imprime aussi, a chaque passage, ce que le depot ne peut pas garantir : les symboles demandes
-# avec `verified_by=none` (aucune liste du depot ne dit qu'ils sont exportes : un hote qui ne les a
-# pas degrade en silence), et les reglages `live=yes` -- ceux qui peuvent changer PENDANT une partie.
+# Il imprime aussi ce que le depot ne peut pas garantir : les symboles demandes avec `verified_by=none` (un
+# hote qui ne les a pas degrade en silence), et les reglages `live=yes`, qui peuvent changer PENDANT une
+# partie.
 #
 # Exit status: 0 contrat tenu, 1 desaccord, 2 outil ou checkout manquant. Lecture seule.
 set -uo pipefail

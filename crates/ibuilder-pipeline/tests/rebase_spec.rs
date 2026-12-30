@@ -1,7 +1,6 @@
-//! The app is reinstalled: its data container gets a new UUID and iOS moves the contents, but `Documents/gameapp.config` still names the old container with ABSOLUTE paths.
-//! A boot-only launch (« Jouer ») must boot from the CURRENT container (device log 2026-11-30: « boot-only: no built framework at '.../CA06A73C-.../Documents/DmGameProbe.framework/... »).
-//! The current container is a real folder shaped like iOS's (`.../Containers/Data/Application/<UUID>/Documents`), so the framework check is a real file check; the stale one is
-//! written in the `/var/...` and the `/private/var/...` forms the OS reports (the unit tests of `rebase` cover the four combinations of both sides).
+//! The app is reinstalled: its data container gets a new UUID and iOS moves the contents, but `Documents/gameapp.config` still names the old one with ABSOLUTE
+//! paths. A boot-only launch (« Jouer ») must boot from the CURRENT container, here a real folder shaped like iOS's
+//! (`.../Containers/Data/Application/<UUID>/Documents`); the stale one is written in the `/var/...` and the `/private/var/...` forms the OS reports.
 
 use ibuilder_pipeline::boot::boot_only;
 use ibuilder_pipeline::chain::load_config;

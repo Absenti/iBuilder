@@ -8,7 +8,6 @@ pub const STAGE_FILE: &str = "gameapp.stage";
 /// `Documents/profiles-cache` (ibuilder_profile::upstream::CACHE_DIR)
 pub const PROFILES_CACHE: &str = "profiles-cache";
 pub const RUNNING: &str = "gameapp.running";
-pub const ARGS: &str = "gameapp.args";
 pub const BOOT_ONLY: &str = "gameapp.boot-only";
 pub const FRAMEWORK_STAMP: &str = "gameapp.framework";
 pub const CONFIG: &str = "gameapp.config";
@@ -20,7 +19,6 @@ pub const TIMING_PARTIAL: &str = "gameapp.timing.partial";
 pub const GUEST_LOG: &str = "gameapp.guest.log";
 pub const CHAIN_LOG: &str = "gameapp.chain.log";
 pub const STAGES_LOG: &str = "pipeline.stages.log";
-pub const UI_LOG: &str = "gameapp.ui.log";
 pub const PIPELINE_BOOT: &str = "pipeline.boot";
 pub const BUILD_TIMES: &str = "build_times.tsv";
 pub const APP_SETTINGS: &str = "gameapp.settings.tsv";
@@ -47,12 +45,6 @@ impl Docs {
     }
     pub fn running(&self) -> PathBuf {
         self.join(RUNNING)
-    }
-    pub fn args(&self) -> PathBuf {
-        self.join(ARGS)
-    }
-    pub fn args_done(&self) -> PathBuf {
-        self.join("gameapp.args.done")
     }
     pub fn boot_only(&self) -> PathBuf {
         self.join(BOOT_ONLY)

@@ -52,7 +52,7 @@ struct ExportSigningCard: View {
                                 Text(mode.title).font(.hyper(13, .medium)).foregroundStyle(unavailable ? Theme.dim : Theme.text)
                                 Text(mode == .adhoc
                                      ? "Recommandé pour LiveContainer, SideStore, AltStore : ils resignent tout."
-                                     : (identity ? "Chaque exécutable est signé avec le .p12 importé." : "Aucun .p12 importé : Réglages › Certificat. L'export le demandera."))
+                                     : (identity ? "Chaque exécutable est signé avec le .p12 importé." : "Aucun .p12 importé : Réglages › Certificat. Sans lui, l'export repasse en ad hoc."))
                                     .font(.hyper(10)).foregroundStyle(Theme.dim)
                                     .fixedSize(horizontal: false, vertical: true)
                             }

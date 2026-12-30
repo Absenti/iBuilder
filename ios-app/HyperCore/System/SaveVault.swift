@@ -263,14 +263,6 @@ enum SaveVault {
         }
     }
 
-    /// The bytes the distinct contents of these trees occupy once.
-    static func uniqueBytes(_ trees: [[FileEntry]]) -> Int64 {
-        var seen = Set<String>()
-        var total: Int64 = 0
-        for t in trees { for e in t where seen.insert(e.hash).inserted { total += e.size } }
-        return total
-    }
-
     /// What deleting `removing` would free once the GC runs: the contents no tree of `keeping` names.
     static func exclusiveBytes(removing: [[FileEntry]], keeping: [[FileEntry]]) -> Int64 {
         let kept = Set(keeping.flatMap { $0.map(\.hash) })
@@ -708,6 +700,27 @@ enum SaveVault {
         }
     }
 
+    /// The files of a save about to be put back, dated so that the newest one is of now and the others keep their distance to it.  The iCloud sync takes the newer of two saves that both
+    /// changed (`ss_decide`): with its old dates, a save the player had just restored lost to the one it replaced.
+    static func dateFromNow(_ dir: URL, now: Date = Date()) {
+        let fm = FileManager.default
+        guard let walk = fm.enumerator(at: dir, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey]) else { return }
+        var files: [(url: URL, date: Date)] = []
+        for case let url as URL in walk {
+            guard let v = try? url.resourceValues(forKeys: [.contentModificationDateKey, .isRegularFileKey]), v.isRegularFile == true,
+                  let d = v.contentModificationDate else { continue }
+            files.append((url, d))
+        }
+        guard let newest = files.map(\.date).max() else { return }
+        let shift = now.timeIntervalSince(newest)
+        for f in files { try? fm.setAttributes([.modificationDate: f.date.addingTimeInterval(shift)], ofItemAtPath: f.url.path) }
+    }
+
+    /// The account's and the console's save staged to take the live ones' places (a restore, a JKSV import), each dated from now (`dateFromNow`).
+    static func dateStagingsFromNow(_ stagings: [URL?], now: Date = Date()) {
+        for dir in stagings.compactMap({ $0 }) { dateFromNow(dir, now: now) }
+    }
+
     /// Writes the account save files of a manifest into `dest` (which must not exist yet).
     static func materialize(_ manifest: Manifest, from store: Store, into dest: URL, verify: Bool) throws {
         guard let entries = manifest.entries else { throw VaultError.io("manifest sans contenu") }
@@ -775,6 +788,15 @@ enum SaveVault {
         return dirs.compactMap(readStored).sorted { $0.date == $1.date ? $0.folder > $1.folder : $0.date > $1.date }
     }
 
+    /// How far ahead of now a copy's date may be before it reads as made while the device's date was wrong.
+    static let clockSlack: TimeInterval = 300
+
+    /// The copy made last, in `dates` sorted newest first (`list`).  A copy made while the device's date was ahead (players move it for some games) stays dated in the future: it is
+    /// not the last one once the date is right again.  When every copy is, the first.
+    static func newestIndex(_ dates: [Date], now: Date = Date()) -> Int? {
+        dates.firstIndex { $0 <= now.addingTimeInterval(clockSlack) } ?? dates.indices.first
+    }
+
     // MARK: - Operations
 
     enum TakeResult: Equatable {
@@ -813,7 +835,7 @@ enum SaveVault {
             } else {
                 sizeEntries = []
             }
-            if skipIfUnchanged, let newest = existing.first, let m = newest.manifest, m.isDeduplicated {
+            if skipIfUnchanged, let newest = newestIndex(existing.map(\.date), now: now).map({ existing[$0] }), let m = newest.manifest, m.isDeduplicated {
                 let accountSame = (m.includesAccountSave == hasLive)
                     && sameContent(Tree(entries: m.entries!, dirs: m.dirs ?? []), tree)
                 let deviceSame: Bool = {
@@ -1065,6 +1087,36 @@ enum SaveVault {
     enum RestoreOutcome: Equatable {
         case unreadable(String)
         case swap(SwapOutcome)
+
+        /// Nothing was replaced: the live save is still the one that was there before the restore, and what was noted about it still holds.
+        var leftLiveAsItWas: Bool {
+            switch self {
+            case .unreadable, .swap(.liveIntact): return true
+            case .swap(.liveAside), .swap(.swapped): return false
+            }
+        }
+    }
+
+    // MARK: Export
+
+    /// Builds the export folder `dest` whole or not at all: `fill` writes into a fresh folder beside it, which takes `dest`'s place only when
+    /// every copy of `fill` worked.  A copy that fails leaves what `dest` held, and an export over an earlier one keeps none of its old files.
+    static func exportFolder(_ dest: URL, fill: (_ into: URL) throws -> Void) -> Bool {
+        let fm = FileManager.default
+        let fresh = dest.deletingLastPathComponent().appendingPathComponent(".export-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: fresh) }
+        do {
+            try fm.createDirectory(at: fresh, withIntermediateDirectories: true)
+            try fill(fresh)
+            if fm.fileExists(atPath: dest.path) {
+                _ = try fm.replaceItemAt(dest, withItemAt: fresh)
+            } else {
+                try fm.moveItem(at: fresh, to: dest)
+            }
+            return true
+        } catch {
+            return false
+        }
     }
 
     /// The file operations of a swap, replaceable by a test that makes one of them fail.
@@ -1158,6 +1210,7 @@ enum SaveVault {
             if accountStaging == nil && deviceStaging == nil {
                 return .unreadable("aucune sauvegarde à restaurer")
             }
+            dateStagingsFromNow([accountStaging, deviceStaging])
             if let accountStaging {
                 let accOut = swapIn(staging: accountStaging, live: live, ops: ops)
                 if accOut != .swapped {

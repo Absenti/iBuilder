@@ -113,11 +113,9 @@ pub fn layout(ents: &[Entry], end: u64) -> Result<([u8; HEAD_SIZE], Vec<u8>)> {
 /// The largest index this reader will hold in memory (a real one is ~100 bytes per file: Ocarina of Time's 372 587 files are about 30 MB). The header's size is the file's word, not a promise.
 pub const MAX_INDEX: u64 = 1 << 30;
 
-/// `read_index`: `{guest path: (is dir, offset, size)}` of an image (tests and checks)
-///
-/// Every number comes from the image: the index must lie inside the file, the entry count must fit in the index, a directory's children are a run of entries inside the table, a name is a
-/// range of the pool, and an entry is listed by at most one directory (a directory that lists itself or its ancestor would otherwise never end). All of it is checked before it is used,
-/// in `u128` where it is a sum or a product (review finding 4.1: no allocation or slice of a number the header merely claims).
+/// `{guest path: (is dir, offset, size)}` of an image (tests and checks). Every number comes from the image and is checked before it is used, in `u128` where
+/// it is a sum or a product: the index lies inside the file, the entry count fits in it, a directory's children are inside the table, a name is a range of the
+/// pool, and an entry is listed by at most one directory (or a loop would never end).
 pub fn read_index(img: &Path) -> Result<Vec<(String, bool, u64, u64)>> {
     use std::os::unix::fs::FileExt;
     let f = std::fs::File::open(img)?;
@@ -212,8 +210,8 @@ pub fn read_index(img: &Path) -> Result<Vec<(String, bool, u64, u64)>> {
 
 /// A format's first bytes and the mask that is compared (`FORMAT_HEADS`).
 pub type HeadMask = ([u8; 4], [u8; 4]);
-/// One file that does not start as its name promises: `(guest path, size, first 4 bytes)`.
-pub type FormatMismatch = (String, u64, [u8; 4]);
+/// One file that does not start as its name promises: `(guest path, size, first 4 bytes, fewer for a shorter file)`.
+pub type FormatMismatch = (String, u64, Vec<u8>);
 
 /// `romfs_image.FORMAT_HEADS`: file names that promise a format and the first bytes that format starts with: `(suffix, [(bytes, mask)])`. A zstd stream starts with a frame
 /// (`28 b5 2f fd`) or a skippable frame (`5? 2a 4d 18`). A NUP carries no NCA hashes, so this is the check its extraction has for a file that was damaged before it was packed.
@@ -236,23 +234,85 @@ pub fn format_mismatches(img: &Path) -> Result<(usize, Vec<FormatMismatch>)> {
         if is_dir || size == 0 {
             continue;
         }
-        for (suffix, heads) in FORMAT_HEADS {
-            if !path.ends_with(suffix) {
-                continue;
-            }
-            looked += 1;
-            let mut b = [0u8; 4];
-            let n = (size as usize).min(4);
-            f.read_exact_at(&mut b[..n], off)?;
-            if !heads
-                .iter()
-                .any(|(h, m)| (0..4).all(|i| b[i] & m[i] == h[i]))
-            {
-                bad.push((path.clone(), size, b));
-            }
+        let Some(heads) = promised(&path) else {
+            continue;
+        };
+        looked += 1;
+        let mut b = vec![0u8; (size as usize).min(4)];
+        f.read_exact_at(&mut b, off)?;
+        if !keeps(&b, heads) {
+            bad.push((path, size, b));
         }
     }
     Ok((looked, bad))
+}
+
+/// What `check_formats` says of the files found: the first 20 by name, with their size and first bytes
+pub fn damaged_message(label: &str, bad: &[FormatMismatch]) -> String {
+    let mut msg = format!(
+        "{label}: {} file(s) whose bytes do not start as their names promise (a .zs file that is not a zstd stream), so the game files are damaged:",
+        bad.len()
+    );
+    for (path, size, head) in bad.iter().take(20) {
+        let head: String = head.iter().map(|b| format!("{b:02x}")).collect();
+        msg += &format!(
+            "\n  {path} ({} bytes, starts {head})",
+            crate::nup::thousands(*size)
+        );
+    }
+    if bad.len() > 20 {
+        msg += &format!("\n  \u{2026} {} more", bad.len() - 20);
+    }
+    msg
+}
+
+/// [`format_mismatches`] of folder `d` of a container, before any image of it: the same rule, the bytes read from the container
+pub(crate) fn container_mismatches(
+    n: &Nup,
+    d: u32,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<Vec<FormatMismatch>> {
+    let mut bad = vec![];
+    let mut todo: Vec<(u32, String)> = vec![(d, String::new())];
+    while let Some((d, path)) = todo.pop() {
+        for c in n.children(d) {
+            let name = String::from_utf8_lossy(c.name);
+            if c.is_dir {
+                todo.push((c.index as u32, format!("{path}{name}/")));
+                continue;
+            }
+            let size = n.file_size(c.index);
+            let Some(heads) = promised(&name).filter(|_| size != 0) else {
+                continue;
+            };
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            let head = n.head(c.index, 4)?;
+            if !keeps(&head, heads) {
+                bad.push((format!("{path}{name}"), size, head));
+            }
+        }
+    }
+    bad.sort();
+    Ok(bad)
+}
+
+/// The first bytes the file's name promises (`FORMAT_HEADS`, by its extension whatever the case), None for a name that promises none
+fn promised(name: &str) -> Option<&'static [HeadMask]> {
+    let ext = Path::new(name).extension()?.to_str()?;
+    FORMAT_HEADS
+        .iter()
+        .find(|(suffix, _)| suffix[1..].eq_ignore_ascii_case(ext))
+        .map(|(_, heads)| heads.as_slice())
+}
+
+/// Whether `head`, a file's first 4 bytes (fewer for a shorter file), starts one of those formats
+fn keeps(head: &[u8], heads: &[HeadMask]) -> bool {
+    head.len() == 4
+        && heads
+            .iter()
+            .any(|(h, m)| (0..4).all(|i| head[i] & m[i] == h[i]))
 }
 
 /// SHA-256 of the file's bytes `[off, off+size)` of an image, read with positioned reads.  `buf` is the caller's (one per thread, kept

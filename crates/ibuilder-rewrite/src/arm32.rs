@@ -9,6 +9,7 @@
 
 use crate::{Fail, Res, arm32_thumb};
 use std::ffi::{CStr, CString, c_char, c_int};
+use std::io::Write;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -43,6 +44,10 @@ unsafe extern "C" {
 
 /// Serializes access to the C wrapper's static Thumb record buffer.
 static XLATE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Added to `main`'s fixups header: « Format large » widens nothing in 32-bit code. The 64-bit rewriter writes the same row when it finds nothing to change; without it the app takes the
+/// build for one of an older version and keeps the 16:9 picture stretched to the shape the player chose (Ni no Kuni and every other 32-bit game).
+pub const NOTHING_WIDENED: &str = "# ASPECT_SITES\t0x0\n";
 
 /// Summary statistics returned by [`translate_nso`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +165,13 @@ pub fn translate_nso(nso_bytes: &[u8], out_dir: &Path, module: &str) -> Res<Arm3
             .to_string_lossy()
             .into_owned();
         return Err(Fail::new(format!("arm32_xlate ({module}): {msg}")));
+    }
+    if module == "main" {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(out_dir.join("main.fixups.tsv"))
+            .and_then(|mut f| f.write_all(NOTHING_WIDENED.as_bytes()))
+            .map_err(|e| Fail::new(format!("arm32_xlate ({module}): fixups.tsv: {e}")))?;
     }
 
     Ok(Arm32Report {

@@ -1,0 +1,28 @@
+# iBuilderNX (Gemini) 2026-12-26: upstream seedds/nxnative 532a79456: skip H.264 end-of-sequence (NAL 10) and end-of-stream (NAL 11) units in hle_movie_avc.c so VideoToolbox does not reject them with -12909.
+diff --git a/dm/host/hle_movie_avc.c b/dm/host/hle_movie_avc.c
+index 23d8177..a92e522 100644
+--- a/dm/host/hle_movie_avc.c
++++ b/dm/host/hle_movie_avc.c
+@@ -479,7 +479,7 @@ typedef struct { mavc *a; size_t len; int idr, picture; avc_slice slice; } au_ct
+ static void au_add(void *ctx, const uint8_t *nal, size_t n) {
+     au_ctx *c = ctx; mavc *a = c->a; int t = nal[0] & 31;
+     if (t == 7 || t == 8) { keep_ps(a, nal, n); return; }
+-    if (t == 9) return;   // access unit delimiter
++    if (t == 9 || t == 10 || t == 11) return;   // access unit delimiter, end of sequence, end of stream (no VCL picture; VideoToolbox rejects a sample holding only 0x0a / 0x0b with -12909)
+     if (t >= 1 && t <= 5) {
+         avc_slice s = avc_read_slice(a, nal, n);
+         if (!c->picture) c->slice = s;
+diff --git a/dm/host/tests/t_codec_video.c b/dm/host/tests/t_codec_video.c
+index 04c505a..bc9006a 100644
+--- a/dm/host/tests/t_codec_video.c
++++ b/dm/host/tests/t_codec_video.c
+@@ -482,6 +482,9 @@ int main(void) {
+         // Direct NV12 plane view (mavc_take_picture): locked planes without an intermediate buffer, unlocked on next call or drop, refused in RGBA mode
+         mavc *c = mavc_new(NULL); mavc_picture hp = {0};
+         assert(!mavc_decode(c, h264, sizeof h264, 4242));
++        // End-of-sequence (NAL 10) and end-of-stream (NAL 11) packets carry no picture; VideoToolbox returns -12909 if submitted.
++        static const uint8_t eoseq[] = {0, 0, 0, 1, 10}, eostr[] = {0, 0, 0, 1, 11};
++        assert(!mavc_decode(c, eoseq, sizeof eoseq, 4242) && !mavc_decode(c, eostr, sizeof eostr, 4242) && !c->red);
+         assert(mavc_take_picture(c, 1, &hp) == 1 && c->locked && hp.w == 64 && hp.h == 64 && hp.pts_us == 4242 && hp.matrix == 1);
+         for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) assert(abs(hp.y[(size_t)y * hp.ystride + x] - 81) <= 4);
+         for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x += 2) { assert(abs(hp.uv[(size_t)y * hp.uvstride + x] - 90) <= 6); assert(abs(hp.uv[(size_t)y * hp.uvstride + x + 1] - 240) <= 6); }

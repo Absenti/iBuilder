@@ -41,10 +41,16 @@ struct SessionRecord: Codable, Equatable {
     var peakThermalRaw: Int
     var peakMemMB: Int
     var points: [SessionPoint]
+    /// The seconds really played (`SessionHistory.playedSeconds` of every point, counted before they are reduced to 60); nil in an earlier record.
+    var playedSec: Int?
 
+    /// The seconds played, not the wall clock: the time the app spent suspended is in the points' times, not in the game.
     var durationSec: Int {
-        points.last?.tSec ?? 0
+        playedSec ?? points.last?.tSec ?? 0
     }
+
+    /// The game ran above 30 images a second: only then does a cap of 30 change anything.
+    var ranAbove30: Bool { avgFps > 31 }
 
     /// The session's mean frame rate, every second counted: one with no new frame (a freeze, a long loading) is a 0, not a missing sample.
     /// The meter takes no point before the game's first frame nor in the background, so the boot and the shader preparation are not in it.

@@ -1,0 +1,71 @@
+A clip iOS stops by itself (a call, the app left, AirPlay) was lost and the menu kept saying « Stop recording »: ReplayKit's delegate had no owner. The clip it kept is offered as after « Stop ».
+
+--- a/load/front_capture.m
++++ b/load/front_capture.m
+@@ -67,29 +67,44 @@
+ void front_screenshot_take(void) { dm_pad_share_pressed(); }
+ 
+ // ---- a recorded clip ----------------------------------------------------------------------------------------------------------------
+-@interface FrontPreviewDelegate : NSObject <RPPreviewViewControllerDelegate>
++static BOOL g_recording;
++static BOOL g_ended;   // front_capture_stop: the game is being left, nothing starts any more
++static void recording_ended(RPPreviewViewController *pv, NSError *e);
++
++@interface FrontPreviewDelegate : NSObject <RPPreviewViewControllerDelegate, RPScreenRecorderDelegate>
+ @end
+ @implementation FrontPreviewDelegate
+ - (void)previewControllerDidFinish:(RPPreviewViewController *)p { [p dismissViewControllerAnimated:YES completion:nil]; }
++// iOS ended the recording by itself (a call, the app left, the screen sent to a TV): the clip it kept is offered, and the menu says « Record a clip » again.
++- (void)screenRecorder:(RPScreenRecorder *)r didStopRecordingWithPreviewViewController:(RPPreviewViewController *)pv error:(NSError *)e {
++    (void) r; dispatch_async(dispatch_get_main_queue(), ^{ if (g_recording) { g_recording = NO; recording_ended(pv, e); } });
++}
+ @end
+-static FrontPreviewDelegate *g_preview_delegate;
+-static BOOL g_recording;
+-static BOOL g_ended;   // front_capture_stop: the game is being left, nothing starts any more
++static FrontPreviewDelegate *capture_delegate(void) {   // ReplayKit keeps none of its delegates
++    static FrontPreviewDelegate *d; static dispatch_once_t once;
++    dispatch_once(&once, ^{ d = [FrontPreviewDelegate new]; });
++    return d;
++}
+ 
+ static void preview_present(RPPreviewViewController *pv) {
+-    if (!g_preview_delegate) g_preview_delegate = [FrontPreviewDelegate new];
+-    pv.previewControllerDelegate = g_preview_delegate;
++    pv.previewControllerDelegate = capture_delegate();
+     UIViewController *top = front_top_vc();
+     if (pv.popoverPresentationController) { pv.popoverPresentationController.sourceView = top.view; pv.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(top.view.bounds), CGRectGetMidY(top.view.bounds), 1, 1); }
+     [top presentViewController:pv animated:YES completion:nil];
+     fprintf(stderr, "[front_pad] clip recorded: the preview sheet is up\n");
+ }
+ 
++static void recording_ended(RPPreviewViewController *pv, NSError *e) {
++    if (!pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); front_toast(front_l10n(@"Aucun clip n'a été conservé", @"No clip was kept")); return; }
++    preview_present(pv);
++}
++
+ static void toggle_recording(void) {
+     RPScreenRecorder *r = RPScreenRecorder.sharedRecorder;
+     if (!g_recording) {
+         if (!r.isAvailable) { front_toast(front_l10n(@"L'enregistrement d'écran n'est pas disponible ici", @"Screen recording is not available here")); return; }
+         r.microphoneEnabled = NO;
++        r.delegate = capture_delegate();
+         [r startRecordingWithHandler:^(NSError *e) {
+             dispatch_async(dispatch_get_main_queue(), ^{
+                 if (e) { fprintf(stderr, "[front_pad] recording did not start: %s\n", e.localizedDescription.UTF8String); front_toast(front_l10n(@"L'enregistrement n'a pas démarré", @"Recording did not start")); return; }
+@@ -100,13 +115,8 @@
+             });
+         }];
+     } else {
+-        [r stopRecordingWithHandler:^(RPPreviewViewController *pv, NSError *e) {
+-            dispatch_async(dispatch_get_main_queue(), ^{
+-                g_recording = NO;
+-                if (e || !pv) { fprintf(stderr, "[front_pad] recording ended without a clip: %s\n", e.localizedDescription.UTF8String ?: "none"); front_toast(front_l10n(@"Aucun clip n'a été conservé", @"No clip was kept")); return; }
+-                preview_present(pv);
+-            });
+-        }];
++        g_recording = NO;
++        [r stopRecordingWithHandler:^(RPPreviewViewController *pv, NSError *e) { dispatch_async(dispatch_get_main_queue(), ^{ recording_ended(pv, e); }); }];
+     }
+ }
+ 

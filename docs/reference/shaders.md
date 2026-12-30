@@ -18,6 +18,9 @@ The two native tools (the engine's translator `dmsh_xlate` and `spirv-cross`) st
 
 When a library built on the phone is split again: only when the split's global revision changed or a reader its game needs changed (the record each split leaves in `pack.txt`, `split-revs` / `split-uses` / `split-unknown`; `ibuilder-pipeline` `shaders::split_verdict`). Details: [shader-split.md, Targeted re-split](shader-split.md#targeted-re-split-recordrs).
 
+When the split finds fewer than half as many shaders as the game's list of recorded pipelines names (`seedlist::too_few`, at least 50 named), the library is built all the same, `pack.txt` gets
+`too_few_shaders <found> <known>`, the log names the files no reader took, and the app says so after the build, before the game starts and before an export (`TooFewShaders`).
+
 All three libraries use `#![forbid(unsafe_code)]`, spawn no process, and build for `aarch64-apple-ios` and `-ios-sim`. The Mac CLIs are separate binaries.
 
 ## 1. The rewrite chain (`ibuilder-shader`, root modules)
@@ -117,6 +120,54 @@ Design points:
 - **Cache entries** live at `<cas>/cas-<chain>.dmsb/<hh>/<digest>`: immutable, written to a temp name and renamed, hard-linked into the build's stage folder on lookup (so pruning during a build cannot take bytes away), safe for two builds sharing the folder, resumable shader by shader. A vertex shader built while a partner failed is not cached. It is not compatible with the Python's SQLite cache. Other chains' folders are removed at start.
 - **Failure semantics.** A malformed shader fails alone (`translation failed`, message logged) and the build goes on; a `finish` panic becomes `finish panicked`. A mesh pair that cannot be composed is counted (`built / missing a library / not composed / failed to write`) and the build goes on.
 - **Differences from the Python:** the tables' header time stamp is UTC; cache "reasons" are all `new key`; a missing conflicts file reads as empty.
+
+### Compressed text files in the library (`ibuilder-libpack`)
+
+The Metal sources (`.metal`) and the reflections (`.json`) of `b-<chain>.img` are stored as LZ4 records: `"DMLZ4\0\0\1"`, the file's size (`u32`), four zero bytes, one LZ4 block, with flag 4 in the
+file's index entry. The image is the same `DMROMFS1`; each file is of one kind or the other, so a library made before is read as it is and nothing is translated again: it becomes compressed when a
+build writes it for another reason (a record of the old library is copied as it lies). The compiled libraries (`.metallib`) are never compressed.
+
+| library (each content once) | plain | with records |
+|---|---|---|
+| Plants vs. Zombies: Battle for Neighborville | 1,687 MB | 1,202 MB |
+| the same without compiled shaders (`shader_air_emit` off: sources only) | 2,017 MB | 592 MB |
+
+Why only the text (M1 Pro, 2026-12-24): Metal opens a `.metallib` in 14 us (median) and takes its bytes from the mapped image; LZ4 adds 5.5 us (40 %) and zstd with a
+dictionary 25 us (190 %), and the copy is memory the game no longer has, for 30 to 54 % less. A source opens in 450 us at best (already in Metal's compile cache) and in 28 to 525 ms on an iPhone 15 Pro
+when it is not: a record adds 18 us at the median of a game's opens (2 %) and 261 at the 99th percentile (4 %), and is read faster than the plain file when its pages are not in memory (-23 us). LZFSE makes
+the sources about twice smaller again but costs 26 us more on pages in memory, 6 % of the 450.
+
+Measured in the game on a Mac, the same library plain and with records, runs in the order plain / records / records / plain: opening every shader of a captured frame takes the same time (88, 90 and
+122 ms for three frames, 26 pairs, within 0.5 %), the replayed pictures are identical, and the first 300 frames of 12 + 12 starts have as many frames over 25 ms (45 at the median, both). Not measured
+on an iPhone. An earlier series of 21 pairs, always plain then records, had 13 more frames over 16.7 ms with the records and as many over 25 ms; the balanced one does not show it (43.3 % of the frames
+against 42.8), so compare both ways round.
+
+- Writer: `library.rs` (`BuildOptions::lib_pack`). On when the engine of the build reads it: the app writes `shader_lib_pack=1` or `0` in the run's config from the engine's exports
+  (`dm_lib_pack_version`, `ChainRunner.writeConfig`); no row, as for a build on the Mac: plain. **Off:** `DM_SHADER_LIB_PACK=0`. A plain library is never built again for it; a compressed one is written
+  plain again, byte for byte what it was, by the first build that says `0` (`stale_build_options`), its shaders taken from it and from the cache.
+- Readers: the engine (`msl_image.h`, engine-patches-next/0790), « Préparer les shaders » (`prepare.rs`), a rebuild that takes its unchanged shaders from the library (`library::Previous`, `cache::Stored`),
+  `air_audit`, `libdiff`, `shader_tables`, `shader_post`, `shader_finish`. An export or a share writes the plain image (`packtar.rs`, `ibuilder_libpack::expanded`), which any earlier app installs.
+  `pack.txt` travels as it is: its `lib_plain_bytes` row is that image's size, by which the sync between devices compares the two, and `lib_pack 1` beside a plain image is not a reason to build again.
+- A damaged record: the engine says it once in red and takes the file as missing (the learned shaders, then a live translation, serve it); a rebuild translates that shader again.
+- An engine from before 0790 refuses the whole image: a game started with one (put back in Réglages, no build since) is stopped at boot with a line that says so (`sys/boot.rs`).
+
+### A converted library Metal refuses
+
+The AIR converter's libraries hold no Metal text. When Metal refuses one on the device (the library, an entry point, or a pipeline made of it), the shader goes back to its text
+(engine-patches-next/0996 and host/0017):
+
+- The engine adds the shader's key to `learned_shaders/air_refused-<AIR compiler>.txt` (`DM_NVN_AIR_REFUSED`) and asks the app for its text through the live queue, with the bytes the game holds in
+  memory: no game file is needed, and the game does not wait. The app lays it in `learned_shaders/b-<chain>/` (`shaders.rs` `learn_text`, `live.rs` `live_text`), where it stays for the next starts:
+  256 MB at most for all of them, a shader's being 70 to 100 KB at the median.
+- The next build keeps the shader as `.metal` (`BuildOptions::air_refused`, `core metal:refused` in `air_fallback.tsv`, `air_refused.txt` in the pack); the copy made in play then goes.
+- A list is one AIR compiler's: another one converts these shaders again. An iOS update leaves it as it is.
+- A shader under which Metal's compiler service dies is taken as a refused one (engine-patches-next/1042), once its pipeline died at every try with nothing else being compiled. The service takes down every
+  compile under way, so the pipelines that died beside others are built again one at a time in the background, their draws skipped meanwhile: a sound one passes and stays converted. 16 pipelines a play at most.
+- Not seen: a wrong picture Metal accepts. Not covered: the OpenGL and Vulkan layers' libraries, native mesh shaders (always text).
+- With `DM_LIVE_SHADERS=off`, or in an app without the translator, no new text is made in play, but those already there are used (`serve_learned`) and new refusals are noted for the next build.
+  A library whose `pack.txt` does not name its AIR compiler (`air_emit_fp`) has no list.
+- Only at the next start: a refused pipeline with a geometry or tessellation stage, and a refused side library alone (`_bx`, `_bf`, `_bv`, `_bpv`), whose shader is already loaded. Not noted: an entry
+  point missing from an NDVE kernel (`cs_fn_lazy`). A library brought by hand from a Mac with another AIR compiler loses the texts made in play at each start (`drop_learned_of_other_mode`).
 
 ### Tool memo (second cache level)
 

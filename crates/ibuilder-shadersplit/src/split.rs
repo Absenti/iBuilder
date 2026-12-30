@@ -28,18 +28,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-/// Bump when a change of this crate can change the output of a split (the pipeline's work-folder signature and `stale_split` use [`split_version`]).
-/// 2: the rebased engine (Snowdrop bare zlib caches, NVN2 ray tracing, CIVBSF 0x1118, bnd2 v2, Phyre, KIT, `main`'s `uniq_keys`: docs/shaders/SHADERSPLIT-RUST.md section 10)
-/// 3: Vector Unit APF packages (`FPUV`, `apf.rs`): their entries are decoded and scanned (Beach Buggy Racing 2: 0 shaders before, 496 after)
-/// 4: nxnative 34a7b06 (the pair tables: geo_pairs.tsv, mesh_pairs.tsv, the `# cover:` sections; nested zstd members and the shared expansion budget; main's unaligned control sections)
-/// 5: nxnative 2b67b381 (main: Tomodachi Life's 0x28-byte raw_shaders records, Visual Concepts' / BL's / Spelunky 2's readers; the pixel cover reads an NVN2 SPH at its own place;
-///    the new readers of docs/SHADER-SPLIT-PORT-v153.md)
-/// 6: nxnative 100a5f2 (NX2Apple v1.5.4: separable unpaired BNSH cover, MVGL _vp/_fp pairing, main embedded SLLZ, Team Ninja GLSLC metadata, 14 new/updated formats of docs/SHADER-SPLIT-PORT-v154.md)
-/// 7: nxnative 12809b7d (main CGSB + NVN2 FXP raw_shaders, loose .nvn + #NVN@, roulibr bare tables + SARC CTL_MAGIC, Diesel bundles, FromSoftware DCX KRAK/BND4/CGSB, Unity Switch 2 NVN2, UE LSLG RT + LZ4 sage_record, KPKA 4th SDF layout, TT CC4 -12, Bethesda NVN2 FXP + BSA padding, PAK2 v1.1 header)
-/// 8: memo fingerprint uses file basename instead of full path (C-4.10)
-/// 9: nxnative c0c465fa (id Tech 6 RES v5, Godot 4 W4 PCK v3, CryEngine CPCK v10 + LZSS, Kha/Kinc base64 in main, Level-5 NNDXDHSC, NLG1/HSOG, PACx402 chunked, DRP YS\x0e\x7f Oodle pack, NARC BOM \xfe\xff guard)
-/// 10: nxnative 4a226034 (NX2Apple v1.5.5 c2a619b3: the target's NVN generation from the SDK beside main keeps only that generation's shaders, `sdk_target_nvn2`; Retro RFRM walked by
-///     structure + NVN2 chunks; ROUL; YCD v8; Saber nx64_ SDC index suffixes; forge block v2; Trinity packs with no listed file skipped; TT duplicate CC4 hashes; `/program/` in merge_keys)
+/// Bump when a change of this crate can change the output of a split for every game (the pipeline's work-folder signature and `split_verdict` use
+/// [`split_version`]); a change of one reader bumps its revision in [`crate::record::READERS`] instead. What each number brought: this line's git log and
+/// docs/SHADER-SPLIT-PORT-*.md. 10 is nxnative 4a226034 (NX2Apple v1.5.5).
 pub const SPLIT_REV: u32 = 10;
 
 /// The shader split this build runs, as a short digest (`ShaderBackend::split_version`): the GLOBAL revision. A change to one reader bumps its revision in
@@ -65,8 +56,12 @@ fn job_memo_version(oodle: Option<&dyn OodleDecoder>) -> String {
     )
 }
 
-/// `shader_split.py`'s `SINGLE_STAGE`: sources whose every shader is a program of one stage
-const SINGLE_STAGE: [&str; 33] = [
+/// `shader_split.py`'s `SINGLE_STAGE`: sources whose every shader is a program of one stage. The first three are ours: FromSoftware's Switch 2 bundles hold one stage a file, paired
+/// at draw time like Dark Souls Remastered's. ELDEN RING left out six draws a frame: "Fragment input(s) `user(locn2)` ... not written by vertex shader".
+const SINGLE_STAGE: [&str; 37] = [
+    "#CGSB@",
+    ".shaderbnd.dcx/",
+    ".shaderbdlebnd.dcx/",
     "#GLSLC@",
     "#VIPER",
     "#CIVBSF@",
@@ -100,6 +95,8 @@ const SINGLE_STAGE: [&str; 33] = [
     "#BPAK@",     // 100a5f2: Jade Engine BPAK .sbc records
     "#NVN@",      // 12809b7d: loose .nvn program files (Vengeance Hunters)
     "#CPCK",      // c0c465fa: CryEngine CPCK v10
+    // a shader a format reader installed over the air gives alone
+    crate::readers::SINGLE,
 ];
 
 /// Lets a job through when the memory allows (the pipeline's `ShaderMemoryGate::run`)
@@ -137,6 +134,9 @@ impl FileIndex {
 pub struct SplitOptions<'a> {
     /// `(RomFS image or folder, main NSO)`: the base game first, then its updates (the output is the union of the versions)
     pub versions: Vec<(&'a Path, &'a Path)>,
+    /// `(RomFS image or folder, main NSO)` of the other programs of a Switch 1 application (a collection's `program/<n>`): the engine builds each from its own RomFS and main,
+    /// and one library serves them all. Read as versions are, tagged `<n>`; left alone for a Switch 2 target, which reads them through `sibling_roms`
+    pub programs: Vec<(&'a Path, &'a Path)>,
     /// add-on content roots (`aoc/<index>.img` images or folders)
     pub dlc: Vec<&'a Path>,
     /// sibling program RomFS roots (`--sibling-roms`: Switch 1 RomFS images or folders whose NVN2 shaders
@@ -166,6 +166,8 @@ pub struct SplitOptions<'a> {
     pub carve: Carve,
     /// Optional Oodle / LZ5 decoder (the game's own decoder, in-process or via `dmhost`).
     pub oodle: Option<&'a dyn OodleDecoder>,
+    /// The format readers installed over the air (`readers.rs`): offered the files no built-in reader recognises
+    pub readers: Option<&'a crate::readers::Readers>,
     /// Optional cancellation predicate checked between passes and jobs.
     pub cancel: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>>,
 }
@@ -239,6 +241,7 @@ impl<'a> SplitOptions<'a> {
     ) -> SplitOptions<'a> {
         SplitOptions {
             versions: vec![(romfs, main)],
+            programs: vec![],
             dlc: vec![],
             sibling_roms: vec![],
             pkg_dir,
@@ -254,6 +257,7 @@ impl<'a> SplitOptions<'a> {
             record: None,
             carve: Carve::Auto,
             oodle: None,
+            readers: None,
             cancel: None,
         }
     }
@@ -481,10 +485,22 @@ impl Merged<'_> {
                     if !same_shader(cx.rules, (octl, ocode), (&v.ctl, &v.code))
                         .map_err(|e| red(e.to_string()))?
                     {
-                        return Err(red(format!(
+                        let why = format!(
                             "key {key} is the same but the control section or code area differs ({} / {})",
                             v.label, old_label
-                        )));
+                        );
+                        // a format reader installed over the air cut one of them wrongly: that costs its copy, not the whole split
+                        let installed = |label: &str| label.contains(crate::readers::TAG);
+                        if !installed(&v.label) && !installed(&old_label) {
+                            return Err(red(why));
+                        }
+                        cx.print(&format!("[RED] {why}: the reader's copy is left out"));
+                        if !installed(&v.label) {
+                            let loc = store_loc(&mut self.store, &mut memo_job, &v.ctl, &v.code)?;
+                            let v = make_held(v.label, v.st, &v.ctl, &v.code, loc, vhash);
+                            self.keys.insert(key, v);
+                        }
+                        continue;
                     }
                 }
                 // nxnative 4a226034: a sibling program's copy (`/program/<name>/`) gives way to the game's own copy, as an add-on's does
@@ -568,6 +584,32 @@ pub fn sdk_target_nvn2(mains: &[&Path]) -> Result<Option<bool>, SplitError> {
     Ok(saw_sdk.then_some(false))
 }
 
+/// The files of each program of a collection (the game itself with its add-ons is one) in which no reader found a shader, `found` being the roots where one did. Roots:
+/// the `versions` of the game, then the `programs`, then the add-ons. Empty without `programs`.
+fn silent_programs(
+    files: &[FileRef],
+    versions: usize,
+    programs: usize,
+    found: impl Iterator<Item = usize>,
+) -> HashSet<(usize, String)> {
+    if programs == 0 {
+        return HashSet::new();
+    }
+    let of = |root: usize| {
+        if (versions..versions + programs).contains(&root) {
+            root - versions + 1
+        } else {
+            0
+        }
+    };
+    let with: HashSet<usize> = found.map(of).collect();
+    files
+        .iter()
+        .filter(|f| !with.contains(&of(f.root)))
+        .map(|f| (f.root, f.rel.clone()))
+        .collect()
+}
+
 /// `True if args[1].startswith('program/') else TARGET_NVN2`: a sibling program (`program/<name>/`) is always read for NVN2
 fn want_nvn2(rel: &str, target: Option<bool>) -> Option<bool> {
     if rel.starts_with("program/") {
@@ -640,6 +682,8 @@ enum Work {
     IdtechRes(crate::idtech_res::IdtechResJob),
     /// 12809b7d: Diesel Switch bundle (PAYDAY 2)
     Diesel(crate::diesel::DieselJob),
+    /// b51de5c6: Metalhead's `.mt` archive (Super Mega Baseball 3)
+    Metaltech(crate::metaltech::MtJob),
 }
 
 type Results = Vec<FileResult>;
@@ -700,6 +744,7 @@ fn work_file(w: &Work) -> Option<&FileRef> {
         Work::Idcl(j) => &j.file,
         Work::IdtechRes(j) => &j.file,
         Work::Diesel(j) => &j.file,
+        Work::Metaltech(j) => &j.file,
     })
 }
 
@@ -885,6 +930,18 @@ fn split_inner(
     // `TARGET_NVN2 = sdk_target_nvn2(main_v)` (nxnative 4a226034)
     let mains: Vec<&Path> = opts.versions.iter().map(|(_, m)| *m).collect();
     let target_nvn2 = sdk_target_nvn2(&mains)?;
+    let programs: &[(&Path, &Path)] = if target_nvn2 == Some(true) {
+        &[]
+    } else {
+        &opts.programs
+    };
+    // A Switch 2 program beside the Switch 1 ones (Super Mario Party Jamboree and Jamboree TV): each program runs its own generation, and Jamboree TV reads
+    // the NVN2 shaders of program 0's RomFS too, so the library keeps both
+    let program_mains: Vec<&Path> = programs.iter().map(|(_, m)| *m).collect();
+    let target_nvn2 = match target_nvn2 {
+        Some(false) if sdk_target_nvn2(&program_mains)? == Some(true) => None,
+        t => t,
+    };
     let memo = match opts.memo_dir {
         Some(d) => {
             let m = JobMemo::open(d).map_err(io)?;
@@ -978,6 +1035,17 @@ fn split_inner(
                     fp_inputs.push((format!("{tag}:{name}"), len, sig));
                 }
             }
+            for (i, (romfs, mainnso)) in programs.iter().enumerate() {
+                for (tag, p) in [
+                    (format!("p{i}:romfs"), *romfs),
+                    (format!("p{i}:main"), *mainnso),
+                ] {
+                    let (len, sig) = file_content_tag(p);
+                    // `program/<n>/`: the number tells two programs apart, both files are named alike
+                    let name = parent_name(p);
+                    fp_inputs.push((format!("{tag}:{name}"), len, sig));
+                }
+            }
             for (i, d_root) in opts.dlc.iter().enumerate() {
                 let (len, sig) = file_content_tag(d_root);
                 let name = d_root
@@ -1034,10 +1102,11 @@ fn split_inner(
     let mut root_paths: Vec<PathBuf> = Vec::new();
     let mut romfs_found_any = false;
     let mut uepak_roots_with_shaders: HashSet<usize> = HashSet::new();
-    for (i, (romfs, mainnso)) in opts.versions.iter().enumerate() {
+    for (i, (romfs, mainnso)) in opts.versions.iter().chain(programs).enumerate() {
         if is_cancelled(cancel) {
             return Err(SplitError::Cancelled);
         }
+        let program = i >= opts.versions.len();
         let tag = if i > 0 {
             parent_name(romfs)
         } else {
@@ -1076,6 +1145,12 @@ fn split_inner(
         let img = module.image;
         if i == 0 {
             common = unity::common_strings(&img);
+        } else if program {
+            // a game of a collection may be the Unity one, and its launcher not: the table only grows with Unity's versions, so the longest one reads them all
+            let own = unity::common_strings(&img);
+            if own.as_ref().map_or(0, |t| t.len()) > common.as_ref().map_or(0, |t| t.len()) {
+                common = own;
+            }
         }
         let lbl = format!(
             "main{}",
@@ -1127,7 +1202,8 @@ fn split_inner(
                 .map(|p| p.join("glslc_capture"))
                 .unwrap_or_else(|| PathBuf::from("glslc_capture")),
         };
-        if cap.is_dir() {
+        // the app's one capture folder, which every program writes, was read with the game
+        if cap.is_dir() && !(program && opts.glslc_capture.is_some()) {
             let mut names: Vec<String> = fs::read_dir(&cap)
                 .map_err(io)?
                 .filter_map(|e| e.ok())
@@ -1392,7 +1468,14 @@ fn split_inner(
             format!("{root}/{below}")
         }
     };
-    let mains: Vec<PathBuf> = opts.versions.iter().map(|(_, m)| m.to_path_buf()).collect();
+    // the mains of the roots, in their order (the add-on roots come after them), and the newest version's, which add-on content takes
+    let mains: Vec<PathBuf> = opts
+        .versions
+        .iter()
+        .chain(programs)
+        .map(|(_, m)| m.to_path_buf())
+        .collect();
+    let latest = opts.versions.len() - 1;
     let env = crate::jobs::PlanEnv {
         mains: &mains,
         nro_dir: opts.nro_dir,
@@ -1422,10 +1505,7 @@ fn split_inner(
             idcl_taken.insert(k);
             idcl_files.push(f.clone());
         } else if !already_taken && head.as_slice() == crate::halley_pack::MAGIC.as_slice() {
-            let m = mains
-                .get(f.root)
-                .unwrap_or_else(|| mains.last().unwrap())
-                .clone();
+            let m = mains.get(f.root).unwrap_or(&mains[latest]).clone();
             halley_taken.insert(k);
             halley_jobs.push(crate::halley_pack::HalleyJob {
                 file: f.clone(),
@@ -1467,12 +1547,16 @@ fn split_inner(
     // Snowdrop v43+ WEST .sdftoc archives (Star Wars Outlaws), indexed .mcache shader records
     let (sd_jobs, sd_taken) = crate::snowdrop::plan(&files)?;
     // EA's BIG4 / EASF / chunk / NXSHADER files (`ea_jobs`, after the LINKDATA jobs and before the others); their keys come from their own version's main
-    let (ea_jobs, ea_taken) = crate::easf::plan(&files, opts.versions.len())?;
-    let ea = crate::easf::EaShared::new(crate::easf::Keyring::new(
-        opts.versions.iter().map(|(_, m)| m.to_path_buf()).collect(),
-    ));
+    let (mut ea_jobs, ea_taken) = crate::easf::plan(&files, mains.len())?;
+    for job in &mut ea_jobs {
+        if job.file.root >= mains.len() {
+            job.version = latest;
+        }
+    }
+    let ea = crate::easf::EaShared::new(crate::easf::Keyring::new(mains.clone()));
     // Diesel bundles (PAYDAY 2: `bundle_db.blb` + `*_h.bundle` + `*_N.bundle`)
     let (diesel_jobs, diesel_taken) = crate::diesel::plan(&files);
+    let (mt_jobs, mt_taken) = crate::metaltech::plan(&files)?;
     let plain: Vec<FileRef> = files
         .iter()
         .filter(|f| {
@@ -1483,6 +1567,7 @@ fn split_inner(
                 && !pka_taken.contains(&k)
                 && !ea_taken.contains(&k)
                 && !diesel_taken.contains(&k)
+                && !mt_taken.contains(&k)
                 && !fb_taken.contains(&k)
                 && !tt_taken.contains(&k)
                 && !dn_taken.contains(&k)
@@ -1502,8 +1587,9 @@ fn split_inner(
         .unwrap_or(plan.jobs.len());
     batches.splice(ea_at..ea_at, diesel_jobs.into_iter().map(Work::Diesel));
     batches.splice(ea_at..ea_at, ea_jobs.into_iter().map(Work::Ea));
-    // `big = liquid + linkdata + halley + vc_work + ea_work + ...`
+    // `big = liquid + linkdata + halley + mt_jobs + vc_work + ea_work + ...`
     batches.splice(ea_at..ea_at, vc_jobs.into_iter().map(Work::Vc));
+    batches.splice(ea_at..ea_at, mt_jobs.into_iter().map(Work::Metaltech));
     batches.splice(ea_at..ea_at, halley_jobs.into_iter().map(Work::Halley));
     batches.splice(0..0, liquid_jobs.into_iter().map(Work::Liquid));
     batches.extend(kit_jobs.into_iter().map(Work::Kit));
@@ -1541,6 +1627,81 @@ fn split_inner(
     );
     for (uniq, pairs) in results0 {
         merged.add(&mcx, uniq, pairs)?;
+    }
+    // The Unreal shader archives an add-on brings in its own paks and IoStore containers: the versions' loop above reads the game's only, and the file pass leaves these containers alone. The
+    // Python misses them too (`uepak.job` runs per version). The game's copy of a shader wins, as for every add-on (`/aoc/`). An add-on that cannot be read costs its own shaders, not the build
+    for (root, romfs) in root_paths.iter().enumerate() {
+        let tag = &root_names[root];
+        if !tag.starts_with("aoc/") {
+            continue;
+        }
+        if is_cancelled(cancel) {
+            return Err(SplitError::Cancelled);
+        }
+        let Some((_, mainnso)) = opts.versions.last() else {
+            break;
+        };
+        let mine: Vec<&FileRef> = files_all.iter().filter(|f| f.root == root).collect();
+        let below = |f: &FileRef| -> String {
+            f.rel
+                .strip_prefix(&format!("{tag}/"))
+                .unwrap_or(&f.rel)
+                .to_string()
+        };
+        let path = |f: &FileRef| format!("{}/{}", romfs.display(), below(f));
+        let top = |f: &FileRef| Some(below(f)).filter(|b| !b.contains('/'));
+        let missed = || opts.oodle.map_or(0, |o| o.misses());
+        let missed_before = missed();
+        let read = crate::uepak::archives(&mine, &path, zstd, mainnso, &top, opts.oodle).and_then(
+            |archives| {
+                let mut found = Vec::new();
+                for (nm, sh) in archives {
+                    found.extend(
+                        crate::uepak::ue_shaders(&sh, &format!("/{tag}/ue_shaders/{nm}")).map_err(
+                            |e| match e {
+                                Failure::Unsupported(m) => SplitError::Unsupported(m),
+                                e => red(e.to_string()),
+                            },
+                        )?,
+                    );
+                }
+                Ok(found)
+            },
+        );
+        // counted apart: the backend goes on without these shaders when nothing can read them
+        if missed() > missed_before {
+            mcx.print(&crate::builtin_oodle::addon_misses_line(
+                tag,
+                missed() - missed_before,
+            ));
+        }
+        let mut found = match read {
+            Ok(found) => found,
+            Err(SplitError::Cancelled) => return Err(SplitError::Cancelled),
+            Err(e) => {
+                mcx.print(&format!(
+                    "[RED] {tag}: its Unreal shader archives are left out: {e}"
+                ));
+                continue;
+            }
+        };
+        if let Some(t) = target_nvn2 {
+            found.retain(|x| crate::ctl::nvn2_ctl(&x.ctl) == t);
+        }
+        if found.is_empty() {
+            continue;
+        }
+        romfs_found_any = true;
+        uepak_roots_with_shaders.insert(root);
+        let mut keys: Vec<String> = Vec::with_capacity(found.len());
+        for s in &found {
+            keys.push(mcx.skey(&s.ctl, &s.code).map_err(|e| red(e.to_string()))?);
+        }
+        let pairs = crate::scan::var_pairs_by(
+            found.iter().zip(&keys).map(|(s, k)| (s, k.as_str())),
+            |_| None,
+        );
+        merged.add(&mcx, keys.into_iter().zip(found).collect(), pairs)?;
     }
     let mut trees = Trees::new();
     // the scans to make again with the borrowed trees: a file (its index into `files`), or a CPK job's entries that needed a tree (ca4ffed4)
@@ -1604,6 +1765,7 @@ fn split_inner(
                 Work::Idcl(j) => Ok(vec![crate::idcl::run(&cx, j)?]),
                 Work::IdtechRes(j) => Ok(vec![crate::idtech_res::run(&cx, j)?]),
                 Work::Diesel(j) => Ok(vec![crate::diesel::scan(&cx, j)?]),
+                Work::Metaltech(j) => Ok(vec![crate::metaltech::scan(&cx, j)?]),
             }
         };
     let jmv = format!(
@@ -1713,6 +1875,12 @@ fn split_inner(
                     JobMemo::key(&refs)
                 }
                 Work::Diesel(j) => {
+                    let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
+                    parts.extend(j.identity());
+                    let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
+                    JobMemo::key(&refs)
+                }
+                Work::Metaltech(j) => {
                     let mut parts: Vec<String> = vec!["special".to_string(), jmv.clone()];
                     parts.extend(j.identity());
                     let refs: Vec<&str> = parts.iter().map(|s| s.as_str()).collect();
@@ -1965,6 +2133,51 @@ fn split_inner(
     if is_cancelled(cancel) {
         return Err(SplitError::Cancelled);
     }
+    // ---- the format readers installed over the air, on the files no built-in reader recognises (readers.rs) ----------------------------------------------------
+    let ota_jobs = opts
+        .readers
+        .map_or(Vec::new(), |set| crate::readers::plan(set, &plain, &findex));
+    // the readers that ran and whether they were offered members, for the record's row
+    let mut ota_tried = BTreeSet::new();
+    if let (Some(set), false) = (opts.readers, ota_jobs.is_empty()) {
+        let cx = || {
+            make_cx(
+                &prof,
+                zstd,
+                common.as_ref(),
+                &empty_trees,
+                &zdicts,
+                log,
+                &findex,
+                opts.oodle,
+                target_nvn2,
+            )
+        };
+        let (found, tried) = readers_pass(
+            (set, &ota_jobs),
+            &cx,
+            (memo.as_ref(), &jmv),
+            (gate, nj, cancel, log),
+            (&mcx, &mut merged),
+        )?;
+        ota_tried = tried;
+        for (job, r) in ota_jobs.iter().zip(found) {
+            let k = (job.file.root, job.file.rel.clone());
+            match r {
+                Ok(true) => {
+                    romfs_found_any = true;
+                    handled.insert(k);
+                }
+                Ok(false) => {}
+                Err(why) => {
+                    // each share of a file's loop refuses it: one file
+                    if unreadable_files.insert(k) {
+                        unreadable.push((why, 1));
+                    }
+                }
+            }
+        }
+    }
     if !unreadable.is_empty() {
         log(&format!(
             "[RED] {} file(s) could not be read, their shaders are left out (first: {})",
@@ -1992,17 +2205,37 @@ fn split_inner(
             carve_pass(&lim, &files_all, &handled, None, &env, &mcx, &mut merged)?;
         }
         CarveMode::Fallback(lim) => {
+            // a collection: what another program's readers found says nothing of the files of one in which they found none, searched as a game alone would be
+            let silent = silent_programs(
+                &files_all,
+                opts.versions.len(),
+                programs.len(),
+                handled
+                    .iter()
+                    .map(|(root, _)| *root)
+                    .chain(uepak_roots_with_shaders.iter().copied()),
+            );
+            let mut searched = unreadable_files.clone();
+            searched.extend(silent.iter().cloned());
             let run_only: Option<Option<&HashSet<(usize, String)>>> = if !romfs_found_any {
                 log(
                     "carve: no known RomFS shader format matched — falling back to byte-level detection",
                 );
                 Some(None)
-            } else if !unreadable_files.is_empty() {
-                log(&format!(
-                    "carve: {} unreadable file(s) — falling back to byte-level detection on them",
-                    unreadable_files.len()
-                ));
-                Some(Some(&unreadable_files))
+            } else if !searched.is_empty() {
+                if !unreadable_files.is_empty() {
+                    log(&format!(
+                        "carve: {} unreadable file(s) — falling back to byte-level detection on them",
+                        unreadable_files.len()
+                    ));
+                }
+                if !silent.is_empty() {
+                    log(&format!(
+                        "carve: {} file(s) of program(s) no reader found a shader in — falling back to byte-level detection on them",
+                        silent.len()
+                    ));
+                }
+                Some(Some(&searched))
             } else {
                 None
             };
@@ -2312,6 +2545,7 @@ fn split_inner(
         ),
         ("Media.Vision NXSH", any(&|w| w.contains("#NXSH@"))),
         ("Telltale effect packs", any(&|w| w.contains("#TTFX@"))),
+        ("format readers", any(&|w| w.contains(crate::readers::TAG))),
     ]
     .iter()
     .filter(|(_, hit)| *hit)
@@ -2409,7 +2643,7 @@ fn split_inner(
         Ok(())
     })
     .map_err(io)?;
-    let mut ps: Vec<(String, i64)> = per_src.clone();
+    let mut ps: Vec<(String, i64)> = per_src;
     ps.sort_by_key(|a| std::cmp::Reverse(a.1)); // Counter.most_common(): by count, ties in insertion order (a stable sort)
     log(&format!(
         "shaders: {} ({}); sources {}; compute shader answers {} rows; variation pairs {}{}",
@@ -2435,10 +2669,15 @@ fn split_inner(
         // every top-level file, the Visual Concepts stores too (their reader is in `uses` through its labels)
         let mut rec = crate::record::classify_files(&files_all);
         rec.uses.insert("generic".into()); // main is scanned by the generic readers
-        for r in &rows {
-            rec.add_label(r.4);
+        rec.add_labels(rows.iter().map(|r| r.4));
+        let mut text = rec.text();
+        if let Some(set) = opts.readers {
+            // no row for a game no reader is concerned by: its record is the one it had without them
+            let row = crate::readers::row(set, &ota_jobs, &ota_tried, &rec, &files_all);
+            if !row.is_empty() {
+                text.push_str(&format!("ota\t{row}\n"));
+            }
         }
-        let text = rec.text();
         write_atomic(path, |f| f.write_all(text.as_bytes())).map_err(io)?;
     }
     let (reused, ran) = memo
@@ -2463,6 +2702,99 @@ fn split_inner(
         },
         spill_bytes,
     ))
+}
+
+/// What a run of the format readers needs of the split: the gate, the threads, the stop request, the log
+type Pool<'e> = (
+    &'e dyn JobGate,
+    usize,
+    Option<&'e (dyn Fn() -> bool + Send + Sync)>,
+    &'e (dyn Fn(&str) + Sync),
+);
+
+/// The jobs of the format readers ([`crate::readers::plan`]), memoised and merged in order like the others. For each job: did it give a shader, or why it could not be read. And the
+/// words of every job's [`crate::readers::scan`].
+#[allow(clippy::type_complexity)] // two lists, read where they come back
+fn readers_pass<'a>(
+    (set, jobs): (&crate::readers::Readers, &[crate::readers::Job]),
+    make: &(dyn Fn() -> Ctx<'a> + Sync),
+    (memo, version): (Option<&JobMemo>, &str),
+    (gate, nj, cancel, log): Pool<'_>,
+    (mcx, merged): (&Ctx<'_>, &mut Merged<'_>),
+) -> Result<(Vec<Result<bool, String>>, BTreeSet<String>), SplitError> {
+    let work = |i: usize| -> Result<JobOut, String> {
+        let mut parts = jobs[i].identity(set);
+        parts.push(version.to_string());
+        let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
+        let key = JobMemo::key(&refs);
+        if let Some((hit, path, spans)) = memo.and_then(|m| m.get_with_spans(&key)) {
+            return Ok(JobOut {
+                results: hit,
+                memo_backing: Some((path, spans)),
+            });
+        }
+        let mut results = Vec::new();
+        gate.run(&mut || {
+            let (found, tried, open) =
+                crate::readers::scan(&make(), set, &jobs[i], &|| is_cancelled(cancel));
+            // the memo keeps results: what was tried goes as the name of a second one, the stages a share hands on as its shaders
+            let mut second = FileResult::empty(&tried);
+            second.uniq = open;
+            results = vec![found, second];
+        });
+        // a stopped reader is no result
+        let memo_backing = memo
+            .filter(|_| !is_cancelled(cancel))
+            .and_then(|m| m.put_with_spans(&key, &results));
+        Ok(JobOut {
+            results,
+            memo_backing,
+        })
+    };
+    let (mut out, mut shaders) = (Vec::new(), 0);
+    let mut tried = BTreeSet::new();
+    // the stages the shares of the file in hand named as programs
+    let mut open = crate::readers::Open::new();
+    let mut sink = |i: usize, job: JobOut| -> Result<(), SplitError> {
+        let (mut memo_job, spans) = match job.memo_backing {
+            Some((path, spans)) => (Some(PendingMemoJob::new(path)), spans.into_iter().next()),
+            None => (None, None),
+        };
+        let mut results = job.results.into_iter();
+        let Some(r) = results.next() else {
+            out.push(Ok(false));
+            return Ok(());
+        };
+        let want = want_nvn2(&r.rel, mcx.target_nvn2);
+        if let Some(t) = results.next() {
+            tried.extend(t.rel.split_whitespace().map(String::from));
+            open.extend(
+                t.uniq
+                    .into_iter()
+                    .filter(|(_, s)| want.is_none_or(|w| crate::ctl::nvn2_ctl(&s.ctl) == w)),
+            );
+        }
+        let (r, spans) = filter_with_spans(r, spans, want);
+        shaders += r.uniq.len();
+        out.push(match &r.extra {
+            Extra::Unreadable { why, .. } => Err(why.clone()),
+            _ => Ok(!r.uniq.is_empty()),
+        });
+        merged.add_with_memo(mcx, r.uniq, r.pairs, spans.as_deref(), memo_job.as_mut())?;
+        if jobs[i].closes_file() && !open.is_empty() {
+            merged.add(mcx, Vec::new(), crate::readers::pairs_of_shares(&open))?;
+            open.clear();
+        }
+        Ok(())
+    };
+    run_pool(nj, jobs.len(), &work, &mut sink, log, false, cancel)?;
+    let files: BTreeSet<&str> = jobs.iter().map(|j| j.file.rel.as_str()).collect();
+    log(&format!(
+        "format readers: {} file(s) no built-in reader knows were read, {} shader(s) found",
+        files.len(),
+        thousands(shaders)
+    ));
+    Ok((out, tried))
 }
 
 /// A carved file's result: the shaders that are new to the file, their pairs, and what the carve cost
@@ -2529,6 +2861,7 @@ fn carve_pass(
     let chunks: Vec<&[&FileRef]> = cands.chunks(8).collect();
     let empty_trees = Trees::new();
     let log = env.log;
+    let target_nvn2 = mcx.target_nvn2;
     let work = |i: usize| -> Result<Vec<Carved>, String> {
         let mut res: Option<Vec<Carved>> = None;
         env.gate.run(&mut || {
@@ -2541,7 +2874,7 @@ fn carve_pass(
                 log,
                 env.findex,
                 None,
-                None,
+                target_nvn2,
             );
             let mut out = Vec::new();
             for f in chunks[i] {
@@ -2553,7 +2886,11 @@ fn carve_pass(
                     continue;
                 }
                 match crate::scan::finish(&cx, &f.rel, c.shaders, [], Trees::new()) {
-                    Ok(r) => out.push((r.uniq, r.pairs, stats)),
+                    Ok(r) => {
+                        // a file the filter left without a shader comes here too: its other generation's shaders stay out
+                        let r = filter_target_nvn2(r, want_nvn2(&f.rel, target_nvn2));
+                        out.push((r.uniq, r.pairs, stats));
+                    }
                     Err(e) => {
                         // two different shaders under one key: nothing of this file is taken
                         log(&format!(
@@ -2977,6 +3314,51 @@ mod memo_and_cover_tests {
             "expected lazy IndexError, got {err:?}"
         );
 
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    /// ELDEN RING's bundles, a vertex and a pixel shader in a file each: the pair is only made at draw time, so the vertex shader must be padded for the pixel shader's inputs
+    #[test]
+    fn fromsoft_vertex_shaders_get_the_pixel_cover() {
+        use crate::bethesda::testkit::nvn2;
+        use crate::jobs::tests::{make_bnd4, make_cgsb, make_dcx_dflt};
+        let d = temp_dir("fromsoft-cover");
+        let (romfs, main, prof) = (d.join("RomFS"), d.join("main"), d.join("profile"));
+        fs::create_dir_all(romfs.join("shader")).unwrap();
+        fs::create_dir_all(prof.join("0100TESTTEST0000")).unwrap();
+        fs::write(&main, empty_nso()).unwrap();
+        fs::write(
+            prof.join("0100TESTTEST0000/game.tsv"),
+            "title_id\t0100TESTTEST0000\nshader_groups\t/shader/=data\nshader_note\tfromsoft\n",
+        )
+        .unwrap();
+        let cgsb = |seed, st| {
+            let (ctl, code) = nvn2(seed, st, 0x100, 0x80);
+            make_cgsb(&ctl, &code)
+        };
+        let (vs, ps) = (cgsb(501, St::Vs), cgsb(601, St::Ps));
+        let bundle = make_bnd4(&[("gx_vs.vpo", &vs), ("gx_ps.fpo", &ps)], false);
+        for (name, raw) in [
+            ("one.shaderbnd.dcx", bundle.clone()),
+            (
+                "all.shaderbdlebnd.dcx",
+                make_bnd4(&[("gx.shaderbdle", &bundle)], true),
+            ),
+        ] {
+            let _ = fs::remove_dir_all(romfs.join("shader"));
+            fs::create_dir_all(romfs.join("shader")).unwrap();
+            fs::write(romfs.join("shader").join(name), make_dcx_dflt(&raw)).unwrap();
+            let (pkg, tab) = (d.join(name).join("pkg"), d.join(name).join("tables"));
+            let mut opts =
+                SplitOptions::single(&romfs, &main, &pkg, &tab, &prof, "0100TESTTEST0000");
+            opts.jobs = 1;
+            opts.carve = Carve::Off;
+            let (stats, _) = split_inner(&opts, &Ruzstd, &NoGate, &|_| {}).unwrap();
+            assert_eq!(stats.shaders, 2, "{name}");
+            let pairs = fs::read_to_string(tab.join("shader_pairs.tsv")).unwrap();
+            let rows = pairs.lines().filter(|l| !l.starts_with('#')).count();
+            assert_eq!(rows, 1, "{name}: {pairs}");
+        }
         let _ = fs::remove_dir_all(&d);
     }
 

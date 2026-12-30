@@ -1,0 +1,45 @@
+# 1027-nvn-diagnostic-drops-are-not-red
+#
+# Point G2-06-3 (iBuilderNX night hunt).
+#
+# Defect. drop_note marked [RED] the draws skipped on purpose by a diagnostic switch (DR_DIAG), which spends the few critical lines a truncated log keeps.
+#
+# Change. DR_DIAG keeps its line, without [RED].
+#
+# Test. t_drop_reasons: 1 failure of 16 without the change.
+
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 3dacea5..1602f48 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -3796,7 +3796,7 @@ static void drop_note(int r, const char *fmt, ...) {
+     uint64_t n = ++g_dr[r];
+     if (n > 4 && (n & (n - 1))) return;
+     char d[400] = ""; if (fmt) { va_list ap; va_start(ap, fmt); vsnprintf(d, sizeof d, fmt, ap); va_end(ap); }
+-    MLOG("%sdraw dropped: %s (%llu so far, frame %llu, pass %llu)%s%s", r == DR_PAST || r == DR_CULL || r == DR_SCISSOR || r == DR_RASTDISC ? "" : "[RED] ", g_dr_name[r], (unsigned long long)n,
++    MLOG("%sdraw dropped: %s (%llu so far, frame %llu, pass %llu)%s%s", r == DR_PAST || r == DR_CULL || r == DR_SCISSOR || r == DR_RASTDISC || r == DR_DIAG ? "" : "[RED] ", g_dr_name[r], (unsigned long long)n,
+          (unsigned long long)mtl_frame_now(), (unsigned long long)g_stat_pass_now(), *d ? ": " : "", d);
+ }
+ static int g_rc_would; static uint64_t g_rc_ignored;
+diff --git a/dm/gfx/tests/t_drop_reasons.m b/dm/gfx/tests/t_drop_reasons.m
+index a253e8b..51699f2 100644
+--- a/dm/gfx/tests/t_drop_reasons.m
++++ b/dm/gfx/tests/t_drop_reasons.m
+@@ -48,6 +48,17 @@ int main(void) { @autoreleasepool {
+     setenv("DM_METAL_HUD", "0", 1);
+     CAMetalLayer *l2 = [CAMetalLayer layer]; hud_layer(l2);
+     CHECK("DM_METAL_HUD=0: nothing", g_hud_set == 1 && !l2.developerHUDProperties);
++    {   // a diagnostic switch is asked for: its line is not marked as a defect (the real reasons still are)
++        int fd[2]; if (pipe(fd)) abort();
++        fflush(stdout); fflush(stderr); int out = dup(1), err = dup(2); dup2(fd[1], 1); dup2(fd[1], 2);
++        drop_note(DR_DIAG, "DM_NVN_SKIP_BLOOM"); drop_note(DR_ARGS, NULL);
++        fflush(stdout); fflush(stderr); dup2(out, 1); dup2(err, 2); close(fd[1]);
++        char log[2048] = ""; for (ssize_t got = 0, r; (r = read(fd[0], log + got, sizeof log - 1 - got)) > 0; got += r) {} close(fd[0]); close(out); close(err);
++        const char *diag = strstr(log, "diagnostic_switch"), *red = strstr(log, "[RED]");
++        CHECK("the diagnostic switch's drop is logged", diag != NULL);
++        CHECK("without [RED]", diag && (!red || red > diag));
++        CHECK("another reason keeps [RED]", red && strstr(red, "arguments_ended_pass_twice"));
++    }
+     printf("t_drop_reasons: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }

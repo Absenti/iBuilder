@@ -408,6 +408,229 @@ fn a_build_that_cannot_fit_is_refused_before_the_first_translation() {
     fs::remove_dir_all(&root).unwrap();
 }
 
+/// A cache that is not kept writes its records raw. When the drive has no room for that, they are compressed and the build goes on, instead of being refused
+#[test]
+fn a_build_short_of_space_compresses_its_records_instead_of_being_refused() {
+    static FREE: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let root = scratch("tight");
+    let n = 300;
+    write_game(&root, n, &[], &[]);
+    let fin = Coded {
+        fp: "fp",
+        calls: AtomicUsize::new(0),
+    };
+    // between what the build needs at least with compressed records and with raw ones (`space_need`: 7 times the split's bytes, 0.17 of it for the library)
+    let split = fs::metadata(root.join("pkg").join("ps_main.bin"))
+        .unwrap()
+        .len();
+    FREE.store(6 * split as i64, Ordering::SeqCst);
+    let options_in = |out: &str, cas: &str, single: bool| {
+        let mut o = options(&root, out, &root.join(cas));
+        o.single_file_cas = single;
+        o.cache_keep = false;
+        o.dedup_extents = true;
+        o
+    };
+    // the folder cache cannot compress: refused, as the single-file one was
+    let mut o = options_in("folder", "cas0", false);
+    o.free_space = Some(|_| FREE.load(Ordering::SeqCst));
+    let e = build(
+        &o,
+        &BuildEnv {
+            tools: &tools(0),
+            finisher: &fin,
+            log: &|_: &str| {},
+            cancel: None,
+        },
+    )
+    .unwrap_err();
+    assert!(e.starts_with(ibuilder_pipeline::shaders::NO_SPACE), "{e}");
+
+    let version = |cas: &str| {
+        let pack = fs::read(root.join(cas).join(format!("cas-{CHAIN}.pack"))).unwrap();
+        u32::from_le_bytes(pack[8..12].try_into().unwrap())
+    };
+    let mut o = options_in("tight", "cas1", true);
+    o.free_space = Some(|_| FREE.load(Ordering::SeqCst));
+    let (tight, log) = run(&o, &fin);
+    assert_eq!((tight.ok, tight.cache_miss), (n, n));
+    assert!(
+        log.iter().any(|l| l.contains("its entries are compressed")),
+        "{log:?}"
+    );
+    assert_eq!(version("cas1"), 1, "compressed records");
+
+    // with room, raw records and the same library
+    let (roomy, log) = run(&options_in("roomy", "cas2", true), &fin);
+    assert!(
+        !log.iter().any(|l| l.contains("its entries are compressed")),
+        "{log:?}"
+    );
+    assert_eq!(version("cas2"), 2, "raw records");
+    assert_eq!(
+        fs::read(&tight.image).unwrap(),
+        fs::read(&roomy.image).unwrap()
+    );
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Room seen at the start can be gone, or have been judged too well: the build asks again as it goes, and compresses the records still to write when they no longer fit
+#[test]
+fn a_build_that_outgrows_its_room_compresses_the_records_left_to_write() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let root = scratch("outgrow");
+    let n = 600;
+    write_game(&root, n, &[], &[]);
+    let fin = Coded {
+        fp: "fp",
+        calls: AtomicUsize::new(0),
+    };
+    let options_in = |out: &str, cas: &str| {
+        let mut o = options(&root, out, &root.join(cas));
+        o.single_file_cas = true;
+        o.cache_keep = false;
+        o.dedup_extents = true;
+        o
+    };
+    // the record versions of a pack, in the order they were appended: 2 raw, 1 compressed
+    let versions = |cas: &str| {
+        let pack = fs::read(root.join(cas).join(format!("cas-{CHAIN}.pack"))).unwrap();
+        let (mut at, mut out) = (0usize, Vec::new());
+        while at < pack.len() {
+            let digest = u16::from_le_bytes(pack[at + 12..at + 14].try_into().unwrap()) as usize;
+            let body = at + 14 + digest;
+            out.push(u32::from_le_bytes(
+                pack[at + 8..at + 12].try_into().unwrap(),
+            ));
+            at = body + 8 + u64::from_le_bytes(pack[body..body + 8].try_into().unwrap()) as usize;
+        }
+        out
+    };
+
+    // plenty of room all along: every record raw
+    let mut o = options_in("roomy", "cas-roomy");
+    o.free_space = Some(|_| 1 << 40);
+    let (roomy, _) = run(&o, &fin);
+    assert!(versions("cas-roomy").iter().all(|v| *v == 2));
+    // and short from the start: every record compressed
+    let mut o = options_in("short", "cas-short");
+    o.free_space = Some(|_| 6 * 1024 * 1024);
+    let (short, _) = run(&o, &fin);
+    assert!(versions("cas-short").iter().all(|v| *v == 1));
+
+    // room when it starts, none left later
+    let mut o = options_in("outgrow", "cas-mixed");
+    o.free_space = Some(|_| {
+        if ASKED.fetch_add(1, Ordering::SeqCst) == 0 {
+            1 << 40
+        } else {
+            1 << 20
+        }
+    });
+    let (mixed, log) = run(&o, &fin);
+    assert_eq!((mixed.ok, mixed.cache_miss), (n, n));
+    let v = versions("cas-mixed");
+    assert_eq!((v.len(), v[0], v[n - 1]), (n, 2, 1), "raw, then compressed");
+    assert_eq!(
+        log.iter()
+            .filter(|l| l.contains("still to write are compressed"))
+            .count(),
+        1,
+        "{log:?}"
+    );
+
+    // the library holds the same bytes whatever the records were, and a build again takes every shader from the mixed pack
+    let library = fs::read(&roomy.image).unwrap();
+    assert_eq!(fs::read(&short.image).unwrap(), library);
+    assert_eq!(fs::read(&mixed.image).unwrap(), library);
+    let (again, _) = run(&options_in("again", "cas-mixed"), &fin);
+    assert_eq!((again.cache_hit, again.cache_miss), (n, 0));
+    assert_eq!(fs::read(&again.image).unwrap(), library);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// Purgeable space may not come back in time: raw records are chosen on the strict free space. Refusing still goes by the space with the purgeable one in it
+#[test]
+fn raw_records_are_chosen_on_the_space_free_without_purging() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    let root = scratch("strict");
+    let n = 600;
+    write_game(&root, n, &[], &[]);
+    let fin = Coded {
+        fp: "fp",
+        calls: AtomicUsize::new(0),
+    };
+    let options_in = |out: &str, cas: &str, single: bool| {
+        let mut o = options(&root, out, &root.join(cas));
+        o.single_file_cas = single;
+        o.cache_keep = false;
+        o.dedup_extents = true;
+        o.free_space = Some(|_| 1 << 40);
+        o
+    };
+    // the record versions of a pack, in the order they were appended: 2 raw, 1 compressed
+    let versions = |cas: &str| {
+        let pack = fs::read(root.join(cas).join(format!("cas-{CHAIN}.pack"))).unwrap();
+        let (mut at, mut out) = (0usize, Vec::new());
+        while at < pack.len() {
+            let digest = u16::from_le_bytes(pack[at + 12..at + 14].try_into().unwrap()) as usize;
+            let body = at + 14 + digest;
+            out.push(u32::from_le_bytes(
+                pack[at + 8..at + 12].try_into().unwrap(),
+            ));
+            at = body + 8 + u64::from_le_bytes(pack[body..body + 8].try_into().unwrap()) as usize;
+        }
+        out
+    };
+
+    // enough without purging: raw, as before
+    let mut o = options_in("roomy", "cas-roomy", true);
+    o.free_space_strict = Some(|_| 1 << 40);
+    let (roomy, _) = run(&o, &fin);
+    assert!(versions("cas-roomy").iter().all(|v| *v == 2));
+
+    // much purgeable space, little without it: compressed from the start, not refused
+    let mut o = options_in("purgeable", "cas-purgeable", true);
+    o.free_space_strict = Some(|_| 1);
+    let (short, log) = run(&o, &fin);
+    assert_eq!((short.ok, short.cache_miss), (n, n));
+    assert!(versions("cas-purgeable").iter().all(|v| *v == 1));
+    assert!(
+        log.iter()
+            .any(|l| l.contains("0.0 GB free is short for this build")),
+        "{log:?}"
+    );
+    // and a cache that cannot compress is not refused either
+    let mut o = options_in("folder", "cas-folder", false);
+    o.free_space_strict = Some(|_| 1);
+    assert_eq!(run(&o, &fin).0.ok, n);
+
+    // the space free without purging runs short while it builds
+    let mut o = options_in("outgrow", "cas-mixed", true);
+    o.free_space_strict = Some(|_| {
+        if ASKED.fetch_add(1, Ordering::SeqCst) == 0 {
+            1 << 40
+        } else {
+            1 << 20
+        }
+    });
+    let (mixed, log) = run(&o, &fin);
+    let v = versions("cas-mixed");
+    assert_eq!((v.len(), v[0], v[n - 1]), (n, 2, 1), "raw, then compressed");
+    assert_eq!(
+        log.iter()
+            .filter(|l| l.contains("still to write are compressed"))
+            .count(),
+        1,
+        "{log:?}"
+    );
+
+    let library = fs::read(&roomy.image).unwrap();
+    assert_eq!(fs::read(&short.image).unwrap(), library);
+    assert_eq!(fs::read(&mixed.image).unwrap(), library);
+    fs::remove_dir_all(&root).unwrap();
+}
+
 /// Shared ranges in the image change where the files lie, never what a reader gets, and the next build takes its shaders from such an image as from any other
 #[test]
 fn a_library_with_shared_ranges_holds_the_same_files_and_serves_the_next_build() {
@@ -468,4 +691,44 @@ fn a_library_with_shared_ranges_holds_the_same_files_and_serves_the_next_build()
     }
     assert_eq!(fin.calls.load(Ordering::SeqCst), calls);
     fs::remove_dir_all(&root).unwrap();
+}
+
+/// A cache the caller removes right after the build (`BuildOptions::discard_cache`) is not rewritten down to its limit at the end; the caller that keeps it after all cuts it
+/// back then, to what the build would have left.
+#[test]
+fn a_cache_about_to_be_removed_is_not_rewritten_first() {
+    let root = scratch("kept-discard");
+    write_game(&root, 30, &[], &[]);
+    const LIMIT: u64 = 40_000;
+    let pack = |cas: &Path| {
+        fs::metadata(cas.join(format!("cas-{CHAIN}.pack")))
+            .unwrap()
+            .len()
+    };
+    let one = |out: &str, cas: &Path, discard: bool| {
+        let mut o = options(&root, out, cas);
+        o.single_file_cas = true;
+        o.pack_limit_bytes = LIMIT;
+        o.discard_cache = discard;
+        let fin = Coded {
+            fp: "fp",
+            calls: AtomicUsize::new(0),
+        };
+        fs::read(run(&o, &fin).0.image).unwrap()
+    };
+
+    let (kept, gone) = (root.join("cas-a"), root.join("cas-b"));
+    let want = one("out0", &kept, false);
+    assert!(pack(&kept) <= LIMIT, "{}", pack(&kept));
+    assert_eq!(one("out1", &gone, true), want, "the same library");
+    assert!(pack(&gone) > 2 * LIMIT, "rewritten: {}", pack(&gone));
+
+    ibuilder_shaderbuild::packcas::compact_left_pack(&gone, CHAIN, LIMIT);
+    assert!(pack(&gone) <= LIMIT, "{}", pack(&gone));
+    // no limit (another paused build's shaders are in it): nothing goes
+    let free = root.join("cas-c");
+    one("out2", &free, true);
+    let all = pack(&free);
+    ibuilder_shaderbuild::packcas::compact_left_pack(&free, CHAIN, 0);
+    assert_eq!(pack(&free), all);
 }

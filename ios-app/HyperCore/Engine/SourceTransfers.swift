@@ -6,7 +6,7 @@ import Darwin
 
 /// What the reference app's `Nas.Upload` does, for the two sources that can be written to:
 ///
-/// * a NAS over SFTP: the bytes go to `<name>.part` on the server, renamed once they are all there (the old file stays until then); a part left by a cut
+/// * a NAS over SFTP: the bytes go to `<name>.<installation>.part` on the server, renamed once they are all there (the old file stays until then); a part left by a cut
 ///   connection is continued; a read-only folder, a full disk and a cancel each have their own words (`ibuilder_sftp_upload`, crates/ibuilder-sftp);
 /// * a folder chosen in the Files app (iCloud Drive, a mounted share...): a copy with progress through its security-scoped bookmark, written to `<name>.part`
 ///   then renamed, with the permission and the space errors named.
@@ -95,9 +95,9 @@ final class UploadStore: ObservableObject {
     /// for account 1, and `SaveBackups/<Game> [<title id>] (user<N>)/...` for accounts 2..8 so multi-account
     /// uploads never collide with account 1 (R10-15).
     static func components(for snap: Saves.Snapshot) -> [String] {
-        let name = (try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8))?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let game = name.isEmpty ? snap.titleID : name
+        let game = GameTitleFormatter.validCachedTitle(
+            try? String(contentsOf: Engine.gameDir(snap.titleID).appendingPathComponent("name.txt"), encoding: .utf8)
+        ) ?? snap.titleID
         let slot = Saves.owner(of: snap)
         let folder = slot > 1 ? "\(game) [\(snap.titleID)] (user\(slot))" : "\(game) [\(snap.titleID)]"
         let f = DateFormatter()
@@ -138,7 +138,7 @@ final class UploadStore: ObservableObject {
         let flag = CancelFlag()
         cancels[jobId] = flag
         jobs[jobId] = UploadJob(id: jobId, key: key, title: name, sourceName: src.name,
-                                state: DownloadState(done: 0, total: 0, rate: 0, phase: String(localized: "Préparation"), cancellable: true))
+                                state: DownloadState(done: 0, total: 0, rate: 0, phase: String(localized: "Préparation")))
         BackgroundTransfer.shared.sync(downloads: SourceStore.shared.downloads, uploads: jobs)
         RunJournal.app("envoi : \(kind.rawValue) \(name) → \(src.name)")
         Task.detached(priority: .utility) {   // the transfer leaves the cores to the interface (as the downloads)
@@ -252,42 +252,12 @@ final class UploadStore: ObservableObject {
             else if remote == "/" { remote = "/\(p)" }
             else { remote = "\(remote)/\(p)" }
         }
-        let stop = CancelFlag()
-        let watcherGroup = DispatchGroup()
-        let flag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-        flag.initialize(to: 0)
-        let prog = UnsafeMutablePointer<Int64>.allocate(capacity: 2)
-        prog.initialize(repeating: 0, count: 2)
-        defer {
-            stop.set()
-            watcherGroup.wait()
-            flag.deallocate()
-            prog.deallocate()
-        }
-        watcherGroup.enter()
-        let watcher = Thread {
-            defer { watcherGroup.leave() }
-            while !stop.isSet {
-                if cancel.isSet { hc_atomic_store_i32(flag, 1) }
-                // the total first: the core writes it last, so a known total never comes with a count from before it
-                let total = hc_atomic_load_i64(prog.advanced(by: 1))
-                progress(hc_atomic_load_i64(prog), total)
-                for _ in 0..<5 {
-                    if stop.isSet { break }
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-        }
-        watcher.start()
         let rc = SFTPUpload.send(cfg, secret: secret, passphrase: SFTPSecrets.get(source: src.id, field: "passphrase"),
-                                 local: local.path, remote: remote, cancel: flag, progress: prog)
-        stop.set()
-        watcherGroup.wait()
-        progress(hc_atomic_load_i64(prog), hc_atomic_load_i64(prog.advanced(by: 1)))
+                                 local: local.path, remote: remote, cancel: cancel, progress: progress)
         if rc == SFTP.cancelled { throw SourceError(text: SourceError.cancelledText) }
         if rc != 0 {
             let core = Engine.lastError()
-            throw SourceError(text: rc == SFTPUpload.noSpace || rc == SFTPUpload.permission ? core : String(localized: "\(core) (la reprise est possible : relance l'envoi)"))
+            throw SourceError(text: rc == SFTP.cutShort ? String(localized: "\(core) (la reprise est possible : relance l'envoi)") : core)
         }
         return remote
     }
@@ -299,7 +269,7 @@ final class UploadStore: ObservableObject {
         guard let bookmark = src.bookmark else { throw SourceError(text: String(localized: "signet perdu : retire ce dossier et ajoute-le à nouveau")) }
         var stale = false
         guard let root = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-            throw SourceError(text: String(localized: "signet introuvable : retire ce dossier et ajoute-le à nouveau"))
+            throw SourceError(text: String(localized: "dossier inaccessible : rebranche le disque ou vérifie le partage, sinon retire ce dossier et ajoute-le à nouveau"))
         }
         let scoped = root.startAccessingSecurityScopedResource()
         defer { if scoped { root.stopAccessingSecurityScopedResource() } }
@@ -391,16 +361,25 @@ final class UploadStore: ObservableObject {
 // MARK: - The C door
 
 enum SFTPUpload {
-    static let permission: Int32 = -8
-    static let noSpace: Int32 = -9
-
-    /// `ibuilder_sftp_upload`: returns the core's code (0, `SFTP.cancelled`, `permission`, `noSpace`, or an error: `Engine.lastError()` has the words).
+    /// `ibuilder_sftp_upload`: returns the core's code (0, `SFTP.cancelled`, `SFTP.cutShort`, or another refusal: `Engine.lastError()` has the words).
+    /// `progress` gets (bytes sent, total) while it runs, and once more when it has ended.
     static func send(_ cfg: SFTPConfig, secret: String, passphrase: String?, local: String, remote: String,
-                     cancel: UnsafeMutablePointer<Int32>, progress: UnsafeMutablePointer<Int64>) -> Int32 {
-        SFTPArgs.with(cfg, secret: secret, passphrase: passphrase) { h, u, k, s, pass, pin in
-            local.withCString { l in remote.withCString { r in
-                ibuilder_sftp_upload(h, Int32(cfg.port), u, k, s, pass, pin, l, r, cancel, progress)
-            } }
+                     cancel: CancelFlag, progress: @escaping (Int64, Int64) -> Void) -> Int32 {
+        let prog = UnsafeMutablePointer<Int64>.allocate(capacity: 2)
+        prog.initialize(repeating: 0, count: 2)
+        defer { prog.deallocate() }
+        func report() {
+            // the total first: the core writes it last, so a known total never comes with a count from before it
+            let total = hc_atomic_load_i64(prog.advanced(by: 1))
+            progress(hc_atomic_load_i64(prog), total)
+        }
+        defer { report() }
+        return cancel.bridgingToCore(partPath: nil, total: 0, progress: { _, _ in report() }) { flag in
+            SFTPArgs.with(cfg, secret: secret, passphrase: passphrase) { h, u, k, s, pass, pin in
+                local.withCString { l in remote.withCString { r in
+                    ibuilder_sftp_upload(h, Int32(cfg.port), u, k, s, pass, pin, l, r, SaveSidecar.installID, flag, prog)
+                } }
+            }
         }
     }
 }
@@ -436,7 +415,7 @@ struct SendToSourceMenu<Label: View>: View {
         Group {
             if let job = active.first {
                 HStack(spacing: 8) {
-                    ProgressView(value: job.state.fraction).frame(maxWidth: 90)
+                    ProgressView(value: job.state.fraction).frame(idealWidth: 90, maxWidth: 90)
                     Text(job.state.total > 0 ? "\(Int(job.state.fraction * 100)) %" : job.state.phase)
                         .font(Theme.body(11, .medium)).foregroundStyle(Theme.muted)
                     Button("Annuler") { store.cancel(jobId: job.id) }.font(Theme.body(11, .semibold)).foregroundStyle(Theme.warn)
@@ -538,12 +517,6 @@ enum SourceRemoteFiles {
         return nil
     }
 
-    /// Every file of the `SaveBackups` folder of an SFTP source (one level of subfolders: `<Game> [<title id>]/<file>`); empty when the source is
-    /// not usable or unreachable.
-    nonisolated static func sftpSaveBackupListing(_ src: GameSource) -> [SFTP.Entry] {
-        sftpSaveBackupListingResult(src) ?? []
-    }
-
     /// What a listing found, and the sources that could not be read (`"<source> : <reason>"`), so an unreachable NAS is not shown as an empty one.
     struct Listing {
         var files: [RemoteSourceFile] = []
@@ -574,7 +547,7 @@ enum SourceRemoteFiles {
         guard let bookmark = src.bookmark else { return .failure(SourceError(text: String(localized: "signet perdu : retire ce dossier et ajoute-le à nouveau"))) }
         var stale = false
         guard let root = try? URL(resolvingBookmarkData: bookmark, options: [], relativeTo: nil, bookmarkDataIsStale: &stale) else {
-            return .failure(SourceError(text: String(localized: "signet introuvable : retire ce dossier et ajoute-le à nouveau")))
+            return .failure(SourceError(text: String(localized: "dossier inaccessible : rebranche le disque ou vérifie le partage, sinon retire ce dossier et ajoute-le à nouveau")))
         }
         return .success(root)
     }
@@ -641,6 +614,26 @@ enum SourceRemoteFiles {
             return Listing(files: AutoSaveSyncLogic.newestBackupFirst(collected, nameOf: \.name), errors: errors)
         }.value
         return items
+    }
+
+    /// A save of the NAS put in place of this device's: downloaded to a temporary file, then imported off the main thread.  `before` is asked once the file
+    /// is here: a reason to stop there, or nil.  nil: the player cancelled.
+    static func restoreSave(_ file: RemoteSourceFile, titleID: String, gameName: String, user: Int, cancel: CancelFlag,
+                            before: @escaping @Sendable () async -> String? = { nil },
+                            progress: @escaping @MainActor (Double) -> Void) async -> (text: String, ok: Bool)? {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("nas-save-\(UUID().uuidString).zip")   // a name of `TempSweepLogic`
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let got = await download(file, to: tmp, cancel: cancel) { done, total in
+            let fraction = total > 0 ? min(1, Double(done) / Double(total)) : 0
+            Task { @MainActor in progress(fraction) }
+        }
+        if case .failure(let err) = got { return err.isCancelled ? nil : (err.text, false) }
+        if cancel.isSet { return nil }
+        return await Task.detached(priority: .userInitiated) {
+            if let why = await before() { return (why, false) }
+            let res = JKSV.importBackup(from: tmp, titleID: titleID, gameName: gameName, user: user)
+            return (res.message, res.ok)
+        }.value
     }
 
     static func listHostPacks() async -> Listing {
@@ -854,7 +847,7 @@ enum AutoSaveSync {
                         if snapshotFirst, Saves.hasLiveSaveData(g.id, user: slot) {
                             _ = Saves.snapshot(titleID: g.id, user: slot, origin: .auto)
                         }
-                        if let snap = Saves.snapshots(for: g.id, user: slot).first, snap.fileCount > 0 {
+                        if let snap = Saves.newest(for: g.id, user: slot), snap.fileCount > 0 {
                             out.append((game: g, user: slot, snap: snap))
                         }
                     }
@@ -905,7 +898,7 @@ enum AutoSaveSync {
             let result = await Task.detached(priority: .userInitiated) { () -> (slot: Int, snap: Saves.Snapshot?, failure: String?) in
                 let slot = Saves.activeUser(for: titleID)
                 if case .failed(let reason) = Saves.snapshotOutcome(titleID: titleID, user: slot, origin: .auto) { return (slot, nil, reason) }
-                return (slot, Saves.snapshots(for: titleID, user: slot).first, nil)
+                return (slot, Saves.newest(for: titleID, user: slot), nil)
             }.value
             // an older copy must not go in its place and be announced as sent
             if let reason = result.failure {
@@ -987,6 +980,16 @@ struct NASLink: Codable, Equatable {
         }
     }
 
+    private static let forgotKey = "player.nas.forgotSecret"
+
+    static func noteSecretForgotten() {
+        UserDefaults.standard.set(true, forKey: forgotKey)
+    }
+
+    static func noteSecretSaved() {
+        UserDefaults.standard.removeObject(forKey: forgotKey)
+    }
+
     /// The exported app's first launch of an export that carries a link: the NAS becomes its save backup target (the same server
     /// already known is updated, not added twice).  Read from the app bundle, never copied into Documents.
     @MainActor static func importBundledIfNeeded() {
@@ -995,11 +998,26 @@ struct NASLink: Codable, Equatable {
         guard let data = try? Data(contentsOf: bundled), let link = try? JSONDecoder().decode(NASLink.self, from: data),
               link.config.isComplete, !link.config.hostKey.isEmpty else { return }
         let stamp = ExportedGame.manifest?["exported"] ?? "?"
-        guard UserDefaults.standard.string(forKey: importedKey) != stamp else { return }
         let store = SourceStore.shared
         let known = store.sources.first {
             $0.kind == .sftp && $0.sftp?.host == link.config.host && $0.sftp?.port == link.config.port && $0.sftp?.user == link.config.user
         }
+        if UserDefaults.standard.string(forKey: importedKey) == stamp {
+            // Re-signing tools without Keychain access drop the secret between launches: reload from the bundle unless the player forgot it.
+            guard !UserDefaults.standard.bool(forKey: forgotKey), let known else { return }
+            var reloaded = false
+            if !SFTPSecrets.hasSecret(source: known.id), let secret = link.secret, !secret.isEmpty {
+                SFTPSecrets.set(secret, source: known.id, field: "secret")
+                reloaded = true
+            }
+            if SFTPSecrets.get(source: known.id, field: "passphrase") == nil, let pass = link.passphrase, !pass.isEmpty {
+                SFTPSecrets.set(pass, source: known.id, field: "passphrase")
+                reloaded = true
+            }
+            if reloaded { RunJournal.app("NAS des sauvegardes : secret rechargé depuis l'export") }
+            return
+        }
+        UserDefaults.standard.removeObject(forKey: forgotKey)
         let id: String
         if let known {
             store.updateSFTP(known.id, link.config, secret: link.secret ?? "", passphrase: link.passphrase ?? "", name: link.name, listNow: false)
@@ -1009,7 +1027,7 @@ struct NASLink: Codable, Equatable {
         }
         AppSettings.set(AutoSaveSync.sourceKey, string: id)
         UserDefaults.standard.set(stamp, forKey: importedKey)
-        RunJournal.app("NAS des sauvegardes reprise de l'export : \(link.config.label)" + (link.secret == nil ? " (mot de passe à saisir)" : ""))
+        RunJournal.app("NAS des sauvegardes reprise de l'export : \(link.config.host)" + (link.secret == nil ? " (mot de passe à saisir)" : ""))
     }
 
     /// The NAS source the exported app sends its saves to (whether or not its secret is stored yet).

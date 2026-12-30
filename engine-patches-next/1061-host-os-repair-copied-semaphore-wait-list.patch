@@ -1,0 +1,679 @@
+# 1061-host-os-repair-copied-semaphore-wait-list
+#
+# Ours (iBuilderNX: Plants vs. Zombies: Battle for Neighborville copied SemaphoreType crash).
+#
+# Defect. Some games instantiate objects containing an nn::os::SemaphoreType by bit-copying (memcpy) a default prototype without running the C++ constructor (e.g. Frostbite's fb::EbxPartitionReader::marshalDataContainers copying ClassInfo::m_defaultInstance of fb::ATGroup / fb::ATBranch, which embeds fb::CriticalSection -> nn::os::SemaphoreType). An initialized empty MultiWaitObjectList is self-linked (prev == &sem, next == &sem), so a bit-copy leaves prev == next == &orig != &sem. When nn::os::ReleaseSemaphore later runs under contention, it iterates the non-empty wait list, treats &orig as a MultiWaitHolderBase node, loads orig->state (1) as MultiWaitImpl*, and faults with SIGSEGV at 0x21 (InternalCriticalSection::Enter).
+#
+# Change. HLE_FORCE_DIRECT hooks on both nn::os::ReleaseSemaphore overloads (dm/host/hle_os.c) run on the caller's stack: fast path is one relaxed atomic load checking sem->next == sem (zero locks). When sem->next != sem, the slow path takes the semaphore's own InternalCriticalSection (sem + 0x1c, resolving InternalCriticalSectionImplByHorizon for SDK 5..20 and InternalCriticalSection for SDK 22+, or passing through unchanged when absent), re-checks state == 1 and prev == next != sem, and safely reads the target's {prev, next} with vm_read_overwrite. A genuine single waiter always links back to sem (back[0] == sem && back[1] == sem) and a multi-waiter list has prev != next, so real wait lists are never touched. Otherwise prev and next are reset to sem under the lock, one log line is emitted on the first repair with a counter thereafter, and the SDK's ReleaseSemaphore runs. Reset in dm_os_teardown.
+#
+# Test. t_semaphore_guard (plain, ASan/UBSan, TSan): copied empty semaphore crashes with SIGSEGV without the guard and succeeds after repair with it; ReleaseSemaphore(sem, count); normal empty semaphore; 1 and 3 real waiters untouched and notified; unmapped original page (munmap + vm_read_overwrite); invalid/uninitialized inputs; SDK 22+ fallback and missing-symbol pass-through; multi-threaded Link/UnlinkMultiWaitHolder vs ReleaseSemaphore (0 false repairs) and concurrent releases on the same copied semaphore (1 repair, all counts kept).
+
+diff --git a/dm/host/hle_os.c b/dm/host/hle_os.c
+index bfb9872..1ded671 100644
+--- a/dm/host/hle_os.c
++++ b/dm/host/hle_os.c
+@@ -2,6 +2,7 @@
+ // (The former 136 HLE entries for nn::os/mem/lmem/C++ ABI have been deleted: the SDK brings its own nn::os, and at load time not one of these entries was resolved and used.)
+ #include <pthread.h>
+ #include "hle.h"
++#include <mach/mach.h>
+ #include <mach/mach_time.h>
+ #include <stdatomic.h>
+ 
+@@ -254,11 +255,13 @@ static void sa_init(void) {
+     }
+     pthread_mutex_unlock(&g_sa_mu);
+ }
++static void sem_guard_teardown(void);
+ void dm_os_teardown(void) {
+     pthread_mutex_lock(&g_sa_mu);
+     g_sa_alloc = NULL; g_sa_alloc_al = NULL;
+     atomic_store_explicit(&g_sa_ready, 0, memory_order_release);
+     pthread_mutex_unlock(&g_sa_mu);
++    sem_guard_teardown();
+ }
+ // Direct tail-call into the SDK's own StandardAllocator::Allocate on the caller's stack: avoids a big-stack switch on every allocation.
+ HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK; allocations ≥ 64 KB are 64 KB aligned (memory pool start on the single address space)", void *, h_mem_SAAllocate, void *self, size_t size) {
+@@ -266,3 +269,165 @@ HLE_FORCE_DIRECT("_ZN2nn3mem17StandardAllocator8AllocateEm", "passed to the SDK;
+         sa_init();
+     return size >= 0x10000 ? g_sa_alloc_al(self, size, 0x10000) : g_sa_alloc(self, size);
+ }
++
++// ---------- nn::os::ReleaseSemaphore: repair a bit-copied empty MultiWaitObjectList ----------
++// Some games instantiate objects containing an nn::os::SemaphoreType by memcpying a default prototype without running the C++ constructor
++// (e.g. Frostbite's EbxPartitionReader::marshalDataContainers copying ClassInfo::m_defaultInstance of fb::ATGroup / fb::ATBranch, which embeds
++// fb::CriticalSection -> nn::os::SemaphoreType). An initialized empty MultiWaitObjectList is self-linked (prev == &sem, next == &sem); copying
++// its bytes leaves prev == next == &orig != &sem. When ReleaseSemaphore later runs under contention, it treats &orig as a MultiWaitHolderBase
++// node, loads orig->state (1) as the MultiWaitImpl pointer, and faults at 0x21.
++// Fast path: one relaxed atomic load of sem->next (+0x08); when sem->next == sem (normal empty list), pass straight through with no lock.
++// Slow path: acquire the semaphore's own InternalCriticalSection (sem + 0x1c), re-check state == 1 and prev == next != sem, and safely read
++// the target's {prev, next} with vm_read_overwrite. A real single waiter N1 always links back to sem (N1->prev == sem && N1->next == sem),
++// and a list of >= 2 waiters has prev != next, so genuine wait lists are never touched. Otherwise reset prev = next = sem under the lock,
++// log once on the first repair, and continue into the SDK's ReleaseSemaphore.
++typedef struct {
++    _Atomic(void *) prev;     // +0x00: MultiWaitObjectList head prev (empty == sem)
++    _Atomic(void *) next;     // +0x08: MultiWaitObjectList head next (empty == sem)
++    _Atomic uint8_t state;    // +0x10: 1 == SemaphoreState_Initialized
++    uint8_t pad_[3];
++    int32_t count;            // +0x14
++    int32_t max_count;        // +0x18
++    uint32_t cs;              // +0x1c: nn::os::detail::InternalCriticalSection
++    uint32_t cv;              // +0x20: nn::os::detail::InternalConditionVariable
++} dm_sem_t;
++_Static_assert(sizeof(dm_sem_t) == 0x28 && offsetof(dm_sem_t, next) == 0x08 &&
++               offsetof(dm_sem_t, state) == 0x10 && offsetof(dm_sem_t, cs) == 0x1c,
++               "nn::os::SemaphoreType layout");
++
++typedef void (*dm_sem_cs_fn)(void *);
++static void (*g_sem_rel)(void *), (*g_sem_rel_n)(void *, int);
++static dm_sem_cs_fn g_sem_cs_enter, g_sem_cs_leave;
++static _Atomic int g_sem_ready;
++static _Atomic uint64_t g_sem_repaired;
++static pthread_mutex_t g_sem_mu = PTHREAD_MUTEX_INITIALIZER;
++
++__attribute__((weak)) module_t *module_of(const void *p) { (void)p; return NULL; }
++
++static void *sem_find_sym(module_t **ms, int nms, const char *name) {
++    for (int i = 0; i < nms; i++) {
++        void *p = module_sym(ms[i], name);
++        if (p) return p;
++    }
++    return guest_sym(name);
++}
++
++static void sem_guard_init(void) {
++    pthread_mutex_lock(&g_sem_mu);
++    if (!atomic_load_explicit(&g_sem_ready, memory_order_relaxed)) {
++        module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
++        g_sem_rel   = sem_find_sym(ms, nms, "_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE");
++        g_sem_rel_n = sem_find_sym(ms, nms, "_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeEi");
++        // SDK 5..20 (NX and early Ounce) export InternalCriticalSectionImplByHorizon; SDK 22+ (Ounce) exports InternalCriticalSection.
++        dm_sem_cs_fn ent = sem_find_sym(ms, nms, "_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv");
++        dm_sem_cs_fn lve = sem_find_sym(ms, nms, "_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv");
++        if (!ent || !lve) {
++            ent = sem_find_sym(ms, nms, "_ZN2nn2os6detail23InternalCriticalSection5EnterEv");
++            lve = sem_find_sym(ms, nms, "_ZN2nn2os6detail23InternalCriticalSection5LeaveEv");
++        }
++        if (ent && lve) { g_sem_cs_enter = ent; g_sem_cs_leave = lve; }
++        atomic_store_explicit(&g_sem_ready, 1, memory_order_release);
++    }
++    pthread_mutex_unlock(&g_sem_mu);
++}
++
++static void sem_guard_teardown(void) {
++    pthread_mutex_lock(&g_sem_mu);
++    uint64_t n = atomic_exchange_explicit(&g_sem_repaired, 0, memory_order_relaxed);
++    if (n > 1) LOG("os: repaired copied SemaphoreType wait list %llu times total", (unsigned long long)n);
++    g_sem_rel = NULL; g_sem_rel_n = NULL;
++    g_sem_cs_enter = NULL; g_sem_cs_leave = NULL;
++    atomic_store_explicit(&g_sem_ready, 0, memory_order_release);
++    pthread_mutex_unlock(&g_sem_mu);
++}
++
++static int sem_safe_read_pair(const void *addr, void *out[2]) {
++    uintptr_t a = (uintptr_t)addr;
++    if (a < 0x10000u || (a & 7u)) return 0;
++    vm_size_t got = 0;
++    return vm_read_overwrite(mach_task_self(), (vm_address_t)a, sizeof(void *) * 2,
++                             (vm_address_t)out, &got) == KERN_SUCCESS && got == sizeof(void *) * 2;
++}
++
++__attribute__((noinline))
++static int dm_sem_repair_slow(dm_sem_t *s, dm_sem_cs_fn cs_enter, dm_sem_cs_fn cs_leave, void *caller) {
++    if (!cs_enter || !cs_leave) return 0;
++    if (atomic_load_explicit(&s->state, memory_order_relaxed) != 1) return 0;
++
++    cs_enter(&s->cs);
++    int repaired = 0;
++    void *stale = NULL;
++    if (atomic_load_explicit(&s->state, memory_order_relaxed) == 1) {
++        void *prev = atomic_load_explicit(&s->prev, memory_order_relaxed);
++        void *next = atomic_load_explicit(&s->next, memory_order_relaxed);
++        // A copied empty list has prev == next == &orig != s.
++        // A real list with >= 2 waiters has prev != next; a real list with 1 waiter N1 has N1->prev == s && N1->next == s.
++        if (prev == next && next != (void *)s) {
++            void *back[2] = {NULL, NULL};
++            int real_waiter = sem_safe_read_pair(next, back) &&
++                              back[0] == (void *)s && back[1] == (void *)s;
++            if (!real_waiter) {
++                atomic_store_explicit(&s->prev, (void *)s, memory_order_release);
++                atomic_store_explicit(&s->next, (void *)s, memory_order_release);
++                repaired = 1;
++                stale = next;
++            }
++        }
++    }
++    cs_leave(&s->cs);
++
++    if (repaired && atomic_fetch_add_explicit(&g_sem_repaired, 1, memory_order_relaxed) == 0) {
++        module_t *m = caller ? module_of(caller) : NULL;
++        // When called through an SDK wrapper (e.g. __nnmusl_ReleaseSemaphore), safely peek one frame up for the game's call site.
++        void *parent = NULL; module_t *pm = NULL;
++        if (m && !strcmp(m->name, "sdk")) {
++            void *f0[2] = {NULL, NULL}, *f1[2] = {NULL, NULL}, *f2[2] = {NULL, NULL};
++            if (sem_safe_read_pair(__builtin_frame_address(0), f0) &&
++                sem_safe_read_pair(f0[0], f1) &&
++                sem_safe_read_pair(f1[0], f2)) {
++                parent = f2[1];
++                pm = parent ? module_of(parent) : NULL;
++            }
++        }
++        if (m && pm)
++            LOG("os: repaired copied SemaphoreType wait list at %p (stale link %p, caller %s+%#zx <- %s+%#zx)",
++                (void *)s, stale, m->name, (size_t)((const uint8_t *)caller - m->base),
++                pm->name, (size_t)((const uint8_t *)parent - pm->base));
++        else if (m)
++            LOG("os: repaired copied SemaphoreType wait list at %p (stale link %p, caller %s+%#zx)",
++                (void *)s, stale, m->name, (size_t)((const uint8_t *)caller - m->base));
++        else
++            LOG("os: repaired copied SemaphoreType wait list at %p (stale link %p, caller %p)",
++                (void *)s, stale, caller);
++    }
++    return repaired;
++}
++
++static inline int dm_sem_check_and_repair(void *sem, dm_sem_cs_fn cs_enter, dm_sem_cs_fn cs_leave, void *caller) {
++    if (__builtin_expect(!sem || ((uintptr_t)sem & 7u), 0)) return 0;
++    dm_sem_t *s = (dm_sem_t *)sem;
++    if (__builtin_expect(atomic_load_explicit(&s->next, memory_order_relaxed) == sem, 1))
++        return 0;
++    return dm_sem_repair_slow(s, cs_enter, cs_leave, caller);
++}
++
++// Direct wrapper on the caller's stack: fast path is one atomic load + compare (no big-stack switch); dm_log switches stacks on the first repair.
++HLE_FORCE_DIRECT("_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE",
++                 "passed to the SDK; repairs a bit-copied empty MultiWaitObjectList before wake",
++                 void, h_os_ReleaseSemaphore, void *sem) {
++    if (__builtin_expect(!atomic_load_explicit(&g_sem_ready, memory_order_acquire), 0))
++        sem_guard_init();
++    dm_sem_check_and_repair(sem, g_sem_cs_enter, g_sem_cs_leave, __builtin_return_address(0));
++    if (__builtin_expect(g_sem_rel != NULL, 1))
++        g_sem_rel(sem);
++}
++
++HLE_FORCE_DIRECT("_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeEi",
++                 "passed to the SDK; repairs a bit-copied empty MultiWaitObjectList before wake",
++                 void, h_os_ReleaseSemaphoreCount, void *sem, int count) {
++    if (__builtin_expect(!atomic_load_explicit(&g_sem_ready, memory_order_acquire), 0))
++        sem_guard_init();
++    dm_sem_check_and_repair(sem, g_sem_cs_enter, g_sem_cs_leave, __builtin_return_address(0));
++    if (__builtin_expect(g_sem_rel_n != NULL, 1))
++        g_sem_rel_n(sem, count);
++}
+diff --git a/dm/host/tests/Makefile b/dm/host/tests/Makefile
+index 46edf81..5509a3a 100644
+--- a/dm/host/tests/Makefile
++++ b/dm/host/tests/Makefile
+@@ -82,6 +82,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
+ 	$(B)/t_movie_avc
+ 	$(B)/t_nv
+ 	$(B)/t_objmap
++	$(B)/t_semaphore_guard
+ 	$(B)/t_stack_alloc
+ 	$(B)/t_vi_history $(QUIET)
+ 	TMPDIR="$(abspath $(B))" $(B)/t_nfc
+@@ -448,6 +449,13 @@ $(B)/t_nv: t_nv.c ../../gfx/hle_nv.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ run: $(B)/t_objmap
+ $(B)/t_objmap: t_objmap.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_objmap.c ../hle_profile.c
++# nn::os::ReleaseSemaphore guard for bit-copied empty MultiWaitObjectList (safe read, concurrency, SDK fallback)
++run: $(B)/t_semaphore_guard
++$(B)/t_semaphore_guard: t_semaphore_guard.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
++	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_semaphore_guard.c ../hle_profile.c
++.PHONY: semaphore-guard
++semaphore-guard: $(B)/t_semaphore_guard
++	$(B)/t_semaphore_guard
+ run: $(B)/t_stack_alloc
+ $(B)/t_stack_alloc: t_stack_alloc.c ../hle_stack_alloc.c ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+ 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_stack_alloc.c ../hle_bigstack.c
+@@ -725,7 +733,7 @@ include ../../sanitizers/sanitizers.mk
+ asan:
+ 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
+ 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
+-TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
++TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_hitch_dump t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span t_semaphore_guard
+ TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc t_movie_avc
+ tsan-threads:
+ 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
+@@ -755,7 +763,7 @@ tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_dev
+ # Configure against a late packet only: output_notifications in the same test counts events exactly, and TSan's timing can deliver one twice
+ tsan-run-movie: $(B)/t_movie_avc
+ 	CONFIGURE_ONLY=1 $(B)/t_movie_avc
+-tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
++tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_hitch_dump $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span $(B)/t_semaphore_guard
+ 	$(B)/t_thread_leak
+ 	$(B)/t_oe
+ 	$(B)/t_condvar
+@@ -772,6 +780,7 @@ tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $
+ 	$(B)/t_sync_wait
+ 	$(B)/t_arbitrate_lock
+ 	$(B)/t_ue_heap_span
++	$(B)/t_semaphore_guard
+ 	DM_QOS_MAP=1 $(B)/t_notify_sched
+ 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
+ tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-movie tsan-run-sched
+diff --git a/dm/host/tests/t_semaphore_guard.c b/dm/host/tests/t_semaphore_guard.c
+new file mode 100644
+index 0000000..1a47784
+--- /dev/null
++++ b/dm/host/tests/t_semaphore_guard.c
+@@ -0,0 +1,419 @@
++// nn::os::ReleaseSemaphore bit-copied empty MultiWaitObjectList guard (hle_os.c).
++// Covers:
++//   1. Bit-copied empty semaphore: crashes with SIGSEGV without the guard (verified in a child process),
++//      repaired cleanly to empty (prev == next == &copy) with the guard, logs once, counts repairs.
++//   2. ReleaseSemaphore(sem, count) overload on a copied semaphore.
++//   3. Normal empty semaphore: fast path, never modified.
++//   4. Genuine 1-waiter and multi-waiter MultiWaitObjectList: never touched, all waiters notified.
++//   5. Copied semaphore whose original page was munmap'd (unmapped neighbor): safe vm_read_overwrite, no fault.
++//   6. Invalid / unaligned / uninitialized inputs: untouched, no crash.
++//   7. SDK 22+ symbol fallback (InternalCriticalSection without ImplByHorizon) and missing-symbol pass-through.
++//   8. Multi-threaded concurrency: Link/UnlinkMultiWaitHolder racing ReleaseSemaphore (0 false repairs) and
++//      multiple threads racing ReleaseSemaphore on the same copied semaphore (repaired once, all releases counted).
++#include "../hle_os.c"
++#include <assert.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <sys/wait.h>
++#include <unistd.h>
++
++// Fake SDK symbols & lock table (maps each guest InternalCriticalSection address to a real pthread_mutex_t).
++static module_t g_fake_sdk = { .name = "sdk" };
++module_t *g_mod = &g_fake_sdk;
++int g_nmod = 1;
++__thread _Atomic int dm_host_work;
++
++enum { LOCK_SLOTS = 64 };
++static struct { void *addr; pthread_mutex_t mu; } g_cs_tab[LOCK_SLOTS];
++static pthread_mutex_t g_cs_tab_mu = PTHREAD_MUTEX_INITIALIZER;
++
++static pthread_mutex_t *cs_mutex_for(void *addr) {
++    pthread_mutex_lock(&g_cs_tab_mu);
++    for (int i = 0; i < LOCK_SLOTS; i++) {
++        if (g_cs_tab[i].addr == addr) {
++            pthread_mutex_unlock(&g_cs_tab_mu);
++            return &g_cs_tab[i].mu;
++        }
++    }
++    for (int i = 0; i < LOCK_SLOTS; i++) {
++        if (!g_cs_tab[i].addr) {
++            g_cs_tab[i].addr = addr;
++            pthread_mutex_init(&g_cs_tab[i].mu, NULL);
++            pthread_mutex_unlock(&g_cs_tab_mu);
++            return &g_cs_tab[i].mu;
++        }
++    }
++    pthread_mutex_unlock(&g_cs_tab_mu);
++    abort();
++}
++
++static void fake_cs_enter(void *cs) { pthread_mutex_lock(cs_mutex_for(cs)); }
++static void fake_cs_leave(void *cs) { pthread_mutex_unlock(cs_mutex_for(cs)); }
++
++// Matches Nintendo SDK's MultiWaitHolderBase intrusive node layout:
++//   +0x00: prev (IntrusiveListNode)
++//   +0x08: next (IntrusiveListNode)
++//   +0x10: MultiWaitImpl *multi_wait (ReleaseSemaphore loads [node + 0x10] and calls NotifyAndWakeupThread,
++//          which takes [multi_wait + 0x20] as InternalCriticalSection — so if node points to a copied SemaphoreType
++//          whose +0x10 is state == 1, it dereferences 0x1 + 0x20 == 0x21 and faults with SIGSEGV).
++typedef struct {
++    uint8_t pad[0x20];
++    _Atomic uint32_t wake_count;
++} fake_multi_wait_t;
++
++typedef struct {
++    _Atomic(void *) prev;
++    _Atomic(void *) next;
++    fake_multi_wait_t *multi_wait;
++} fake_wait_node_t;
++
++static void fake_sem_init(dm_sem_t *s, int32_t count, int32_t max_count) {
++    memset(s, 0, sizeof *s);
++    atomic_store_explicit(&s->prev, s, memory_order_relaxed);
++    atomic_store_explicit(&s->next, s, memory_order_relaxed);
++    atomic_store_explicit(&s->state, 1, memory_order_relaxed);
++    s->count = count;
++    s->max_count = max_count;
++}
++
++static void fake_link_waiter(dm_sem_t *s, fake_wait_node_t *n, fake_multi_wait_t *mw) {
++    fake_cs_enter(&s->cs);
++    n->multi_wait = mw;
++    void *tail = atomic_load_explicit(&s->prev, memory_order_relaxed);
++    atomic_store_explicit(&n->prev, tail, memory_order_relaxed);
++    atomic_store_explicit(&n->next, s, memory_order_relaxed);
++    if (tail == (void *)s) {
++        atomic_store_explicit(&s->next, n, memory_order_release);
++    } else {
++        fake_wait_node_t *t = (fake_wait_node_t *)tail;
++        atomic_store_explicit(&t->next, n, memory_order_release);
++    }
++    atomic_store_explicit(&s->prev, n, memory_order_release);
++    fake_cs_leave(&s->cs);
++}
++
++static void fake_unlink_waiter(dm_sem_t *s, fake_wait_node_t *n) {
++    fake_cs_enter(&s->cs);
++    void *p = atomic_load_explicit(&n->prev, memory_order_relaxed);
++    void *q = atomic_load_explicit(&n->next, memory_order_relaxed);
++    if (p == (void *)s) atomic_store_explicit(&s->next, q, memory_order_release);
++    else atomic_store_explicit(&((fake_wait_node_t *)p)->next, q, memory_order_release);
++    if (q == (void *)s) atomic_store_explicit(&s->prev, p, memory_order_release);
++    else atomic_store_explicit(&((fake_wait_node_t *)q)->prev, p, memory_order_release);
++    atomic_store_explicit(&n->prev, NULL, memory_order_relaxed);
++    atomic_store_explicit(&n->next, NULL, memory_order_relaxed);
++    fake_cs_leave(&s->cs);
++}
++
++static void fake_sdk_release_count(void *sem, int add) {
++    dm_sem_t *s = (dm_sem_t *)sem;
++    fake_cs_enter(&s->cs);
++    s->count += add;
++    void *cur = atomic_load_explicit(&s->next, memory_order_relaxed);
++    while (cur != (void *)s) {
++        fake_wait_node_t *n = (fake_wait_node_t *)cur;
++        // Exact SDK behavior: load [cur + 0x10] and access +0x20. For a copied empty semaphore,
++        // cur == &orig -> multi_wait == (void *)1 -> &multi_wait->wake_count == 0x21 -> SIGSEGV.
++        fake_multi_wait_t *mw = n->multi_wait;
++        atomic_fetch_add_explicit(&mw->wake_count, 1, memory_order_relaxed);
++        cur = atomic_load_explicit(&n->next, memory_order_relaxed);
++    }
++    fake_cs_leave(&s->cs);
++}
++
++static void fake_sdk_release(void *sem) { fake_sdk_release_count(sem, 1); }
++
++// Mode selector for SDK symbol resolution tests:
++//   0 = SDK 5..20 (InternalCriticalSectionImplByHorizon)
++//   1 = SDK 22+   (InternalCriticalSection)
++//   2 = Unknown   (no InternalCriticalSection symbols exported)
++static int g_sym_mode = 0;
++
++void *module_sym(module_t *m, const char *name) {
++    (void)m;
++    if (!strcmp(name, "_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE")) return (void *)fake_sdk_release;
++    if (!strcmp(name, "_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeEi")) return (void *)fake_sdk_release_count;
++    if (g_sym_mode == 0) {
++        if (!strcmp(name, "_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5EnterEv")) return (void *)fake_cs_enter;
++        if (!strcmp(name, "_ZN2nn2os6detail36InternalCriticalSectionImplByHorizon5LeaveEv")) return (void *)fake_cs_leave;
++    } else if (g_sym_mode == 1) {
++        if (!strcmp(name, "_ZN2nn2os6detail23InternalCriticalSection5EnterEv")) return (void *)fake_cs_enter;
++        if (!strcmp(name, "_ZN2nn2os6detail23InternalCriticalSection5LeaveEv")) return (void *)fake_cs_leave;
++    }
++    return NULL;
++}
++void *guest_sym(const char *name) { (void)name; return NULL; }
++int dm_sdk_ounce(void) { return 0; }
++void crash_watch_frame(void) {}
++void dm_thread_native_wait(int entering) { (void)entering; }
++
++// ---------- Concurrency stress workers ----------
++typedef struct {
++    dm_sem_t *sem;
++    _Atomic int stop;
++    int iters;
++} race_ctx_t;
++
++static void *waiter_worker(void *arg) {
++    race_ctx_t *ctx = (race_ctx_t *)arg;
++    fake_multi_wait_t mw;
++    memset(&mw, 0, sizeof mw);
++    fake_wait_node_t n;
++    for (int i = 0; i < ctx->iters; i++) {
++        fake_link_waiter(ctx->sem, &n, &mw);
++        fake_unlink_waiter(ctx->sem, &n);
++    }
++    return NULL;
++}
++
++static void *releaser_worker(void *arg) {
++    race_ctx_t *ctx = (race_ctx_t *)arg;
++    while (!atomic_load_explicit(&ctx->stop, memory_order_relaxed)) {
++        h_os_ReleaseSemaphore(ctx->sem);
++    }
++    return NULL;
++}
++
++typedef struct {
++    dm_sem_t *copy;
++    pthread_mutex_t *mu;
++    pthread_cond_t *cv;
++    int *go;
++} copied_race_t;
++
++static void *copied_race_worker(void *arg) {
++    copied_race_t *r = (copied_race_t *)arg;
++    pthread_mutex_lock(r->mu);
++    while (!*r->go) pthread_cond_wait(r->cv, r->mu);
++    pthread_mutex_unlock(r->mu);
++    h_os_ReleaseSemaphore(r->copy);
++    return NULL;
++}
++
++#if defined(__has_feature)
++#  define HAS_ASAN __has_feature(address_sanitizer)
++#  define HAS_TSAN __has_feature(thread_sanitizer)
++#else
++#  define HAS_ASAN 0
++#  define HAS_TSAN 0
++#endif
++
++int main(int argc, char **argv) {
++    // Optional direct crash reproduction mode: proves the unguarded SDK crashes on a copied empty semaphore.
++    if (argc > 1 && !strcmp(argv[1], "--without-guard")) {
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 0, 1);
++        memcpy(&copy, &orig, sizeof copy);
++        fake_sdk_release(&copy);   // expected to crash with SIGSEGV at 0x21
++        return 0;
++    }
++
++    // 1a. Verify in a child process (plain build) that the unguarded SDK crashes with SIGSEGV on a copied semaphore.
++#if !HAS_ASAN && !HAS_TSAN
++    {
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 0, 1);
++        memcpy(&copy, &orig, sizeof copy);
++        pid_t pid = fork();
++        assert(pid >= 0);
++        if (pid == 0) {
++            fake_sdk_release(&copy);
++            _exit(0);
++        }
++        int st = 0;
++        assert(waitpid(pid, &st, 0) == pid);
++        assert(WIFSIGNALED(st) && (WTERMSIG(st) == SIGSEGV || WTERMSIG(st) == SIGBUS));
++    }
++#endif
++
++    // 1b. With the guard: copied empty semaphore is repaired to empty, ReleaseSemaphore succeeds, counter == 1.
++    g_sym_mode = 0;
++    dm_os_teardown();
++    {
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 0, 10);
++        memcpy(&copy, &orig, sizeof copy);
++        assert(atomic_load(&copy.prev) == (void *)&orig && atomic_load(&copy.next) == (void *)&orig);
++        h_os_ReleaseSemaphore(&copy);
++        assert(atomic_load(&copy.prev) == (void *)&copy && atomic_load(&copy.next) == (void *)&copy);
++        assert(copy.count == 1);
++        assert(atomic_load(&g_sem_repaired) == 1);
++        // Subsequent release on the now-repaired semaphore takes the fast path, no second repair.
++        h_os_ReleaseSemaphore(&copy);
++        assert(copy.count == 2);
++        assert(atomic_load(&g_sem_repaired) == 1);
++    }
++
++    // 2. ReleaseSemaphore(sem, count) overload on a copied empty semaphore.
++    {
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 1, 10);
++        memcpy(&copy, &orig, sizeof copy);
++        h_os_ReleaseSemaphoreCount(&copy, 3);
++        assert(atomic_load(&copy.prev) == (void *)&copy && atomic_load(&copy.next) == (void *)&copy);
++        assert(copy.count == 4);
++        assert(atomic_load(&g_sem_repaired) == 2);
++    }
++
++    // 3. Normal empty semaphore: fast path, never modified, counter unchanged.
++    {
++        dm_sem_t s;
++        fake_sem_init(&s, 0, 10);
++        h_os_ReleaseSemaphore(&s);
++        assert(atomic_load(&s.prev) == (void *)&s && atomic_load(&s.next) == (void *)&s);
++        assert(s.count == 1);
++        assert(atomic_load(&g_sem_repaired) == 2);
++    }
++
++    // 4. Genuine 1-waiter MultiWaitObjectList: never touched, waiter notified.
++    {
++        dm_sem_t s;
++        fake_sem_init(&s, 0, 10);
++        fake_multi_wait_t mw;
++        memset(&mw, 0, sizeof mw);
++        fake_wait_node_t n1;
++        fake_link_waiter(&s, &n1, &mw);
++        assert(atomic_load(&s.prev) == (void *)&n1 && atomic_load(&s.next) == (void *)&n1);
++        h_os_ReleaseSemaphore(&s);
++        assert(atomic_load(&s.prev) == (void *)&n1 && atomic_load(&s.next) == (void *)&n1);
++        assert(atomic_load(&mw.wake_count) == 1);
++        assert(s.count == 1);
++        assert(atomic_load(&g_sem_repaired) == 2);
++        fake_unlink_waiter(&s, &n1);
++    }
++
++    // 5. Genuine multi-waiter (3 waiters) MultiWaitObjectList: never touched, all 3 waiters notified.
++    {
++        dm_sem_t s;
++        fake_sem_init(&s, 0, 10);
++        fake_multi_wait_t mw1 = {0}, mw2 = {0}, mw3 = {0};
++        fake_wait_node_t n1, n2, n3;
++        fake_link_waiter(&s, &n1, &mw1);
++        fake_link_waiter(&s, &n2, &mw2);
++        fake_link_waiter(&s, &n3, &mw3);
++        h_os_ReleaseSemaphore(&s);
++        assert(atomic_load(&mw1.wake_count) == 1);
++        assert(atomic_load(&mw2.wake_count) == 1);
++        assert(atomic_load(&mw3.wake_count) == 1);
++        assert(atomic_load(&g_sem_repaired) == 2);
++        fake_unlink_waiter(&s, &n2);
++        fake_unlink_waiter(&s, &n1);
++        fake_unlink_waiter(&s, &n3);
++    }
++
++    // 6. Copied semaphore whose original address was unmapped (freed page): safe vm_read_overwrite, no fault.
++    {
++        size_t pgsz = (size_t)sysconf(_SC_PAGESIZE);
++        void *page = mmap(NULL, pgsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
++        assert(page != MAP_FAILED);
++        dm_sem_t *orig = (dm_sem_t *)page;
++        fake_sem_init(orig, 0, 10);
++        dm_sem_t copy;
++        memcpy(&copy, orig, sizeof copy);
++        assert(munmap(page, pgsz) == 0);   // orig is now unmapped!
++        h_os_ReleaseSemaphore(&copy);
++        assert(atomic_load(&copy.prev) == (void *)&copy && atomic_load(&copy.next) == (void *)&copy);
++        assert(copy.count == 1);
++        assert(atomic_load(&g_sem_repaired) == 3);
++    }
++
++    // 7. Copied semaphore with low / misaligned / invalid neighbor pointer: safe, repaired cleanly.
++    {
++        dm_sem_t s;
++        fake_sem_init(&s, 0, 10);
++        atomic_store(&s.prev, (void *)0x10001);
++        atomic_store(&s.next, (void *)0x10001);
++        h_os_ReleaseSemaphore(&s);
++        assert(atomic_load(&s.prev) == (void *)&s && atomic_load(&s.next) == (void *)&s);
++        assert(atomic_load(&g_sem_repaired) == 4);
++    }
++
++    // 8. Uninitialized semaphore (state != 1), NULL, misaligned pointer: untouched, no crash.
++    {
++        dm_sem_t uninit;
++        memset(&uninit, 0, sizeof uninit);
++        atomic_store(&uninit.prev, (void *)0xdeadbeef00ull);
++        atomic_store(&uninit.next, (void *)0xdeadbeef00ull);
++        assert(dm_sem_check_and_repair(&uninit, fake_cs_enter, fake_cs_leave, NULL) == 0);
++        assert(atomic_load(&uninit.next) == (void *)0xdeadbeef00ull);
++        assert(dm_sem_check_and_repair(NULL, fake_cs_enter, fake_cs_leave, NULL) == 0);
++        assert(dm_sem_check_and_repair((void *)((uintptr_t)&uninit + 3), fake_cs_enter, fake_cs_leave, NULL) == 0);
++        assert(atomic_load(&g_sem_repaired) == 4);
++    }
++
++    // 9. SDK 22+ fallback symbols (InternalCriticalSection without ImplByHorizon).
++    {
++        g_sym_mode = 1;
++        dm_os_teardown();
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 0, 10);
++        memcpy(&copy, &orig, sizeof copy);
++        h_os_ReleaseSemaphore(&copy);
++        assert(atomic_load(&copy.prev) == (void *)&copy && atomic_load(&copy.next) == (void *)&copy);
++        assert(copy.count == 1);
++        assert(atomic_load(&g_sem_repaired) == 1);
++    }
++
++    // 10. Unknown SDK (missing InternalCriticalSection symbols): guard is a clean no-op, normal release still works.
++    {
++        g_sym_mode = 2;
++        dm_os_teardown();
++        dm_sem_t s;
++        fake_sem_init(&s, 0, 10);
++        h_os_ReleaseSemaphore(&s);
++        assert(s.count == 1);
++        assert(g_sem_cs_enter == NULL && g_sem_cs_leave == NULL);
++        assert(atomic_load(&g_sem_repaired) == 0);
++    }
++
++    // 11. Multi-threaded stress: concurrent Link/UnlinkMultiWaitHolder + ReleaseSemaphore -> 0 false repairs!
++    {
++        g_sym_mode = 0;
++        dm_os_teardown();
++        dm_sem_t shared;
++        fake_sem_init(&shared, 0, 100000000);
++        race_ctx_t ctx = { .sem = &shared, .stop = 0, .iters = 30000 };
++        pthread_t w1, w2, r1, r2;
++        assert(pthread_create(&r1, NULL, releaser_worker, &ctx) == 0);
++        assert(pthread_create(&r2, NULL, releaser_worker, &ctx) == 0);
++        assert(pthread_create(&w1, NULL, waiter_worker, &ctx) == 0);
++        assert(pthread_create(&w2, NULL, waiter_worker, &ctx) == 0);
++        pthread_join(w1, NULL);
++        pthread_join(w2, NULL);
++        atomic_store_explicit(&ctx.stop, 1, memory_order_relaxed);
++        pthread_join(r1, NULL);
++        pthread_join(r2, NULL);
++        assert(atomic_load(&shared.prev) == (void *)&shared && atomic_load(&shared.next) == (void *)&shared);
++        assert(atomic_load(&g_sem_repaired) == 0);
++        assert(shared.count > 0);
++    }
++
++    // 12. Multi-threaded race on the SAME copied semaphore: repaired exactly once, all 4 releases counted!
++    {
++        dm_sem_t orig, copy;
++        fake_sem_init(&orig, 0, 10);
++        memcpy(&copy, &orig, sizeof copy);
++        pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
++        pthread_cond_t cv = PTHREAD_COND_INITIALIZER;
++        int go = 0;
++        copied_race_t r = { .copy = &copy, .mu = &mu, .cv = &cv, .go = &go };
++        pthread_t th[4];
++        for (int i = 0; i < 4; i++) assert(pthread_create(&th[i], NULL, copied_race_worker, &r) == 0);
++        pthread_mutex_lock(&mu);
++        go = 1;
++        pthread_cond_broadcast(&cv);
++        pthread_mutex_unlock(&mu);
++        for (int i = 0; i < 4; i++) pthread_join(th[i], NULL);
++        assert(atomic_load(&copy.prev) == (void *)&copy && atomic_load(&copy.next) == (void *)&copy);
++        assert(copy.count == 4);
++        assert(atomic_load(&g_sem_repaired) == 1);
++    }
++
++    dm_os_teardown();
++    puts("t_semaphore_guard: ok");
++    return 0;
++}

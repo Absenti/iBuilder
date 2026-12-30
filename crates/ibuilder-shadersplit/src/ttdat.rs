@@ -12,7 +12,7 @@
 //!
 //! The index is read when the jobs are planned (an index this reader recognises and cannot read is one job of its own: its red line, the split goes on); each job reads a range of members.
 
-use crate::bytes::u32le;
+use crate::bytes::{range, u32le};
 use crate::ctl::{CTL_MAGIC, check, glslc_stage};
 use crate::error::{Failure, Res, SplitError};
 use crate::glslc::{adjacent_shader, glslc_shaders_ranges};
@@ -34,16 +34,6 @@ pub type Entry = (String, u64, u64, u64);
 /// `ValueError(msg)` as `scan_file` reports it
 fn value(msg: String) -> Failure {
     Failure::Red(format!("ValueError: {msg}"))
-}
-
-/// `_range(offset, size, end, what)`
-fn range(offset: u64, size: u64, end: u64, what: &str) -> Result<(), String> {
-    if offset > end || size > end - offset {
-        return Err(format!(
-            "{what}: range {offset:#x}+{size:#x} exceeds {end:#x} bytes"
-        ));
-    }
-    Ok(())
 }
 
 /// `str(UnicodeDecodeError)` of `bytes.decode('utf-8')`
@@ -708,16 +698,7 @@ fn run(cx: &Ctx<'_>, job: &TtJob) -> Res<FileResult> {
 
 /// `scan_file((path, rel, (TTDAT, entries)))`: an NXSD magic at the file's start is read as NXSD first, as `scan_file_in` does; a member that cannot be read leaves the job's shaders out
 pub fn scan(cx: &Ctx<'_>, job: &TtJob) -> Result<FileResult, String> {
-    if job
-        .file
-        .loc
-        .open()
-        .and_then(|s| s.read(0, 4))
-        .is_ok_and(|h| h == crate::nxsd::MAGIC)
-    {
-        return crate::scan::scan_file(cx, &job.file);
-    }
-    crate::falcom::left_out(cx, &job.file.rel, run(cx, job))
+    crate::falcom::left_out_or_nxsd(cx, &job.file, || run(cx, job))
 }
 
 #[cfg(test)]

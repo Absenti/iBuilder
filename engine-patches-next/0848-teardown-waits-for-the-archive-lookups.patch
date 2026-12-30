@@ -1,0 +1,37 @@
+# iBuilderNX (Claude) 2026-12-26: the prediction's archive lookups run in bg_group, which dm_gfx_teardown waits for. One still running when the player quit found its record cleared under it and crashed the app (CFRelease of NULL in pso_build_ex).
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index c73103e..caa9942 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -29620,7 +29620,7 @@ static dispatch_queue_t bgl_queue(void) {
+ }
+ static void pso_bg_look(const pso_key *k, MTLRenderPipelineDescriptor *full, MTLRenderPipelineDescriptor *pull, uint64_t off, uint64_t pull_off, int spec, PsoPredictBudget *budget) {   // the submit thread; spec: pso_pend_kick_d's
+     pso_key kc = *k; g_bgl_n++;
+-    dispatch_async(bgl_queue(), ^{ @autoreleasepool {
++    bg_async(bgl_queue(), ^{ @autoreleasepool {   // in bg_group: a lookup still running when dm_gfx_teardown clears the tables crashed the app
+         uint64_t t0 = bp_now(); NSError *e = nil;
+         id<MTLRenderPipelineState> ps = pso_build_ex(full, off, &e, 0);
+         if (!ps && pull) { ps = pso_build_ex(pull, pull_off, &e, 0); if (!ps) hy_base_kick(pull, pull_off); }
+diff --git a/dm/gfx/tests/t_pso_bg_look.m b/dm/gfx/tests/t_pso_bg_look.m
+index c198642..c80a39a 100644
+--- a/dm/gfx/tests/t_pso_bg_look.m
++++ b/dm/gfx/tests/t_pso_bg_look.m
+@@ -169,6 +169,18 @@ int main(void) { @autoreleasepool {
+         os_unfair_lock_lock(&g_pbase_lock); int own = hm_get_id(&g_pbase, &bk) != nil; os_unfair_lock_unlock(&g_pbase_lock);
+         CHECK(own, "it is made from the base of the key's own specialization");
+     }
++    // 8. The graphics end (the player quits) while a lookup is under way: the teardown waits for it, since the archives, the compiler and the tables it reads go next
++    {   NvProg *p = program(library(.9375f), "quit", 1); static prog_t pg = {.serial = 990109}; serial_put(pg.serial, p);
++        BlockedArchive *archive = [BlockedArchive new]; archive->entered = dispatch_semaphore_create(0); archive->release = dispatch_semaphore_create(0);
++        g_arch4p = @[(id<MTL4Archive>)archive]; predict(&pg);
++        CHECK(!dispatch_semaphore_wait(archive->entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), "the lookup reaches the closed gate");
++        dispatch_semaphore_t ended = dispatch_semaphore_create(0);
++        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ dm_gfx_teardown(); dispatch_semaphore_signal(ended); });
++        long waits = dispatch_semaphore_wait(ended, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
++        CHECK(waits, "the teardown waits for the lookup under way");
++        dispatch_semaphore_signal(archive->release);
++        CHECK(!waits || !dispatch_semaphore_wait(ended, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), "and ends once the lookup has");
++    }
+     printf("background base lookups: %d checks, %d failed\n", checks, failed);
+     return failed != 0;
+ } }

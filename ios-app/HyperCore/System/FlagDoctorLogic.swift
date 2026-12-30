@@ -63,8 +63,9 @@ struct ExperimentalRow: Equatable {
         ExperimentalRow(key: "memless", offValue: "0", onValues: ["1"], onPrefix: nil),
         ExperimentalRow(key: "mip_skip", offValue: "off", onValues: ["1", "2", "3", "512", "256"], onPrefix: nil),
         ExperimentalRow(key: "upscaler", offValue: "off", onValues: [], onPrefix: "metalfx_"),
-        ExperimentalRow(key: "framegen", offValue: "off", onValues: ["on", "perf", "ultra", "eco"], onPrefix: nil),
+        ExperimentalRow(key: "framegen", offValue: "off", onValues: ["on", "perf", "ultra", "eco", "camera"], onPrefix: nil),
         ExperimentalRow(key: "pso_mtl4", offValue: "off", onValues: ["bases", "full"], onPrefix: nil),
+        ExperimentalRow(key: "present_direct", offValue: "0", onValues: ["1"], onPrefix: nil),
     ]
 }
 
@@ -663,9 +664,14 @@ enum KnownFlagFixes {
 enum ProfileFixRules {
     /// The last launch of the chain log stopped because iOS refused the signature of the game's framework: the game never started, so none of its
     /// settings is the cause. Only the lines after the last « chain run start » count (the refusal may have been solved since).
+    static func sandboxBlockedMmap(chainLog: String) -> Bool {
+        let last = chainLog.range(of: "chain run start", options: .backwards).map { chainLog[$0.upperBound...] } ?? chainLog[...]
+        return last.localizedCaseInsensitiveContains("sandbox blocked mmap")
+    }
+
     static func signatureRefused(chainLog: String) -> Bool {
         let last = chainLog.range(of: "chain run start", options: .backwards).map { chainLog[$0.upperBound...] } ?? chainLog[...]
-        return last.contains("iOS refused the signature of the game's framework")
+        return last.contains("iOS refused the signature of the game's framework") || last.localizedCaseInsensitiveContains("sandbox blocked mmap")
     }
 
     enum Action: String, Equatable, CaseIterable {
@@ -720,16 +726,20 @@ enum ProfileFixRules {
         /// The rows the fixes wrote (key → value). « Revenir au profil d'origine » puts back only these keys, and only while they still hold the fix's
         /// value: a change made after the fix (the sheet, auto-tune, touch, language) stays. Empty: a record of an earlier version (whole file back).
         var fixRows: [String: String] = [:]
+        /// The rows a fix took away because they would have won over its own (key → the value it had): « Revenir au profil d'origine » gives them back.
+        var removedRows: [String: String] = [:]
 
-        init(action: Action, glCaptureCreated: Bool, settingsText: String?, fixRows: [String: String] = [:]) {
+        init(action: Action, glCaptureCreated: Bool, settingsText: String?, fixRows: [String: String] = [:], removedRows: [String: String] = [:]) {
             self.action = action
             self.glCaptureCreated = glCaptureCreated
             self.settingsText = settingsText
             self.fixRows = fixRows
+            self.removedRows = removedRows
         }
 
         func encode() -> String {
             let rows = fixRows.keys.sorted().map { "#row\t\($0)\t\(fixRows[$0]!)\n" }.joined()
+                + removedRows.keys.sorted().map { "#removed\t\($0)\t\(removedRows[$0]!)\n" }.joined()
             return "#profile-fix\t\(action.rawValue)\n#gl_capture_created\t\(glCaptureCreated ? 1 : 0)\n" + rows
                 + "#settings\t\(settingsText == nil ? "absent" : "present")\n" + (settingsText ?? "")
         }
@@ -752,8 +762,14 @@ enum ProfileFixRules {
                 guard kv.count == 2, !kv[0].isEmpty else { return nil }
                 rows[String(kv[0])] = String(kv[1])
             }
+            var removed: [String: String] = [:]
+            while rest.hasPrefix("#removed\t"), let r = header("removed") {
+                let kv = r.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                guard kv.count == 2, !kv[0].isEmpty else { return nil }
+                removed[String(kv[0])] = String(kv[1])
+            }
             guard let st = header("settings"), st == "present" || st == "absent" else { return nil }
-            return Undo(action: a, glCaptureCreated: gl == "1", settingsText: st == "present" ? String(rest) : nil, fixRows: rows)
+            return Undo(action: a, glCaptureCreated: gl == "1", settingsText: st == "present" ? String(rest) : nil, fixRows: rows, removedRows: removed)
         }
 
         /// The value of `key` in the original settings text (nil: absent).
@@ -766,20 +782,25 @@ enum ProfileFixRules {
         }
 
         /// What undo writes for the rows of the fixes, given what settings.tsv holds now (`current(key)`): (key, original value or nil to remove).
-        /// A key the player changed since the fix is left as it is.
+        /// A key the player changed since the fix is left as it is.  The rows the fix removed come back while its own rows still stand (a profile
+        /// picked since has its own), each unless something was chosen in its place; they come first, so a write that fails can be done again.
         func restoreRows(current: (String) -> String?) -> [(key: String, value: String?)] {
-            fixRows.keys.sorted().compactMap { k in
+            let stands = fixRows.allSatisfy { current($0.key) == $0.value }
+            let back: [(key: String, value: String?)] = stands ? removedRows.keys.sorted().filter { current($0) == nil }.map { ($0, removedRows[$0]) } : []
+            return back + fixRows.keys.sorted().compactMap { k in
                 current(k) == fixRows[k] ? (k, originalValue(k)) : nil
             }
         }
 
         /// The record to keep when a fix is applied: the first original settings stay; a capture marker created by
-        /// any of the fixes is noted, so « Revenir au profil d'origine » removes it too; the rows of every fix are noted (the latest value wins).
-        static func record(existing: Undo?, action: Action, settingsText: String?, markerExisted: Bool, rows: [String: String] = [:]) -> Undo {
+        /// any of the fixes is noted, so « Revenir au profil d'origine » removes it too; the rows of every fix are noted (the latest value wins), and
+        /// those taken away (the first value taken wins: it is the original one).
+        static func record(existing: Undo?, action: Action, settingsText: String?, markerExisted: Bool, rows: [String: String] = [:],
+                           removed: [String: String] = [:]) -> Undo {
             let created = action == .glCapture && !markerExisted
-            guard let existing else { return Undo(action: action, glCaptureCreated: created, settingsText: settingsText, fixRows: rows) }
+            guard let existing else { return Undo(action: action, glCaptureCreated: created, settingsText: settingsText, fixRows: rows, removedRows: removed) }
             return Undo(action: existing.action, glCaptureCreated: existing.glCaptureCreated || created, settingsText: existing.settingsText,
-                        fixRows: existing.fixRows.merging(rows) { _, new in new })
+                        fixRows: existing.fixRows.merging(rows) { _, new in new }, removedRows: existing.removedRows.merging(removed) { old, _ in old })
         }
     }
 }

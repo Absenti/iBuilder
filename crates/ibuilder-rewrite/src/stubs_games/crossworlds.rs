@@ -1,9 +1,9 @@
 //! Sonic Racing: CrossWorlds (01006E001823C000): `MATCH_STUBS` of `dm/games/01006E001823C000/patches.py` (image-anchored `locate` rule).
 
 use crate::Res;
-use crate::matching::{Image, MatchError, unhex};
+use crate::matching::{Image, MatchError, adrp_add_target, unhex};
 use crate::stubs::{Found, RulePort, StubCtx};
-use crate::stubs_games::{GamePort, word_hex};
+use crate::stubs_games::{GamePort, u32_at, word_hex};
 
 pub static PORT: GamePort = GamePort {
     profile: "01006E001823C000",
@@ -28,39 +28,6 @@ const TIMING_TABLE_HEX: &str = "\
 1e0000003c00000001000000020000008988083d8988883c0000803f01000000\
 320000003200000001000000010000000ad7a33c0ad7a33c9a99993f03000000\
 3c0000003c00000001000000010000008988883c8988883c0000803f03000000";
-
-fn u32_at(img: &[u8], off: i64) -> Option<u32> {
-    let o = usize::try_from(off).ok()?;
-    let bytes: [u8; 4] = img.get(o..o.checked_add(4)?)?.try_into().ok()?;
-    Some(u32::from_le_bytes(bytes))
-}
-
-fn signed(n: i64, bits: u32) -> i64 {
-    if n & (1 << (bits - 1)) != 0 {
-        n - (1 << bits)
-    } else {
-        n
-    }
-}
-
-fn adrp_add_target(img: &[u8], at: i64) -> Option<i64> {
-    let w0 = u32_at(img, at)?;
-    let w1 = u32_at(img, at + 4)?;
-    if (w0 & 0x9f000000) != 0x90000000 || (w1 & 0xff800000) != 0x91000000 {
-        return None;
-    }
-    let rd = w0 & 0x1f;
-    if (w1 & 0x1f) != rd || ((w1 >> 5) & 0x1f) != rd {
-        return None;
-    }
-    let imm = (((w0 >> 5) & 0x7ffff) << 2) | ((w0 >> 29) & 3);
-    let page = (at & !0xfff) + (signed(imm as i64, 21) << 12);
-    let mut off = ((w1 >> 10) & 0xfff) as i64;
-    if (w1 >> 22) & 1 != 0 {
-        off <<= 12;
-    }
-    Some(page + off)
-}
 
 fn locate_single_player_rate(module: &mut Image) -> Result<(i64, Found), MatchError> {
     let img = module.image;

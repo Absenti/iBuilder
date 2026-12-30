@@ -1,0 +1,390 @@
+# iBuilderNX (Claude) 2026-12-25: A local multiplayer room is found again after the app went to the background, and a player who lost Wi-Fi leaves it after about eleven seconds instead of staying counted for ever.
+diff --git a/dm/host/hle_ldn.c b/dm/host/hle_ldn.c
+index a2aa88f..c5ce2b6 100644
+--- a/dm/host/hle_ldn.c
++++ b/dm/host/hle_ldn.c
+@@ -10,6 +10,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <netinet/in.h>
++#include <netinet/tcp.h>
+ #include <poll.h>
+ #include <pthread.h>
+ #include <stdatomic.h>
+@@ -103,6 +104,9 @@ enum {
+ };
+ enum { LDN_PKT_SCAN = 0, LDN_PKT_SCANRESP = 1, LDN_PKT_CONNECT = 2, LDN_PKT_SYNC = 3 };
+ enum { LDN_PORT = 11452, LDN_HDR = 12, LDN_BUF = 2048, LDN_MAX_PAYLOAD = 1536, LDN_MAX_FILTER = 8, LDN_MAX_CLIENTS = 7 };
++// A peer that loses Wi-Fi sends nothing more, not even a close: probe after 5 s of silence, every 2 s, and give it up at the third unanswered probe.
++// A suspended app still answers, its system does it. LDN_REOPEN_MS is the shortest time between two openings of the room's sockets.
++enum { LDN_KEEP_IDLE_S = 5, LDN_KEEP_INTERVAL_S = 2, LDN_KEEP_PROBES = 3, LDN_REOPEN_MS = 1000 };
+ enum { LDN_MAGIC = 0x11451400u };
+ enum { LDN_FILTER_LCID = 1, LDN_FILTER_SESSION = 2, LDN_FILTER_NETTYPE = 4, LDN_FILTER_BSSID = 8, LDN_FILTER_SSID = 16, LDN_FILTER_SCENE = 32 };
+ enum { LDN_POLICY_ACCEPT = 0, LDN_POLICY_DENY = 1, LDN_POLICY_BLACKLIST = 2, LDN_POLICY_WHITELIST = 3 };
+@@ -218,7 +222,15 @@ static int ldn_set_sock_defaults(int fd, int is_tcp) {
+     if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) return -1;
+     if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one) < 0) return -1;
+     if (setsockopt(fd, IPPROTO_IP, IP_TTL, &one, sizeof one) < 0) return -1;
+-    (void)is_tcp;
++    if (!is_tcp) return 0;
++    int idle = LDN_KEEP_IDLE_S, every = LDN_KEEP_INTERVAL_S, probes = LDN_KEEP_PROBES;
++    // Keepalive stays quiet while data still waits for its acknowledgement (a SyncNetwork sent to a peer already gone), so retransmissions get the same limit.
++    int give_up = LDN_KEEP_IDLE_S + LDN_KEEP_INTERVAL_S * LDN_KEEP_PROBES;
++    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) < 0 ||
++        setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle) < 0 ||
++        setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof every) < 0 ||
++        setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof probes) < 0 ||
++        setsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &give_up, sizeof give_up) < 0) return -1;
+     return 0;
+ }
+ 
+@@ -487,8 +499,41 @@ typedef struct {
+     ldn_ctx *ctx;
+     int udp_fd;
+     int tcp_fd;
++    uint16_t port;
+ } ldn_ap_arg;
+ 
++// The room's sockets, on one port: joins on TCP and scans on UDP (want_port 0 lets the system choose it, for tests).
++static int ldn_open_ap_sockets(const ldn_ctx *ctx, uint16_t want_port, int *tcp_out, int *udp_out, uint16_t *port_out) {
++    int tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
++    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
++    int one = 1;
++    struct sockaddr_in bind_addr = {
++        .sin_len = sizeof bind_addr,
++        .sin_family = AF_INET,
++        .sin_port = htons(want_port),
++        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
++    };
++    struct sockaddr_in bound = {0};
++    socklen_t blen = sizeof bound;
++    if (tcp_fd < 0 || udp_fd < 0 ||
++        ldn_set_sock_defaults(tcp_fd, 1) || ldn_set_sock_defaults(udp_fd, 0) ||
++        setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
++        setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
++        bind(tcp_fd, (const struct sockaddr *)&bind_addr, sizeof bind_addr) < 0 ||
++        listen(tcp_fd, LDN_MAX_CLIENTS) < 0 ||
++        getsockname(tcp_fd, (struct sockaddr *)&bound, &blen) < 0 || !bound.sin_port) goto fail;
++    bind_addr.sin_port = bound.sin_port;
++    if (bind(udp_fd, (const struct sockaddr *)&bind_addr, sizeof bind_addr) < 0) goto fail;
++    *tcp_out = tcp_fd;
++    *udp_out = udp_fd;
++    if (port_out) *port_out = ntohs(bound.sin_port);
++    return 0;
++fail:
++    if (tcp_fd >= 0) close(tcp_fd);
++    if (udp_fd >= 0) close(udp_fd);
++    return -1;
++}
++
+ static void ldn_ap_broadcast_sync(ldn_client clients[LDN_MAX_CLIENTS], const ldn_netinfo *snap) {
+     for (int i = 0; i < LDN_MAX_CLIENTS; i++) {
+         if (clients[i].fd >= 0 && clients[i].accepted)
+@@ -571,7 +616,10 @@ static void *ldn_ap_thread(void *raw) {
+     ldn_ctx *ctx = arg->ctx;
+     int udp_fd = arg->udp_fd;
+     int tcp_fd = arg->tcp_fd;
++    uint16_t port = arg->port;
+     free(arg);
++    uint64_t next_open_ms = 0;
++    int losses = 0;
+ 
+     ldn_client clients[LDN_MAX_CLIENTS];
+     for (int i = 0; i < LDN_MAX_CLIENTS; i++) {
+@@ -605,6 +653,13 @@ static void *ldn_ap_thread(void *raw) {
+         }
+         if (dirty && !dropped) ldn_ap_broadcast_sync(clients, &snap);
+ 
++        // Both sockets are closed (-1, which poll skips) after the system took them back; open them again, not too often.
++        if (udp_fd < 0 && ldn_now_ms() >= next_open_ms) {
++            next_open_ms = ldn_now_ms() + LDN_REOPEN_MS;
++            if (!ldn_open_ap_sockets(ctx, port, &tcp_fd, &udp_fd, NULL) && losses <= 8)
++                LOG("ldn: room open again on port %u", port);
++        }
++
+         struct pollfd pfds[3 + LDN_MAX_CLIENTS];
+         int map[LDN_MAX_CLIENTS];
+         nfds_t nfds = 0;
+@@ -623,6 +678,12 @@ static void *ldn_ap_thread(void *raw) {
+ 
+         if (pfds[0].revents & POLLIN) ldn_drain_pipe(wake_fd);
+ 
++        // iOS takes a suspended app's sockets back: the UDP one then stays "readable" and every read fails, while the listener just goes quiet.
++        // So any lasting error on either closes both.
++        int lost = 0, lost_errno = 0;
++        for (int p = 1; p <= 2; p++)
++            if ((pfds[p].revents & (POLLERR | POLLHUP | POLLNVAL)) && !(pfds[p].revents & POLLIN)) lost = 1;
++
+         // UDP Scan listener -> reply with ScanResp
+         if (pfds[1].revents & POLLIN) {
+             for (int k = 0; k < 16; k++) {
+@@ -630,7 +691,10 @@ static void *ldn_ap_thread(void *raw) {
+                 struct sockaddr_in from = {0};
+                 socklen_t flen = sizeof from;
+                 ssize_t got = recvfrom(udp_fd, dgram, sizeof dgram, MSG_DONTWAIT, (struct sockaddr *)&from, &flen);
+-                if (got < 0) break;
++                if (got < 0) {
++                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { lost = 1; lost_errno = errno; }
++                    break;
++                }
+                 if (flen != sizeof from || from.sin_family != AF_INET || !ldn_peer_allowed(ctx, from.sin_addr.s_addr)) continue;
+                 int ptype = -1;
+                 size_t blen = 0;
+@@ -661,7 +725,11 @@ static void *ldn_ap_thread(void *raw) {
+                 struct sockaddr_in peer = {0};
+                 socklen_t plen = sizeof peer;
+                 int cfd = accept(tcp_fd, (struct sockaddr *)&peer, &plen);
+-                if (cfd < 0) break;
++                if (cfd < 0) {
++                    // ECONNABORTED is one caller that gave up, not a broken listener.
++                    if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR && errno != ECONNABORTED) { lost = 1; lost_errno = errno; }
++                    break;
++                }
+                 unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(peer.sin_addr.s_addr);
+                 if (plen != sizeof peer || peer.sin_family != AF_INET || !ldn_peer_allowed(ctx, peer.sin_addr.s_addr) ||
+                     ldn_set_sock_defaults(cfd, 1) ||
+@@ -681,6 +749,13 @@ static void *ldn_ap_thread(void *raw) {
+             }
+         }
+ 
++        if (lost && udp_fd >= 0) {
++            if (losses++ < 8) LOG("ldn: room sockets lost (errno %d), opening them again", lost_errno);
++            close(udp_fd);
++            close(tcp_fd);
++            udp_fd = tcp_fd = -1;
++        }
++
+         // Client TCP traffic + handshake timeout
+         uint64_t now = ldn_now_ms();
+         for (nfds_t p = 3; p < nfds; p++) {
+@@ -948,41 +1023,9 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
+     dm_host_mutex_lock(&ctx->mu);
+     if (ctx->state != LDN_AP) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+ 
+-    int tcp_fd = socket(AF_INET, SOCK_STREAM, 0);
+-    int udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+-    if (tcp_fd < 0 || udp_fd < 0) {
+-        if (tcp_fd >= 0) close(tcp_fd);
+-        if (udp_fd >= 0) close(udp_fd);
+-        pthread_mutex_unlock(&ctx->mu);
+-        return RES_FAIL;
+-    }
+-    int one = 1;
+-    uint16_t want_port = ctx->test_loopback ? ctx->test_port : LDN_PORT;
+-    struct sockaddr_in bind_addr = {
+-        .sin_len = sizeof bind_addr,
+-        .sin_family = AF_INET,
+-        .sin_port = htons(want_port),
+-        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
+-    };
+-    if (ldn_set_sock_defaults(tcp_fd, 1) || ldn_set_sock_defaults(udp_fd, 0) ||
+-        setsockopt(tcp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+-        setsockopt(udp_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
+-        bind(tcp_fd, (const struct sockaddr *)&bind_addr, sizeof bind_addr) < 0 ||
+-        listen(tcp_fd, LDN_MAX_CLIENTS) < 0) {
+-        close(tcp_fd); close(udp_fd);
+-        pthread_mutex_unlock(&ctx->mu);
+-        return RES_FAIL;
+-    }
+-    struct sockaddr_in bound = {0};
+-    socklen_t blen = sizeof bound;
+-    if (getsockname(tcp_fd, (struct sockaddr *)&bound, &blen) < 0 || !bound.sin_port) {
+-        close(tcp_fd); close(udp_fd);
+-        pthread_mutex_unlock(&ctx->mu);
+-        return RES_FAIL;
+-    }
+-    bind_addr.sin_port = bound.sin_port;
+-    if (bind(udp_fd, (const struct sockaddr *)&bind_addr, sizeof bind_addr) < 0) {
+-        close(tcp_fd); close(udp_fd);
++    int tcp_fd = -1, udp_fd = -1;
++    uint16_t bound_port = 0;
++    if (ldn_open_ap_sockets(ctx, ctx->test_loopback ? ctx->test_port : LDN_PORT, &tcp_fd, &udp_fd, &bound_port)) {
+         pthread_mutex_unlock(&ctx->mu);
+         return RES_FAIL;
+     }
+@@ -1036,7 +1079,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
+         pthread_mutex_unlock(&ctx->mu);
+         return RES_FAIL;
+     }
+-    *arg = (ldn_ap_arg){.ctx = ctx, .udp_fd = udp_fd, .tcp_fd = tcp_fd};
++    *arg = (ldn_ap_arg){.ctx = ctx, .udp_fd = udp_fd, .tcp_fd = tcp_fd, .port = bound_port};
+     ldn_netinfo prev_info = ctx->info;
+     ctx->info = ni;
+     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+@@ -1044,7 +1087,6 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
+     ctx->ap_stop = 0;
+     ctx->ap_sync_dirty = 0;
+     ctx->ap_reject_mask = 0;
+-    uint16_t bound_port = ntohs(bound.sin_port);
+     ctx->bound_port = bound_port;
+     ctx->state = LDN_AP_CREATED;
+     if (pthread_create(&ctx->ap_thread, NULL, ldn_ap_thread, arg) != 0) {
+diff --git a/dm/host/tests/t_ldn.c b/dm/host/tests/t_ldn.c
+index 356b86d..fc4314f 100644
+--- a/dm/host/tests/t_ldn.c
++++ b/dm/host/tests/t_ldn.c
+@@ -4,6 +4,11 @@
+ #include "../hle_ldn.c"
+ #include <mach-o/getsect.h>
+ #include <net/if.h>
++#include <netinet/tcp.h>
++#include <sys/resource.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
+ 
+ __thread _Atomic int dm_host_work;
+ static _Atomic int g_wait_depth;
+@@ -419,6 +424,144 @@ cleanup_sta1:
+     CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");
+ }
+ 
++// Every connected TCP socket of the process (the host's accepted clients and the stations' own) gives up a silent peer quickly.
++static int check_keepalive(void) {
++    int n = 0;
++    for (int fd = 3; fd < 256; fd++) {
++        int type = 0;
++        socklen_t len = sizeof type;
++        struct sockaddr_in peer;
++        socklen_t plen = sizeof peer;
++        if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &len) || type != SOCK_STREAM || getpeername(fd, (struct sockaddr *)&peer, &plen)) continue;
++        int on = 0, idle = 0, every = 0, probes = 0, give_up = 0;
++        len = sizeof on;
++        (void)getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, &len);
++        len = sizeof idle;
++        (void)getsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, &len);
++        len = sizeof every;
++        (void)getsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, &len);
++        len = sizeof probes;
++        (void)getsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, &len);
++        len = sizeof give_up;
++        (void)getsockopt(fd, IPPROTO_TCP, TCP_RXT_CONNDROPTIME, &give_up, &len);
++        CHECK(on && idle == 5 && every == 2 && probes == 3 && give_up == 11, "a connected TCP socket probes a silent peer (5 s, 2 s, 3 probes)");
++        n++;
++    }
++    return n;
++}
++
++static uint64_t cpu_ms(void) {
++    struct rusage u;
++    getrusage(RUSAGE_SELF, &u);
++    return (uint64_t)(u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000u + (uint64_t)(u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1000u;
++}
++
++static uint64_t cpu_over_600_ms(void) {
++    uint64_t before = cpu_ms();
++    usleep(600000);
++    return cpu_ms() - before;
++}
++
++// What iOS does to a suspended app's sockets, done to our own.
++static int reclaim_sockets(void) {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    return syscall(SYS_pid_shutdown_sockets, getpid(), 2 /* SHUTDOWN_SOCKET_LEVEL_DISCONNECT_ALL */);
++#pragma clang diagnostic pop
++}
++
++static int join_room(ldn_ctx *sta) {
++    ldn_netinfo scanned[4];
++    int n = 0;
++    ldn_usercfg user = {.user_name = "Visitor"};
++    for (int i = 0; i < 20; i++) {
++        if (ldn_scan(sta, scanned, &n, 4, NULL, 0) == RES_OK && n == 1) return ldn_connect(sta, &scanned[0], &user, 3) == RES_OK;
++    }
++    return 0;
++}
++
++static void reclaimed_room(void) {
++    ldn_ctx ap, sta;
++    init_loopback_ctx(&ap, 0, 0x7f000001u);
++    ldn_netcfg cfg = {0};
++    cfg.node_count_max = 4;
++    ldn_seccfg sec = {.security_mode = 1};
++    ldn_usercfg host = {.user_name = "Host"};
++    CHECK(ldn_init(&ap) == RES_OK && ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host) == RES_OK,
++          "reclaim: room created");
++    uint16_t port = ap.bound_port;
++    init_loopback_ctx(&sta, port, 0x7f000002u);
++    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK && join_room(&sta) && wait_for_nodes(&ap, 2), "reclaim: a station is in the room");
++    CHECK(check_keepalive() == 2, "keepalive: the accepted client and the station socket were both checked");
++
++    CHECK(reclaim_sockets() == 0, "reclaim: the system call took the sockets back");
++    CHECK(wait_for_state(&sta, LDN_STA), "reclaim: the station sees its connection gone");
++    CHECK(wait_for_nodes(&ap, 1), "reclaim: the host drops the station");
++    CHECK(cpu_over_600_ms() < 250, "reclaim: the room thread waits instead of spinning");
++    CHECK(join_room(&sta) && wait_for_nodes(&ap, 2) && ap.bound_port == port, "reclaim: the room is found and joined again on the same port");
++    CHECK(ldn_disconnect(&sta) == RES_OK && wait_for_nodes(&ap, 1), "reclaim: the station leaves");
++
++    // The sockets cannot be opened again for a while (no descriptor left): attempts are spaced and the room comes back afterwards.
++    struct rlimit was, none;
++    CHECK(getrlimit(RLIMIT_NOFILE, &was) == 0, "reclaim: descriptor limit read");
++    none = was;
++    none.rlim_cur = 3;
++    usleep(1100000);
++    CHECK(setrlimit(RLIMIT_NOFILE, &none) == 0 && reclaim_sockets() == 0, "reclaim: sockets taken back with no descriptor left");
++    CHECK(cpu_over_600_ms() < 250, "reclaim: a failing reopen does not spin");
++    usleep(700000);
++    CHECK(setrlimit(RLIMIT_NOFILE, &was) == 0, "reclaim: descriptor limit restored");
++    CHECK(join_room(&sta) && wait_for_nodes(&ap, 2), "reclaim: the room comes back once its sockets can be opened");
++    CHECK(ldn_disconnect(&sta) == RES_OK && wait_for_nodes(&ap, 1), "reclaim: the station leaves again");
++
++    // The listener alone failing (accept finds no descriptor) is an error too.
++    int caller = socket(AF_INET, SOCK_STREAM, 0);
++    struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
++    CHECK(caller >= 0 && setrlimit(RLIMIT_NOFILE, &none) == 0 && connect(caller, (const struct sockaddr *)&to, sizeof to) == 0,
++          "reclaim: a caller waits and accept has no descriptor");
++    usleep(100000);
++    CHECK(cpu_over_600_ms() < 250, "reclaim: a failing accept does not spin");
++
++    // The room ends at once while its sockets are still closed.
++    uint64_t t0 = ldn_now_ms();
++    CHECK(ldn_destroy_network(&ap) == RES_OK && ldn_now_ms() - t0 < 500, "reclaim: DestroyNetwork does not wait for the sockets");
++    (void)setrlimit(RLIMIT_NOFILE, &was);
++    if (caller >= 0) close(caller);
++    destroy_ctx(&sta);
++    destroy_ctx(&ap);
++}
++
++// In a child, before any thread exists: the reclaim call hits every socket of a process, and the harness may run us with sockets as standard streams.
++static void check_reclaimed_room(void) {
++    int out[2];
++    CHECK(pipe(out) == 0, "reclaim: output pipe");
++    fflush(NULL);
++    pid_t child = fork();
++    CHECK(child >= 0, "reclaim: fork");
++    if (child == 0) {
++        dup2(out[1], 1);
++        dup2(out[1], 2);
++        for (int fd = 0; fd < 256; fd++) {
++            struct stat st;
++            if (fd != 1 && fd != 2 && !fstat(fd, &st) && S_ISSOCK(st.st_mode)) close(fd);
++        }
++        close(out[0]);
++        close(out[1]);
++        checks = fails = 0;
++        reclaimed_room();
++        printf("t_ldn: reclaimed room: %d checks, %d failed\n", checks, fails);
++        fflush(NULL);
++        _exit(fails != 0);
++    }
++    close(out[1]);
++    char buf[512];
++    ssize_t n;
++    while ((n = read(out[0], buf, sizeof buf)) > 0) (void)fwrite(buf, 1, (size_t)n, stdout);
++    close(out[0]);
++    int status = 0;
++    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && !WEXITSTATUS(status), "reclaim: the room survives");
++}
++
+ static void check_pktinfo_send(void) {
+     unsigned lo0 = if_nametoindex("lo0");
+     CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
+@@ -547,6 +690,7 @@ static void check_shell_teardown(void) {
+ int main(void) {
+     // Keep check_profile_lcid and check_loopback_room hermetic against any developer $HOME/dm-work/control.nacp.
+     setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
++    check_reclaimed_room();
+     check_profile_lcid();
+     check_offline_hooks();
+     check_wire_codec();

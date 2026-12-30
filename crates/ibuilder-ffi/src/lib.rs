@@ -1,12 +1,11 @@
 //! # ibuilder-ffi
 //!
-//! The stable C ABI over `ibuilder-pipeline` (`include/ibuilder.h`): what the iOS app links instead of CPython. `gameapp_run_chain` becomes `ibuilder_run_chain`; the memory, address-space,
-//! launch-state and live-shader pieces of `gameapp_shim.c` that were never CPython bridging come with it. The Keychain / identity, NSZ conversion, touch pad view and the managed translator
-//! entry stay on the app's side (Apple frameworks, C#, third-party engine code): they reach this library through the callbacks in `ibuilder_options`.
+//! The stable C ABI over `ibuilder-pipeline` (`include/ibuilder.h`): what the iOS app links. The Keychain / identity, the touch pad view and the managed
+//! translator entry stay on the app's side and reach this library through the callbacks in `ibuilder_options`.
 //!
-//! Every `extern "C"` entry point goes through [`guard`]: a panic never crosses the boundary. Release builds of this workspace use `panic = "abort"`, where `catch_unwind` cannot catch
-//! anything; so a panic hook (installed by `ibuilder_create`) writes the panic to the chain log and stderr first, then the process aborts, which leaves the cause in the log the way the
-//! shim's fatal-signal logger does. Debug / test builds unwind, and the guard turns a panic into `IBUILDER_E_PANIC` plus `ibuilder_last_error()`.
+//! Every `extern "C"` entry point goes through [`guard`]: a panic never crosses the boundary. Release builds use `panic = "abort"`, where `catch_unwind`
+//! catches nothing: a panic hook (installed by `ibuilder_create`) writes the panic to the chain log and stderr before the process aborts. Debug / test builds
+//! unwind, and the guard answers `IBUILDER_E_PANIC` plus `ibuilder_last_error()`.
 
 /// `LauncherBase` for the app: `dm/games/settings.py` in Rust (the rows of the game's settings sheet)
 #[cfg(feature = "real-stages")]
@@ -21,7 +20,7 @@ pub mod lan;
 
 /// Covers of games that are only on a source, read from the head of the file: `ibuilder_sftp_covers`, `ibuilder_lan_covers`
 pub mod remote_cover;
-/// NAS over SFTP: `ibuilder_sftp_hostkey`, `ibuilder_sftp_list`, `ibuilder_sftp_download`
+/// NAS over SFTP: `ibuilder_sftp_hostkey`, `ibuilder_sftp_list_cancellable`, `ibuilder_sftp_download`
 pub mod sftp;
 
 /// Mods and cheats on the game sheet: `ibuilder_mods_list` / `_set` / `_delete` / `_import` / `_rebuild_needed`
@@ -42,6 +41,8 @@ pub mod host;
 pub mod packs;
 /// « Préparer les shaders »: a built game's Metal libraries compiled before its first session (ibuilder_prepare_*, docs/SHADERS-PREPARE.md)
 pub mod prepare;
+/// Signed packs of format readers (ibuilder_readers_*, docs/OTA-READERS.md)
+pub mod readers;
 // ibuilder_import_normalize: zip / 7z / rar unpacked, solid .nsz / .xcz / split dumps made mountable (hc_vfs::repack)
 pub mod unpack;
 
@@ -52,10 +53,8 @@ use ibuilder_pipeline::env::ProcessEnv;
 use ibuilder_pipeline::layout::Docs;
 use ibuilder_pipeline::log::{FileLog, Log, NullLog, TeeLog};
 use ibuilder_pipeline::memory::MemSource;
-use ibuilder_pipeline::stage::{is_boot_stage, parse_stage, set_stage_hook};
-use ibuilder_pipeline::state::{
-    self, BootRequestState, FrameworkState, LaunchAction, LaunchFacts, PreviousRun, RunRequest,
-};
+use ibuilder_pipeline::stage::{parse_stage, set_stage_hook};
+use ibuilder_pipeline::state::{self, FrameworkState, PreviousRun};
 use ibuilder_pipeline::stop;
 use ibuilder_pipeline::sys;
 use std::cell::RefCell;
@@ -65,9 +64,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Once};
 
-/// The app's Rust allocator: blocks of 128 KiB and more are anonymous mappings that are unmapped when freed (`ibuilder-alloc`, docs/chain/MEMORY-RUST.md), so libmalloc does not keep freed big blocks in the footprint (the
-/// chain's peak footprint on Grizzy went 852 -> 345 MiB). A `#[global_allocator]` of a staticlib covers the Rust code of this archive only: the C code linked beside it (capstone, zsign, SPIRV-Cross) and the managed
-/// runtime keep their own `malloc`; no pointer crosses the boundary to be freed on the other side (the tool callbacks' strings are `malloc`ed by the caller and `free`d with `libc::free`, never by this allocator).
+/// The app's Rust allocator: blocks of 128 KiB and more are unmapped when freed (`ibuilder-alloc`, docs/chain/MEMORY-RUST.md), so libmalloc does not keep them
+/// in the footprint. It covers the Rust code of this archive only; the C code linked beside it and the managed runtime keep `malloc`, and no pointer crosses
+/// the boundary to be freed on the other side (the tool callbacks' strings are freed with `libc::free`).
 #[cfg(feature = "real-stages")]
 #[global_allocator]
 static GLOBAL: ibuilder_cli::alloc::BigBlocks = ibuilder_cli::alloc::BigBlocks;
@@ -162,15 +161,6 @@ pub struct IbuilderOptions {
 
 /// The smallest `struct_size` [`ibuilder_create`] takes: the struct before its appended fields (`glslang`), as the header of 2026-11-22 declared it
 pub const OPTIONS_MIN_SIZE: usize = std::mem::offset_of!(IbuilderOptions, glslang);
-
-#[repr(C)]
-pub struct IbuilderMem {
-    pub resident: u64,
-    pub peak: u64,
-    pub footprint: u64,
-    pub available: u64,
-    pub free_bytes: u64,
-}
 
 #[repr(C)]
 pub struct IbuilderAddressSpace {
@@ -314,8 +304,8 @@ unsafe fn fill(buf: *mut c_char, cap: c_int, s: &str) -> c_int {
     s.len() as c_int
 }
 
-/// `ibuilder_preset_rows`: the `settings.tsv` rows a profile sets for a game, `row TAB value LF` per line, in the game sheet's own vocabulary (`ibuilder_pipeline::settings::preset_rows`).
-/// Empty for `standard` and for an unknown profile. The usual buf/cap protocol: the length the whole text needs, `IBUILDER_E_BAD_ARG` for a NULL string, a negative cap or a NULL `buf` with a cap.
+/// The `settings.tsv` rows a profile sets for a game, `row TAB value LF` each, in the game sheet's own vocabulary (`ibuilder_pipeline::settings::preset_rows`).
+/// Empty for `standard` and for an unknown profile.
 ///
 /// # Safety
 /// `preset` and `title_id` are NUL-terminated or NULL; `buf` is NULL or valid for `cap` bytes.
@@ -421,52 +411,59 @@ struct CallbackSigner {
     user: UserPtr,
 }
 
-impl CallbackSigner {
-    fn call(&self, f: SignCFn, framework_dir: &Path, exe: &str) -> SignOutcome {
-        let (fd, ex) = (c_string(&framework_dir.to_string_lossy()), c_string(exe));
-        let (mut mode, mut ident, mut err) =
-            ([0 as c_char; 256], [0 as c_char; 256], [0 as c_char; 1024]);
-        // SAFETY: the caller's sign callback with valid NUL-terminated inputs and writable output buffers of the stated sizes.
-        let rc = unsafe {
-            f(
-                self.user.0,
-                fd.as_ptr(),
-                ex.as_ptr(),
-                mode.as_mut_ptr(),
-                256,
-                ident.as_mut_ptr(),
-                256,
-                err.as_mut_ptr(),
-                1024,
-            )
-        };
-        // The callback fills its buffers up to the capacity it was given; a text that fills one to the last byte has no NUL, and `CStr::from_ptr` would read on past the array. The last byte of
-        // each is forced to 0 here (a text of exactly the capacity loses its last character, as `fill` does), whatever the callback did.
-        for b in [&mut mode[..], &mut ident[..], &mut err[..]] {
-            if let Some(last) = b.last_mut() {
-                *last = 0;
-            }
+/// Calls the app's sign callback on `<dir>/<exe>`; `identifier` is the one asked for, "" when the callback chooses.
+fn call_sign(
+    f: SignCFn,
+    user: *mut c_void,
+    dir: &Path,
+    exe: &str,
+    identifier: &str,
+) -> SignOutcome {
+    let (fd, ex) = (c_string(&dir.to_string_lossy()), c_string(exe));
+    let (mut mode, mut ident, mut err) =
+        ([0 as c_char; 256], [0 as c_char; 256], [0 as c_char; 1024]);
+    // SAFETY: the caller's sign callback with valid NUL-terminated inputs and writable output buffers of the stated sizes.
+    let rc = unsafe {
+        fill(ident.as_mut_ptr(), 256, identifier);
+        f(
+            user,
+            fd.as_ptr(),
+            ex.as_ptr(),
+            mode.as_mut_ptr(),
+            256,
+            ident.as_mut_ptr(),
+            256,
+            err.as_mut_ptr(),
+            1024,
+        )
+    };
+    // The callback fills its buffers up to the capacity it was given; a text that fills one to the last byte has no NUL, and `CStr::from_ptr` would read on past the array. The last byte of
+    // each is forced to 0 here (a text of exactly the capacity loses its last character, as `fill` does), whatever the callback did.
+    for b in [&mut mode[..], &mut ident[..], &mut err[..]] {
+        if let Some(last) = b.last_mut() {
+            *last = 0;
         }
-        let s = |b: &[c_char]| {
-            unsafe { CStr::from_ptr(b.as_ptr()) }
-                .to_string_lossy()
-                .into_owned()
-        };
-        SignOutcome {
-            rc,
-            mode: s(&mode),
-            identifier: s(&ident),
-            err: s(&err),
-        }
+    }
+    let s = |b: &[c_char]| {
+        unsafe { CStr::from_ptr(b.as_ptr()) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    SignOutcome {
+        rc,
+        mode: s(&mode),
+        identifier: s(&ident),
+        err: s(&err),
     }
 }
 
 impl Signer for CallbackSigner {
     fn sign(&self, framework_dir: &Path, exe: &str, _v: &View<'_>) -> SignOutcome {
-        self.call(self.f, framework_dir, exe)
+        call_sign(self.f, self.user.0, framework_dir, exe, "")
     }
     fn sign_adhoc(&self, framework_dir: &Path, exe: &str, _v: &View<'_>) -> Option<SignOutcome> {
-        self.adhoc.map(|f| self.call(f, framework_dir, exe))
+        self.adhoc
+            .map(|f| call_sign(f, self.user.0, framework_dir, exe, ""))
     }
     fn identifier(&self) -> String {
         sys::entitlements::self_identifier()
@@ -852,20 +849,6 @@ pub unsafe extern "C" fn ibuilder_destroy(h: *mut Ibuilder) {
     })
 }
 
-/// # Safety
-/// `h` is NULL or a live handle.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_cancel(h: *mut Ibuilder) {
-    guard((), || {
-        // SAFETY: a live handle by contract; only an atomic is touched.
-        if let Some(h) = unsafe { h.as_ref() } {
-            h.cancel.store(true, Ordering::SeqCst);
-            // the same as `ibuilder_request_stop(2)`: the workers of stage 3 read the process-wide request, not this handle's flag
-            stop::request(stop::CANCEL);
-        }
-    })
-}
-
 /// Ask the running chain to PAUSE (`kind` 1) or CANCEL (`kind` 2) at its next safe point; any other value withdraws a request. Process-wide, from any thread, at any time; no handle is needed.
 /// A cancel overrides a pause and a pause never overrides a cancel. Returns the request in effect afterwards (0, 1 or 2). The chain clears the request when a run starts.
 #[unsafe(no_mangle)]
@@ -881,9 +864,9 @@ pub extern "C" fn ibuilder_stop_requested() -> c_int {
     guard(E_PANIC, || stop::requested() as c_int)
 }
 
-/// The build mode (the build screen's "Mode"): `on` 1 = Fast (the workers keep the chain thread's QoS: faster and hotter), 0 = Cool (utility QoS). Process-wide, from any thread, at any time:
-/// a running build's shader translation follows within a shader, the other stages from the next build. Every run starts from the app setting `fast_build` (`ibuilder_run_chain`), so the app
-/// saves the setting too. Timing only, never a result.
+/// The build mode (the build screen's "Mode"): `on` 1 = Fast (the workers keep the chain thread's QoS), 0 = Cool (utility QoS). Process-wide, from any thread,
+/// at any time: a running build's shader translation follows within a shader, the other stages from the next build. Every run starts from the app setting
+/// `fast_build`, so the app saves the setting too.
 #[unsafe(no_mangle)]
 pub extern "C" fn ibuilder_set_fast_build(on: c_int) {
     guard((), || sys::qos::set_fast_build(on != 0))
@@ -900,7 +883,6 @@ pub extern "C" fn ibuilder_set_gentle_build(on: c_int) {
 pub struct IbuilderBuildOptions {
     pub struct_size: u32,
     pub romfs_source: u8,
-    pub build_gentle: u8,
     pub build_gentle_live: u8,
     pub adaptive_thermal: u8,
     pub fast_boot: u8,
@@ -949,7 +931,6 @@ pub unsafe extern "C" fn ibuilder_set_build_options(opts: *const IbuilderBuildOp
         };
         ibuilder_pipeline::env::set_build_config(ibuilder_pipeline::env::BuildConfig {
             romfs_source: o.romfs_source != 0,
-            build_gentle: o.build_gentle != 0,
             build_gentle_live: o.build_gentle_live != 0,
             adaptive_thermal: o.adaptive_thermal != 0,
             fast_boot: fast_boot.to_string(),
@@ -1193,6 +1174,8 @@ pub unsafe extern "C" fn ibuilder_run_chain(h: *mut Ibuilder, config_path: *cons
         struct Done<'a>(&'a Ibuilder);
         impl Drop for Done<'_> {
             fn drop(&mut self) {
+                // the chain's readers hold the game's container open: deleted after the build, it would free no space before the app closes
+                ibuilder_nup::image_data::clear_image_data();
                 self.0.running.store(false, Ordering::SeqCst);
                 set_stage_hook(None);
             }
@@ -1218,14 +1201,7 @@ pub unsafe extern "C" fn ibuilder_run_chain(h: *mut Ibuilder, config_path: *cons
             .build();
         // the app's "Fast build" setting (`fast_build 1` in gameapp.settings.tsv, default off), read at every run: the build's workers keep this thread's QoS instead of utility (sys/qos.rs)
         sys::qos::set_fast_build(ibuilder_pipeline::shaders::fast_build_setting(&ctx));
-        let gentle = ibuilder_pipeline::shaders::gentle_build_setting(&ctx)
-            || ctx.env.get("IBUILDER_BUILD_GENTLE").is_some_and(|v| {
-                matches!(
-                    v.trim().to_ascii_lowercase().as_str(),
-                    "1" | "true" | "on" | "yes"
-                )
-            });
-        sys::qos::set_gentle_build(gentle);
+        sys::qos::set_gentle_build(ibuilder_pipeline::shaders::gentle_build_setting(&ctx));
         sys::qos::record_caller_class();
         // speed-up B9: the app's "Optimized translator (experimental)" setting (`xlate_optimized 1`, default off): the translator runs without its DebugMode for this run's builds
         let optimized = ibuilder_pipeline::shaders::app_setting(&ctx, "xlate_optimized")
@@ -1338,32 +1314,6 @@ fn mem_source(documents: *const c_char) -> sys::mem::SystemMem {
 }
 
 /// # Safety
-/// `out` is writable; `documents_dir` is NULL or NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_mem_info(
-    documents_dir: *const c_char,
-    out: *mut IbuilderMem,
-) -> c_int {
-    guard(E_PANIC, || {
-        if out.is_null() {
-            return E_BAD_ARG;
-        }
-        let m = mem_source(documents_dir).mem();
-        // SAFETY: writable by contract.
-        unsafe {
-            *out = IbuilderMem {
-                resident: m.resident,
-                peak: m.peak,
-                footprint: m.footprint,
-                available: m.available,
-                free_bytes: m.free,
-            }
-        };
-        0
-    })
-}
-
-/// # Safety
 /// `buf` is NULL or valid for `cap` bytes; `documents_dir` is NULL or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibuilder_mem_line(
@@ -1425,10 +1375,7 @@ pub unsafe extern "C" fn ibuilder_address_space_info(out: *mut IbuilderAddressSp
     })
 }
 
-/// `ibuilder_memory_fit`: does game `title_id`'s memory fit THIS device (`ibuilder_pipeline::memfit`: the engine's own guest-in-files rule and the guest block against the
-/// address space, with the game's profile table and env.txt the next boot reads)? The text is `key TAB value` lines (`level` fits / tight / nofit / unknown, `ceiling`,
-/// `room`, `pool`, `margin`, `files`, `block`, `largest`, `alias`, `extended`, `source`), then `reason TAB level TAB code TAB a TAB b` per reason, worst first. `unknown`
-/// where there is no memory limit (the simulator, a Mac) or no profile. The usual buf/cap protocol.
+/// Does game `title_id`'s memory fit THIS device (`ibuilder_pipeline::memfit`; the text: `ibuilder.h`)?
 ///
 /// # Safety
 /// `documents_dir`, `bundle_dir` and `title_id` are NUL-terminated or NULL; `buf` is NULL or valid for `cap` bytes.
@@ -1562,35 +1509,77 @@ pub extern "C" fn ibuilder_boot_refused_reload() -> c_int {
     guard(0, || c_int::from(sys::boot::boot_refused_reload()))
 }
 
+/// Runs `mtl_pso_prebuild_tool()` for the just-built game after build completion (`ibuilder.h`).
+///
 /// # Safety
-/// `documents_dir` is NUL-terminated.
+/// `documents_dir` and `bundle_dir` must be NUL-terminated; `config_path` may be NULL or NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_early_init(documents_dir: *const c_char) {
-    guard((), || {
+pub unsafe extern "C" fn ibuilder_prebuild_pipelines(
+    documents_dir: *const c_char,
+    bundle_dir: *const c_char,
+    config_path: *const c_char,
+    gpu_no_bc: c_int,
+) -> c_int {
+    guard(sys::prebuild::PREBUILD_FAILED, || {
         // SAFETY: NUL-terminated by contract.
-        if let Some(d) = unsafe { cstr(documents_dir) } {
-            sys::boot::early_init(Path::new(&d), false);
-        }
+        let (Some(docs_s), Some(bundle_s)) =
+            (unsafe { cstr(documents_dir) }, unsafe { cstr(bundle_dir) })
+        else {
+            set_error("ibuilder_prebuild_pipelines: NULL documents_dir or bundle_dir");
+            return sys::prebuild::PREBUILD_FAILED;
+        };
+        // SAFETY: NUL-terminated or NULL by contract.
+        let cfg_path = unsafe { cstr(config_path) }.map(PathBuf::from);
+        let docs = Docs::new(&docs_s);
+        let chain_log: Arc<dyn Log> = match FileLog::append(&docs.chain_log()) {
+            Ok(l) => Arc::new(l),
+            Err(_) => Arc::new(NullLog),
+        };
+        let mem: Arc<dyn MemSource> = Arc::new(sys::mem::SystemMem::new(&docs_s));
+        let env = Arc::new(ProcessEnv::new());
+        let mut ctx = Ctx::builder(&docs_s)
+            .bundle(&bundle_s)
+            .env(env)
+            .log(chain_log.clone())
+            .chain_log(chain_log)
+            .mem(mem)
+            .boot_enabled(false)
+            .gpu_without_bc(gpu_no_bc != 0)
+            .build();
+        load_config(&mut ctx, cfg_path.as_deref());
+        sys::prebuild::run_prebuild_after_build(&mut ctx)
     })
 }
 
-/// # Safety
-/// The host's call: `key` NUL-terminated, `ctl`/`code` valid for their lengths, `stage` writable for `cap` bytes.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_live_handler(
-    key: *const c_char,
-    ctl: *const c_void,
-    nctl: u32,
-    code: *const c_void,
-    ncode: u32,
-    stage: *mut c_char,
-    cap: c_int,
-) -> c_int {
-    // like every entry point: no panic crosses the boundary, and the message of one is kept for `ibuilder_last_error()` (the handler's own `catch_unwind` would swallow it)
-    guard(-1, || {
-        // SAFETY: the host's contract above, passed on.
-        unsafe { sys::boot::live_handler_unguarded(key, ctl, nctl, code, ncode, stage, cap) }
-    })
+pub extern "C" fn ibuilder_prebuild_pipelines_stop() -> c_int {
+    guard(0, || c_int::from(sys::prebuild::stop_prebuild()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ibuilder_prebuild_pipelines_suspend(suspended: c_int) {
+    guard((), || {
+        sys::prebuild::suspend_prebuild(suspended != 0);
+    });
+}
+
+/// Lock-free progress reader (`done`, `total`) for an active `ibuilder_prebuild_pipelines()` run.
+///
+/// # Safety
+/// `done` and `total` may be NULL or point to writable `i32` slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_prebuild_pipelines_progress(done: *mut i32, total: *mut i32) {
+    guard((), || {
+        let (d, t) = sys::prebuild::prebuild_progress();
+        if !done.is_null() {
+            // SAFETY: non-null writable pointer by contract.
+            unsafe { *done = d };
+        }
+        if !total.is_null() {
+            // SAFETY: non-null writable pointer by contract.
+            unsafe { *total = t };
+        }
+    });
 }
 
 /// Update the running live-shader queue's mode atomically without calling `setenv` while threads are running.
@@ -1610,44 +1599,8 @@ pub extern "C" fn ibuilder_set_live_shaders_mode(mode: c_int) {
 
 // ---- the launch state machine --------------------------------------------------------------------------------------------------------------------------------------------
 
-/// # Safety
-/// `content` is NULL or NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_classify_boot_request(
-    exists: c_int,
-    content: *const c_char,
-) -> c_int {
-    guard(E_PANIC, || {
-        // SAFETY: NUL-terminated by contract.
-        match state::classify_boot_request(exists != 0, unsafe { cstr(content) }.as_deref()) {
-            BootRequestState::None => 0,
-            BootRequestState::Armed => 1,
-            BootRequestState::Attempted => 2,
-        }
-    })
-}
-
-/// # Safety
-/// Strings are NULL or NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_classify_framework(
-    on_disk: c_int,
-    stamp_content: *const c_char,
-    current_build: *const c_char,
-) -> c_int {
-    guard(E_PANIC, || {
-        // SAFETY: NUL-terminated by contract.
-        let (s, b) = unsafe { (cstr(stamp_content), cstr(current_build)) };
-        match state::classify_framework(on_disk != 0, s.as_deref(), b.as_deref().unwrap_or("")) {
-            FrameworkState::None => 0,
-            FrameworkState::Fresh => 1,
-            FrameworkState::Stale => 2,
-        }
-    })
-}
-
-/// `ibuilder_classify_framework` with this app's framework id (`GameAppBuild.FrameworkId`, NULL or "" for none): FRESH when the stamp's `framework_id` is the same, or, for a stamp
-/// from before framework ids, when its `app_build` is (`state::framework_matches`). The older entry point keeps its answer (build ids only).
+/// Classify the framework stamp with this app's framework id (`GameAppBuild.FrameworkId`, NULL or "" for none): FRESH when the stamp's `framework_id` is the same, or, for a stamp
+/// from before framework ids, when its `app_build` is (`state::framework_matches`).
 ///
 /// # Safety
 /// Strings are NULL or NUL-terminated.
@@ -1680,9 +1633,8 @@ pub unsafe extern "C" fn ibuilder_classify_framework_id(
     })
 }
 
-/// « Lancer avec le moteur d'origine »: can the framework stamped `stamp_content` (NULL: no stamp) boot with the engine it holds, `pack_dir` being its game's shader pack
-/// (`Documents/shaders/<profile>/<id>`)? `ok <chain>` (`ok` alone: no chain needed) or `no <reason in French>` (`ibuilder_pipeline::previous_engine`, the boot's own rule).
-/// Returns the length needed (the usual buf/cap protocol).
+/// « Lancer avec le moteur d'origine »: can the framework stamped `stamp_content` (NULL: no stamp) boot with the engine it holds, `pack_dir` being its game's
+/// shader pack? `ok <chain>` (`ok` alone: no chain needed) or `no <reason in French>` (`ibuilder_pipeline::previous_engine`, the boot's own rule).
 ///
 /// # Safety
 /// Strings are NULL or NUL-terminated; `buf` is NULL or valid for `cap` bytes.
@@ -1712,22 +1664,21 @@ pub unsafe extern "C" fn ibuilder_framework_previous_engine(
     })
 }
 
+/// Whether the dyld of iOS 26 can load the framework at `path` (`ibuilder_pipeline::sys::fwload::loads_on_ios_26`): 1 yes, 0 no (assembled before the fix: it can crash inside dlopen),
+/// -1 when it cannot be told (no such file, not a framework).
+///
 /// # Safety
-/// Strings are NULL or NUL-terminated.
+/// `path` is NULL or NUL-terminated.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_classify_previous_run(
-    stage_line: *const c_char,
-    chain_last: *const c_char,
-    guest_last: *const c_char,
-) -> c_int {
-    guard(E_PANIC, || {
+pub unsafe extern "C" fn ibuilder_framework_loads_on_ios26(path: *const c_char) -> c_int {
+    guard(-1, || {
         // SAFETY: NUL-terminated by contract.
-        let (s, c, g) = unsafe { (cstr(stage_line), cstr(chain_last), cstr(guest_last)) };
-        previous_run_code(state::classify_previous_run(
-            s.as_deref(),
-            c.as_deref(),
-            g.as_deref(),
-        ))
+        let p = unsafe { cstr(path) };
+        match p.and_then(|p| ibuilder_pipeline::sys::fwload::loads_on_ios_26(Path::new(&p))) {
+            Some(true) => 1,
+            Some(false) => 0,
+            None => -1,
+        }
     })
 }
 
@@ -1743,7 +1694,7 @@ fn previous_run_code(p: PreviousRun) -> c_int {
     }
 }
 
-/// The same with the guest log's last exit-cause line (`[dm] received <cause>: graceful exit`, `state::last_exit_cause`): a game that called svcExitProcess is
+/// Classify the previous run with the guest log's last exit-cause line (`[dm] received <cause>: graceful exit`, `state::last_exit_cause_of`): a game that called svcExitProcess is
 /// `IBUILDER_PREV_GUEST_EXIT`.
 ///
 /// # Safety
@@ -1774,10 +1725,8 @@ pub unsafe extern "C" fn ibuilder_classify_previous_run_exit(
     })
 }
 
-/// The guest log's last exit-cause line (`[dm] received <cause>: graceful exit`, else `[dm] CRASH sig=`: `state::last_exit_cause_of`), read from the end of the file, written into `buf`
-/// (NUL-terminated): 1 when the log holds one, 0 when it holds none (or cannot be read), `E_BAD_ARG` for a NULL path. This is the value
-/// `ibuilder_classify_previous_run_exit` expects as `exit_cause`: without it a game that called `svcExitProcess` and then let the host write more
-/// lines is classified `IBUILDER_PREV_KILLED_OR_UNKNOWN`, which `ibuilder_host_reconcile` counts as an abnormal start.
+/// The guest log's last exit-cause line (`state::last_exit_cause_of`) into `buf`: 1 when the log holds one, 0 when it holds none (or cannot be read),
+/// `E_BAD_ARG` for a NULL path. `ibuilder_classify_previous_run_exit` expects it as `exit_cause`.
 ///
 /// # Safety
 /// `guest_log` is NUL-terminated; `buf` is NULL or valid for `cap` bytes.
@@ -1803,9 +1752,8 @@ pub unsafe extern "C" fn ibuilder_last_exit_cause(
     })
 }
 
-/// The last line of `gameapp.chain.log` that belongs to the previous run (`state::last_run_line_of`: this launch's own lines and the app's `[app]` lines are skipped),
-/// written into `buf` (NUL-terminated): 1 when the log holds one, 0 when it holds none (or cannot be read), `E_BAD_ARG` for a NULL path. This is the value
-/// `ibuilder_classify_previous_run_exit` expects as `chain_last`.
+/// The last line of `gameapp.chain.log` that belongs to the previous run (`state::last_run_line_of`) into `buf`: 1 when the log holds one, 0 when it holds none
+/// (or cannot be read), `E_BAD_ARG` for a NULL path. `ibuilder_classify_previous_run_exit` expects it as `chain_last`.
 ///
 /// # Safety
 /// `chain_log` is NULL or NUL-terminated; `buf` is NULL or valid for `cap` bytes.
@@ -1863,40 +1811,6 @@ pub unsafe extern "C" fn ibuilder_parse_stage(
 }
 
 /// # Safety
-/// `line` is NULL or NUL-terminated.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_is_boot_stage(line: *const c_char) -> c_int {
-    guard(0, || {
-        // SAFETY: NUL-terminated by contract.
-        is_boot_stage(&unsafe { cstr(line) }.unwrap_or_default()) as c_int
-    })
-}
-
-fn plan_json(plan: &state::LaunchPlan) -> String {
-    use serde_json::json;
-    let action = match &plan.action {
-        LaunchAction::Nothing => json!({"kind": "nothing"}),
-        LaunchAction::BootOnly => json!({"kind": "boot_only"}),
-        LaunchAction::ContinueBuild { game, stage, why } => {
-            json!({"kind": "continue", "game": game, "stage": stage, "why": why})
-        }
-        LaunchAction::Run(RunRequest::ChainOnly) => json!({"kind": "run", "request": "chain-only"}),
-        LaunchAction::Run(RunRequest::BootOnly) => json!({"kind": "run", "request": "boot-only"}),
-        LaunchAction::Run(RunRequest::Extraction {
-            keys,
-            base,
-            update,
-            out,
-            flag,
-            re_resolved,
-        }) => json!({
-            "kind": "run", "request": "extraction", "keys": keys, "base": base, "update": update, "out": out, "flag": flag, "re_resolved": re_resolved
-        }),
-    };
-    json!({"interrupted": plan.interrupted, "action": action, "notes": plan.notes}).to_string()
-}
-
-/// # Safety
 /// Strings are NULL or NUL-terminated.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ibuilder_set_journal_context(
@@ -1914,55 +1828,6 @@ pub unsafe extern "C" fn ibuilder_set_journal_context(
             &d.unwrap_or_default(),
         );
         0
-    })
-}
-
-/// # Safety
-/// Strings are NULL or NUL-terminated; `buf` is NULL or valid for `cap` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_decide_launch(
-    documents_dir: *const c_char,
-    current_build: *const c_char,
-    cannot_run_here: c_int,
-    framework_path: *const c_char,
-    flat_dir: *const c_char,
-    buf: *mut c_char,
-    cap: c_int,
-) -> c_int {
-    guard(E_PANIC, || {
-        // SAFETY: NUL-terminated by contract.
-        let (d, b, f, fl) = unsafe {
-            (
-                cstr(documents_dir),
-                cstr(current_build),
-                cstr(framework_path),
-                cstr(flat_dir),
-            )
-        };
-        let Some(d) = d else { return E_BAD_ARG };
-        let docs = Docs::new(&d);
-        let fw = PathBuf::from(f.unwrap_or_else(|| {
-            docs.join("DmGameProbe.framework/DmGameProbe")
-                .to_string_lossy()
-                .into_owned()
-        }));
-        let flat = PathBuf::from(
-            fl.unwrap_or_else(|| docs.join("extract/flat").to_string_lossy().into_owned()),
-        );
-        let b = b.unwrap_or_default();
-        let plan = state::decide_launch(
-            &docs,
-            &LaunchFacts {
-                current_build: &b,
-                // this entry point predates framework ids: the build id alone decides, as it always did (ibuilder_classify_framework_id has the framework id rule)
-                current_framework_id: "",
-                cannot_run_here: cannot_run_here != 0,
-                framework: &fw,
-                flat: &flat,
-            },
-        );
-        // SAFETY: forwarded.
-        unsafe { fill(buf, cap, &plan_json(&plan)) }
     })
 }
 
@@ -2084,15 +1949,39 @@ pub unsafe extern "C" fn ibuilder_nup_programs(
     })
 }
 
+/// What a build of the `.nup` at `nup_path` writes for the game's own files, in bytes (`ibuilder_nup::game_bytes`): next to nothing when they are read in place, all their data
+/// when they are packed. Reads the table of contents only; no keys. `E_NUP` (`ibuilder_last_error()` says why) or `E_BAD_ARG`.
+///
+/// # Safety
+/// `nup_path` is NULL or NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_nup_game_bytes(nup_path: *const c_char) -> i64 {
+    guard(E_PANIC as i64, || {
+        // SAFETY: NUL-terminated by contract.
+        let Some(path) = (unsafe { cstr(nup_path) }) else {
+            return E_BAD_ARG as i64;
+        };
+        let bytes =
+            ibuilder_nup::Nup::open(Path::new(&path)).and_then(|n| ibuilder_nup::game_bytes(&n));
+        match bytes {
+            Ok(b) => b.min(i64::MAX as u64) as i64,
+            Err(e) => {
+                set_error(e.to_string());
+                E_NUP as i64
+            }
+        }
+    })
+}
+
 /// `ibuilder_nup_icon`: the file is not a readable `.nup` (it cannot be opened, is not one, or its head is damaged or truncated); `ibuilder_last_error()` says why.
 pub const E_NUP: c_int = -3;
 
-/// The icon of the Switch 2 package at `nup_path` and the title it names the game by, read from the HEAD of the file only (the superblock, the table of contents, the application
-/// package's meta block and the NPDMs: some hundred kilobytes of a 25 GB file; no `prod.keys`, a NUP is not encrypted). The icon is the one the build writes to `icon.jpg`.
+/// The icon of the Switch 2 package at `nup_path` (the one the build writes to `icon.jpg`) and the title it names the game by, read from the HEAD of the file
+/// only (some hundred kilobytes; a NUP is not encrypted).
 ///
-/// Returns the icon's length in bytes: `> 0` the icon (copied into `buf` when it fits: the answer is `<= cap`; when it is larger nothing is written and the caller asks again with a
-/// buffer of that size), `0` the package carries no icon, `IBUILDER_E_NUP` the file is not a readable package, `IBUILDER_E_BAD_ARG` (a NULL path, a negative cap, a NULL buf with a cap) or
-/// `IBUILDER_E_PANIC`. `*title_id` (when not NULL) is the program ID the build would name the game by, or 0 when the file does not say; it is set whenever the result is `>= 0`.
+/// Returns the icon's length: `> 0` (copied into `buf` when it is `<= cap`, else nothing is written and the caller asks again), `0` no icon, `IBUILDER_E_NUP`,
+/// `IBUILDER_E_BAD_ARG` or `IBUILDER_E_PANIC`. `*title_id` (when not NULL) is the program ID the build would name the game by, or 0; it is set whenever the
+/// result is `>= 0`.
 ///
 /// # Safety
 /// `nup_path` is NUL-terminated; `buf` is NULL or valid for `cap` bytes; `title_id` is NULL or valid for one `u64`.
@@ -2127,93 +2016,6 @@ pub unsafe extern "C" fn ibuilder_nup_icon(
                     unsafe { std::ptr::copy_nonoverlapping(icon.as_ptr(), buf, icon.len()) };
                 }
                 // an icon is at most ibuilder_nup::META_MAX (32 MiB): it fits a c_int
-                icon.len() as c_int
-            }
-            Err(e) => {
-                set_error(e.to_string());
-                E_NUP
-            }
-        }
-    })
-}
-
-/// The caller's reader of [`ibuilder_nup_icon_read`]: read up to `len` bytes at `offset` into `buf`, return how many (0 at the end), or a negative number on a failure. Called on the calling
-/// thread only, synchronously, inside the call.
-pub type NupReadFn =
-    unsafe extern "C" fn(ctx: *mut c_void, offset: u64, buf: *mut u8, len: c_int) -> i64;
-
-/// A `.nup` read through the caller's callback (an SFTP stream on the NAS: app patch 0084). `ReadAt` wants `Send + Sync`; the callback and its context are used only by the thread that called
-/// `ibuilder_nup_icon_read`, inside that call, and the source is dropped before it returns.
-struct CallbackSource {
-    read: NupReadFn,
-    ctx: *mut c_void,
-    size: u64,
-}
-
-// SAFETY: see the type's comment: the pointer never leaves the calling thread's call.
-unsafe impl Send for CallbackSource {}
-// SAFETY: as above; `read_at` takes `&self` but every call is on the one calling thread.
-unsafe impl Sync for CallbackSource {}
-
-impl ibuilder_nup::ReadAt for CallbackSource {
-    fn len(&self) -> u64 {
-        self.size
-    }
-
-    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        if offset >= self.size || buf.is_empty() {
-            return Ok(0);
-        }
-        let want = buf
-            .len()
-            .min((self.size - offset) as usize)
-            .min(c_int::MAX as usize);
-        // SAFETY: `buf` is valid for `want` bytes; the callback's contract is to write at most `len` bytes.
-        let n = unsafe { (self.read)(self.ctx, offset, buf.as_mut_ptr(), want as c_int) };
-        if n < 0 {
-            return Err(std::io::Error::other(format!(
-                "the reader failed at {offset} ({n})"
-            )));
-        }
-        Ok((n as usize).min(want))
-    }
-}
-
-/// [`ibuilder_nup_icon`] for a package that is not a local file (a `.nup` on the NAS, read over SFTP): the same answer and the same buffer protocol, the bytes asked of `read` at the offsets the
-/// head needs (the superblock, the table of contents, the meta block, the NPDMs). `size` is the package's length.
-///
-/// # Safety
-/// `read` is a valid function for the whole call and `ctx` is what it expects; `buf` is NULL or valid for `cap` bytes; `title_id` is NULL or valid for one `u64`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_nup_icon_read(
-    read: Option<NupReadFn>,
-    ctx: *mut c_void,
-    size: u64,
-    buf: *mut u8,
-    cap: c_int,
-    title_id: *mut u64,
-) -> c_int {
-    guard(E_PANIC, || {
-        let put_title = |t: u64| {
-            if !title_id.is_null() {
-                // SAFETY: `title_id` is NULL or writable by contract.
-                unsafe { *title_id = t };
-            }
-        };
-        put_title(0);
-        let Some(read) = read else { return E_BAD_ARG };
-        if cap < 0 || (buf.is_null() && cap > 0) {
-            return E_BAD_ARG;
-        }
-        let src = CallbackSource { read, ctx, size };
-        match ibuilder_nup::application_icon_from(Box::new(src), Path::new("(remote .nup)")) {
-            Ok(cover) => {
-                put_title(cover.title_id.unwrap_or(0));
-                let Some(icon) = cover.icon else { return 0 };
-                if !buf.is_null() && icon.len() <= cap as usize {
-                    // SAFETY: `icon.len() <= cap` bytes are written into the caller's buffer.
-                    unsafe { std::ptr::copy_nonoverlapping(icon.as_ptr(), buf, icon.len()) };
-                }
                 icon.len() as c_int
             }
             Err(e) => {
@@ -2304,24 +2106,6 @@ pub unsafe extern "C" fn ibuilder_flags_save(game_dir: *const c_char, flags: u32
     })
 }
 
-/// The toggles the Build screen lists: one `0x00000080\tHYPER_EXP_MTL_BINDLESS_TIER2` line per
-/// flag, then `0x00000000\tHYPER_EXP_DEFAULT`.  Returns the length needed (like every text call).
-///
-/// # Safety
-/// `buf` is NULL or valid for `cap` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ibuilder_flags_catalogue(buf: *mut c_char, cap: c_int) -> c_int {
-    guard(0, || {
-        let mut text = String::new();
-        for (bit, name, _) in hc_flags::CATALOGUE {
-            text.push_str(&format!("0x{bit:08x}\t{name}\n"));
-        }
-        text.push_str(&format!("0x{:08x}\tHYPER_EXP_DEFAULT\n", hc_flags::DEFAULT));
-        // SAFETY: forwarded contract.
-        unsafe { fill(buf, cap, &text) }
-    })
-}
-
 /// `classic_v1` or `bindless_v1`: the shader cache sub-directory this flag word selects.
 ///
 /// # Safety
@@ -2385,6 +2169,41 @@ pub unsafe extern "C" fn ibuilder_flags_statuses(buf: *mut c_char, cap: c_int) -
         }
         // SAFETY: forwarded contract.
         unsafe { fill(buf, cap, &text) }
+    })
+}
+
+/// `ibuilder_refresh_game_name` (include/ibuilder.h): `ibuilder_pipeline::profile::refresh_game_name` for a game that was built earlier.
+///
+/// # Safety
+/// `game_dir`, `nacp_path` and a non-null `preferred_langs` are NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ibuilder_refresh_game_name(
+    game_dir: *const c_char,
+    nacp_path: *const c_char,
+    preferred_langs: *const c_char,
+    own: c_int,
+) -> c_int {
+    guard(E_PANIC, || {
+        // SAFETY: NUL-terminated by contract.
+        let (Some(dir), Some(nacp)) = (unsafe { cstr(game_dir) }, unsafe { cstr(nacp_path) })
+        else {
+            return E_BAD_ARG;
+        };
+        // SAFETY: NULL or NUL-terminated by contract.
+        let langs = unsafe { cstr(preferred_langs) }.unwrap_or_default();
+        match ibuilder_pipeline::profile::refresh_game_name(
+            Path::new(&dir),
+            Path::new(&nacp),
+            &langs,
+            own != 0,
+        ) {
+            Ok(Some(_)) => 1,
+            Ok(None) => 0,
+            Err(e) => {
+                set_error(format!("{dir}/name.txt: {e}"));
+                E_IO
+            }
+        }
     })
 }
 
@@ -2672,8 +2491,8 @@ mod tests {
         let (ctl, code) = ([0u8; 8], [0u8; 8]);
         let mut stage = [0 as c_char; 16];
         // SAFETY: a NUL-terminated key and buffers that outlive the call.
-        let rc = unsafe {
-            ibuilder_live_handler(
+        let rc = guard(-1, || unsafe {
+            sys::boot::live_handler_unguarded(
                 key.as_ptr(),
                 ctl.as_ptr() as *const c_void,
                 8,
@@ -2682,7 +2501,7 @@ mod tests {
                 stage.as_mut_ptr(),
                 16,
             )
-        };
+        });
         sys::boot::set_live(None);
         assert_eq!(rc, -1);
         let mut buf = [0 as c_char; 256];
@@ -2706,7 +2525,7 @@ mod tests {
         ibuilder_set_live_shaders_mode(0);
         // SAFETY: valid NUL-terminated key and buffers.
         let rc_off = unsafe {
-            ibuilder_live_handler(
+            sys::boot::live_handler(
                 key.as_ptr(),
                 ctl.as_ptr() as *const c_void,
                 8,
@@ -2720,7 +2539,7 @@ mod tests {
         ibuilder_set_live_shaders_mode(1);
         // SAFETY: valid NUL-terminated key and buffers.
         let rc_skip = unsafe {
-            ibuilder_live_handler(
+            sys::boot::live_handler(
                 key.as_ptr(),
                 ctl.as_ptr() as *const c_void,
                 8,
@@ -2734,6 +2553,37 @@ mod tests {
             rc_skip, 0,
             "mode 1 (skip) must queue the shader immediately"
         );
+        // the same shader, its converted library refused by Metal: the host has « text » in the stage buffer (engine-patches-next/host/0017), whole and ended, or it is an ordinary question
+        for (asked, room, queued) in [
+            (&b"text\0"[..], 16, true),
+            (&b"texture\0"[..], 16, false),
+            (&b"text\0"[..], 4, false),
+        ] {
+            let q = ibuilder_pipeline::live::LiveQueue::new(Arc::new(
+                ibuilder_pipeline::env::MapEnv::with(&[("DM_LIVE_SHADERS", "skip")]),
+            ));
+            sys::boot::set_live(Some(q.clone()));
+            let mut st = [0 as c_char; 16];
+            for (to, from) in st.iter_mut().zip(asked) {
+                *to = *from as c_char;
+            }
+            // SAFETY: valid NUL-terminated key and buffers.
+            let rc = unsafe {
+                sys::boot::live_handler(
+                    key.as_ptr(),
+                    ctl.as_ptr() as *const c_void,
+                    8,
+                    code.as_ptr() as *const c_void,
+                    8,
+                    st.as_mut_ptr(),
+                    room,
+                )
+            };
+            assert_eq!(rc, 0);
+            let name = q.next(1000).unwrap().remove(0).0;
+            assert_eq!(ibuilder_pipeline::live::text_ask(&name).is_some(), queued);
+        }
+        sys::boot::set_live(Some(q.clone()));
         ibuilder_set_live_shaders_mode(-1);
         assert_eq!(q.effective_mode(), ibuilder_pipeline::live::LIVE_MODE_SKIP);
         sys::boot::set_live(None);
@@ -2749,7 +2599,6 @@ mod tests {
         let bad = IbuilderBuildOptions {
             struct_size: 4,
             romfs_source: 0,
-            build_gentle: 0,
             build_gentle_live: 0,
             adaptive_thermal: 0,
             fast_boot: 0,
@@ -2766,7 +2615,6 @@ mod tests {
         let good = IbuilderBuildOptions {
             struct_size: std::mem::size_of::<IbuilderBuildOptions>() as u32,
             romfs_source: 1,
-            build_gentle: 1,
             build_gentle_live: 1,
             adaptive_thermal: 1,
             fast_boot: 2,
@@ -2935,25 +2783,23 @@ mod tests {
     }
 
     #[test]
-    fn classifiers_and_the_launch_decision_round_trip_through_c_types() {
+    fn classifiers_and_run_markers_round_trip_through_c_types() {
         let d = TempDir::new("ffi-launch");
-        let (docs, build) = (
-            CString::new(d.path().to_string_lossy().as_bytes()).unwrap(),
-            CString::new("B1").unwrap(),
-        );
+        let docs = CString::new(d.path().to_string_lossy().as_bytes()).unwrap();
         // SAFETY: valid NUL-terminated strings and buffers.
         unsafe {
-            let attempted = CString::new("attempted pid 5").unwrap();
-            assert_eq!(ibuilder_classify_boot_request(1, attempted.as_ptr()), 2);
-            assert_eq!(ibuilder_classify_boot_request(0, std::ptr::null()), 0);
-            assert_eq!(ibuilder_classify_boot_request(1, std::ptr::null()), 2);
             let stage = CString::new("stage 5/5: booting the guest (x)").unwrap();
             let limit =
                 CString::new("[gameapp] boot time limit 30 s reached: sending SIGTERM to self")
                     .unwrap();
             let clean = CString::new("[dm] graceful exit done").unwrap();
             assert_eq!(
-                ibuilder_classify_previous_run(stage.as_ptr(), limit.as_ptr(), clean.as_ptr()),
+                ibuilder_classify_previous_run_exit(
+                    stage.as_ptr(),
+                    limit.as_ptr(),
+                    clean.as_ptr(),
+                    std::ptr::null(),
+                ),
                 0
             );
             let mut st: IbuilderStage = std::mem::zeroed();
@@ -2962,33 +2808,6 @@ mod tests {
                     .unwrap();
             assert_eq!(ibuilder_parse_stage(line.as_ptr(), &mut st), 1);
             assert!((st.step, st.of) == (3, 5) && (st.fraction - 0.68).abs() < 1e-9);
-            assert_eq!(ibuilder_is_boot_stage(stage.as_ptr()), 1);
-            // a request file, an armed boot-only request with a fresh framework: the launch boots it
-            std::fs::create_dir_all(d.join("extract/flat")).unwrap();
-            std::fs::create_dir_all(d.join("DmGameProbe.framework")).unwrap();
-            std::fs::write(d.join("DmGameProbe.framework/DmGameProbe"), "x").unwrap();
-            std::fs::write(d.join("gameapp.framework"), "app_build=B1\ngame=G\n").unwrap();
-            std::fs::write(
-                d.join("gameapp.boot-only"),
-                "boot the framework that is already built and signed\n",
-            )
-            .unwrap();
-            let mut buf = vec![0 as c_char; 2048];
-            let need = ibuilder_decide_launch(
-                docs.as_ptr(),
-                build.as_ptr(),
-                0,
-                std::ptr::null(),
-                std::ptr::null(),
-                buf.as_mut_ptr(),
-                2048,
-            );
-            let json: serde_json::Value =
-                serde_json::from_str(&CStr::from_ptr(buf.as_ptr()).to_string_lossy()).unwrap();
-            assert!(
-                need > 0 && json["action"]["kind"] == "boot_only" && json["interrupted"] == false,
-                "{json}"
-            );
             assert_eq!(
                 ibuilder_begin_run(docs.as_ptr(), CString::new("G.nsp").unwrap().as_ptr(), 0),
                 0
@@ -3055,5 +2874,34 @@ mod tests {
                 "{name} is closed without a reason for the UI"
             );
         }
+    }
+
+    #[test]
+    fn a_game_built_earlier_gets_its_title_in_the_apps_language() {
+        let d = ibuilder_pipeline::testutil::TempDir::new("ffi-refresh-name");
+        let mut nacp = vec![0u8; 0x4000];
+        for (i, t) in [(0usize, "Sample Adventure"), (3, "Aventure")] {
+            nacp[i * 0x300..i * 0x300 + t.len()].copy_from_slice(t.as_bytes());
+        }
+        std::fs::write(d.join("control.nacp"), &nacp).unwrap();
+        std::fs::write(d.join("name.txt"), "Sample Adventure").unwrap();
+        let c = |p: std::path::PathBuf| CString::new(p.to_string_lossy().as_bytes()).unwrap();
+        let (dir, file, fr) = (
+            c(d.path().to_path_buf()),
+            c(d.join("control.nacp")),
+            CString::new("fr-FR,en").unwrap(),
+        );
+        let call = |a: *const c_char, b: *const c_char| unsafe {
+            ibuilder_refresh_game_name(a, b, fr.as_ptr(), 0)
+        };
+        assert_eq!(call(std::ptr::null(), file.as_ptr()), E_BAD_ARG);
+        assert_eq!(call(dir.as_ptr(), std::ptr::null()), E_BAD_ARG);
+        assert_eq!(call(dir.as_ptr(), c(d.join("missing")).as_ptr()), 0);
+        assert_eq!(call(dir.as_ptr(), file.as_ptr()), 1);
+        assert_eq!(
+            std::fs::read_to_string(d.join("name.txt")).unwrap(),
+            "Aventure"
+        );
+        assert_eq!(call(dir.as_ptr(), file.as_ptr()), 0);
     }
 }

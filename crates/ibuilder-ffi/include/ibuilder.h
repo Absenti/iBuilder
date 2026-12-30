@@ -11,7 +11,7 @@
  *     the translation threads, the sign one from the chain thread).  They must not call back into ibuilder_run_chain / ibuilder_destroy on the same handle.
  *   * Buffers returned to the caller are filled into caller-owned memory (buf, cap): the functions return the length the full text needs, so a result longer than cap is detected by
  *     `needed >= cap` (the text is truncated and NUL-terminated).
- *   * Thread safety: ibuilder_cancel() and ibuilder_request_stop() may be called from any thread at any time; everything else on a handle is for one thread at a time.  One chain run per process is the
+ *   * Thread safety: ibuilder_request_stop() may be called from any thread at any time; everything else on a handle is for one thread at a time.  One chain run per process is the
  *     iOS reality (the process is the unit that frees memory); a second ibuilder_run_chain on a handle that is running returns IBUILDER_E_BUSY.
  */
 #ifndef IBUILDER_H
@@ -39,7 +39,7 @@ extern "C" {
                                          * missing or unreadable certificate, ...; with sign_adhoc set, 10, 12 and 13 sign ad hoc instead: see ibuilder_options).  Nothing was stamped or booted.  It wins over IBUILDER_RC_NO_SHADER_LIBRARY when stage 3 failed too
                                          * (the status names both).  It was IBUILDER_RC_OK, as in Python. */
 #define IBUILDER_RC_RESTART        75   /* the chain ended on purpose before stage 3: close the app, the next launch continues (Documents/gameapp.continue) */
-#define IBUILDER_RC_CANCELLED      130  /* ibuilder_cancel(), or ibuilder_request_stop(IBUILDER_STOP_CANCEL): stopped at the next safe point; the caller removes the partial build */
+#define IBUILDER_RC_CANCELLED      130  /* ibuilder_request_stop(IBUILDER_STOP_CANCEL): stopped at the next safe point; the caller removes the partial build */
 #define IBUILDER_RC_PAUSED         131  /* ibuilder_request_stop(IBUILDER_STOP_PAUSE): stopped at the next safe point with everything kept (the shader cache, the rewrite cache, the split's jobs): run the chain again to continue */
 #define IBUILDER_E_BAD_ARG         (-1)
 #define IBUILDER_E_BUSY            (-2)
@@ -145,9 +145,6 @@ int ibuilder_last_error(char *buf, int cap);
  * logger and the panic hook (once per process). */
 ibuilder_t *ibuilder_create(const ibuilder_options *opts, int *err);
 void ibuilder_destroy(ibuilder_t *h);
-/* Ask the running chain to stop at the next safe point (between modules, between stages, and after each shader of stage 3).  Thread-safe.  The run then returns IBUILDER_RC_CANCELLED.
- * Equal to ibuilder_request_stop(IBUILDER_STOP_CANCEL) (the run's handle is cleared when the run starts: a cancel that came before a run is forgotten). */
-void ibuilder_cancel(ibuilder_t *h);
 
 /* ---- pause and cancel of a running chain ---------------------------------------------------------------------------------------------------------
  * A request is one byte of the PROCESS (no handle): the UI thread raises it while the chain runs on a thread of its own.  Every long loop of the chain reads it at its safe points -- between stages,
@@ -189,8 +186,7 @@ void ibuilder_set_gentle_build(int on);
 typedef struct ibuilder_build_options {
     uint32_t struct_size;               /* sizeof(ibuilder_build_options) */
     uint8_t romfs_source;               /* 0/1: IBUILDER_ROMFS_SOURCE */
-    uint8_t build_gentle;               /* 0/1: IBUILDER_BUILD_GENTLE */
-    uint8_t build_gentle_live;          /* 0/1: IBUILDER_BUILD_GENTLE_LIVE */
+    uint8_t build_gentle_live;          /* 0/1: IBUILDER_BUILD_GENTLE_LIVE: the run follows ibuilder_set_gentle_build */
     uint8_t adaptive_thermal;           /* 0/1: IBUILDER_ADAPTIVE_THERMAL */
     uint8_t fast_boot;                  /* IBUILDER_FAST_BOOT_* */
     uint8_t shader_carve;               /* IBUILDER_SHADER_CARVE_* */
@@ -212,12 +208,6 @@ int ibuilder_run_chain(ibuilder_t *h, const char *config_path);
 int ibuilder_chain_status(ibuilder_t *h, char *buf, int cap);
 
 /* ---- memory: the kernel's numbers (gameapp_memline, gameapp_available, gameapp_free, py_mem) ----------------------------------------------------------- */
-typedef struct ibuilder_mem {
-    uint64_t resident, peak, footprint;
-    uint64_t available;                 /* os_proc_available_memory(): the ceiling iOS still grants; 0 where there is none (a Mac, the simulator) */
-    uint64_t free_bytes;                /* free space on the volume of Documents (or HOME when documents is NULL) */
-} ibuilder_mem;
-int ibuilder_mem_info(const char *documents_dir, ibuilder_mem *out);                         /* 0 ok */
 int ibuilder_mem_line(const char *documents_dir, char *buf, int cap);                        /* "Used N MB, Available N MB | free X GiB" */
 int64_t ibuilder_available_bytes(void);                                                      /* -1 where there is no ceiling */
 int64_t ibuilder_free_bytes(const char *path);                                               /* -1 when unreadable */
@@ -261,13 +251,27 @@ int ibuilder_host_spent(void);
  * game): dyld would run that one; or because a game already ran in this process and its host is spent (quit, or its entry point returned): only closing and reopening the
  * app lets the game boot. 0 otherwise. */
 int ibuilder_boot_refused_reload(void);
-/* A Mach-O initializer calls this first thing in a launch (iOS: before the managed runtime), to take the guest's address-space block early (DECISIONS traps 22-27).  Only on iOS. */
-void ibuilder_early_init(const char *documents_dir);
-/* The host's callback for a shader its library lacks (nvn_live_set): int handler(key, ctl, nctl, code, ncode, stage, cap).  Exported for callers that register it themselves.
- * key is NUL-terminated; ctl / code are valid for nctl / ncode bytes; stage is writable for cap bytes and receives a NUL-TERMINATED stage name (cut to cap-1 characters) for a result of 1 or 2.
- * Returns -1 refused / off / failed, 0 not translated yet (ask again), 1 translated by this ask, 2 translated by an earlier one.  Like every entry point it never lets a panic out: a failure of the
- * library itself answers -1 and leaves its message in ibuilder_last_error() (on the calling thread). */
-int ibuilder_live_handler(const char *key, const void *ctl, uint32_t nctl, const void *code, uint32_t ncode, char *stage, int cap);
+/* Post-build pipeline prebuild using the engine's mtl_pso_prebuild_tool() (one per app open).
+ * Runs synchronously off the main thread AFTER the build is finished and stamped; marks the host
+ * spent on completion (ibuilder_host_spent() == 1) and restores every committed env var.
+ * Return codes: 0 done, 1 stopped cleanly after host load, 2 skipped (host already used in this session),
+ * 3 skipped (depth_mode unknown in game.tsv), 4 skipped (no prewarm lists or pairs),
+ * 5 skipped (framework missing / export-only / needs JIT), 6 stopped before host load (reopen not needed), -1 failed. */
+#define IBUILDER_PREBUILD_DONE                0
+#define IBUILDER_PREBUILD_STOPPED             1
+#define IBUILDER_PREBUILD_SKIPPED_SPENT       2
+#define IBUILDER_PREBUILD_SKIPPED_DEPTH       3
+#define IBUILDER_PREBUILD_SKIPPED_NO_INPUTS   4
+#define IBUILDER_PREBUILD_SKIPPED_UNLOADABLE  5
+#define IBUILDER_PREBUILD_STOPPED_BEFORE_LOAD 6
+#define IBUILDER_PREBUILD_FAILED             -1
+int ibuilder_prebuild_pipelines(const char *documents_dir, const char *bundle_dir, const char *config_path, int gpu_no_bc);
+/* Signal an active or starting ibuilder_prebuild_pipelines() run to stop cleanly via mtl_warm_stop(). Returns 1 if signalled/active, 0 otherwise. */
+int ibuilder_prebuild_pipelines_stop(void);
+/* Forward app background (1) / foreground (0) state to dm_gfx_suspend() during ibuilder_prebuild_pipelines() (latched if called before the host loads). */
+void ibuilder_prebuild_pipelines_suspend(int suspended);
+/* Lock-free progress reader (pairs + prewarm lists) during ibuilder_prebuild_pipelines(). Writes (0, 0) until total is known or on older hosts lacking mtl_pso_prebuild_progress. */
+void ibuilder_prebuild_pipelines_progress(int32_t *done, int32_t *total);
 /* Thread-safe live override for DM_LIVE_SHADERS while a game runs (avoids setenv in a multi-threaded process): 0 = off, 1 = skip, 2 = pause, < 0 = follow env. */
 #define IBUILDER_LIVE_SHADERS_OFF   0
 #define IBUILDER_LIVE_SHADERS_SKIP  1
@@ -275,28 +279,25 @@ int ibuilder_live_handler(const char *key, const void *ctl, uint32_t nctl, const
 void ibuilder_set_live_shaders_mode(int mode);
 
 /* ---- the launch state machine (what GameAppMain.cs / GameAppUi.cs decided) ---------------------------------------------------------------------- */
-#define IBUILDER_BOOT_REQUEST_NONE      0
-#define IBUILDER_BOOT_REQUEST_ARMED     1
-#define IBUILDER_BOOT_REQUEST_ATTEMPTED 2
-int ibuilder_classify_boot_request(int exists, const char *content);                         /* content NULL = unreadable (reads as attempted) */
 #define IBUILDER_FRAMEWORK_NONE  0
 #define IBUILDER_FRAMEWORK_FRESH 1
 #define IBUILDER_FRAMEWORK_STALE 2
-int ibuilder_classify_framework(int on_disk, const char *stamp_content, const char *current_build);
-/* The same with this app's framework id (GameAppBuild.FrameworkId; NULL or "" for none): FRESH when the stamp's framework_id= equals it, or, for a stamp written before framework ids
- * (no framework_id= line), when its app_build= equals current_build. ibuilder_classify_framework (above) compares the build ids only, as it always did. */
+/* Classify the framework stamp with this app's framework id (GameAppBuild.FrameworkId; NULL or "" for none): FRESH when the stamp's framework_id= equals it, or, for a stamp written before framework ids
+ * (no framework_id= line), when its app_build= equals current_build. */
 int ibuilder_classify_framework_id(int on_disk, const char *stamp_content, const char *current_build, const char *current_framework_id);
 /* « Lancer avec le moteur d'origine »: a STALE framework (built by another engine) that can boot with the engine it holds: "ok <chain>" ("ok": no chain needed) or "no <reason>"
  * (French). pack_dir: the game's shader pack, Documents/shaders/<profile>/<id>. Returns the length needed (buf/cap protocol). The boot (boot_only) applies the same rule. */
 int ibuilder_framework_previous_engine(const char *stamp_content, const char *pack_dir, char *buf, int cap);
+/* The framework's executable (Documents/DmGameProbe.framework/DmGameProbe) under iOS 26, whose dyld reads __objc_imageinfo before it maps the segments: 1 it loads, 0 it was assembled before
+ * the fix and can crash inside dlopen (the app re-assembles it first), -1 not told (no such file, not a framework). */
+int ibuilder_framework_loads_on_ios26(const char *path);
 #define IBUILDER_PREV_DESIGNED_END 0
 #define IBUILDER_PREV_PLAYER_END   1
 #define IBUILDER_PREV_DESIGNED_END_NO_CLEAN_EXIT 2
 #define IBUILDER_PREV_FAULT_IN_GUEST 3
 #define IBUILDER_PREV_KILLED_OR_UNKNOWN 4
 #define IBUILDER_PREV_GUEST_EXIT 5   /* the game ended itself: the guest called svcExitProcess (not the player's Quit, the time limit or a fault) */
-int ibuilder_classify_previous_run(const char *stage_line, const char *chain_last, const char *guest_last);   /* any may be NULL */
-/* The same with the guest log's exit cause (ibuilder_last_exit_cause; NULL: none): a game that called svcExitProcess is IBUILDER_PREV_GUEST_EXIT, one whose
+/* Classify the previous run with the guest log's exit cause (ibuilder_last_exit_cause; NULL: none): a game that called svcExitProcess is IBUILDER_PREV_GUEST_EXIT, one whose
  * cause is the engine's "[dm] CRASH sig=" line is IBUILDER_PREV_FAULT_IN_GUEST. */
 int ibuilder_classify_previous_run_exit(const char *stage_line, const char *chain_last, const char *guest_last, const char *exit_cause);
 /* The last boot's "[dm] received <cause>: graceful exit" line of the guest log, else its last "[dm] CRASH sig=" line, read from the end of the file, into buf (NUL-terminated):
@@ -314,18 +315,12 @@ typedef struct ibuilder_stage {
     char text[256];
 } ibuilder_stage;
 int ibuilder_parse_stage(const char *line, ibuilder_stage *out);                             /* GameAppUi.ParseStage; returns out->valid */
-int ibuilder_is_boot_stage(const char *line);
 
 /* The app's version and the device's model (« 1.0 (12) », « iPhone17,1 »), given once at launch: one "app" line in
- * Documents/gameapp.decisions.tsv, and the launch lines carry them, so a shared journal says where it comes from.  Returns 0. */
+ * Documents/gameapp.decisions.tsv, so a shared journal says where it comes from.  Returns 0. */
 int ibuilder_set_journal_context(const char *documents_dir, const char *app_version, const char *device_model);
-/* Decide what a launch does (ReportInterruptedRunIfAny + the auto-run branches of ViewDidLoad) from the files in Documents.  Performs their file effects (marker removed, killed note,
- * one-shot args renamed to .done, withdrawn boot requests) and returns JSON:
- *   {"interrupted":bool, "action":{"kind":"nothing"|"run"|"continue"|"boot_only", ...}, "notes":["line for the screen's log", ...]}
- * "run" carries "request":"chain-only"|"boot-only"|"extraction" and, for an extraction, keys/base/update/out/flag; "continue" carries game, stage, why. */
-int ibuilder_decide_launch(const char *documents_dir, const char *current_build, int cannot_run_here, const char *framework_path, const char *flat_dir, char *buf, int cap);
 /* The interrupted-run marker of BeginRun / Finish. */
-int ibuilder_begin_run(const char *documents_dir, const char *game, int boot_only);          /* writes gameapp.running, consumes gameapp.args; 0 ok, IBUILDER_E_IO the boot-only request
+int ibuilder_begin_run(const char *documents_dir, const char *game, int boot_only);          /* writes gameapp.running; 0 ok, IBUILDER_E_IO the boot-only request
                                                                                              * could not be written (ibuilder_last_error()), IBUILDER_E_BAD_ARG a NULL documents_dir */
 void ibuilder_finish_run(const char *documents_dir);                                         /* removes gameapp.running */
 
@@ -355,15 +350,18 @@ int ibuilder_nup_icon(const char *nup_path, uint8_t *buf, int cap, uint64_t *tit
  * Same buf/cap protocol as ibuilder_content_meta; returns length needed, or IBUILDER_E_NUP / IBUILDER_E_BAD_ARG. */
 int ibuilder_nup_programs(const char *nup_path, char *buf, int cap);
 
+/* What a build of this .nup writes for the game's own files, in bytes: next to nothing when they are read in place, all their data when they are packed (the file is outside
+ * Documents, or stores large files as zstd frames).  Reads the table of contents only, off the main thread (a big one takes a few hundred milliseconds); no keys.
+ * IBUILDER_E_NUP (ibuilder_last_error() says why) or IBUILDER_E_BAD_ARG. */
+int64_t ibuilder_nup_game_bytes(const char *nup_path);
+
 /* ---- HyperExperimentalFlags: the per-game acceleration switches (contracts/hyper_abi.h) ----
  * One flag word per game, in Documents/games/<title id>/hyperflags.tsv.  The Rust core owns the
- * file format: the app lists the toggles with ibuilder_flags_catalogue, reads with _load and writes
+ * file format: the app lists the toggles with _statuses, reads with _load and writes
  * with _save, so an unknown bit written by a newer build survives a round trip.
  *   _load: 0 ok (no file = the guaranteed core, 0), IBUILDER_E_BAD_ARG (NULL), IBUILDER_E_IO (the
  *          file exists but is damaged or unreadable; ibuilder_last_error() says why).
  *   _save: 0 ok, IBUILDER_E_BAD_ARG, IBUILDER_E_IO.
- *   _catalogue: "0x00000080<TAB>HYPER_EXP_MTL_BINDLESS_TIER2" per toggle, then HYPER_EXP_DEFAULT;
- *          returns the length needed (the usual buf/cap protocol).
  *   _cache_dir: "classic_v1" or "bindless_v1" for a flag word: the shader cache sub-directory.
  *   _engine_env: the engine switches a flag word turns on, one "DM_NAME=value" line per switch,
  *          empty when the flag has no proven engine switch yet (docs/ENGINE-ACCEL.md). The app
@@ -373,16 +371,9 @@ int ibuilder_nup_programs(const char *nup_path, char *buf, int cap);
  *          flag is a dated decision (docs/ENGINE-ACCEL.md §0) and sets no switch, ever. */
 int ibuilder_flags_load(const char *game_dir, uint32_t *out_flags);
 int ibuilder_flags_save(const char *game_dir, uint32_t flags);
-int ibuilder_flags_catalogue(char *buf, int cap);
 int ibuilder_flags_cache_dir(uint32_t flags, char *buf, int cap);
 int ibuilder_flags_engine_env(uint32_t flags, char *buf, int cap);
 int ibuilder_flags_statuses(char *buf, int cap);
-
-/* ibuilder_nup_icon for a package that is not a local file (a .nup on the NAS, read over SFTP: app patch 0084): the same answer, the same buffer protocol; the bytes are asked of `read`
- * (offset, buffer, length -> how many bytes were read, 0 at the end, < 0 a failure) at the offsets the head needs, on the calling thread, inside this call.  `size` is the package's length.
- * IBUILDER_E_BAD_ARG also for a NULL read. */
-typedef int64_t (*ibuilder_nup_read_fn)(void *ctx, uint64_t offset, uint8_t *buf, int len);
-int ibuilder_nup_icon_read(ibuilder_nup_read_fn read, void *ctx, uint64_t size, uint8_t *buf, int cap, uint64_t *title_id);
 
 /* ---- DirectArchive for .nsp / .xci: the RomFS mounted, not extracted (contracts/hyper_abi.h, seam 1) ----
  * A DMROMFS2 image (index only, the data region a hole) beside a DMSRC002 sidecar that names the
@@ -400,6 +391,12 @@ int ibuilder_nup_icon_read(ibuilder_nup_read_fn read, void *ctx, uint64_t size, 
 int ibuilder_direct_set_keys(const char *prod_keys_path);
 int ibuilder_direct_write(const char *container, const char *update_container, const char *image, char *buf, int cap);
 const void *ibuilder_hyper_fs_ops(void);
+/* The game files (.nsp, .xci, .nup, the update's) the image described by `src` (<image>.src) reads while the game runs: one path a line, relative to Documents.  Returns the length needed
+ * (buf/cap protocol), IBUILDER_E_BAD_ARG, or IBUILDER_E_IO (no descriptor there: a full image needs no file). */
+int ibuilder_image_containers(const char *documents_dir, const char *src, char *buf, int cap);
+/* Whether the .nup in the place the descriptor `src` (<image>.src) names is the one its image was written for; no keys, off the main thread.  0: it is.  IBUILDER_E_NUP: it is
+ * another one, or none is there (ibuilder_last_error()).  IBUILDER_E_BAD_ARG: NULL. */
+int ibuilder_nup_fits(const char *documents_dir, const char *src);
 /* ---- DLC (add-on content) of a .nsp / .xci / .nsz game, docs/DLC.md ----
  *   ibuilder_dlc_inspect: the add-on contents a container holds (the keys of ibuilder_direct_set_keys), for the game sheet's DLC list.  One line per add-on content,
  *          "title_id TAB application TAB version TAB romfs_bytes TAB status LF": 16-hex DLC title id, 16-hex application it belongs to (its meta's: compare with the game's),
@@ -407,6 +404,10 @@ const void *ibuilder_hyper_fs_ops(void);
  *          (0 and an empty buf: no add-on content), IBUILDER_E_BAD_ARG, or IBUILDER_E_IO with the reason in buf and ibuilder_last_error().  The build takes the DLC through the config key `nsp_dlc` (`|`-separated paths) and writes
  *          Documents/games/<title id>/aoc/<index>.img. */
 int ibuilder_dlc_inspect(const char *container, char *buf, int cap);
+/*   ibuilder_nca_bytes: the bytes of the NCAs of a .nsp / .xci / .nsz / .xcz, decompressed, and in *solid_bytes those of its solid .ncz entries (one zstd stream, not block
+ *          compressed), which a build cannot read in place.  Tables and .ncz headers only: no keys, nothing decompressed.  IBUILDER_E_IO (ibuilder_last_error() says why) or
+ *          IBUILDER_E_BAD_ARG. */
+int64_t ibuilder_nca_bytes(const char *container, int64_t *solid_bytes);
 /*   ibuilder_content_meta: what a .nsp / .xci / .nsz / .xcz says it is, from its content metas (CNMT), for the library's import list when the file name carries no [0100…] id.
  *          One line per meta, "title_id TAB kind TAB version TAB application TAB source LF": the meta's own 16-hex title id, "application" / "patch" / "addon" (or the type byte,
  *          "0x83"...), the raw version in decimal (an update's release is version >> 16), the 16-hex application it belongs to, "meta" (its extended header named it) or
@@ -495,15 +496,13 @@ int ibuilder_export_built_game(const char *documents_dir, char *buf, int cap);
  * wiped when it ends and is in no error text.  auth_kind is "password" (secret = the password) or "key" (secret = the private key as text, passphrase = its passphrase or NULL).  Blocking: run them
  * on a worker thread.
  *
- * ibuilder_sftp_hostkey   Fills buf with "SHA256:<base64> TAB <algorithm>"; returns the length the whole text needs.
- * ibuilder_sftp_list      Fills buf with "root TAB <folder as the server names it> LF", an optional "note TAB <text> LF", then one "file TAB <path under the folder> TAB <size> TAB <full remote path> LF" per
- *                         regular file of the folder and of its direct subfolders (200 at most, NAS system folders and hidden files left out).  folder NULL or "" is the login folder.  Returns the length needed.
- * ibuilder_sftp_list_cancellable  The same with a cancel flag, heard from the connection on (IBUILDER_E_SFTP_CANCELLED).
- * ibuilder_sftp_download  Copies remote into part (a .part file, continued where it stops when it is already there; the caller renames it).  cancel is NULL or points to an int the caller
- *                         sets to 1 from another thread to stop it, while it connects too (IBUILDER_E_SFTP_CANCELLED, the part stays).  0 on success.
+ * ibuilder_sftp_hostkey           Fills buf with "SHA256:<base64> TAB <algorithm>"; returns the length the whole text needs.
+ * ibuilder_sftp_list_cancellable  Fills buf with "root TAB <folder as the server names it> LF", an optional "note TAB <text> LF", then one "file TAB <path under the folder> TAB <size> TAB <full remote path> LF" per
+ *                                 regular file of the folder and of its direct subfolders (200 at most, NAS system folders and hidden files left out).  folder NULL or "" is the login folder.  `cancel` is NULL or points to an int (IBUILDER_E_SFTP_CANCELLED).  Returns the length needed.
+ * ibuilder_sftp_download          Copies remote into part (a .part file, continued where it stops when it is already there; the caller renames it).  cancel is NULL or points to an int the caller
+ *                                 sets to 1 from another thread to stop it, while it connects too (IBUILDER_E_SFTP_CANCELLED, the part stays).  0 on success.
  * All three: IBUILDER_E_BAD_ARG (a NULL argument, a port outside 1..65535, an auth_kind that is neither), IBUILDER_E_SFTP_HOSTKEY, IBUILDER_E_SFTP_AUTH, IBUILDER_E_IO (anything else, ibuilder_last_error() says what). */
 int ibuilder_sftp_hostkey(const char *host, int port, char *buf, int cap);
-int ibuilder_sftp_list(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, char *buf, int cap);
 int ibuilder_sftp_list_cancellable(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, int *cancel, char *buf, int cap);
 int ibuilder_sftp_list_dirs(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *folder, char *buf, int cap);
 int ibuilder_sftp_download(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *remote, const char *part, int *cancel);
@@ -511,11 +510,11 @@ int ibuilder_sftp_download(const char *host, int port, const char *user, const c
  * NAS; write: this device's disk; first/min/max: the server's replies, bytes).  Returns the length needed. */
 int ibuilder_sftp_download_stats(char *buf, int cap);
 
-/* ibuilder_sftp_upload    Sends the local file to the remote path (the folders above it are created): the bytes go to "<remote>.part", renamed once whole (an old file is replaced only then); a part left
+/* ibuilder_sftp_upload    Sends the local file to the remote path (the folders above it are created): the bytes go to "<remote>.<install>.part" (install: an id of this device, two may send the same file at once), renamed once whole (an old file is replaced only then); a part left
  *                         by a cut connection or a cancel is continued after its last 64 KB were compared with the local file (a part that does not match starts again).  cancel as for the download;
  *                         progress is NULL or points to two int64 kept up to date (bytes done, bytes total).  prod.keys, title.keys, certificates (.p12 .pfx .pem .key) and .mobileprovision are
  *                         refused by name (IBUILDER_E_IO), whatever the destination.  0 on success, IBUILDER_E_SFTP_PERMISSION, IBUILDER_E_SFTP_NOSPACE, IBUILDER_E_SFTP_CANCELLED, or the codes above. */
-int ibuilder_sftp_upload(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *local, const char *remote, int *cancel, int64_t *progress);
+int ibuilder_sftp_upload(const char *host, int port, const char *user, const char *auth_kind, const char *secret, const char *passphrase, const char *pinned, const char *local, const char *remote, const char *install, int *cancel, int64_t *progress);
 
 /* ---- Covers before the download (crates/ibuilder-ffi remote_cover.rs): the icon of a game that is only on a source, read from the head of its file.  .nup: no key (the package's meta block);
  * .nsp .xci (.nsz .xcz with a plain control NCA): the control NCA only (a few hundred KB), decrypted with prod.keys (keys_path; NULL: not read).  Per game at most `budget` bytes are read (0 or less:
@@ -549,17 +548,20 @@ int ibuilder_file_title_id(const char *path, const char *keys_path, uint64_t *ti
  * ibuilder_mods_delete  The mod's files and its rows of mods.tsv.  0, or IBUILDER_E_IO.
  * ibuilder_mods_import  A .zip file or a folder (Atmosphere, Ryujinx/yuzu and loose layouts; only what belongs to this game is kept).  0 and "mod TAB name" / "kept TAB n" / "note TAB text"
  *                       lines in report, or IBUILDER_E_IO and the reason in report.  Blocking: run it on a worker thread.
- * ibuilder_mods_rebuild_needed  1 when the enabled mods' code patches differ from what the last build applied (mods.applied), else 0; IBUILDER_E_BAD_ARG for a bad argument. */
+ * ibuilder_mods_rebuild_needed  1 when the enabled mods' code patches differ from what the last build applied (mods.applied), else 0; IBUILDER_E_BAD_ARG for a bad argument.
+ * ibuilder_mods_file_conflicts  One row per line: "winner TAB loser TAB count TAB sample" for enabled mods replacing the same romfs/ or aoc/ file (first enabled mod wins). */
 int ibuilder_mods_list(const char *docs, const char *title_id, char *buf, int cap);
 int ibuilder_mods_set(const char *docs, const char *title_id, const char *kind, const char *mod, const char *name, int on);
 int ibuilder_mods_delete(const char *docs, const char *title_id, const char *mod);
 int ibuilder_mods_import(const char *docs, const char *title_id, const char *path, char *report, int cap);
 int ibuilder_mods_rebuild_needed(const char *docs, const char *title_id);
+int ibuilder_mods_file_conflicts(const char *docs, const char *title_id, char *buf, int cap);
 
 /* ---- a game file made usable once, at import ---------------------------------------------------------------------------------------------------------
  * ibuilder_import_normalize  path is one of:
  *   a .zip / .7z / .rar (or the first volume of x.part1.rar, x.7z.001, x.zip.001): its game members (.nsp .xci .nsz .xcz .ncz .nup and split parts) are
- *     extracted, flat, into the archive's folder (the system libarchive, opened with dlopen; an encrypted member is refused);
+ *     extracted, flat, into the archive's folder (the system libarchive, opened with dlopen; an encrypted member is refused); its other files go,
+ *     with their folders, to "../Autres fichiers/<archive name>/" seen from that folder (junk such as __MACOSX, ._*, .DS_Store, .nfo left out);
  *   a .nsz with solid zstd entries: rewritten as "<stem> [blocs].nsz" in 1 MiB NCZBLOCK blocks (DirectArchive cannot mount a solid one);
  *   a .xcz: rewritten as "<stem>.nsz" (a PFS0 of its secure partition);
  *   a bare .ncz: wrapped as "<stem>.nsz" (re-cut in 1 MiB blocks if solid);
@@ -567,7 +569,8 @@ int ibuilder_mods_rebuild_needed(const char *docs, const char *title_id);
  *   the first part of a split dump (x.xc0, x.ns0, x.xci.00, x.nsp.001, or a folder x.nsp / x.xci of 00, 01...): joined into "<stem>.<ext>".
  * Each output is written as <name>.part and renamed when whole; the source is never touched (the caller removes it once the output is accepted).
  * Returns the number of files made (0: nothing to do, the file is usable as it is); buf gets one line per file made, "+ <path>", then one per source it
- * replaces, "- <path>" (every volume, every part, or the split folder).  IBUILDER_E_CANCELLED through cancel
+ * replaces, "- <path>" (every volume, every part, or the split folder).  An archive may add "* <folder>" (where its other files went) and
+ * "! <reason>" (some of them could not be written: the caller keeps the sources, which hold the only copy).  IBUILDER_E_CANCELLED through cancel
  * (NULL, or an int the caller sets non-zero from another thread; nothing partial is left); IBUILDER_E_IO with the reason in buf and
  * ibuilder_last_error().  progress (may be NULL) gets the fraction done, 0..1, from the calling thread.  Long: call it off the main thread. */
 typedef void (*ibuilder_import_progress_fn)(void *user, double fraction);
@@ -611,6 +614,8 @@ int ibuilder_host_resolve(const char *docs, const ibuilder_host_app *app, const 
 int ibuilder_host_surface(const char *dylib_path, char *buf, int cap);
 /* base_framework_id (HyperBuild.plist) with the active host folded in; reads the active pointer only.  Returns the length the text needs. */
 int ibuilder_host_framework_id(const char *docs, const char *base_framework_id, char *buf, int cap);
+/* 1 when the framework stamped framework_id by the app base_framework_id holds an engine the automatic rollback set aside, else 0. */
+int ibuilder_host_is_rolled_back(const char *docs, const char *base_framework_id, const char *framework_id);
 /* What a .ibhost is, WITHOUT writing anything: authentic (signed by the key it carries), compatible with this app, not already kept.  buf gets the JSON: publisher (full fingerprint), publisher_short,
  * publisher_groups (8 groups of 8 hex, for the question), publisher_key (hex), trusted, trusted_name, others_trusted (how many OTHER publishers are trusted: a stronger warning when > 0), lookalike
  * (name of a trusted publisher whose fingerprint looks like this one), sha, title, version, created, label, engine_base, engine_series, chain, platform, size.  0 or IBUILDER_E_HOST (bad signature, the
@@ -661,6 +666,9 @@ void ibuilder_prepare_set_heat_pause(int on);     /* « Pause quand l'iPhone cha
  * played and seen, each library with its _bx / _bf side libraries; n = library file name, p = file to read (the pack's library image or a loose file), o = offset of the source in it (null: the whole file), s = its size; lines = the
  * lines the head covers, missing = names the lists give that the pack does not hold, nothing = why there is nothing (null otherwise).  The app compiles them itself, with the run's compile function.  Returns the length the JSON needs. */
 int ibuilder_prepare_boot_head(const char *docs, const char *shaders_root, const char *title_id, const char *chain, char *buf, int cap);
+/* An item with a "z" is stored compressed: read z bytes at o (not s, its own size), and ibuilder_prepare_source gives the source they hold in out (cap >= s) and its length; bytes that are not
+ * compressed come back as they are.  IBUILDER_E_BAD_ARG (NULL, cap too small), IBUILDER_E_IO (damaged). */
+int64_t ibuilder_prepare_source(const uint8_t *stored, size_t len, uint8_t *out, size_t cap);
 int ibuilder_prepare_stamp(const char *os_version, const char *framework_id, uint32_t options_rev, char *buf, int cap);
 int ibuilder_prepare_clear(void);                 /* forget a run that ended (state: idle); IBUILDER_E_BUSY while it runs */
 int ibuilder_prepare_reset(const char *docs, const char *title_id);        /* forget a game's rows: 1 when there was a file, else 0 */
@@ -682,6 +690,22 @@ int ibuilder_profiles_assess(const char *docs, const char *trusted, const char *
 int ibuilder_profiles_install(const char *docs, const char *trusted, const char *pack_path, char *buf, int cap);
 int ibuilder_profiles_installed(const char *docs, char *buf, int cap);
 
+/* ---- format readers (.ibreaders, crates/hc-ota `readers`, docs/OTA-READERS.md): what finds a game's shaders in a container this app does not know, Réglages > Avancé > Lecteurs de formats ----
+ * A pack carries its publisher's key, signed with it, as an engine pack does; who is trusted is the engine's list (`trusted`: the Keychain JSON of ibuilder_host_trust_*, NULL = nobody).  A pack is
+ * kept whole in Documents/format-readers, one a publisher, the version it replaced beside it.  A build uses the packs of the publishers named by the config's `format_readers` (full fingerprints, a
+ * space between them) and verifies them again; without that row no reader but the app's own is ever loaded.
+ *   _assess     what the pack is, nothing written.  Returns the length the JSON needs: {"title","version","created","readers":[{"name","revision","title"}],"publisher","publisher_short",
+ *               "publisher_groups","publisher_key","trusted":bool,"trusted_name","others_trusted":n,"lookalike","replaces"?:version}.  An unknown publisher is not a refusal: trusted is false.
+ *   _install    verifies again and installs at once (a version that is not newer, or a reader another publisher's pack has, is refused).  Returns as _assess, without "replaces".
+ *   _installed  {"packs":[as _assess, "previous":version or null],"refused":[{"file","kind","why"}]}: a damaged file is named and never used.
+ *   _remove     the pack of a publisher (its full fingerprint) and its previous version go; previous != 0: the previous version is put back instead (they change places).
+ * They return IBUILDER_E_PACK_UNTRUSTED (_install: the publisher is not in the list) or IBUILDER_E_PACK with, in buf, the kind of refusal on
+ * the first line (signature, cut, version, other, big, older, name, io, bad: the app says it in the player's language), then the reason in French, which is also ibuilder_last_error(): nothing was written. */
+int ibuilder_readers_assess(const char *docs, const char *trusted, const char *pack_path, char *buf, int cap);
+int ibuilder_readers_install(const char *docs, const char *trusted, const char *pack_path, char *buf, int cap);
+int ibuilder_readers_installed(const char *docs, const char *trusted, char *buf, int cap);
+int ibuilder_readers_remove(const char *docs, const char *publisher, int previous, char *buf, int cap);
+
 /* ---- JKSV saves (the Switch's save manager): a zip of the save's files at its root, or a plain folder of them ----
  *   _export  writes <zip_path> (via <zip_path>.part, renamed) from the files of save_dir.  0 and "files=N bytes=M" in buf, or IBUILDER_E_IO with the reason (an empty save is refused).
  *   _import  reads a JKSV zip or folder (`source`) into the NEW folder dest_dir (absent or empty; removed again on failure).  An entry that leaves the folder (absolute, "..") refuses the whole import;
@@ -691,7 +715,6 @@ int ibuilder_jksv_import(const char *source, const char *dest_dir, char *buf, in
 
 /* ---- DirectArchive v2 / AOT NRO / Hot-Reassemble / Mods BuildIDs ------------------------------------------------------------------------------- */
 uint64_t ibuilder_direct_trim_cache(int target_blocks);
-int ibuilder_direct_stats(uint64_t *out_reads, uint64_t *out_hits, uint64_t *out_misses, uint64_t *out_readahead);
 int ibuilder_direct_set_nro_dirs(const char *documents_dir, const char *bundle_dir);
 int ibuilder_reassemble_host(ibuilder_t *h, const char *config_path);
 int ibuilder_mods_build_ids(const char *docs, const char *title_id, char *buf, int cap);
@@ -713,6 +736,9 @@ int ibuilder_shader_pack_export(const char *documents_dir, const char *title_id,
 int ibuilder_shader_pack_share(const char *documents_dir, const char *title_id, const char *cache_profile, const char *out_tar_path, int *cancel, int64_t *progress, char *err, int err_cap);
 /* The room a <TID>.shaders.tar takes once unpacked, from its headers (fast); <0 when it is not a whole pack. */
 int64_t ibuilder_shader_pack_unpacked_size(const char *tar_path);
+/* 1 when installing tar_path over the game's pack folder pack_dir would be refused: another version of the app made it and the library in place is the one shader_chain (this app's) reads.
+ * 0 when it can be installed, IBUILDER_E_BAD_ARG for a NULL. */
+int ibuilder_shader_pack_refused(const char *tar_path, const char *pack_dir, const char *shader_chain);
 
 /* The player of an export « sans les shaders » (IBUILDER_EXPORT_NO_SHADERS) has no library and cannot make one (no ExeFS/main): it is given the <TID>.shaders.tar the main app made.
  *   _state:   what the game's library is under Documents/shaders/<cache_profile>/<TID>: "ready" (a library of shader_chain and its map), "tar" (a <TID>.shaders.tar waits in Documents) or
@@ -731,6 +757,11 @@ int ibuilder_shader_pack_sync_key(const char *documents_dir, const char *title_i
 /* Inspect an unpacked console dump or Switch 2 KaiDump folder (`base/`, `updates/<ver>/`, `dlc/`, flat `exefs/`+`romfs/`, or `game_switch1/`+`game_switch2/`).
  * Writes `key=value\n` lines (`title_id`, `updates`, `dlc_count`, `kaidump`) into `buf` (usual buf/cap protocol: returns length needed >= 0) or `IBUILDER_E_IO` / `IBUILDER_E_BAD_ARG` if not a dump. */
 int ibuilder_dump_inspect(const char *dump_dir, char *buf, int cap);
+/* Writes in game_dir (Documents/games/<TID>) the game's title for the app's language, read from `nacp_path` (a control.nacp, plain or compressed titles), when name.txt is one the app wrote:
+ * a name somebody chose stays (name.auto tells them apart). own: 1 when that control.nacp is surely this game's (the one in its slot); 0 when it may be another's: a name that is none of its
+ * titles then stays too. preferred_langs: BCP-47 codes between commas, the preferred one first (NULL or empty: American English). Returns 1 when name.txt changed, 0 when it stays,
+ * IBUILDER_E_BAD_ARG, IBUILDER_E_IO. */
+int ibuilder_refresh_game_name(const char *game_dir, const char *nacp_path, const char *preferred_langs, int own);
 
 #ifdef __cplusplus
 }

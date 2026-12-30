@@ -5,124 +5,34 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::net::SocketAddr;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
-use ibuilder_sftp::{Auth, Connection, Error, Login, upload};
-use russh::keys::{Algorithm, HashAlg, PrivateKey};
-use russh::server::{self, Auth as SAuth, Msg, Server as _, Session};
-use russh::{Channel, ChannelId};
+mod common;
+use common::{USER, attrs, real, start};
+use ibuilder_sftp::{Auth, Connection, Error, Login, part_name, upload};
 use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, Status, StatusCode, Version,
 };
 
-const USER: &str = "nas";
 const PASSWORD: &str = "upload test password";
-
-#[derive(Clone)]
-struct Srv {
-    root: PathBuf,
-    /// bytes this server accepts in total from now on (a full disk after that); `u64::MAX` = no limit
-    room: Arc<Mutex<u64>>,
-}
-
-impl server::Server for Srv {
-    type Handler = Sess;
-    fn new_client(&mut self, _: Option<SocketAddr>) -> Sess {
-        Sess {
-            srv: self.clone(),
-            channels: HashMap::new(),
-        }
-    }
-}
-
-struct Sess {
-    srv: Srv,
-    channels: HashMap<ChannelId, Channel<Msg>>,
-}
-
-impl server::Handler for Sess {
-    type Error = russh::Error;
-    async fn auth_password(&mut self, user: &str, password: &str) -> Result<SAuth, Self::Error> {
-        if user == USER && password == PASSWORD {
-            Ok(SAuth::Accept)
-        } else {
-            Ok(SAuth::Reject {
-                proceed_with_methods: None,
-                partial_success: false,
-            })
-        }
-    }
-    async fn channel_open_session(
-        &mut self,
-        channel: Channel<Msg>,
-        reply: russh::server::ChannelOpenHandle,
-        _s: &mut Session,
-    ) -> Result<(), Self::Error> {
-        self.channels.insert(channel.id(), channel);
-        reply.accept().await;
-        Ok(())
-    }
-    async fn subsystem_request(
-        &mut self,
-        id: ChannelId,
-        name: &str,
-        session: &mut Session,
-    ) -> Result<(), Self::Error> {
-        if name == "sftp" {
-            let channel = self.channels.remove(&id).expect("channel");
-            session.channel_success(id)?;
-            let sftp = Files {
-                root: self.srv.root.clone(),
-                room: self.srv.room.clone(),
-                open: HashMap::new(),
-                next: 0,
-            };
-            tokio::spawn(async move { russh_sftp::server::run(channel.into_stream(), sftp).await });
-        } else {
-            session.channel_failure(id)?;
-        }
-        Ok(())
-    }
-}
+const INSTALL: &str = "test-install";
 
 struct Files {
     root: PathBuf,
+    /// bytes this server accepts in total from now on (a full disk after that); `u64::MAX` = no limit
     room: Arc<Mutex<u64>>,
     open: HashMap<String, (fs::File, bool)>,
     next: u32,
 }
 
 impl Files {
-    fn real(&self, p: &str) -> PathBuf {
-        let rel = p.trim_start_matches('/');
-        if rel.is_empty() || rel == "." {
-            self.root.clone()
-        } else {
-            self.root.join(rel)
-        }
-    }
     /// everything under `ro/` is a read-only share
     fn read_only(p: &str) -> bool {
         let p = p.trim_start_matches('/');
         p.starts_with("ro/") || p == "ro"
-    }
-    fn attrs(path: &Path) -> Option<FileAttributes> {
-        let md = fs::metadata(path).ok()?;
-        let mut a = FileAttributes {
-            size: Some(md.len()),
-            ..Default::default()
-        };
-        if md.is_dir() {
-            a.set_dir(true)
-        } else {
-            a.set_regular(true)
-        }
-        Some(a)
     }
 }
 
@@ -159,7 +69,7 @@ impl russh_sftp::server::Handler for Files {
         })
     }
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        Self::attrs(&self.real(&path))
+        attrs(&real(&self.root, &path))
             .map(|attrs| Attrs { id, attrs })
             .ok_or(StatusCode::NoSuchFile)
     }
@@ -175,7 +85,7 @@ impl russh_sftp::server::Handler for Files {
         if Self::read_only(&path) {
             return Err(StatusCode::PermissionDenied);
         }
-        fs::create_dir(self.real(&path)).map_err(|_| StatusCode::Failure)?;
+        fs::create_dir(real(&self.root, &path)).map_err(|_| StatusCode::Failure)?;
         Ok(status(id, StatusCode::Ok, ""))
     }
     async fn open(
@@ -201,7 +111,7 @@ impl russh_sftp::server::Handler for Files {
             o.truncate(true);
         }
         let file = o
-            .open(self.real(&filename))
+            .open(real(&self.root, &filename))
             .map_err(|_| StatusCode::NoSuchFile)?;
         self.next += 1;
         let key = format!("f{}", self.next);
@@ -278,11 +188,12 @@ impl russh_sftp::server::Handler for Files {
         Ok(status(id, StatusCode::Ok, ""))
     }
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, Self::Error> {
-        if self.real(&new).exists() {
+        if real(&self.root, &new).exists() {
             // SFTP v3: a rename onto an existing file fails
             return Err(StatusCode::Failure);
         }
-        fs::rename(self.real(&old), self.real(&new)).map_err(|_| StatusCode::Failure)?;
+        fs::rename(real(&self.root, &old), real(&self.root, &new))
+            .map_err(|_| StatusCode::Failure)?;
         Ok(status(id, StatusCode::Ok, ""))
     }
     async fn setstat(
@@ -294,47 +205,16 @@ impl russh_sftp::server::Handler for Files {
         if let Some(size) = attrs.size {
             let f = fs::OpenOptions::new()
                 .write(true)
-                .open(self.real(&path))
+                .open(real(&self.root, &path))
                 .map_err(|_| StatusCode::NoSuchFile)?;
             f.set_len(size).map_err(|_| StatusCode::Failure)?;
         }
         Ok(status(id, StatusCode::Ok, ""))
     }
     async fn remove(&mut self, id: u32, name: String) -> Result<Status, Self::Error> {
-        fs::remove_file(self.real(&name)).map_err(|_| StatusCode::NoSuchFile)?;
+        fs::remove_file(real(&self.root, &name)).map_err(|_| StatusCode::NoSuchFile)?;
         Ok(status(id, StatusCode::Ok, ""))
     }
-}
-
-fn start(root: &Path) -> (u16, String, Arc<Mutex<u64>>) {
-    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-    let fp = key.public_key().fingerprint(HashAlg::Sha256).to_string();
-    let room = Arc::new(Mutex::new(u64::MAX));
-    let srv = Srv {
-        root: root.to_path_buf(),
-        room: room.clone(),
-    };
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            tx.send(listener.local_addr().unwrap().port()).unwrap();
-            let config = server::Config {
-                keys: vec![key],
-                auth_rejection_time: Duration::from_millis(5),
-                auth_rejection_time_initial: Some(Duration::from_millis(0)),
-                ..Default::default()
-            };
-            let mut srv = srv;
-            let _ = srv.run_on_socket(Arc::new(config), &listener).await;
-        });
-    });
-    (rx.recv().unwrap(), fp, room)
 }
 
 fn noise(n: usize, seed: u32) -> Vec<u8> {
@@ -351,7 +231,16 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     fs::create_dir_all(&scratch).unwrap();
     fs::create_dir_all(root.join("share/ro")).unwrap();
     let share = root.join("share");
-    let (port, fp, room) = start(&share);
+    let room = Arc::new(Mutex::new(u64::MAX));
+    let (port, fp, _) = {
+        let (root, room) = (share.clone(), room.clone());
+        start(PASSWORD, move || Files {
+            root: root.clone(),
+            room: room.clone(),
+            open: HashMap::new(),
+            next: 0,
+        })
+    };
     let auth = Auth::password(PASSWORD);
     let login = Login {
         host: "127.0.0.1",
@@ -367,11 +256,14 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     fs::write(&local, &big).unwrap();
     let dest = "/games/Exports/Export.ipa";
     let dest_real = share.join("games/Exports/Export.ipa");
-    let part_real = share.join("games/Exports/Export.ipa.part");
+    let part_real = share.join(part_name("games/Exports/Export.ipa", INSTALL));
 
     // 1. a new file into folders that do not exist: the part is renamed, nothing else is left, progress ends at the total
     let mut last = (0, 0);
-    let n = upload(&login, &local, dest, &never, &mut |d, t| last = (d, t)).expect("upload");
+    let n = upload(&login, &local, dest, INSTALL, &never, &mut |d, t| {
+        last = (d, t)
+    })
+    .expect("upload");
     assert_eq!(n, big.len() as u64);
     assert_eq!(last, (big.len() as u64, big.len() as u64));
     assert_eq!(fs::read(&dest_real).unwrap(), big);
@@ -381,7 +273,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     let _ = fs::remove_file(&dest_real);
     fs::write(&part_real, &big[..1_234_567]).unwrap();
     let mut first = None;
-    upload(&login, &local, dest, &never, &mut |d, _| {
+    upload(&login, &local, dest, INSTALL, &never, &mut |d, _| {
         first.get_or_insert(d);
     })
     .expect("resume");
@@ -398,7 +290,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     wrong[899_999] ^= 0xFF;
     fs::write(&part_real, &wrong).unwrap();
     let mut first = None;
-    upload(&login, &local, dest, &never, &mut |d, _| {
+    upload(&login, &local, dest, INSTALL, &never, &mut |d, _| {
         first.get_or_insert(d);
     })
     .expect("restart");
@@ -408,14 +300,21 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     // 4. a cancel asked before the first byte: the old file is untouched; the next call replaces it, only once the new one is whole
     let old = noise(10_000, 9);
     fs::write(&dest_real, &old).unwrap();
-    let r = upload(&login, &local, dest, &AtomicBool::new(true), &mut |_, _| {});
+    let r = upload(
+        &login,
+        &local,
+        dest,
+        INSTALL,
+        &AtomicBool::new(true),
+        &mut |_, _| {},
+    );
     assert_eq!(r, Err(Error::Cancelled));
     assert_eq!(fs::read(&dest_real).unwrap(), old);
     // a cancel in the middle (set by the progress callback once something was sent) leaves a part that is a part, and the old file
     let _ = fs::remove_file(&part_real);
     let stop = AtomicBool::new(false);
     let sent_once = AtomicBool::new(false);
-    let r = upload(&login, &local, dest, &stop, &mut |d, t| {
+    let r = upload(&login, &local, dest, INSTALL, &stop, &mut |d, t| {
         if d > 0 && d < t {
             sent_once.store(true, Ordering::Relaxed);
             stop.store(true, Ordering::Relaxed);
@@ -431,7 +330,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
             "the old file stays until the new one is whole"
         );
     }
-    upload(&login, &local, dest, &never, &mut |_, _| {}).expect("replace");
+    upload(&login, &local, dest, INSTALL, &never, &mut |_, _| {}).expect("replace");
     assert_eq!(
         fs::read(&dest_real).unwrap(),
         big,
@@ -450,6 +349,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         &login,
         &huge_local,
         "/games/Exports/Full.ipa",
+        INSTALL,
         &never,
         &mut |_, _| {},
     )
@@ -467,7 +367,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         "{e}"
     );
     assert_eq!(fs::read(&full_real).unwrap(), old);
-    let part_len = fs::metadata(share.join("games/Exports/Full.ipa.part"))
+    let part_len = fs::metadata(share.join(part_name("games/Exports/Full.ipa", INSTALL)))
         .map(|m| m.len())
         .unwrap_or(0);
     assert_eq!(
@@ -486,6 +386,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         &login,
         &med_local,
         "/games/Exports/Med.ipa",
+        INSTALL,
         &never,
         &mut |_, _| {},
     )
@@ -498,7 +399,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         ),
         other => panic!("expected NoSpace on shutdown failure, got {other:?}"),
     }
-    let med_part = share.join("games/Exports/Med.ipa.part");
+    let med_part = share.join(part_name("games/Exports/Med.ipa", INSTALL));
     assert_eq!(
         fs::metadata(&med_part).map(|m| m.len()).unwrap_or(0),
         0,
@@ -511,6 +412,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         &login,
         &huge_local,
         "/games/Exports/Full.ipa",
+        INSTALL,
         &never,
         &mut |d, _| {
             first.get_or_insert(d);
@@ -525,19 +427,28 @@ fn upload_resume_cancel_full_disk_and_read_only() {
     assert!(fs::read(&full_real).unwrap() == huge);
 
     // 6. a read-only share: a permission refusal, named, with no part left
-    let e = upload(&login, &local, "/ro/Export.ipa", &never, &mut |_, _| {}).unwrap_err();
+    let e = upload(
+        &login,
+        &local,
+        "/ro/Export.ipa",
+        INSTALL,
+        &never,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
     assert!(matches!(e, Error::Permission(_)), "{e:?}");
     assert!(e.to_string().contains("lecture seule"), "{e}");
     let e = upload(
         &login,
         &local,
         "/ro/deeper/Export.ipa",
+        INSTALL,
         &never,
         &mut |_, _| {},
     )
     .unwrap_err();
     assert!(matches!(e, Error::Permission(_)), "{e:?}");
-    assert!(!share.join("ro/Export.ipa.part").exists());
+    assert!(!share.join(part_name("ro/Export.ipa", INSTALL)).exists());
 
     // 7a. the keys of the console and a signing certificate are never sent, whatever the destination
     for secret in ["prod.keys", "Title.Keys", "cert.p12", "dev.mobileprovision"] {
@@ -547,6 +458,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
             &login,
             &f,
             &format!("/games/Exports/{secret}"),
+            INSTALL,
             &never,
             &mut |_, _| {},
         )
@@ -556,7 +468,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
             !share.join("games/Exports").join(secret).exists()
                 && !share
                     .join("games/Exports")
-                    .join(format!("{secret}.part"))
+                    .join(part_name(secret, INSTALL))
                     .exists()
         );
     }
@@ -567,6 +479,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
             &login,
             &scratch.join("nope"),
             "/x/nope",
+            INSTALL,
             &never,
             &mut |_, _| {}
         ),
@@ -581,7 +494,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         pinned: &fp,
     };
     assert_eq!(
-        upload(&l2, &local, "/x/y", &never, &mut |_, _| {}),
+        upload(&l2, &local, "/x/y", INSTALL, &never, &mut |_, _| {}),
         Err(Error::AuthFailed)
     );
     let l3 = Login {
@@ -592,7 +505,7 @@ fn upload_resume_cancel_full_disk_and_read_only() {
         pinned: "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
     };
     assert!(matches!(
-        upload(&l3, &local, "/x/y", &never, &mut |_, _| {}),
+        upload(&l3, &local, "/x/y", INSTALL, &never, &mut |_, _| {}),
         Err(Error::HostKeyChanged { .. })
     ));
 

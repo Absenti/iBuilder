@@ -1,0 +1,45 @@
+# 1025-host-hid-joy-single-out-second-half
+#
+# Local fix (G2-01-1): dm/host/hle_hid.c h_hid_JoySingleOut and dm/host/tests/t_hid.c t_split_half_npad.
+#
+# When SetNpadJoyAssignmentModeSingle(uint32_t *out, const uint32_t *id, NpadJoyDeviceType) is called on the second half (r.half == 1) of an already-split
+# Joy-Con pair (e.g. No2, or No1 after SwapNpadAssignment(0, 1)), split_npad(r.pad) returned *id itself, reporting the same npad as the other half and returning 1.
+# Guarding p = !r.half ? r.pad : -1 returns 0 and leaves *out = *id when called on a second half, keeping existing behavior on the primary half.
+#
+# Tests BEFORE -> AFTER: t_hid 952 checks, 2 failed -> 952 checks, 0 failed.
+
+diff --git a/dm/host/hle_hid.c b/dm/host/hle_hid.c
+index 6aa4db5..b527979 100644
+--- a/dm/host/hle_hid.c
++++ b/dm/host/hle_hid.c
+@@ -2547,7 +2547,7 @@ HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceType
+ HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleEPjRKjNS0_17NpadJoyDeviceTypeE", "Joy-Con single assignment (returning the other half's npad)", int, h_hid_JoySingleOut, uint32_t *out, const uint32_t *id, int t) {
+     joy_assign(*id, 1, t == 1 ? 2 : 1);
+     npad_ref r = *id < DM_PLAYERS ? npad_resolve(*id) : (npad_ref){-1, KIND_NONE, 0};
+-    int p = r.pad, q = p >= 0 && joy_active(p) && joy_split(p) ? split_npad(p) : -1;
++    int p = !r.half ? r.pad : -1, q = p >= 0 && joy_active(p) && joy_split(p) ? split_npad(p) : -1;
+     if (out) *out = q >= 0 ? (uint32_t)q : *id;
+     return q >= 0; }
+ // Merging two single Joy-Cons: when they are the two halves of a pair the game split (single assignment on the pad's npad, the other half on split_npad), the pair is one dual
+diff --git a/dm/host/tests/t_hid.c b/dm/host/tests/t_hid.c
+index 52140d6..2d22df7 100644
+--- a/dm/host/tests/t_hid.c
++++ b/dm/host/tests/t_hid.c
+@@ -2385,6 +2385,8 @@ static void t_split_half_npad(void) {
+     // Two people share a pair, then a third controller joins
+     fe_pair_split();
+     CHECK(h_hid_JoySingleOut(&other, &(uint32_t){0}, 0) && other == 1 && seen_at(1, 2, 0, 0), "a split pair: the left Joy-Con on No1, the right one on No2, and the game is told No2");
++    other = 9;
++    CHECK(!h_hid_JoySingleOut(&other, &no2, 0) && other == no2 && seen_at(1, 2, 0, 0), "calling JoySingleOut on the second half reports no other half");
+     for (uint32_t i = 0; i < 4; i++) h_hid_BindStyleEv(&i, ev[i], 0);
+     uint32_t style = h_hid_GetStyle(&no2); g_signals = 0; g_signalled = NULL;
+     turn_mutex = &g_style_lock; lock_turn = mid_join;
+@@ -2443,6 +2445,8 @@ static void t_split_half_npad(void) {
+     ids((uint32_t[]){0, 1, 2, 3, NPAD_HANDHELD}, 5); CHECK(seen_at(1, 2, 0, 0), "and it stays there");
+     // The game swaps the halves (SwapNpadAssignment), then a controller joins and one leaves
+     h_hid_Swap(&(uint32_t){0}, &(uint32_t){1}); fe_join(1); CHECK(seen_at(2, 1, 3, 0), "swapped halves, a controller joins: both stay");
++    other = 9;
++    CHECK(!h_hid_JoySingleOut(&other, &(uint32_t){0}, 0) && other == 0 && seen_at(2, 1, 3, 0), "after swapping halves, calling JoySingleOut on the second half on No1 reports no other half");
+     fe_leave(1); CHECK(seen_at(2, 1, 0, 0), "and when it leaves");
+     h_hid_Swap(&(uint32_t){0}, &(uint32_t){3}); CHECK(seen_at(2, 4, 0, 0), "the half swapped onto an empty npad: it goes there");
+     // The person on the right Joy-Con holds SL + SR: it is a controller of its own (the front end takes it out of the pair, then gives it a slot), still No2

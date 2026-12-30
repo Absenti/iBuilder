@@ -149,6 +149,8 @@ pub struct RomfsFacts {
     /// `(size, path)` of the largest file (`(0, '')` without files; ties by path).
     pub biggest: (u64, String),
     pub root: BTreeSet<String>,
+    /// a `Data/layout.toc` with the Frostbite toc magic, as `ibuilder_shadersplit::frostbite::plan` knows the engine
+    pub frostbite: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -256,6 +258,22 @@ struct MainFacts {
     gl_src: usize,
 }
 
+/// A RomFS file that says the game is Frostbite: its `Data/layout.toc`, by its magic.
+fn frostbite_layout(path: &str, head: &[u8]) -> bool {
+    let p = path.trim_start_matches('/');
+    (p == "Data/layout.toc" || p.ends_with("/Data/layout.toc"))
+        && head.starts_with(&ibuilder_shadersplit::frostbite::TOC_MAGIC)
+}
+
+/// Whether the RomFS holds a Frostbite game (the listing alone).
+pub fn frostbite(romfs: &Path) -> Result<bool> {
+    let mut found = false;
+    romfs_for_each(romfs, &mut |path, _, head| {
+        found |= frostbite_layout(path, head);
+    })?;
+    Ok(found)
+}
+
 fn scan_module(path: &Path, name: &str) -> Result<Scanned> {
     let module = nso::load_file(path)?;
     let img = &module.image;
@@ -283,7 +301,12 @@ fn scan_module(path: &Path, name: &str) -> Result<Scanned> {
         .into_iter()
         .map(|c| String::from_utf8_lossy(&c).into_owned())
         .collect();
-    let ounce = name == "sdk" && search::contains(img, b"spec: Ounce");
+    // built for the Switch 2 (loader.c dm_sdk_ounce): nnSdk may be a subsdk<N> with no sdk module (Hogwarts Legacy Switch 2)
+    let is_sdk = name == "sdk"
+        || name
+            .strip_prefix("subsdk")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    let ounce = is_sdk && search::contains(img, b"spec: Ounce");
     let mw: Vec<String> = search::sdk_mw_components(img)
         .into_iter()
         .map(|c| String::from_utf8_lossy(&c).into_owned())
@@ -382,9 +405,7 @@ pub fn facts_of(exefs: &Path, romfs: &Path) -> Result<Facts> {
         for v in s.sdkver {
             f.sdkver.insert(v);
         }
-        if s.name == "sdk" {
-            f.ounce = s.ounce;
-        }
+        f.ounce |= s.ounce;
         for c in s.comps {
             f.comps.insert(c);
         }
@@ -426,6 +447,7 @@ pub fn facts_of(exefs: &Path, romfs: &Path) -> Result<Facts> {
     romfs_for_each(romfs, &mut |path, size, h| {
         r.n += 1;
         r.bytes += size;
+        r.frostbite |= frostbite_layout(path, h);
         let stripped = path.trim_matches('/');
         let parts: Vec<&str> = stripped.split('/').collect();
         let top = if parts.len() > 2 {

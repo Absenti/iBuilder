@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """The engine's own vk_shaders.py / gl_shaders.py / idtech4_programs.py run as they are, except their last step: instead of compiling the translated MSL with
 `xcrun metal` / `metallib`, `metallib()` copies every .metal file it is given to <out dir>/msl/ (the name the Python gave it). The table is the Python's own.
+One more difference, the crate's: each module SPIRV-Cross turns into MSL goes through the engine's dmsh_wrap first. The Mac's tools compile that MSL with
+`-fwrapv`; the phone compiles it from source, with no such option.
 This is the oracle of crates/ibuilder-glvk (tests/fixtures/*/expected/ were made with it).
 
 Usage:  NXNATIVE=<a checkout of the engine> python3 -I -B oracle.py vk <SPIR-V dir | NSO>... <out dir>
@@ -31,7 +33,19 @@ def metallib(msls, out, sdk, extra):
     return os.path.join(out, f'{kind}_shaders.metallib')
 
 
-if kind != 'idtech4': mod.metallib = metallib
+if kind != 'idtech4':
+    mod.metallib = metallib
+    import subprocess, types
+    import dmsh_wrap
+    run = subprocess.run
+
+    def wrapping_run(cmd, *a, **kw):
+        if cmd[0] == mod.SPIRV_CROSS and '--msl' in cmd:
+            with open(cmd[1], 'rb') as f: data = dmsh_wrap.wrap_signed_integers(f.read())
+            with open(cmd[1], 'wb') as f: f.write(data)
+        return run(cmd, *a, **kw)
+
+    mod.subprocess = types.SimpleNamespace(**{**vars(subprocess), 'run': wrapping_run})
 sys.argv = [mod.__file__] + sys.argv[2:]
 if kind == 'idtech4':
     import runpy

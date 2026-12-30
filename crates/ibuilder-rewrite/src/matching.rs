@@ -62,7 +62,7 @@ fn relative(w: u32) -> Option<(u32, i64)> {
     None
 }
 
-fn pc_relative(w: u32) -> bool {
+pub(crate) fn pc_relative(w: u32) -> bool {
     relative(w).is_some() || w & 0x1f00_0000 == 0x1000_0000 || w & 0x3b00_0000 == 0x1800_0000
 }
 
@@ -311,6 +311,15 @@ impl<'a> Image<'a> {
         })
     }
 
+    /// `fn_of` of `nso_match.locator_searches`: the (start, end) of the unwind function `addr` lies in
+    pub(crate) fn fn_of(&self, addr: i64) -> Option<(i64, i64)> {
+        let i = self.function_list.partition_point(|&(s, _)| s <= addr);
+        self.function_list[..i]
+            .last()
+            .copied()
+            .filter(|&(_, e)| addr < e)
+    }
+
     fn body(&mut self, start: i64) -> Res<&Body> {
         if !self.bodies.contains_key(&start) {
             let b = body_of(self.image, start, self.functions[&start])?;
@@ -366,7 +375,7 @@ impl<'a> Image<'a> {
     }
 
     /// GOT slot -> symbol name from DT_JMPREL; unknown formats cannot match.
-    fn import_slots(&mut self) -> &HashMap<i64, String> {
+    pub(crate) fn import_slots(&mut self) -> &HashMap<i64, String> {
         if self.imports.is_none() {
             self.imports = Some(self.read_import_slots().unwrap_or_default());
         }
@@ -829,6 +838,7 @@ pub type CutFinderFn = fn(&Function) -> Res<Vec<RawCut>>;
 
 #[path = "matching_locators.rs"]
 mod locators;
+pub(crate) use locators::{adrp_add_target, scan_words};
 
 /// `locate(module)` of an image-anchored `MATCH_CUTS` rule (`locate`).
 pub type CutLocatorFn = fn(&mut Image) -> Res<Vec<(i64, Vec<RawCut>)>>;
@@ -882,12 +892,12 @@ pub static CUT_LOCATORS: &[(&str, &str, CutLocatorFn)] = &[
     ),
     (
         "locate_unity_2018_threaded_stream_buffer",
-        "0ae05e4b8f6b6e22",
+        "0d44214cf0c0fb6b",
         locators::locate_unity_2018_threaded_stream_buffer,
     ),
     (
         "_locate_redengine_va_reserve",
-        "47fe42db4c8d1172",
+        "14813843e482050f",
         locators::locate_redengine_va_reserve,
     ),
     (
@@ -1011,6 +1021,16 @@ pub static CUT_LOCATORS: &[(&str, &str, CutLocatorFn)] = &[
         locators::locate_physx_dispatchers,
     ),
     (
+        "_locate_sword_shield_scheduler",
+        "a6d7dc9c67c1429d",
+        crate::stubs_games::swsh::locate_scheduler,
+    ),
+    (
+        "_locate_sword_shield_ui_and_curves",
+        "35d02526f05d7d56",
+        crate::stubs_games::swsh::locate_ui_and_curves,
+    ),
+    (
         "_locate_frostbite_2g_arenas",
         "0100c56010fd8000",
         locators::locate_frostbite_2g_arenas,
@@ -1040,11 +1060,6 @@ pub static CHECKS: &[(&str, &str, CheckFn)] = &[
         check_refresh_reader,
     ),
     (
-        "check_sword_shield_period_table",
-        "468fcc53598a62ea",
-        check_sword_shield_period_table,
-    ),
-    (
         "check_frame_rates(mode_load=19600)",
         "fc20acc5edbc1aa2",
         check_frame_rates_4c90,
@@ -1065,7 +1080,7 @@ fn word_at(img: &[u8], off: i64) -> Res<u32> {
 }
 
 /// `loader_census.adrp`: (rd, page)
-fn adrp_of(w: u32, pc: i64) -> Option<(u32, i64)> {
+pub(crate) fn adrp_of(w: u32, pc: i64) -> Option<(u32, i64)> {
     if w & 0x9f000000 != 0x90000000 {
         return None;
     }
@@ -1077,7 +1092,7 @@ fn adrp_of(w: u32, pc: i64) -> Option<(u32, i64)> {
 }
 
 /// `loader_census.ldr64`: (rt, rn, byte offset)
-fn ldr64_of(w: u32) -> Option<(u32, u32, i64)> {
+pub(crate) fn ldr64_of(w: u32) -> Option<(u32, u32, i64)> {
     (w & 0xffc00000 == 0xf9400000)
         .then(|| (w & 31, (w >> 5) & 31, (((w >> 10) & 0xfff) * 8) as i64))
 }
@@ -1230,58 +1245,6 @@ fn check_refresh_reader(module: &mut Image, start: i64) -> Res<()> {
     if !ok {
         return Err(MatchError(
             "expected the native refresh-rate reader before the interval reader".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// `engine_patches.check_sword_shield_period_table` (Pokémon Sword & Shield): verify the scheduler vtable, setter, store,
-/// and the 16,666,667 / 33,333,334 ns period table.
-fn check_sword_shield_period_table(module: &mut Image, start: i64) -> Res<()> {
-    let image = module.image;
-    let pointers = crate::fde::try_got_values(image).map_err(MatchError)?;
-    let relocated_load = |pc: i64, register: u32| -> Res<i64> {
-        let (page_word, load_word) = (word_at(image, pc)?, word_at(image, pc + 4)?);
-        let (Some(page), Some(load)) = (adrp_of(page_word, pc), ldr64_of(load_word)) else {
-            return Ok(0);
-        };
-        if page.0 != register || (load.0, load.1) != (register, register) {
-            return Ok(0);
-        }
-        Ok(pointers.get(page.1 + load.2).unwrap_or(0))
-    };
-    let vtable = relocated_load(start + 0x140, 9)?;
-    let setter = pointers.get(vtable + 0x18).unwrap_or(0);
-    let store = pointers.get(vtable + 0x20).unwrap_or(0);
-    const SETTER_BYTES: [u8; 16] = [
-        0x02, 0xd9, 0x62, 0xf8, 0x08, 0x00, 0x40, 0xf9, 0x03, 0x09, 0x40, 0xf9, 0x60, 0x00, 0x1f,
-        0xd6,
-    ];
-    const STORE_BYTES: [u8; 12] = [
-        0x08, 0xd0, 0x21, 0x8b, 0x02, 0x09, 0x00, 0xf9, 0xc0, 0x03, 0x5f, 0xd6,
-    ];
-    let img_len = image.len() as i64;
-    if !(module.text_end <= vtable && vtable <= img_len - 0x28)
-        || !(0 < setter && setter <= module.text_end - 24)
-        || !(0 < store && store <= module.text_end - 12)
-        || image.get((setter + 8) as usize..(setter + 24) as usize) != Some(&SETTER_BYTES[..])
-        || image.get(store as usize..(store + 12) as usize) != Some(&STORE_BYTES[..])
-    {
-        return Err(MatchError(
-            "the scheduler period setter or its store does not match".into(),
-        ));
-    }
-    let table = relocated_load(setter, 8)?;
-    let mut periods = 16_666_667u64.to_le_bytes().to_vec();
-    periods.extend(33_333_334u64.to_le_bytes());
-    let ok = table >= module.text_end
-        && usize::try_from(table)
-            .ok()
-            .and_then(|t| image.get(t..t.checked_add(periods.len())?))
-            == Some(&periods[..]);
-    if !ok {
-        return Err(MatchError(
-            "the first two scheduler periods are not 16,666,667 and 33,333,334 ns".into(),
         ));
     }
     Ok(())
@@ -1986,7 +1949,7 @@ fn find_string_refs(
     refs
 }
 
-fn text_words_vec(image: &[u8], text_end: i64) -> Vec<u32> {
+pub(crate) fn text_words_vec(image: &[u8], text_end: i64) -> Vec<u32> {
     let lim = (text_end.min(image.len() as i64).max(0) / 4 * 4) as usize;
     image[..lim]
         .as_chunks::<4>()

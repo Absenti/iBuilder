@@ -104,13 +104,11 @@ pub fn skip_log_path() -> PathBuf {
     target.join("skipped-tests.log")
 }
 
-/// A test that needs something this machine does not have (a game's files, the Python oracle, a tool, an opt-in switch) calls this and returns. Libtest counts such a test as PASSED and hides its
-/// stderr, so a run that compared nothing looked like a run that compared everything (review finding 3.2). So a skip is made loud and countable:
+/// A test that needs something this machine does not have (a game's files, the Python oracle, a tool) calls this and returns, with the reason a person can act
+/// on. Libtest counts such a test as PASSED and hides its stderr, so a skip is made loud and countable:
 ///   * printed (`SKIP <crate> <test>: <reason>`, visible with `--nocapture`),
 ///   * appended, as one line `crate<TAB>test<TAB>reason`, to the file named by [`skip_log_path`] (what `scripts/test-report.sh` counts and lists),
 ///   * and, when `IBUILDER_STRICT_FIXTURES=1`, a PANIC: the test fails.
-///
-/// Call it at the place where the test gives up, with the reason a person can act on ("the Grizzy ExeFS is not at <path>").
 pub fn skip(reason: &str) {
     let krate = std::env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "?".into());
     let thread = std::thread::current();
@@ -179,10 +177,10 @@ fn assignment(line: &str) -> Option<(&str, &str)> {
     ok.then_some((key, value))
 }
 
-/// The value of an assignment as the shell reads it (review r4 B6): one word, made of plain text, `'...'` (literal), `"..."` (expanded) and `\x`; `$NAME`, `${NAME}`, `${NAME-default}` and
-/// `${NAME:-default}` expanded through `lookup` (the default itself expanded too, so `${A-$B}` and `${A-${B}/x}` read like the shell's); an unquoted space ends the word and what follows must
-/// be a `#` comment. Anything else the shell would do (`$(...)`, backquotes, `${A:=...}`, an unterminated quote, a second word) is an `Err` saying so: a test must not read another value than
-/// the scripts do, and skip in silence.
+/// The value of an assignment as the shell reads it: one word, made of plain text, `'...'` (literal), `"..."` (expanded) and `\x`; `$NAME`, `${NAME}`,
+/// `${NAME-default}` and `${NAME:-default}` expanded through `lookup` (the default too); an unquoted space ends the word and what follows must be a `#`
+/// comment. Anything else the shell would do (`$(...)`, backquotes, `${A:=...}`, an unterminated quote, a second word) is an `Err`: a test must not read
+/// another value than the scripts do, and skip in silence.
 fn shell_value(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Result<String, String> {
     let chars: Vec<char> = raw.trim_start().chars().collect();
     let mut i = 0;
@@ -354,10 +352,9 @@ fn parse_assignment(line: &str, name: &str) -> Option<String> {
     shell_value(raw, &|v: &str| std::env::var(v).ok()).ok()
 }
 
-/// A setting of this machine's fixtures: the process environment first, else the value `scripts/local.env` (optional, gitignored; the file the shell scripts source too) gives it, read
-/// as the shell reads it (`eval_env_file`), else `None`. So a plain `cargo test` finds the same inputs as `scripts/test-report.sh`, and a contributor who has none of them gets skips (see
-/// [`skip`]) rather than failures. A line the shell would read differently than this parser can is not guessed at: it panics, naming the line (a test that skipped there would compare
-/// nothing in silence).
+/// A setting of this machine's fixtures: the process environment first, else the value `scripts/local.env` (optional, gitignored; the shell scripts source it
+/// too) gives it, read as the shell reads it (`eval_env_file`), else `None`. A line this parser cannot read as the shell would panics, naming the line: a test
+/// that skipped there would compare nothing in silence.
 pub fn local_env(name: &str) -> Option<String> {
     if let Some(v) = std::env::var(name).ok().filter(|v| !v.is_empty()) {
         return Some(v);

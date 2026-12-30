@@ -108,9 +108,9 @@ impl Error {
         }
     }
 
-    /// A failure of the connection itself: what [`is_retryable`](Error::is_retryable) cures, plus `NotConnected` and `Interrupted`. This is what a cancel produces when
-    /// it shuts the socket down under a blocked read or write, so a client that sees one while its cancel flag is set reports [`Error::Cancelled`]. Anything else (a full
-    /// disk, a hash mismatch, a protocol error, a file in the way) is a real failure and is reported as such even when a cancel came at the same time.
+    /// A failure of the connection itself: what [`is_retryable`](Error::is_retryable) cures, plus `NotConnected` and `Interrupted`. This is what a cancel
+    /// produces when it shuts the socket down under a blocked read or write, so a client that sees one while its cancel flag is set reports
+    /// [`Error::Cancelled`]; anything else is a real failure.
     pub fn is_transport(&self) -> bool {
         self.is_retryable()
             || matches!(

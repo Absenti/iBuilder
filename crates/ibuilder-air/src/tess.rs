@@ -2687,6 +2687,96 @@ mod tests {
         assert!(array_of(&m, 5).is_none());
     }
 
+    #[test]
+    fn domain_without_control_point_inputs_reading_patch_vertices_lowers_and_translates() {
+        // upstream 29bcd404f: domain shader reading BuiltIn PatchVertices and BuiltIn TessCoord
+        // with zero control-point inputs (and optional patch input) lowers via dm_tinfo[0].y and translates to AIR.
+        for with_patch_in in [false, true] {
+            let mut m = Module {
+                header: [0x0723_0203, 0x0001_0300, 0, 30, 0],
+                caps: vec![ins(op::OpCapability, &[1]), ins(op::OpCapability, &[10])], // Shader, Tessellation
+                exts: vec![],
+                imports: vec![],
+                memmodel: vec![ins(op::OpMemoryModel, &[0, 1])], // Logical GLSL450
+                entries: vec![],
+                modes: vec![
+                    ins(op::OpExecutionMode, &[1, emode::Triangles]),
+                    ins(op::OpExecutionMode, &[1, emode::SpacingEqual]),
+                    ins(op::OpExecutionMode, &[1, emode::VertexOrderCcw]),
+                ],
+                debug: vec![],
+                annos: vec![
+                    ins(op::OpDecorate, &[10, deco::BuiltIn, bi::TessCoord]),
+                    ins(op::OpDecorate, &[11, deco::BuiltIn, bi::PatchVertices]),
+                    ins(op::OpMemberDecorate, &[8, 0, deco::BuiltIn, bi::Position]),
+                    ins(op::OpDecorate, &[8, deco::Block]),
+                ],
+                globals: vec![
+                    ins(op::OpTypeVoid, &[2]),
+                    ins(op::OpTypeFunction, &[3, 2]),
+                    ins(op::OpTypeFloat, &[4, 32]),
+                    ins(op::OpTypeInt, &[5, 32, 0]),
+                    ins(op::OpTypeVector, &[6, 4, 3]),
+                    ins(op::OpTypeVector, &[7, 4, 4]),
+                    ins(op::OpTypeStruct, &[8, 7]),
+                    ins(op::OpTypePointer, &[9, sc::Input, 6]),
+                    ins(op::OpTypePointer, &[12, sc::Input, 5]),
+                    ins(op::OpTypePointer, &[13, sc::Output, 8]),
+                    ins(op::OpTypePointer, &[14, sc::Output, 7]),
+                    ins(op::OpConstant, &[5, 15, 0]),
+                    ins(op::OpVariable, &[9, 10, sc::Input]),
+                    ins(op::OpVariable, &[12, 11, sc::Input]),
+                    ins(op::OpVariable, &[13, 16, sc::Output]),
+                ],
+                funcs: vec![],
+            };
+            let mut iface = vec![10u32, 11, 16];
+            if with_patch_in {
+                m.annos.push(ins(op::OpDecorate, &[18, deco::Location, 3]));
+                m.annos.push(ins(op::OpDecorate, &[18, deco::Patch]));
+                m.globals.push(ins(op::OpTypePointer, &[17, sc::Input, 7]));
+                m.globals.push(ins(op::OpVariable, &[17, 18, sc::Input]));
+                iface.push(18);
+            }
+            let mut ep = vec![emodel::TessellationEvaluation, 1, 0x6E69_616D, 0]; // "main"
+            ep.extend_from_slice(&iface);
+            m.entries.push(ins(op::OpEntryPoint, &ep));
+            let mut f = vec![
+                ins(op::OpFunction, &[2, 1, 0, 3]),
+                ins(op::OpLabel, &[20]),
+                ins(op::OpLoad, &[6, 21, 10]),
+                ins(op::OpLoad, &[5, 22, 11]),
+                ins(op::OpConvertUToF, &[4, 23, 22]),
+                ins(op::OpCompositeExtract, &[4, 24, 21, 0]),
+                ins(op::OpCompositeExtract, &[4, 25, 21, 1]),
+                ins(op::OpCompositeExtract, &[4, 26, 21, 2]),
+                ins(op::OpCompositeConstruct, &[7, 27, 24, 25, 26, 23]),
+            ];
+            let pos_val = if with_patch_in {
+                f.push(ins(op::OpLoad, &[7, 28, 18]));
+                f.push(ins(op::OpFAdd, &[7, 29, 27, 28]));
+                29
+            } else {
+                27
+            };
+            f.push(ins(op::OpAccessChain, &[14, 19, 16, 15]));
+            f.push(ins(op::OpStore, &[19, pos_val]));
+            f.push(ins(op::OpReturn, &[]));
+            f.push(ins(op::OpFunctionEnd, &[]));
+            m.funcs.push(f);
+            let spv: Vec<u8> = m.words().iter().flat_map(|w| w.to_le_bytes()).collect();
+            let low = lower_domain(&spv, 1).expect("lower_domain");
+            spirv_val(&low);
+            let opts = crate::TranslateOptions {
+                emit_vs_depth_variants: true,
+                emit_vs_geometry_capture: true,
+                ..Default::default()
+            };
+            let lib = crate::translate_spirv(&low, &opts).expect("translate_spirv");
+            assert!(lib.starts_with(b"MTLB"));
+        }
+    }
+
     fn make_minimal_spv() -> Vec<u8> {
         Vec::new()
     }

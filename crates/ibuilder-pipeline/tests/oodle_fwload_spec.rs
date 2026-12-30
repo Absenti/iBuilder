@@ -1,8 +1,7 @@
-//! Stage 3's in-process Oodle decoder (`sys::oodle::InProcessOodleProvider`) and the record of the framework images this process loaded (`sys::fwload`): a framework whose
-//! `dlopen` succeeded is in the process for good (dyld never unloads it), so it is recorded even when what follows the `dlopen` fails (a missing `dm_oodle_*` symbol, a refused
-//! `dm_oodle_open`). Otherwise a framework rebuilt at the same path passed the check and a later `dlopen` ran the first image's code. The decoder of the rebuilt framework is then
-//! loaded from a copy at a path of its own (the build goes on without reopening the app); the boot of that path stays refused. Own test binary: the record is process-wide.
-//! Skipped when clang is not installed.
+//! Stage 3's in-process Oodle decoder (`sys::oodle::InProcessOodleProvider`) and the record of the framework images this process loaded (`sys::fwload`): dyld
+//! never unloads a framework whose `dlopen` succeeded, so it is recorded even when what follows fails (a missing `dm_oodle_*` symbol, a refused
+//! `dm_oodle_open`). The decoder of a framework rebuilt at the same path is then loaded from a copy at a path of its own; the boot of that path stays refused.
+//! Own test binary: the record is process-wide. Skipped when clang is not installed.
 
 use ibuilder_pipeline::adapters::OodleProvider;
 use ibuilder_pipeline::log::MemLog;

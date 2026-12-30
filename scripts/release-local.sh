@@ -6,19 +6,19 @@
 #
 #   (default)      the shipped engine: scripts/build-host.sh device, then the IPA
 #   --next         the NEXT engine base first: scripts/make-next-base.sh, its shader chain id compared with SHIPPED_CHAIN of sidestore/engine-pin.env; if it moved the run STOPS (exit 3)
-#                  with the summary the CI would put in an issue (an app update with a new Rust shader port is needed); else scripts/build-host-next.sh with EXPECT_CHAIN=SHIPPED_CHAIN
+#                  with the summary the CI would put in an issue (an app update with a new Rust shader port is needed); else IBUILDER_ENGINE_NEXT=1 scripts/build-host.sh with EXPECT_CHAIN=SHIPPED_CHAIN
 #   --skip-tests   gate-all.sh --no-tests and no `cargo test --release`: the quick gates only (a release made like this is NOT what the CI would publish)
-#   --repo         OWNER/REPO for the downloadURL of the source entry (default $SOURCE_REPO, else the placeholder, see make-source.sh)
+#   --repo         OWNER/REPO for the downloadURL of the source entry (default $SOURCE_REPO, else the placeholder of update-source.py)
 #   --notes        release notes of the version (French)
 #   --dry-run      print the steps, run nothing
 #
 # Steps, each one stops the run when red (all of them need scripts/local.env, docs/BUILDING.md):
 #   1. scripts/gate-all.sh --no-tests        stubs, pbxproj, ABI
 #   2. cargo test --release --workspace --exclude ibuilder-glvk      (ibuilder-glvk drives external tools and is the one known exclusion of gate-all.sh)
-#   3. build-host[-next].sh device           with HOST_TESTS=1: the engine's own self-tests, on this Mac
+#   3. scripts/build-host.sh device          with HOST_TESTS=1: the engine's own self-tests, on this Mac
 #   4. package-ipa.sh device                 CFBundleVersion = UTC YYYYMMDDHHMM, signs, runs verify-ipa.sh
 #   5. verify-ipa.sh <ipa> device            again, on the file that is copied out
-#   6. the IPA and its .sha256 are copied to dist/release/, then scripts/make-source.sh adds the version to apps.json and validates it
+#   6. the IPA and its .sha256 are copied to dist/release/, then scripts/update-source.py adds the version to apps.json and validates it
 # Nothing is committed: `git diff apps.json` shows what changed. Uploading dist/release/*.ipa as a release asset is yours (the URL in the entry assumes tag v<version>-<build>).
 set -uo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,7 +63,7 @@ if [ "$NEXT" = 1 ]; then
     fi
     export NXPOCKET_ENGINE_BASE="$BASE" EXPECT_CHAIN="$SHIPPED_CHAIN"
   else echo "+ scripts/make-next-base.sh (then the chain id is compared with SHIPPED_CHAIN)" >&2; fi
-  HOST=scripts/build-host-next.sh
+  export IBUILDER_ENGINE_NEXT=1
 fi
 
 say "3. $HOST device (HOST_TESTS=1)"
@@ -72,7 +72,7 @@ if [ "$DRY" = 1 ]; then echo "+ HOST_TESTS=1 $HOST device" >&2; else HOST_TESTS=
 say "4. package-ipa.sh device"
 run scripts/package-ipa.sh device || die "package-ipa.sh"
 if [ "$DRY" = 1 ]; then
-  echo "+ verify-ipa.sh, copy to dist/release/, make-source.sh (dry run: stopped here)" >&2; exit 0
+  echo "+ verify-ipa.sh, copy to dist/release/, update-source.py (dry run: stopped here)" >&2; exit 0
 fi
 IPA="$(ls -t "$ROOT"/dist/iBuilderNX-[0-9]*.ipa 2>/dev/null | head -n 1)"
 [ -f "$IPA" ] || die "package-ipa.sh left no dist/iBuilderNX-<date>.ipa"
@@ -84,9 +84,15 @@ say "6. dist/release + apps.json"
 mkdir -p "$ROOT/dist/release"
 cp -f "$IPA" "$ROOT/dist/release/"
 ( cd "$ROOT/dist/release" && shasum -a 256 "$(basename "$IPA")" > "$(basename "$IPA").sha256" )
-args=("$IPA")
+info() { unzip -p "$IPA" 'Payload/*.app/Info.plist' | plutil -extract "$1" raw -; }
+args=(--tag "v$(info CFBundleShortVersionString)-$(info CFBundleVersion)" --ipa "$IPA" --update-permissions)
 [ -n "$REPO" ] && args+=(--repo "$REPO")
 [ -n "$NOTES" ] && args+=(--notes "$NOTES")
-scripts/make-source.sh "${args[@]}" || die "make-source.sh"
+python3 -I scripts/update-source.py "${args[@]}" || die "update-source.py"
 echo >&2
 echo "done: dist/release/$(basename "$IPA") (+ .sha256), apps.json updated, nothing committed or pushed." >&2
+# without its file online the app finds no start list for any game, and only its log says so
+for f in "$ROOT"/dist/seed-lists/pso-lists-*.bin; do
+  [ -f "$f" ] && echo "publish BEFORE the IPA, when its release does not exist yet: dist/seed-lists/$(basename "$f") (docs/RELEASE-PIPELINE.md, « Les listes de départ »)" >&2
+done
+exit 0

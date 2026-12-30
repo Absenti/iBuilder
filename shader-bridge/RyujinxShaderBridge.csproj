@@ -34,7 +34,11 @@
     <SelfContained>true</SelfContained>
     <StripSymbols>true</StripSymbols>
     <IlcTrimMetadata>false</IlcTrimMetadata>
-    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <!-- A heap a core, collected by as many threads: with one heap the translating threads waited for each other at each collection. 4,572 shaders on 6 threads of an M1 Pro, the same bytes:
+         6.4 s, 3.2 s with this and DOTNET_GCSegmentSize=2000000, 330 and 260 MB at the peak. With the finishing work of a build and 6 cores left, as on an iPhone: 7.3 to 4.5 s when it is
+         light, 8.7 to 7.2 s when it is heavy; on the slow cores alone 40 to 35 s. Slower only with more work than cores (8 other busy threads: 7.9 to 10 s). The app sets the segment size,
+         without which this mode reserves 20 GB of addresses, and turns it off beside a game (ios-app/HyperCore/Engine/ShaderBridgeLogic.swift). -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
     <!-- The concurrent collector stops the translating threads again and again (2 threads 13.9 -> 7.2 s, 4 threads 7.7 -> 3.2 s on a Mac without it); about 75 to 100 MB more at the peak. -->
     <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
   </PropertyGroup>

@@ -825,12 +825,31 @@ fn expand_word_writes(w: &StaticWrite, orig_text: &[u8]) -> Option<Vec<(i64, u32
                 return None;
             }
             let orig_w = u32::from_le_bytes(orig_text[aligned..aligned + 4].try_into().unwrap());
-            let mask = ((1u32 << (width * 8)) - 1) << shift;
-            let merged = (orig_w & !mask) | (((w.value as u32) << shift) & mask);
-            Some(vec![(aligned as i64, merged)])
+            Some(vec![(aligned as i64, merge_narrow(orig_w, w))])
         }
         _ => None,
     }
+}
+
+/// `word` with a 1- or 2-byte write laid over it (the write does not cross the instruction).
+fn merge_narrow(word: u32, w: &StaticWrite) -> u32 {
+    let shift = (w.offset & 3) as u32 * 8;
+    let mask = ((1u32 << (w.width * 8)) - 1) << shift;
+    (word & !mask) | (((w.value as u32) << shift) & mask)
+}
+
+/// Where a patched branch goes (B, BL, B.cond, CBZ/CBNZ, TBZ/TBNZ); `None` for any other instruction.
+fn branch_target(word: u32, pc: i64) -> Option<i64> {
+    let imm = if (word & 0x7C00_0000) == 0x1400_0000 {
+        sext(word & 0x03FF_FFFF, 26)
+    } else if (word & 0xFF00_0010) == 0x5400_0000 || (word & 0x7E00_0000) == 0x3400_0000 {
+        sext((word >> 5) & 0x7_FFFF, 19)
+    } else if (word & 0x7E00_0000) == 0x3600_0000 {
+        sext((word >> 5) & 0x3FFF, 14)
+    } else {
+        return None;
+    };
+    Some(pc + imm * 4)
 }
 
 // ---- AArch64 instruction relocatability & NZCV-preserving relocation ----
@@ -1130,6 +1149,18 @@ pub fn build_plan(
                     bad_reason = format!("conflict with rewriter site at {off:#x}");
                     break;
                 }
+                // a narrow write is a variant of the original instruction, not of what the entry wrote before it: when it would lose some of that,
+                // the game runs the last write alone
+                if sw.width < 4
+                    && expanded
+                        .iter()
+                        .any(|&(o, earlier, _)| o == off && merge_narrow(earlier, sw) != word)
+                {
+                    bad_reason = format!(
+                        "two partial writes of one instruction at {off:#x}: only the last one would apply"
+                    );
+                    break;
+                }
                 expanded.push((off, word, sw.conditional));
             }
             if !bad_reason.is_empty() {
@@ -1159,6 +1190,21 @@ pub fn build_plan(
             if orig_w == 0 {
                 bad_reason = format!("code cave padding write at {off:#x} not yet supported");
                 break;
+            }
+            // a branch into a cave (zero padding, or past .text): no cave is baked, so the game would jump into nothing.  A target another
+            // baked site changes is real code already.
+            if let Some(tgt) = branch_target(word, off) {
+                let code = usize::try_from(tgt)
+                    .ok()
+                    .filter(|_| tgt < text_end)
+                    .and_then(|t| orig_text.get(t..t.checked_add(4)?))
+                    .is_some_and(|w| w != [0; 4]);
+                if !code {
+                    bad_reason = format!(
+                        "branch at {off:#x} into a code cave ({tgt:#x}): not yet supported"
+                    );
+                    break;
+                }
             }
             if let Err(why) = is_relocatable_insn(&mut dec, orig_w, off) {
                 bad_reason = format!("original insn at {off:#x} not relocatable: {why}");
@@ -1592,5 +1638,85 @@ mod tests {
             tsv.contains("entry\tHold L for Moon Jump\tHold L for Moon Jump\tbaked_conditional")
         );
         assert!(tsv.contains("0x40")); // key_mask for L button
+    }
+
+    /// NOPs, then a `mov`, with zero words from 0x80 on: the padding a cave lives in.
+    fn text_with_padding() -> Vec<u8> {
+        let mut orig = vec![0u8; 0x100];
+        for off in (0..0x80).step_by(4) {
+            orig[off..off + 4].copy_from_slice(&NOP.to_le_bytes());
+        }
+        orig[0x10..0x14].copy_from_slice(&0x5280_0020u32.to_le_bytes());
+        orig
+    }
+
+    fn kinds_of(cheats: &str) -> Vec<(&'static str, String)> {
+        let plan = build_plan(
+            parse_cheat_text(cheats),
+            &text_with_padding(),
+            "0123456789abcdef",
+            0x100,
+            &HashSet::new(),
+        );
+        plan.entries
+            .into_iter()
+            .map(|e| (e.kind, e.detail))
+            .collect()
+    }
+
+    #[test]
+    fn a_branch_into_a_code_cave_is_not_baked() {
+        // from 0x10: b / bl / b.eq / cbz / tbz to 0x90 (zero padding), then b past .text and b before it
+        for word in [
+            0x1400_0020u32,
+            0x9400_0020,
+            0x5400_0400,
+            0x3400_0400,
+            0x3600_0400,
+            0x1400_1000,
+            0x17FF_FF00,
+        ] {
+            let k = kinds_of(&format!("[c]\n04000000 00000010 {word:08X}\n"));
+            assert_eq!(k[0].0, "unbaked_code", "{word:08x}");
+            assert!(k[0].1.contains("code cave"), "{word:08x}: {}", k[0].1);
+        }
+        // the same branches to real code (0x20) are baked
+        for word in [
+            0x1400_0004u32,
+            0x9400_0004,
+            0x5400_0080,
+            0x3400_0080,
+            0x3600_0080,
+        ] {
+            let k = kinds_of(&format!("[c]\n04000000 00000010 {word:08X}\n"));
+            assert_eq!(k[0].0, "baked_static", "{word:08x}: {}", k[0].1);
+        }
+    }
+
+    #[test]
+    fn two_partial_writes_of_one_instruction_are_not_baked() {
+        // the two halves of one instruction, both changed; and one half changed, the other then written back as it was
+        for cheats in [
+            "[c]\n02000000 00000010 00000040\n02000000 00000012 00005281\n",
+            "[c]\n02000000 00000010 00000040\n02000000 00000012 00005280\n",
+        ] {
+            let k = kinds_of(cheats);
+            assert_eq!(k[0].0, "unbaked_code", "{cheats}");
+            assert!(
+                k[0].1.starts_with("two partial writes of one instruction"),
+                "{}",
+                k[0].1
+            );
+        }
+        // the same bytes twice (the same value or not), a half left as it was before the changed one, a byte then the halfword over it
+        for cheats in [
+            "[c]\n02000000 00000010 00000040\n02000000 00000010 00000040\n",
+            "[c]\n02000000 00000010 00000040\n02000000 00000010 00000060\n",
+            "[c]\n02000000 00000012 00005280\n02000000 00000010 00000040\n",
+            "[c]\n01000000 00000010 00000040\n02000000 00000010 00000060\n",
+        ] {
+            let k = kinds_of(cheats);
+            assert_eq!(k[0].0, "baked_static", "{cheats}: {}", k[0].1);
+        }
     }
 }

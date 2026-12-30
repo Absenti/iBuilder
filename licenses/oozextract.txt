@@ -1,0 +1,21 @@
+oozextract 0.5.7 (https://github.com/lvlvllvlvllvlvl/oozextract) describes itself as a Rust port of powzix/ooz (https://github.com/powzix/ooz).
+Its Cargo.toml declares the MIT license, but neither its crates.io package nor its repository holds a licence text or a copyright line. The project
+it is ported from says, at the head of its sources (kraken.cpp):
+
+    Kraken Decompressor for Windows
+    Copyright (C) 2016, Powzix
+
+    This program is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    This program is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
+It is used here under that license, whose text is iBuilderNX's own (ibuildernx.txt).

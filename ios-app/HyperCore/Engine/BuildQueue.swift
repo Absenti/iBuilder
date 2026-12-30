@@ -2,6 +2,27 @@ import Foundation
 import UIKit
 import UserNotifications
 
+/// The question itself, for the starts a tap asks for (`Shelf.start`, `BuildQueue.start`).  The queue's own starts (`startNext`) never ask.
+@MainActor
+enum PausedBuildAsk {
+    /// `proceed` runs at once when no other game's build is paused, else after « Construire quand même ».  `asked` / `title`: the asked game's file and title id.
+    /// `pausedName`: what the caller calls the paused build, nil: its file (or title id) says it.
+    static func guardStart(of asked: String?, title: String?, name: String, chain: ChainRunner, pausedName: (PausedBuildLogic.Question) -> String?, proceed: @escaping () -> Void) {
+        // the app opened again since the pause: only the files on disk know it (`BuildSlots.pausedOwner`), by title
+        guard let q = PausedBuildLogic.question(paused: chain.pausedContainer, asked: asked, title: title, running: chain.running,
+                                                diskOwner: { BuildSlots.pausedOwner() }) else { proceed(); return }
+        let other = pausedName(q) ?? Shelf.clean((q.paused as NSString).deletingPathExtension)
+        RunJournal.app("build de \(name) : celui de \(other) est en pause, question avant de prendre sa place")
+        TopPresenter.alertBehindDismissal(
+            title: String(localized: "« \(other) » est en pause"),
+            message: String(localized: "Si tu construis « \(name) » maintenant, « \(other) » devra relire son fichier depuis le début. Ses shaders terminés sont gardés."),
+            actions: [
+                .init(title: String(localized: "Construire quand même")) { proceed() },
+                .init(title: String(localized: "Annuler"), kind: .cancel),
+            ], id: "paused-build-alert", otherwise: { proceed() })   // nothing to present on: never block a build on an alert that cannot show
+    }
+}
+
 /// The build queue: games that wait for the current build to end, one after the other.  Same file as the
 /// reference app (`Documents/build_queue.tsv`: `# autostart 0|1`, then `name TAB state TAB note`, and `TAB rebuild` for a rebuild), so the
 /// two read the same list.  A game is named by its file; the container is looked up again at each start
@@ -34,6 +55,9 @@ final class BuildQueue: ObservableObject {
             guard let self else { return false }
             return self.autostart && self.nextQueued != nil
         }
+        BackgroundBuild.shared.onAutoResumeFailed = { [weak self] container, note in
+            self?.pauseAfterAutoResumeFailure(container, note: note)
+        }
         GamesFolder.shared.onReplaced = { [weak self] old, new, gone in self?.replaced(old, by: new, gone: gone) }
     }
 
@@ -52,7 +76,8 @@ final class BuildQueue: ObservableObject {
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
         var out: [Item] = []
         for line in text.split(separator: "\n") {
-            if line.hasPrefix("#") { if line.contains("autostart 1") { autostart = true }; continue }
+            // the header alone: several games of the shop have a file name that starts with « # », and left the queue at the next launch
+            if line.hasPrefix("# autostart ") { if line.contains("autostart 1") { autostart = true }; continue }
             let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
             guard f.count >= 2, let st = State(rawValue: f[1]) else { continue }
             // A build that was running when the app ended did not finish.
@@ -83,7 +108,8 @@ final class BuildQueue: ObservableObject {
             ? String(localized: "\(display) attend dans la file : il démarre après le build en cours.")
             : String(localized: "\(display) ajouté à la file (onglet Build pour démarrer).")
         if let idx = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) }) {
-            if items[idx].state == .failed {
+            // a paused one too, asked for again from « Prêts à construire » (another build took its place): it goes on from what is kept when its turn comes
+            if items[idx].state == .failed || items[idx].state == .paused {
                 items[idx].state = .queued
                 items[idx].note = ""
                 items[idx].rebuild = rebuild
@@ -131,8 +157,6 @@ final class BuildQueue: ObservableObject {
         save()
     }
 
-    func setAutostart(_ on: Bool) { autostart = on; save() }
-
     var nextQueued: Item? { items.first { $0.state == .queued } }
     var queuedCount: Int { items.filter { $0.state == .queued }.count }
 
@@ -143,19 +167,28 @@ final class BuildQueue: ObservableObject {
         save()
     }
 
-    /// The build of `name` started: its paused item runs again, and a queue held by its pause goes on after it.
+    /// The build of `name` started: its paused item runs again (or its failed one: « Reprendre » after iOS ended the app, « Build » on a game that failed; the row said « Arrêté » while it was
+    /// being built), and a queue held by its pause goes on after it.
     func resumeIfPaused(_ name: String) {
         if ChainRunner.sameContainer(heldFor, name) {
             heldFor = nil
             if nextQueued != nil { autostart = true; save() }
         }
-        guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && $0.state == .paused }) else { return }
+        guard let i = items.firstIndex(where: { ChainRunner.sameContainer($0.name, name) && ($0.state == .paused || $0.state == .failed) }) else { return }
         items[i].state = .running
         items[i].note = ""
         save()
     }
 
     // MARK: Running
+
+    /// Marks a queue item back to `.paused` and stops autostart when automatic resume after `rc == 131` cannot restart.
+    func pauseAfterAutoResumeFailure(_ container: String?, note: String) {
+        if let container { mark(container, .paused, note: note) }
+        autostart = false
+        save()
+        BackgroundBuild.shared.releaseQueuedTask()
+    }
 
     /// Starts the next waiting game when nothing runs.  Returns false when there is nothing to start.
     @discardableResult
@@ -176,7 +209,15 @@ final class BuildQueue: ObservableObject {
         if BuildHeat.shouldAsk(BuildHeat.state) {
             let what = (item.name as NSString).deletingPathExtension
             if !HeatGate.shared.waiters.contains(where: { $0.what == what }) {
-                HeatGate.shared.whenCool(what, cancelled: { [weak self] in self?.stop() }) { [weak self] in
+                heatWait = HeatGate.shared.whenCool(what, titleId: Self.titleId(ofFile: item.name, library: library), file: item.name, cancelled: { [weak self] in self?.stop() }, dropped: { [weak self] in
+                    // the game that waited was deleted: the next one takes its place, once the deletion is over
+                    guard let self else { return }
+                    self.heatWait = nil
+                    Task { @MainActor [weak self] in
+                        guard let self, self.autostart else { return }
+                        self.startWhenFree(library: library, chain: chain)
+                    }
+                }) { [weak self] in
                     guard let self, self.autostart else { return }
                     self.startWhenFree(library: library, chain: chain)
                 }
@@ -185,10 +226,11 @@ final class BuildQueue: ObservableObject {
         }
         guard let entry = library.imports.first(where: { ChainRunner.sameContainer(URL(fileURLWithPath: $0.id).lastPathComponent, item.name) }) else {
             if let ext = library.externals.first(where: { ChainRunner.sameContainer("\($0.name).\($0.kind.lowercased())", item.name) || ChainRunner.sameContainer($0.name, item.name) }) {
-                mark(item.name, .running)
                 let tid = Shelf.tid(of: ext)
                 let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
                 let upd = Shelf.updateFile(forTitleId: tid, library: library)
+                guard hasAddOns(item, tid: tid, update: upd, library: library) else { return startNext(library: library, chain: chain) }
+                mark(item.name, .running)
                 let extUpd = upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil
                 let started = chain.start(game: game, container: nil, update: upd, external: ext, titleId: tid,
                                           externalUpdate: extUpd,
@@ -202,18 +244,27 @@ final class BuildQueue: ObservableObject {
             mark(item.name, .failed, note: String(localized: "le fichier du jeu n'est plus dans iBuilderNX"))
             return startNext(library: library, chain: chain)
         }
-        mark(item.name, .running)
         let tid = entry.titleId ?? FolderScan.titleId(in: URL(fileURLWithPath: entry.id).lastPathComponent)
         let game = library.games.first { tid != nil && $0.id.caseInsensitiveCompare(tid!) == .orderedSame }
         let upd = Shelf.updateFile(for: entry, library: library)
+        let containerURL = URL(fileURLWithPath: entry.id)
+        guard hasAddOns(item, tid: tid, update: upd, library: library, container: containerURL) else { return startNext(library: library, chain: chain) }
+        mark(item.name, .running)
         let extUpd = upd == nil ? Shelf.externalUpdate(for: tid, library: library) : nil
-        let started = chain.start(game: game, container: URL(fileURLWithPath: entry.id), update: upd, titleId: tid,
+        let started = chain.start(game: game, container: containerURL, update: upd, titleId: tid,
                                   externalUpdate: extUpd, externalDLCs: Shelf.externalDLCs(for: tid, library: library))
         if !started {
             mark(item.name, .failed, note: String(localized: "voir le log"))
             return false
         }
         return true
+    }
+
+    /// Nobody is there to answer `Shelf.guardAddOns`: a game whose update or DLC cannot be found fails, and the next one starts.
+    private func hasAddOns(_ item: Item, tid: String?, update: URL?, library: LibraryStore, container: URL? = nil) -> Bool {
+        guard !Shelf.missingAddOns(of: tid, update: update, library: library, container: container).isEmpty else { return true }
+        mark(item.name, .failed, note: String(localized: "La mise à jour ou un DLC du jeu est introuvable"))
+        return false
     }
 
     /// `startNext` after a wait, when a game may have been started meanwhile: it would refuse and nothing would ask again, or build under a game whose screen
@@ -223,6 +274,8 @@ final class BuildQueue: ObservableObject {
     }
 
     private var retrying = false
+    /// the queue's own wait for the phone to cool down (`HeatGate.whenCool`)
+    private var heatWait: UUID?
 
     /// One wait at a time; « Arrêter la file » ends it.
     private func retryWhenFree(library: LibraryStore, chain: ChainRunner) {
@@ -237,16 +290,50 @@ final class BuildQueue: ObservableObject {
         }
     }
 
+    /// « Démarrer la file »: a tap, so a game that would take a paused build's place asks first.  Cancelled, the queue is as it was.
     func start(library: LibraryStore, chain: ChainRunner) {
-        guard nextQueued != nil else { return }
+        guard let next = nextQueued else { return }
+        let display = Shelf.clean((next.name as NSString).deletingPathExtension)
+        PausedBuildAsk.guardStart(of: next.name, title: Self.titleId(ofFile: next.name, library: library), name: display,
+                                  chain: chain, pausedName: { $0.fromDisk ? Self.gameName(titleId: $0.paused, library: library) : nil }) { [weak self] in
+            CertProfileCheck.guardBuild(display) { [weak self] in
+                self?.runStart(library: library, chain: chain)
+            }
+        }
+    }
+
+    /// The title a waiting game goes by: its library entry's, else its file name's.
+    private static func titleId(ofFile name: String, library: LibraryStore) -> String? {
+        if let e = library.imports.first(where: { ChainRunner.sameContainer(URL(fileURLWithPath: $0.id).lastPathComponent, name) }) { return Shelf.tid(of: e) }
+        if let x = library.externals.first(where: { ChainRunner.sameContainer("\($0.name).\($0.kind.lowercased())", name) || ChainRunner.sameContainer($0.name, name) }) { return Shelf.tid(of: x) }
+        return FolderScan.titleId(in: name)
+    }
+
+    /// What to call the game of a title id: the name of its folder, else of its file.
+    private static func gameName(titleId: String, library: LibraryStore) -> String? {
+        if let g = library.games.first(where: { $0.id.caseInsensitiveCompare(titleId) == .orderedSame }), g.name.caseInsensitiveCompare(g.id) != .orderedSame { return g.name }
+        if let e = library.imports.first(where: { Shelf.tid(of: $0)?.uppercased() == titleId }) { return Shelf.clean(e.name) }
+        return library.externals.first { Shelf.tid(of: $0)?.uppercased() == titleId }.map { Shelf.clean($0.name) }
+    }
+
+    private func runStart(library: LibraryStore, chain: ChainRunner) {
+        guard nextQueued != nil else { return }   // emptied while the question was up
         heldFor = nil
         autostart = true
         save()
-        if !chain.running, !startNext(library: library, chain: chain) { autostart = false; save() }
+        if chain.running {
+            retryWhenFree(library: library, chain: chain)
+        } else if !startNext(library: library, chain: chain) {
+            autostart = false
+            save()
+        }
+        startHeat()   // here, not at the tap: a question answered « Annuler » starts nothing
     }
 
     func stop() {
         heldFor = nil
+        // the game that waited for the phone to cool down does not start any more: its card says so no longer
+        if let id = heatWait { heatWait = nil; HeatGate.shared.forget(id) }
         autostart = false
         save()
         BackgroundBuild.shared.releaseQueuedTask()
@@ -284,8 +371,7 @@ final class BuildQueue: ObservableObject {
             switch decision.notice {
             case .none: break
             case .ended: Self.postEnded(name: name, rc: rc)
-            case .autoResumeOnReturn:
-                Self.post(title: String(localized: "Build en pause"), body: String(localized: "\(name) : iOS a mis le build en pause, il reprend tout seul quand tu rouvres iBuilderNX."))
+            case .autoResumeOnReturn: break   // said when iOS asked for the pause (`BackgroundBuild`): here the app may be suspended already
             }
         }
         if autostart, rc == 0 {
@@ -356,11 +442,25 @@ final class BuildQueue: ObservableObject {
         }
     }
 
-    static func post(title: String, body: String) {
+    private static let pausedBySystemID = "ibuilder.build.paused"
+
+    /// iOS paused a build in the background: said at once, in the seconds it leaves, and whether or not « Prévenez-moi » is on: nothing else says the build waits.
+    /// Taken back when the app is open again.
+    static func postPausedBySystem(name: String) {
+        post(title: String(localized: "Build en pause"), body: String(localized: "\(name) : iOS a mis le build en pause, il reprend tout seul quand tu rouvres iBuilderNX."), id: pausedBySystemID)
+    }
+
+    static func clearPausedBySystem() {
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: [pausedBySystemID])
+        center.removeDeliveredNotifications(withIdentifiers: [pausedBySystemID])
+    }
+
+    static func post(title: String, body: String, id: String = UUID().uuidString) {
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body
         c.sound = .default
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: UUID().uuidString, content: c, trigger: nil))
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 }

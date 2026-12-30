@@ -1,0 +1,1029 @@
+# 1002-nvn-side-encoder-and-capture-retry
+#
+# Upstream: seedds/nxnative 84ea3b855 (MIT license), adapted by hand. Point G2-21-1. Upstream found it on The Witcher 3: Wild Hunt - Nintendo Switch 2 Edition
+# (tessellated water and terrain): a crash in the driver every 10 to 40 minutes.
+#
+# Defect. A tessellated draw, a geometry draw and a transform feedback capture bind the arguments of their vertex captures and kernels on an encoder of their own, kept in a local
+# variable. Binding them can resolve a texture for the first time while a copy into its storage is still pending in the same command buffer: b2b_before_texture_upload then commits the
+# command buffer (sub_cut), and tex_cpu_wait or a texture upgrade's copy can end encoders too. sub_cut_ and gpu_read_wait only knew g_enc, g_tf_enc and g_blit: the command buffer was
+# committed with the local encoder open, or tf_draw went on with a capture pass sub_cut_ had ended. Metal's validation: "All associated command encoders must be ended before
+# endCommandBuffer is called"; without it, a crash in the driver or draws that are lost. draw_ has looked for this since it binds (g_enc != en).
+#
+# Change.
+# - The open helper encoder is g_side_enc (side_render, side_compute, side_end). Whatever begins another encoder on g_cb, ends the pass (rp_end) or commits g_cb (cb_seal, sub_cut_) ends
+#   it first, as it does g_tf_enc.
+# - After binding arguments, side_lost (capture_enc_lost for g_tf_enc) says that the encoder was ended meanwhile: the capture or the kernel binds again in a new one. The texture is
+#   resolved by then. Captures already encoded stay in the pass that ended, before the new one.
+# - The hull kernel of a draw that is not in a run binds its arguments first and takes the shared copy encoder after, as dispatch() does: it kept an encoder the binding could end.
+# - big_can_drain_now says no while the helper encoder is open. encode_args_slow holds g_rmu: a storage buffer of unknown length in a large pool still in chunks promoted the pool there
+#   (mtl_lookup_why_ex, big_promote), which waits for the GPU and takes g_rmu again in big_drop_chunk_textures. The process ended on the recursive lock.
+# - After five losses in a row the draw is left out, with a red line, and nothing reads what its capture did not write (upstream compacts and draws it).
+#
+# Differences from upstream. Nothing of g_sb_flip in the captures, no enc_close_blit, no clear_relaxed: they belong to other upstream changes. No sub_quiesce_encoders here: cb_seal and
+# sub_cut_ hold its lines.
+#
+# Cost. No encoder, barrier or allocation more for a draw whose arguments cut nothing: one test of a global where an encoder begins, a pass ends or a command buffer is committed, one
+# after each binding.
+#
+# Tests: t_transform_feedback (tf_draw, tf_geometry), t_tess_hoist (captures and hulls, in a run and alone), t_geometry_hazards (captures and kernels: a draw, a run, a GPU-counted draw),
+# t_pool_chunks (a capture that writes through an address into a chunked pool: "Trying to recursively lock an os_unfair_lock" without big_can_drain_now's change).
+# Without this the first new case of the first three stops at the validation message above. With one retry taken out at a time, the case that covers it fails (all but vertex_dump, a diagnostic).
+# t_transform_feedback did not compile: its bind() clashed with sys/socket.h's. It is bind_tf() now, and the case of a deferred update that a capture reads as a vertex stream names a
+# shader input that reads it (the conflict check looks only at the streams the shader reads).
+
+diff --git a/dm/gfx/nvn/nvn_feedback.inc b/dm/gfx/nvn/nvn_feedback.inc
+--- a/dm/gfx/nvn/nvn_feedback.inc
++++ b/dm/gfx/nvn/nvn_feedback.inc
+@@ -189,15 +189,21 @@ static void tf_draw(NvProg *pr,const p_draw *dw,const p_draw_idx *di) {
+     }
+     if(!g_tf_enc){rp_end();ubd_land();}
+     vbuf_prepare(vs?&vs->rf:NULL,dw,NULL);   // a copy or a conversion it makes ends the open capture pass (tf_pass_end where the encoders begin)
+-    if(!g_tf_enc) {
+-        if(g_blit){enc_b_end(g_blit);g_blit=nil;}
+-        MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
+-        g_tf_enc=enc_r_begin(rd);g_tf_npass++;
++    id<MTL4RenderCommandEncoder> en=nil;
++    for(int tries=0;;tries++) {   // what the arguments need can end the pass (a texture's storage a copy is still to write: b2b_before_texture_upload): bound again in a new one
++        if(!g_tf_enc) {
++            if(g_blit){enc_b_end(g_blit);g_blit=nil;}
++            MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
++            g_tf_enc=enc_r_begin(rd);g_tf_npass++;
++        }
++        en=g_tf_enc;enc_r_pso(en,ps);
++        {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){vbuf_skip_note(bad,S.vbuf[bad].address,S.vbuf[bad].size);tf_pass_end();return;}}
++        vconv_bind(en,vs,1,dw,NULL);
++        args_dirty_all();encode_args(en,vs,0,1);
++        if(!capture_enc_lost(g_tf_enc,tries))break;
+     }
+-    id<MTL4RenderCommandEncoder> en=g_tf_enc;enc_r_pso(en,ps);
+-    {int bad=bind_vbufs(en,&vs->rf,dw,NULL);if(bad>=0){vbuf_skip_note(bad,S.vbuf[bad].address,S.vbuf[bad].size);tf_pass_end();return;}}
+-    vconv_bind(en,vs,1,dw,NULL);
+-    args_dirty_all();encode_args(en,vs,0,1);enc_r_vbuf(en,14,job);
++    if(!g_tf_enc)return;
++    enc_r_vbuf(en,14,job);
+     for(int b=0;b<4;b++)if(vs->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
+     enc_r_draw_instanced(en,MTLPrimitiveTypePoint,dw->first,dw->count,instances,dw->base_instance);
+     if(cpu){for(int k=0;k<nw;k++){g_tf_w[g_tf_nw].lo=wl[k];g_tf_w[g_tf_nw].hi=wh[k];g_tf_nw++;}   // what later captures of this pass must wait for (tf_order)
+@@ -211,13 +217,15 @@ static void tf_geometry(NvShader *reader,uint64_t indices,uint64_t args,uint32_t
+     id<MTLRenderPipelineState> ps=tf_pso(reader);if(!ps)return;
+     uint64_t dst[4]={0};uint64_t job=tf_prepare(reader,args,indices,0,primitive,0,0,base_instance,dst);if(!job)return;
+     tf_pass_end();
+-    MTL4RenderPassDescriptor *rd=[MTL4RenderPassDescriptor new];rd.renderTargetWidth=rd.renderTargetHeight=rd.defaultRasterSampleCount=1;
+-    id<MTL4RenderCommandEncoder> en=enc_r_begin(rd);enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);enc_r_vbuf(en,14,job);
++    id<MTL4RenderCommandEncoder> en;
++    for(int tries=0;;tries++) {en=side_render();enc_r_pso(en,ps);args_dirty_all();encode_args(en,reader,0,1);if(!side_lost(tries))break;}
++    if(!g_side_enc)return;
++    enc_r_vbuf(en,14,job);
+     for(int b=0;b<4;b++)if(reader->tf_stride[b])enc_r_vbuf(en,TF_SLOT+b,dst[b]);
+-    enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);enc_r_end(en);tf_note(reader);
++    enc_r_draw_indirect(en,MTLPrimitiveTypePoint,job+16);side_end();tf_note(reader);
+ }
+ static void tf_teardown(void) {
+-    g_tf_enc = nil;
++    g_tf_enc = nil; g_side_enc = nil;
+     g_tf_state = nil;
+     g_tf_prepare = nil;
+     memset(g_tf_cpu, 0, sizeof g_tf_cpu);
+diff --git a/dm/gfx/nvn/nvn_geometry.inc b/dm/gfx/nvn/nvn_geometry.inc
+--- a/dm/gfx/nvn/nvn_geometry.inc
++++ b/dm/gfx/nvn/nvn_geometry.inc
+@@ -139,12 +139,16 @@ static __attribute__((noinline, cold)) void vertex_dump(__unsafe_unretained NvSh
+     memcpy((uint8_t *)output.contents + offset, &gc, sizeof gc);
+     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = 1, .base_instance = (int32_t)(info[3] & UINT32_MAX)};
+     vbuf_prepare(&vs->rf, &range, NULL);   // the vertices the capture reads: streams it reads past get zeros there (vbuf_need)
+-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+-    id<MTL4RenderCommandEncoder> en = enc_r_begin(rd); enc_r_pso(en, ps);
+-    { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { vbuf_skip_note(bad, S.vbuf[bad].address, S.vbuf[bad].size); enc_r_end(en); return; } }
+-    vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1); enc_r_vbuf(en, 13, gpu);
+-    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); enc_r_end(en);
++    id<MTL4RenderCommandEncoder> en;
++    for (int tries = 0;; tries++) {
++        en = side_render(); enc_r_pso(en, ps);
++        { int bad = bind_vbufs(en, &vs->rf, &range, NULL); if (bad >= 0) { vbuf_skip_note(bad, S.vbuf[bad].address, S.vbuf[bad].size); side_end(); return; } }
++        vconv_bind(en, vs, 1, &range, NULL); args_dirty_all(); encode_args(en, vs, 0, 1);
++        if (!side_lost(tries)) break;
++    }
++    if (!g_side_enc) return;
++    enc_r_vbuf(en, 13, gpu);
++    enc_r_draw_instanced(en, MTLPrimitiveTypePoint, lo, span, 1, (uint32_t)info[3]); side_end();
+     mdi_wait();
+     char filename[1200]; if (all) snprintf(filename,sizeof filename,"%s_%04u_%s.bin",path,number,vs->key); else strlcpy(filename,path,sizeof filename);
+     FILE *f = fopen(filename, "wb"); if (f) { uint32_t header[4] = {lo, (uint32_t)span, all ? 4u : 144u, (uint32_t)info[3]}; fwrite(header, sizeof header, 1, f);
+@@ -1366,11 +1370,14 @@ static int geo_prep_gpu(NvProg *pr, NvShader *vs, NvShader *gs, NvShader *reader
+     }
+     return 1;
+ }
+-// Its geometry kernel and compaction, with the threadgroup counts the GPU wrote, in an open compute encoder after its capture
+-static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
++// Its geometry kernel and compaction, with the threadgroup counts the GPU wrote, after its capture, in the helper encoder (g_side_enc): opened here when it is closed, ended by the caller
++static void geo_gs_gpu(const geo_job *j, id<MTLComputePipelineState> __strong *pack) {
++    id<MTL4ComputeCommandEncoder> ce;
+     g_draw_binst = j->first_instance;
+     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->map;
+-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
++    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
++    if (!g_side_enc) return;   // the draw's count stays 0
++    enc_c_pso(ce, j->gs->geo_pso);
+     enc_c_dispatch_indirect(ce, j->gs_dispatch, MTLSizeMake(32, 1, 1));
+     swrite_note(j->pr); udc_note_draw(j->pr, 0); g_wr_epoch++; g_wr_tracked++; g_mdx_epoch++;
+     if (!j->emits) return;
+@@ -1381,28 +1388,39 @@ static void geo_gs_gpu(id<MTL4ComputeCommandEncoder> ce, const geo_job *j, id<MT
+         else enc_c_dispatch_indirect(ce, j->pack_dispatch, MTLSizeMake(64, 1, 1));
+     }
+ }
+-static void geo_capture_one(id<MTL4RenderCommandEncoder> re, const geo_job *j) {
+-    if (!j->capture_words) return;
++// In the helper pass (g_side_enc), opened here when it is closed. 0: not encoded (side_lost gave up), the job must not be drawn
++static int geo_capture_one(const geo_job *j) {
++    if (!j->capture_words) return 1;
+     g_draw_binst = j->first_instance;
+     memset(g_vbuf_need, 0, sizeof g_vbuf_need);   // a later draw's bounds do not apply here (geo_prepare)
+-    enc_r_pso(re, j->capture);
+-    {   // the capture shares its encoder with the job's other stages, which read what it writes: it is not skipped alone, and the stream's slot keeps an earlier buffer
+-        int bad = bind_vbufs(re, &j->vs->rf, NULL, NULL);
+-        if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
++    id<MTL4RenderCommandEncoder> re;
++    for (int tries = 0;; tries++) {
++        re = g_side_enc ?: side_render(); enc_r_pso(re, j->capture);
++        {   // the capture shares its encoder with the job's other stages, which read what it writes: it is not skipped alone, and the stream's slot keeps an earlier buffer
++            int bad = bind_vbufs(re, &j->vs->rf, NULL, NULL);
++            if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
++        }
++        vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
++        args_dirty_all(); encode_args(re, j->vs, 0, 1);
++        if (!side_lost(tries)) break;
+     }
+-    vconv_bind(re, j->vs, 1, &j->vertex_range, NULL);
+-    args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->capture_info);
++    if (!g_side_enc) return 0;
++    enc_r_vbuf(re, 13, j->capture_info);
+     if (j->nruns) for (size_t r = 0; r < j->nruns; r++) {
+         if (r) enc_r_vbuf(re, 13, j->capture_info + r * sizeof(nvn_geo_capture));
+         enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->runs[2 * r + 1], MTLIndexTypeUInt32, j->capture_ix + (uint64_t)j->runs[2 * r] * 4, (j->nu - j->runs[2 * r]) * 4, j->di.instances, j->di.base_vertex, j->first_instance);
+     }
+     else if (j->has_di) enc_r_draw_indexed(re, MTLPrimitiveTypePoint, j->unique_count, MTLIndexTypeUInt32, j->capture_ix, j->nu * 4, j->di.instances, j->di.base_vertex, j->first_instance);
+     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->dw.first, j->dw.count, j->dw.instances, j->first_instance);
++    return 1;
+ }
+-static void geo_gs_one(id<MTL4ComputeCommandEncoder> ce, const geo_job *j) {
++static void geo_gs_one(geo_job *j) {   // in the helper encoder, as geo_gs_gpu
++    id<MTL4ComputeCommandEncoder> ce;
+     g_draw_binst = j->first_instance;
+     g_geo_bind[0] = j->input; g_geo_bind[1] = j->output; g_geo_bind[2] = j->raw; g_geo_bind[3] = j->info; g_geo_bind[4] = j->compact_map ? j->compact_map : j->map;
+-    args_dirty_all(); encode_args(ce, j->gs, 2, 0); enc_c_pso(ce, j->gs->geo_pso);
++    for (int tries = 0;; tries++) { ce = g_side_enc ?: side_compute(); args_dirty_all(); encode_args(ce, j->gs, 2, 0); if (!side_lost(tries)) break; }
++    if (!g_side_enc) { j->emits = 0; j->lean = 0; return; }   // no output: neither compacted nor drawn
++    enc_c_pso(ce, j->gs->geo_pso);
+     enc_c_dispatch(ce, MTLSizeMake((j->np + 31) / 32, j->dw.instances, j->gs->geo_invocations), MTLSizeMake(32, 1, 1));
+     if (j->lean) {
+         [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+@@ -1447,7 +1465,7 @@ static int geo_run_passes(uint32_t op, const void *a) {
+     if (op == OP_SIGNAL_EVENT) return 1;
+     return state_op(op, a);
+ }
+-static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
++static int geo_run_walk(void) {
+     int n = 1;
+     if (!geo_hoist_on() || S.tf_on || g_geo_split_depth || !g_exec_next || g_ret_n > 8) return n;
+     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
+@@ -1476,7 +1494,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
+         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
+         geo_run_note(&run, &g_geo_run[n].access);
+         g_geo_run[n].op = p;
+-        geo_capture_one(re, &g_geo_run[n]);
++        if (!geo_capture_one(&g_geo_run[n])) break;
+         n++;
+     }
+     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve();
+@@ -1716,22 +1734,23 @@ static int geo_draw_gpu(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, ui
+     }
+     enc_c_end(ce0);
+ 
+-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
++    id<MTL4RenderCommandEncoder> re;
+     g_draw_binst = j.first_instance;
+     memset(g_vbuf_need, 0, sizeof g_vbuf_need);
+-    enc_r_pso(re, capture);
+-    {
++    for (int tries = 0;; tries++) {
++        re = side_render(); enc_r_pso(re, capture);
+         int bad = bind_vbufs(re, &vs->rf, NULL, NULL);
+         if (bad >= 0) RED_ONCE(160, "vertex stream %d's buffer %#llx is in no memory pool; a geometry capture reads the buffer bound before", bad, (unsigned long long)S.vbuf[bad].address);
++        args_dirty_all(); encode_args(re, vs, 0, 1);
++        if (!side_lost(tries)) break;
+     }
+-    args_dirty_all(); encode_args(re, vs, 0, 1); enc_r_vbuf(re, 13, j.capture_info);
++    if (!g_side_enc) return 1;
++    enc_r_vbuf(re, 13, j.capture_info);
+     enc_r_draw_indirect(re, MTLPrimitiveTypePoint, cap_args_gpu);
+-    enc_r_end(re);
++    side_end();
+ 
+-    id<MTL4ComputeCommandEncoder> ce1 = enc_c_begin();
+-    geo_gs_gpu(ce1, &j, pack);
+-    enc_c_end(ce1);
++    geo_gs_gpu(&j, pack);
++    side_end();
+ 
+     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+     geo_raster(&j, 1);
+@@ -1756,13 +1775,11 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
+         if (g_nlc) lc_resolve_stage(j0->gs, 2);
+     }
+     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
+-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
+-    geo_capture_one(re, j0);
+-    int n = g_geo_nrun = geo_run_walk(re);
++    side_render();
++    if (!geo_capture_one(j0)) return;
++    int n = g_geo_nrun = geo_run_walk();
+     if (n > 1) { g_geo_hoisted += n - 1; g_geo_hoist_runs++; }
+-    enc_r_end(re);
++    side_end();
+     typeof(S) s0 = S; typeof(R) r0 = R; int pd = g_pso_dirty, dd = g_dss_dirty;
+     op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n};
+     if (n > 1) memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+@@ -1773,15 +1790,14 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
+             const uint8_t *p; op_hdr h; const void *a;
+             while (op_next(&cur, &p, &h, &a) && p != g_geo_run[i].op) state_op(h.op, a);
+         }
+-        if (!ce) ce = enc_c_begin();
+-        geo_gs_one(ce, &g_geo_run[i]);
++        geo_gs_one(&g_geo_run[i]); ce = g_side_enc;
+         packs += g_geo_run[i].emits != 0 && !g_geo_run[i].direct_count;
+     }
+     if (n > 1) { S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; state_restore_caches(); prog_resolve(); }
+     int small = 0;
+     for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) small++;
+     if (small) {
+-        if (!ce) ce = enc_c_begin();
++        if (!ce) ce = side_compute();
+         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+         enc_c_pso(ce, pack[3]);
+         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups <= 1024) {
+@@ -1789,7 +1805,7 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
+         }
+     }
+     if (packs > small) for (int stage = 0; stage < 3; stage++) {
+-        if (!ce) ce = enc_c_begin();
++        if (!ce) ce = side_compute();
+         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+         enc_c_pso(ce, pack[stage]);
+         for (int i = 0; i < n; i++) if (g_geo_run[i].emits && !g_geo_run[i].direct_count && g_geo_run[i].groups > 1024) {
+@@ -1799,12 +1815,12 @@ static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvPro
+         }
+     }
+     for (int i = 0; i < n; i++) if (g_geo_run[i].lean && !g_geo_run[i].direct_count) {
+-        if (!ce) ce = enc_c_begin();
++        if (!ce) ce = side_compute();
+         else [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+         enc_c_pso(ce, g_geo_lean_k[1]); enc_c_args(ce, g_geo_run[i].lean_job, 0);
+         enc_c_dispatch(ce, MTLSizeMake((g_geo_run[i].packed_size / 4 + 63) / 64, 1, 1), MTLSizeMake(64, 1, 1));
+     }
+-    if (ce) enc_c_end(ce);
++    side_end();
+     args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+     geo_raster(j0, n == 1);
+ }
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -4876,8 +4876,12 @@ static void gp_report(int slot, int heaps_used, int n, int dropped, gp_lab *lab,
+ }
+ static void fbd_written(id t);   // DM_NVN_FB_DEPTH_RECT: a GPU write into texture t not bounded by depth snapshot rectangles
+ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, int main_pass);
++// The open helper encoder of a tessellated or geometry draw (side_render / side_compute): a vertex capture pass or a geometry kernel's encoder, held in neither g_enc nor g_blit.
++// Binding its arguments can need another encoder, or the command buffer committed (a texture whose storage a copy is still to write), which ends it like the draw pass. Encoded on
++// after that, it crashed in the driver (The Witcher 3's water and terrain). Whoever binds arguments on it looks at g_side_enc afterwards and binds again in a new one (side_lost)
++static id g_side_enc; static void side_end(void);
+ static void tf_pass_end(void); static id<MTL4RenderCommandEncoder> g_tf_enc;   // the open transform feedback capture pass (nvn_feedback.inc): ended before any other encoder begins
+-static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass_ex(MTL4RenderPassDescriptor *d, int clear_only) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
++static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass_ex(MTL4RenderPassDescriptor *d, int clear_only) { if (g_tf_enc) tf_pass_end(); if (g_side_enc) side_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
+     id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; g_cb_enc = e; cm_enc_mark(0);
+     int bg = barrier_game();
+     // Defer ORDER_PRIMITIVES when only plain render targets were written since the last full barrier (!g_rp_wrote_buf):
+@@ -4903,7 +4907,7 @@ static inline void enc_r_end_pass(id e) {
+     [e endEncoding]; if (e == g_cb_enc) g_cb_enc = nil; g_last_end_relaxed = 1;
+     if (g_ad_pd) rpw_note(g_ad_pd);
+ }
+-static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 0); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; g_cb_enc = e; cm_enc_mark(0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e; }
++static inline id<MTL4RenderCommandEncoder> enc_r_begin(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); if (g_side_enc) side_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 0); id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; g_cb_enc = e; cm_enc_mark(0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e; }
+ static inline void enc_r_end(id e) { m4_end(e); }
+ static inline void enc_r_pso(__unsafe_unretained id<MTL4RenderCommandEncoder> e, __unsafe_unretained id<MTLRenderPipelineState> p) { [e setRenderPipelineState:p]; }   // the caller holds both: no retain and release a draw
+ static inline void enc_r_dss(id<MTL4RenderCommandEncoder> e, id<MTLDepthStencilState> s) { [e setDepthStencilState:s]; }
+@@ -4985,7 +4989,7 @@ static inline void enc_r_mesh_table(id<MTL4RenderCommandEncoder> e) {
+ static inline void enc_r_draw_indexed(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, NSUInteger n, MTLIndexType t, uint64_t gpu, NSUInteger len, NSUInteger i, NSInteger bv, NSUInteger bi) { za_check(gpu, "index buffer", -1); g_cm_mdraws++; [e drawIndexedPrimitives:p indexCount:n indexType:t indexBuffer:gpu indexBufferLength:len instanceCount:i baseVertex:bv baseInstance:bi]; }
+ static inline void enc_r_draw_indexed_indirect(id<MTL4RenderCommandEncoder> e, MTLPrimitiveType p, MTLIndexType t, uint64_t gpu, NSUInteger len, uint64_t ind) { za_check(gpu, "index buffer", -1); za_check(ind, "indexed indirect draw record", -1); g_cm_mdraws++; [e drawIndexedPrimitives:p indexType:t indexBuffer:gpu indexBufferLength:len indirectBuffer:ind]; }
+ static void ubd_land_compute(void);
+-static inline id<MTL4ComputeCommandEncoder> enc_c_begin(void) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; g_cb_enc = e; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
++static inline id<MTL4ComputeCommandEncoder> enc_c_begin(void) { if (g_tf_enc) tf_pass_end(); if (g_side_enc) side_end(); g_cm_enc++; ubd_land_compute(); cm_enc_mark(3); id<MTL4ComputeCommandEncoder> e = [g_cb computeCommandEncoder]; g_cb_enc = e; cm_enc_mark(1); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; [e setArgumentTable:g_ct]; gp_begin(e, 'C', nil); return e; }
+ static inline void enc_c_end(id e) { m4_end(e); }
+ static inline void enc_c_pso(id e, id<MTLComputePipelineState> p) { [e setComputePipelineState:p]; }
+ static inline void enc_c_args(id e, uint64_t gpu, NSUInteger i) { (void)e; za_check(gpu, "compute table slot", (long)i); if (rec_on()) rec_table_op(RO_T_ADDR, g_ct, gpu, i); else [g_ct setAddress:gpu atIndex:i]; }
+@@ -4997,6 +5001,22 @@ static inline id enc_b_begin(id cb) {
+     if (cb == g_cb) { g_cb_enc = e; cm_enc_mark(1); }
+     return e; }
+ static inline void enc_b_end(id e) { m4_end(e); }
++static void side_end(void) { id e = g_side_enc; g_side_enc = nil; if (e) m4_end(e); }
++static id<MTL4RenderCommandEncoder> side_render(void) {   // a 1x1 pass without attachments, for a vertex capture
++    side_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
++    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
++    id<MTL4RenderCommandEncoder> e = enc_r_begin(rd); g_side_enc = e; return e;
++}
++static id<MTL4ComputeCommandEncoder> side_compute(void) { side_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } id<MTL4ComputeCommandEncoder> e = enc_c_begin(); g_side_enc = e; return e; }
++// After binding arguments on a capture or helper encoder (cur: the one open now): 1 = it was ended meanwhile, bind again in a new one. Gives up after a few times (0, with cur nil)
++static int capture_enc_lost(id cur, int tries) {
++    if (__builtin_expect(cur != nil, 1)) return 0;
++    static uint64_t n; if (n++ < 4 || n % 1000 == 0) MLOG("binding a capture's arguments ended its encoder (command buffer cut, GPU wait or texture upgrade); encoded again (%llu so far)", (unsigned long long)n);
++    if (tries < 4) return 1;
++    static int once; if (!once++) MLOG("[RED] binding a capture's arguments ended its encoder too many times; draw skipped");
++    return 0;
++}
++static inline int side_lost(int tries) { return capture_enc_lost(g_side_enc, tries); }
+ static inline void enc_b_copy_buffer(id e, id<MTLBuffer> s, NSUInteger so, id<MTLBuffer> d, NSUInteger doff, NSUInteger n) { [e copyFromBuffer:s sourceOffset:so toBuffer:d destinationOffset:doff size:n]; }
+ static inline void enc_b_copy_buffer_texture(id e, id<MTLBuffer> s, NSUInteger so, NSUInteger row, NSUInteger img, MTLSize z, id<MTLTexture> d, NSUInteger sl, NSUInteger lv, MTLOrigin o) { fbd_written(d); if (e == g_blit) tex_wf_note_tex(d); [e copyFromBuffer:s sourceOffset:so sourceBytesPerRow:row sourceBytesPerImage:img sourceSize:z toTexture:d destinationSlice:sl destinationLevel:lv destinationOrigin:o]; }
+ static inline void enc_b_copy_texture_buffer(id e, id<MTLTexture> s, NSUInteger sl, NSUInteger lv, MTLOrigin o, MTLSize z, id<MTLBuffer> d, NSUInteger doff, NSUInteger row, NSUInteger img) { [e copyFromTexture:s sourceSlice:sl sourceLevel:lv sourceOrigin:o sourceSize:z toBuffer:d destinationOffset:doff destinationBytesPerRow:row destinationBytesPerImage:img]; }
+@@ -5019,7 +5039,7 @@ static inline id enc_b_begin(id cb) {
+ uint64_t mtl_blit_splits(void) { return g_blit_splits; }
+ static int enc_open(void);
+ static int g_blit_ct;   // the open copy encoder has the compute argument table set (dispatches share it, dispatch_enc)
+-static id<MTL4ComputeCommandEncoder> blit_open(void) { if (g_tf_enc) tf_pass_end(); if (!g_blit) { g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
++static id<MTL4ComputeCommandEncoder> blit_open(void) { if (g_tf_enc) tf_pass_end(); if (g_side_enc) side_end(); if (!g_blit) { g_blit = enc_b_begin(g_cb); [g_blit barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:blit_vis()]; gp_begin(g_blit, 'C', nil); g_bw_n = g_br_n = g_dw_n = g_dr_n = 0; g_blit_ops = 0; g_blit_ct = 0; } return g_blit; }
+ static void ubd_flush(void); static int g_nubd;   // the inline updates deferred (see mtl_sub_update)
+ static int g_ubd_landing;
+ static id<MTL4ComputeCommandEncoder> blit_raw(void) {
+@@ -7413,6 +7433,7 @@ static void post_complete(uint64_t fence, uint64_t c0, uint64_t c1) {
+ static void b2b_flush(void);
+ static void cb_seal(void) {
+     if (g_tf_enc) tf_pass_end();
++    if (g_side_enc) side_end();
+     if (g_nrtmd) rt_mirror_drain();
+     if (g_ubd_has_copy) ubd_land();
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+@@ -14374,7 +14395,7 @@ static void rt_mirror_defer(void) {
+ // for a reason other than SET_RT
+ static int g_unb; static p_set_rt g_unb_rt; static uint64_t g_unb_n;
+ static int unb_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_UNBIND_DEFER"); v = !(e && !strcmp(e, "0")); if (!v) MLOG("DM_NVN_UNBIND_DEFER=0: unbinding the targets ends the pass"); } return v; }
+-static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_flush_pass(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
++static void rp_end_at(const char *fn, int line) { if (__builtin_expect(g_side_enc != nil, 0)) side_end(); if (g_enc) { AP_B; geo_mesh_flush_pass(); PD("E %llu pass ends in %s:%d", g_stat_pass, fn, line);
+     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
+         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
+     sd_finish(); enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
+@@ -17786,7 +17807,7 @@ static void tb2_gone_drop_bufs(const void *const *bufs, int nb) {   // caller ho
+     }
+ }
+ static int big_can_drain_now(void) {
+-    return !g_enc && !g_tf_enc && (!g_cb || on_sub_thread());
++    return !g_enc && !g_tf_enc && !g_side_enc && (!g_cb || on_sub_thread());
+ }
+ // Drop every unpinned buffer-backed texture (TARGET_BUFFER / LINEAR) and its cached views whose backing MTLBuffer is in `old_bufs`, so replaced chunk buffers can deallocate instead of staying pinned.
+ // When `gpu_drained` is 1 (GPU is idle after gpu_read_wait / mtl_finish_gpu), also removes those dropped textures from g_deferred and g_res immediately so the caller's res_commit reclaims them before allocating a whole-pool buffer.
+@@ -42563,6 +42584,7 @@ static void sub_cut_(int force) {
+         if (ts_on()) { ts_boundary(); g_seg++; g_seg_work = 0; }
+         g_cut_draw0 = g_stat_draw; return; }
+     if (g_tf_enc) tf_pass_end();
++    if (g_side_enc) side_end();
+     if (g_nrtmd) rt_mirror_drain();
+     if (g_ubd_has_copy) ubd_land();
+     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+diff --git a/dm/gfx/nvn/nvn_tess.inc b/dm/gfx/nvn/nvn_tess.inc
+--- a/dm/gfx/nvn/nvn_tess.inc
++++ b/dm/gfx/nvn/nvn_tess.inc
+@@ -446,9 +446,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
+     g_tess_nrun = n;
+     if (n > 1) { g_tess_hoisted += (uint64_t)(n - 1); g_tess_hoist_runs++; }
+     // 1. All control-point vertex captures in one 1x1 render encoder
+-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
++    id<MTL4RenderCommandEncoder> re = side_render();
+     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
+     op_cursor c1 = {.p = g_exec_next, .ret_n = g_ret_n};
+     if (n > 1) memcpy(c1.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+@@ -457,20 +455,26 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
+         const tess_job *j = &g_tess_run[i];
+         g_draw_binst = j->binst;
+         memset(g_vbuf_need, 0, sizeof g_vbuf_need);
+-        enc_r_pso(re, j->cap);
+-        bind_vbufs(re, &j->vs->rf, &j->range, NULL);
+-        vconv_bind(re, j->vs, 1, &j->range, NULL);
+-        args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->g_cap);
++        for (int tries = 0;; tries++) {
++            re = g_side_enc ?: side_render();   // ended by this draw's arguments or an earlier one's: the captures already encoded stay in the pass before
++            enc_r_pso(re, j->cap);
++            bind_vbufs(re, &j->vs->rf, &j->range, NULL);
++            vconv_bind(re, j->vs, 1, &j->range, NULL);
++            args_dirty_all(); encode_args(re, j->vs, 0, 1);
++            if (!side_lost(tries)) break;
++        }
++        if (!g_side_enc) { g_tess_run[i].np = 0; continue; }   // no capture: no hull and no expansion either, the draw's count stays 0
++        enc_r_vbuf(re, 13, j->g_cap);
+         enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->lo, j->span, j->ni, j->binst);
+     }
+-    enc_r_end(re);
++    side_end();
+     // 2. All hull kernels, one dispatch barrier, then all expansion kernels in one compute encoder
+     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
+     op_cursor c2 = {.p = g_exec_next, .ret_n = g_ret_n};
+     if (n > 1) memcpy(c2.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+     for (int i = 0; i < n; i++) {
+         if (i) { while (op_next(&c2, &p, &h, &a) && p != g_tess_run[i].op) tess_run_passes(h.op, a); }
+-        const tess_job *j = &g_tess_run[i];
++        const tess_job *j = &g_tess_run[i]; if (!j->np) continue;
+         id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+         g_draw_binst = j->binst;
+         args_dirty_all(); g_args_hull = 1; encode_args(ce, j->hs, 3, 0); g_args_hull = 0;
+@@ -485,7 +489,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
+     [ce barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
+     enc_c_pso(ce, g_tess_kpso);
+     for (int i = 0; i < n; i++) {
+-        const tess_job *j = &g_tess_run[i];
++        const tess_job *j = &g_tess_run[i]; if (!j->np) continue;
+         enc_c_args(ce, j->g_out + j->lev_off, 0); enc_c_args(ce, j->g_out + j->list_off, 1); enc_c_args(ce, j->g_ka, 2); enc_c_args(ce, g_tess_stats.gpuAddress, 3);
+         enc_c_dispatch(ce, MTLSizeMake(j->np, 1, 1), MTLSizeMake(64, 1, 1));
+     }
+@@ -645,14 +649,18 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
+     id<MTLRenderPipelineState> cap = geo_capture_pso(vs); if (!cap) { tess_refuse(pr, dw, di, "vertex capture pipeline"); return; }
+     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
+     vbuf_prepare(&vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
+-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+     g_draw_binst = binst;
+-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
+-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
+-    vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1); enc_r_vbuf(re, 13, g_cap);
++    id<MTL4RenderCommandEncoder> re;
++    for (int tries = 0;; tries++) {
++        re = side_render(); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
++        vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1);
++        if (!side_lost(tries)) break;
++    }
++    if (!g_side_enc) { tess_refuse(pr, dw, di, "vertex capture pass"); return; }
++    enc_r_vbuf(re, 13, g_cap);
+     if (gpu_idx) enc_r_draw_indirect(re, MTLPrimitiveTypePoint, g_cap_args);
+     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, lo, span, ni, binst);
+-    enc_r_end(re);
++    side_end();
+     if (tess_stages() < 2) { g_tess_draws++; return; }
+     // 2. the hull shader, one threadgroup per patch
+     if (!hs->geo_pso && !hs->geo_pso_failed) {
+@@ -661,9 +669,9 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
+     }
+     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
+     if (!hs->geo_pso || hs->geo_pso.maxTotalThreadsPerThreadgroup < threads) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
+-    // the shared compute / copy encoder, as dispatch(): a texture upload or upgrade encode_args needs lands in this same open encoder
+-    id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+-    enc_c_pso(ce, hs->geo_pso); args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
++    // the shared compute / copy encoder, as dispatch(): taken once the arguments are encoded, as a texture they need can end it (command buffer cut, GPU wait) or be copied in it
++    args_dirty_all(); g_args_hull = 1; encode_args(nil, hs, 3, 0); g_args_hull = 0;
++    id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc(); enc_c_pso(ce, hs->geo_pso);
+     enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap_buf, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
+     [ce setThreadgroupMemoryLength:((NSUInteger)ps * hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
+     enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(threads, 1, 1));
+@@ -682,12 +690,16 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
+     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
+     if (tess_stages() < 3) { g_tess_draws++; return; }
+     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw
+-        MTL4RenderPassDescriptor *gd = [MTL4RenderPassDescriptor new]; gd.renderTargetWidth = gd.renderTargetHeight = gd.defaultRasterSampleCount = 1;
+-        id<MTL4RenderCommandEncoder> ge = enc_r_begin(gd); enc_r_pso(ge, gj.capture);
+-        g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
++        id<MTL4RenderCommandEncoder> ge;
++        for (int tries = 0;; tries++) {
++            ge = side_render(); enc_r_pso(ge, gj.capture);
++            g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
++            if (!side_lost(tries)) break;
++        }
++        if (!g_side_enc) { tess_refuse(pr, dw, di, "domain capture pass"); return; }
+         enc_r_vbuf(ge, 13, gj.capture_info); enc_r_vbuf(ge, 14, g_out); enc_r_vbuf(ge, 15, g_par + 16);
+-        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); enc_r_end(ge);
+-        id<MTL4ComputeCommandEncoder> gc2 = enc_c_begin(); geo_gs_gpu(gc2, &gj, gpack); enc_c_end(gc2);
++        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); side_end();
++        geo_gs_gpu(&gj, gpack); side_end();
+         args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
+         geo_raster(&gj, 1);
+         g_tess_draws++; g_tess_patches += np;
+diff --git a/dm/gfx/tests/t_geometry_hazards.m b/dm/gfx/tests/t_geometry_hazards.m
+--- a/dm/gfx/tests/t_geometry_hazards.m
++++ b/dm/gfx/tests/t_geometry_hazards.m
+@@ -366,6 +366,76 @@ static void run_evicts_program(void) {
+     state_reset(); for (int i = 0; i < EXTRA; i++) serial_del(extra[i].serial); serial_del(pc.serial); serial_del(fc.serial);
+     res_remove(rb); mtl_tex_release(&target); mtl_pool_del(cmd); mtl_drain(); free(cmd);
+ }
++// A texture first read by a geometry draw's vertex capture (green) and kernel (blue) while copies into their storage are pending in the same command buffer: resolving one for the
++// arguments commits the command buffer (b2b_before_texture_upload) under the open encoder. PC_SINGLE: the copies just before each draw. PC_RUN: the copies first, then three draws in
++// one run, the first with textures no copy writes. PC_GPU: as PC_SINGLE, with indirect draws whose record a copy writes (geo_draw_gpu). from 1: the kernel's textures alone are copied
++// into, so that its encoder is the one ended, not the capture's
++enum { PC_SINGLE, PC_RUN, PC_GPU };
++static void pending_copy_case(int mode, int from) {
++    enum { N = 3, MEM = 1 << 20 };
++    id<MTLLibrary> l = library(@"#include <metal_stdlib>\nusing namespace metal;\n"
++      "struct T{texture2d<float> t[[id(0)]];};struct C{device uint*dst;uint4 info;uint stride;short slot[144];};\n"
++      "vertex float4 unused(){return float4(0,0,0,1);}\n"
++      "vertex void capture(uint v[[vertex_id]],constant T&a[[buffer(0)]],constant C&c[[buffer(13)]]){device uint*p=c.dst+(v-c.info.x)*c.stride;p[0]=as_type<uint>(float(v));p[1]=as_type<uint>(a.t.read(uint2(0,0)).g);}\n"
++      "struct G{device uint*in[[id(0)]];device float4*out[[id(1)]];device uint*ix[[id(2)]];constant uint4*info[[id(3)]];device uint*map[[id(4)]];texture2d<float> t[[id(5)]];};\n"
++      "kernel void geometry(constant G&g[[buffer(0)]],uint3 t[[thread_position_in_grid]]){if(t.x||t.y||t.z)return;\n"   // column: the vertex; row: 1 for the capture's copied texel, 2 for the kernel's
++      " float x=-0.875f+as_type<float>(g.in[0])*0.25f,y=-0.875f+(as_type<float>(g.in[1])+2*g.t.read(uint2(0,0)).b)*0.25f;\n"
++      " g.out[0]=float4(x-0.1f,y-0.1f,0,1);g.out[1]=float4(x+0.1f,y-0.1f,0,1);g.out[2]=float4(x,y+0.1f,0,1);g.ix[0]=0;g.ix[1]=1;g.ix[2]=2;g.ix[3]=0xffffffffu;}\n"
++      "struct V{device float4*p[[id(0)]];};vertex float4 reader(uint v[[vertex_id]],constant V&a[[buffer(0)]]){return a.p[v];}\nfragment float4 red(){return float4(1,0,0,1);}\n");
++    int gh[] = {0, 1, 2, 3, 4}, rh[] = {1}; const nvn_rbind tb = {.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
++    NvProg *pr = [NvProg new]; NvShader *vs = pr->sh[0] = shader(l, @"unused", 0, NULL, 0); vs->geo_fn = [l newFunctionWithName:@"capture"];
++    vs->rf.nb = 1; vs->rf.b[0] = tb; vs->ae = [vs->geo_fn newArgumentEncoderWithBufferIndex:0]; vs->arg_len = vs->ae.encodedLength;
++    pr->sh[1] = shader(l, @"red", 1, NULL, 0); NvShader *gs = pr->sh[2] = shader(l, @"geometry", 2, gh, 5); gs->rf.b[gs->rf.nb] = tb; gs->rf.b[gs->rf.nb++].aid = 5;
++    snprintf(gs->key, sizeof gs->key, "33445566778899%02x", mode + 8 * from); gs->geo_vertices = 3; gs->geo_invocations = 1; gs->geo_output = 7; gs->geo_stride = 4; gs->geo_index_stride = 4;
++    g_shcache = [NSMutableDictionary dictionary]; g_shcache[[NSString stringWithFormat:@"%.16s_bg0", gs->key]] = gs; g_shcache[[NSString stringWithFormat:@"%.16s_bgv", gs->key]] = shader(l, @"reader", 0, rh, 1);
++    prog_t cp = {.serial = nvn_new_serial()}; serial_put(cp.serial, pr);
++    uint8_t *cmd; posix_memalign((void **)&cmd, getpagesize(), MEM); memset(cmd, 0, MEM); mtl_pool_add(cmd, MEM); size_t used = 0;
++    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = cmd, .size = MEM};
++    static const uint8_t bc[3][8] = {{0x00, 0xf8, 0x00, 0xf8}, {0xe0, 0x07, 0xe0, 0x07}, {0x1f, 0x00, 0x1f, 0x00}};   // solid red, green, blue
++    uint8_t *src = cmd + 0x8000; memcpy(src, bc[1], 8); memcpy(src + 64, bc[2], 8);
++    tex_t tx[2 * N];
++    for (int i = 0; i < 2 * N; i++) {
++        tx[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = &pool, .off = 0x10000 + i * 0x10000, .mem = cmd + 0x10000 + i * 0x10000,
++                        .d = {.target = NVN_TEXTURE_TARGET_2D, .width = 4, .height = 4, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGB_DXT1}};
++        nvn_tex_layout(&tx[i].d, &tx[i].L); tx[i].has_layout = 1; memcpy(tx[i].mem, bc[0], 8); mtl_tex_init(&tx[i]); mtl_reg_tex(311 + i, &tx[i], NULL);
++    }
++    #define EMIT(OP, X) do { size_t z = (8 + sizeof(X) + 7) & ~7ull; op_hdr h = {OP, (uint32_t)z}; memcpy(cmd + used, &h, 8); memcpy(cmd + used + 8, &(X), sizeof(X)); used += z; } while (0)
++    tex_t target = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1}};
++    p_set_rt rt = {.n = 1}; rt.color[0] = &target; EMIT(OP_SET_RT, rt); p_viewports vp = {.n = 1}; vp.v[0][2] = vp.v[0][3] = 64; EMIT(OP_VIEWPORTS, vp);
++    p_clear_color cl = {.mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cl); p_bind_program bp = {&cp, 7}; EMIT(OP_BIND_PROGRAM, bp);
++    struct { uint64_t s, d, n; } copy[2 * N], rec[N];
++    for (int i = 0; i < N; i++) {
++        uint32_t *r = (uint32_t *)(src + 128 + 32 * i); r[0] = 1; r[1] = 1; r[2] = 2 * i + 1; rec[i] = (typeof(rec[0])){(uint64_t)(uintptr_t)r, (uint64_t)(uintptr_t)(cmd + 0x9000 + 64 * i), 16};
++        for (int k = 0; k < 2; k++) copy[2 * i + k] = (typeof(copy[0])){(uint64_t)(uintptr_t)(src + 64 * k), (uint64_t)(uintptr_t)tx[2 * i + k].mem, 8};
++    }
++    if (mode == PC_RUN) for (int i = 1; i < N; i++) for (int k = from; k < 2; k++) EMIT(OP_COPY_B2B, copy[2 * i + k]);
++    for (int i = 0; i < N; i++) {
++        if (mode != PC_RUN) for (int k = from; k < 2; k++) EMIT(OP_COPY_B2B, copy[2 * i + k]);
++        if (mode == PC_GPU) EMIT(OP_COPY_B2B, rec[i]);
++        for (int k = 0; k < 2; k++) { p_bind_tex1 bt = {.stage = 2 * k, .slot = 0, .h = 311 + 2 * i + k}; EMIT(OP_BIND_TEX1, bt); }
++        p_draw d = {.prim = 0, .first = 2 * i + 1, .count = 1, .instances = 1}; if (mode == PC_GPU) d.ind = rec[i].d; EMIT(OP_DRAW, d);
++    }
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
++    #undef EMIT
++    if (g_geo_gpu_stat) memset(g_geo_gpu_stat.contents, 0, 16);
++    state_reset(); memset(&R, 0, sizeof R); mtl_set_frame(310 + mode); uint64_t c0 = g_b2b_cuts, h0 = g_geo_hoisted; mtl_sub_begin(); mtl_exec(cmd);
++    uint64_t cuts = g_b2b_cuts - c0;   // DM_NVN_CUT=1: the next draws may begin with a cut of their own, as the GPU is busy or not, which leaves theirs nothing to commit
++    EXPECT("pending copy: binding a texture committed the copies before it", 1, cuts >= 1 && (cut_draws() == 1 || cuts == (mode == PC_RUN ? 1 : N)));
++    EXPECT("pending copy: draws in the first one's run", mode == PC_RUN ? N - 1 : 0, g_geo_hoisted - h0);
++    EXPECT("pending copy: no helper encoder is left open", 1, !g_cb_enc || g_cb_enc == (id)g_enc || g_cb_enc == (id)g_blit);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:64 * 64 * 4 options:MTLResourceStorageModeShared]; if (!rb) abort(); res_add(rb);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(64, 64, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256 * 64];
++    finish();
++    if (mode == PC_GPU) EXPECT("pending copy: indirect draws set up on the GPU", N, g_geo_gpu_stat ? ((const uint32_t *)g_geo_gpu_stat.contents)[1] : 0);
++    const uint8_t *px = rb.contents; int ok = 0;
++    for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) {
++        int i = (c - 1) / 2, want = c & 1 && i < N && r == (mode == PC_RUN && !i ? 0 : from ? 2 : 3), got = px[(((7 - r) * 8 + 4) * 64 + c * 8 + 4) * 4] > 200;
++        ok += want == got; if (want != got) fprintf(stderr, "pending copy (mode %d from %d) cell %d,%d: %d\n", mode, from, c, r, got);
++    }
++    EXPECT("pending copy: every draw read the texels the copies left", 64, ok);
++    res_remove(rb); mtl_tex_release(&target); for (int i = 0; i < 2 * N; i++) { mtl_reg_tex(311 + i, NULL, NULL); mtl_tex_release(&tx[i]); }
++    mtl_alias_drop_pool(&pool); mtl_pool_del(cmd); mtl_drain(); free(cmd);
++}
+ static void geo_big_fits_contract(void) {
+     mtl_sub_begin();
+     uint64_t g0 = geo_big_take(40ull << 20);   // allocates one 64 MiB private block
+@@ -384,6 +454,7 @@ int main(int argc,char **argv){@autoreleasepool{
+     access_contract();drain_contract();mtl_init();empty_stream_contract();dependency(DEP_STORAGE);dependency(DEP_UNIFORM);dependency(RUN_EMPTY_STREAM);dependency(NORUN_UNALIGNED_STREAM);
+     for(int m=GGPU_IND_ARRAYS;m<=GGPU_OFF;m++)gpu_setup_case(m);
+     run_evicts_program();
++    for(int from=0;from<2;from++)for(int m=PC_SINGLE;m<=PC_GPU;m++)pending_copy_case(m,from);
+     geo_big_fits_contract();
+     printf("t_geometry_hazards: %d checks, %d failed\n",checks,failed);return failed!=0;
+ }}
+diff --git a/dm/gfx/tests/t_pool_chunks.m b/dm/gfx/tests/t_pool_chunks.m
+--- a/dm/gfx/tests/t_pool_chunks.m
++++ b/dm/gfx/tests/t_pool_chunks.m
+@@ -610,6 +610,29 @@ int main(void) { @autoreleasepool {
+             munmap(cm, GB); free(smem);
+         }
+     }
++    // A capture binds its arguments on its helper encoder (g_side_enc) with g_rmu held (encode_args_slow): a storage buffer of unknown length in a chunked pool must not promote the pool
++    // there, as big_promote waits for the GPU, which ends the encoder, and takes g_rmu again (os_unfair_lock ends the process). The draw's own shaders are promoted before (big_prepare_draw)
++    {
++        uint8_t *cm = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (cm == MAP_FAILED) abort();
++        uint64_t cb = (uint64_t)(uintptr_t)cm; mtl_pool_add(cm, GB);
++        @autoreleasepool { (void)look(cb + 64 * MB, 64); }   // a chunk, as in the middle of a game
++        uint64_t *uni = NULL; if (posix_memalign((void **)&uni, getpagesize(), 65536)) abort();
++        memset(uni, 0, 65536); mtl_pool_add(uni, 65536); uni[0] = cb + 100 * MB;
++        NSError *cerr = nil;
++        id<MTLLibrary> clib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; struct A { device uint *p [[id(0)]]; }; vertex float4 v() { return float4(0, 0, 0, 1); } vertex void cap(uint n [[vertex_id]], constant A& a [[buffer(0)]]) { a.p[n] = 0x51de0001u; }" options:nil error:&cerr];
++        CHECK("the capture that writes an unknown length compiles", clib != nil);
++        NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "4003000000000003"); vs->fn = [clib newFunctionWithName:@"v"]; vs->geo_fn = [clib newFunctionWithName:@"cap"];
++        vs->ae = [vs->geo_fn newArgumentEncoderWithBufferIndex:0]; vs->arg_len = vs->ae.encodedLength; vs->rf.nb = 1; vs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 1, .reg = 0, .aid = 0};
++        mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R); S.ubo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)uni, .size = 64};
++        id<MTLBuffer> ci; size_t co = arena_alloc(1024, &ci);
++        geo_job j = {.vs = vs, .capture = geo_capture_pso(vs), .capture_words = GEO_CAPTURE_WORDS, .dw = {.count = 1, .instances = 1}, .capture_info = ci.gpuAddress + co};
++        uint64_t gen = g_cbgen; int drawn = geo_capture_one(&j);
++        CHECK("a capture into a chunked pool is encoded without a GPU wait under its encoder", drawn && g_side_enc && g_cbgen == gen);
++        CHECK("the pool still gets its whole buffer", g_big[big_of(cb + 100 * MB)].full > 0);
++        side_end(); finish(); mtl_drain();
++        uint32_t w = 0; memcpy(&w, cm + 100 * MB, 4); CHECK("the capture's write reaches the pool", w == 0x51de0001u);
++        state_reset(); mtl_pool_del(uni); mtl_pool_del(cm); mtl_drain(); munmap(cm, GB); free(uni);
++    }
+     // A buffer made while any of its pages is write-protected (nvn_dirty_protect: a packaged texture's upload, an index range) drops every GPU write through it, with no error, even to pages
+     // never protected (issue #1591). Each kind of zero-copy buffer over pool memory, made over a protected page, must still take the GPU's writes
+     {
+diff --git a/dm/gfx/tests/t_pso_pending.m b/dm/gfx/tests/t_pso_pending.m
+--- a/dm/gfx/tests/t_pso_pending.m
++++ b/dm/gfx/tests/t_pso_pending.m
+@@ -533,7 +533,7 @@ static void test_geo_run_walk_resolves_evicted_combined_program(void) {
+     append_op(stream, &used, OP_END, NULL, 0);
+     memset(&g_geo_run[0].access, 0, sizeof g_geo_run[0].access);
+     g_exec_next = stream; g_ret_n = 0;
+-    int walked = geo_run_walk(nil);
++    int walked = geo_run_walk();
+     g_exec_next = NULL;
+ 
+     NvProg *after = S.prog ? prog_get(S.prog) : nil;
+diff --git a/dm/gfx/tests/t_tess_hoist.m b/dm/gfx/tests/t_tess_hoist.m
+--- a/dm/gfx/tests/t_tess_hoist.m
++++ b/dm/gfx/tests/t_tess_hoist.m
+@@ -112,7 +112,31 @@ static void finish(void) {
+      "    o.col = float4(org.z, org.w, blue, 1.0f);\n"
+      "    return o;\n"
+      "}\n"
+-     "fragment float4 fs_main(DsOut in [[stage_in]]) { return in.col; }\n";
++     "fragment float4 fs_main(DsOut in [[stage_in]]) { return in.col; }\n"
++     // A geometry shader after the domain (nvn_tess.inc 4.): the domain's capture of every listed vertex with its texel's green, the kernel that passes a triangle on when both texels are
++     // the copied ones, and the reader its raster pass draws with
++     "struct GCap { device float *dst; uint4 info; uint stride; short slot[144]; };\n"
++     "static float2 ds_xy(uint vid, device const uchar *buf, constant uint4 *info) {   // ds_main's position\n"
++     "    uint e = reinterpret_cast<device const uint *>(buf + info[1].y)[vid / 6u], k = vid % 6u;\n"
++     "    float2 uv = float2(k == 1u || k == 2u || k == 4u, k == 2u || k == 4u || k == 5u);\n"
++     "    return reinterpret_cast<device const float4 *>(buf + info[0].z)[(e >> 12) * 32u].xy + uv * 0.5f;\n"
++     "}\n"
++     "vertex void ds_cap(uint vid [[vertex_id]], constant TexArgs& a [[buffer(0)]], constant GCap& c [[buffer(13)]], device const uchar *buf [[buffer(14)]], constant uint4 *info [[buffer(15)]]) {\n"
++     "    device float *p = c.dst + (vid - c.info.x) * c.stride;\n"
++     "    float2 v = ds_xy(vid, buf, info);\n"
++     "    p[0] = v.x; p[1] = v.y; p[2] = 0.0f; p[3] = 1.0f; p[4] = a.tex.read(uint2(0, 0)).g;\n"
++     "}\n"
++     "struct GArgs { device float *in [[id(0)]]; device float4 *out [[id(1)]]; device uint *ix [[id(2)]]; constant uint4 *info [[id(3)]]; device uint *map [[id(4)]]; texture2d<float> tex [[id(5)]]; };\n"
++     "kernel void gs_tri(constant GArgs& g [[buffer(0)]], uint3 t [[thread_position_in_grid]]) {\n"
++     "    if (t.x >= g.info[1].x || t.y || t.z) return;\n"
++     "    bool ok = g.tex.read(uint2(0, 0)).b > 0.5f;\n"
++     "    for (uint k = 0; k < 3u; k++) { device float *p = g.in + g.map[t.x * 3u + k] * 144u; ok = ok && p[4] > 0.5f; g.out[t.x * 3u + k] = float4(p[0], p[1], p[2], p[3]); }\n"
++     "    for (uint k = 0; k < 3u; k++) g.ix[t.x * 4u + k] = ok ? t.x * 3u + k : t.x * 3u;\n"
++     "    g.ix[t.x * 4u + 3u] = 0xffffffffu;\n"
++     "}\n"
++     "struct VArgs { device float4 *p [[id(0)]]; };\n"
++     "vertex float4 vs_reader(uint v [[vertex_id]], constant VArgs& a [[buffer(0)]]) { return a.p[v]; }\n"
++     "fragment float4 fs_white() { return float4(1, 1, 1, 1); }\n";
+ 
+ static void run_scene(id<MTLLibrary> lib, int hoist_expected, uint8_t *out_px, uint64_t *out_passes, uint64_t *out_hoisted, uint64_t *out_runs) {
+     enum { W = 32, H = 32, MEM = 1 << 20 };
+@@ -349,6 +373,157 @@ static void run_lazy_alias_scene(id<MTLLibrary> lib, int on) {
+     free(mem);
+ }
+ 
++// A texture first used by a vertex capture (stage 0) or a hull kernel (stage 3) while a GPU copy into its storage is still pending in the same command buffer: resolving it for the
++// arguments commits the command buffer (b2b_before_texture_upload) and waits for the copy (tex_cpu_wait) under the open encoder. The capture must be encoded again in a new pass, never
++// on the ended one, and every draw must read the copied texels. in_run 0: every draw has its own copy just before it, so every capture's pass is ended. in_run 1: the copies come first
++// and the draws follow each other (one capture pass with DM_NVN_TESS_HOIST=1); draw 0's texture has no copy, so draw 1's arguments end a pass that already holds draw 0's capture
++static void run_pending_copy_scene(id<MTLLibrary> lib, int in_run, int stage) {
++    enum { W = 32, H = 32, MEM = 1 << 20, N = 3 };
++    uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), MEM)) abort();
++    memset(mem, 0, MEM);
++    mtl_pool_add(mem, MEM);
++    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = MEM};
++
++    // One 4x4 BC1 texture per draw. Its storage starts as solid red; the submission copies solid green (565: 0x07e0), blue (0x001f) for the hull, over it before the draws
++    static const uint8_t red[8] = {0x00, 0xf8, 0x00, 0xf8}, green[8] = {0xe0, 0x07, 0xe0, 0x07}, blue[8] = {0x1f, 0x00, 0x1f, 0x00};
++    uint8_t *src = mem + 0x20000;
++    memcpy(src, stage ? blue : green, 8);
++    tex_t tx[N];
++    for (int i = 0; i < N; i++) {
++        tx[i] = mk_tex2d(NVN_FORMAT_RGB_DXT1, 4, 4, mem + 0x30000 + i * 0x10000);
++        tx[i].pool = &pool; tx[i].off = (uint8_t *)tx[i].mem - mem;
++        memcpy(tx[i].mem, red, 8);
++        mtl_tex_init(&tx[i]); mtl_reg_tex(111 + i, &tx[i], NULL);
++    }
++
++    tex_t target = {0};
++    target.magic = MAGIC('T', 'E', 'X', 0);
++    target.serial = nvn_new_serial();
++    target.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
++
++    NvShader *vs = mk_shader(lib, @"vs_unused", 0);
++    vs->geo_fn = [lib newFunctionWithName:stage ? @"vs_cap" : @"vs_cap_tex"];
++    NvShader *hs = mk_shader(lib, stage ? @"hs_main_tex" : @"hs_main", 3); hs->tess_ok = 1; hs->tess_out_cp = 1; hs->tess_in_bytes = 0; hs->tess_md = 0; hs->tess_mask = 0xf;
++    NvShader *rd = stage ? hs : vs;   // the shader that reads the texture
++    rd->ae = [(stage ? hs->fn : vs->geo_fn) newArgumentEncoderWithBufferIndex:0]; rd->arg_len = rd->ae.encodedLength;
++    rd->rf.abi = 0; rd->rf.nb = 1; rd->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
++    NvShader *ds = mk_shader(lib, @"ds_main", 4); ds->tess_ok = 1; ds->tess_md = 0; ds->tess_mask = 0xf;
++    NvShader *fs = mk_shader(lib, @"fs_main", 1);
++    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = fs; pr->sh[3] = hs; pr->sh[4] = ds; pr->stages = 0x1b;
++    prog_t pc = {.serial = nvn_new_serial()};
++    serial_put(pc.serial, pr);
++
++    uint8_t *cmd = mem; size_t used = 0;
++    #define EMIT(OP, VAL) do { size_t z_ = (8 + sizeof(VAL) + 7) & ~(size_t)7; op_hdr h_ = {(OP), (uint32_t)z_}; memcpy(cmd + used, &h_, 8); memcpy(cmd + used + 8, &(VAL), sizeof(VAL)); used += z_; } while (0)
++    p_set_rt rt = {.n = 1, .color = {&target}}; EMIT(OP_SET_RT, rt);
++    p_viewports vp = {.n = 1}; vp.v[0][2] = W; vp.v[0][3] = H; EMIT(OP_VIEWPORTS, vp);
++    p_scissor sc = {0, 0, W, H}; EMIT(OP_SCISSOR, sc);
++    p_clear_color cc = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cc);
++    p_bind_program bp = {.prog = &pc, .stages = 0x1f}; EMIT(OP_BIND_PROGRAM, bp);
++    p_patch_size ps = {.n = 1}; EMIT(OP_PATCH_SIZE, ps);
++    struct { uint64_t s, d, n; } copy[N];
++    for (int i = 0; i < N; i++) copy[i] = (typeof(copy[0])){(uint64_t)(uintptr_t)src, (uint64_t)(uintptr_t)tx[i].mem, 8};
++    if (in_run) for (int i = 1; i < N; i++) EMIT(OP_COPY_B2B, copy[i]);
++    for (int i = 0; i < N; i++) {
++        if (!in_run) EMIT(OP_COPY_B2B, copy[i]);
++        p_bind_tex1 bt = {.stage = stage, .slot = 0, .h = 111 + i}; EMIT(OP_BIND_TEX1, bt);
++        p_draw d = {.prim = 14, .first = i * 2, .count = 2, .instances = 1}; EMIT(OP_DRAW, d);
++    }
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
++    #undef EMIT
++
++    state_reset(); memset(&R, 0, sizeof R);
++    uint64_t w0 = g_read_v, h0 = g_tess_hoisted;
++    mtl_sub_begin();
++    mtl_exec(cmd);
++    uint64_t waits = g_read_v - w0;   // without hoisting, a run's third draw may wait once more
++    EXPECT("pending copy: the GPU was waited for while a texture was bound", 1, in_run ? waits >= 1 && waits < N : waits == N);
++    EXPECT("pending copy: draws hoisted into the first one's capture pass", in_run && tess_hoist_on() ? N - 1 : 0, g_tess_hoisted - h0);
++    EXPECT("pending copy: no helper encoder is left open", 1, !g_cb_enc || g_cb_enc == (id)g_enc || g_cb_enc == (id)g_blit);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared];
++    if (!rb) abort();
++    res_add(rb);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
++    finish();
++
++    const uint8_t *px = (const uint8_t *)rb.contents;
++    int tile_ok = 0;
++    for (int t = 0; t < 16; t++) {
++        const uint8_t *p = px + ((31 - ((t >> 2) * 8 + 4)) * W + (t & 3) * 8 + 4) * 4;
++        // stage 0: hs_main turns the green g that vs_cap_tex captured into (g + 1) / 4: 0.5 from the copied green, 0.25 from the red the storage held before. stage 3: hs_main_tex gives the texel's blue
++        int drawn = t < N * 2, copied = !(in_run && t < 2), want_r = drawn ? (int)lroundf((float)(t + 1) / 16.0f * 255.0f) : 0;
++        int want_g = !drawn || stage ? 0 : copied ? 128 : 64, want_b = !drawn ? 0 : !stage ? 64 : copied ? 255 : 0;
++        if (abs((int)p[0] - want_r) <= 1 && abs((int)p[1] - want_g) <= 1 && abs((int)p[2] - want_b) <= 1) tile_ok++;
++        else fprintf(stderr, "pending copy (stage=%d in_run=%d) tile %d: got (%u,%u,%u,%u) want (%d,%d,%d,..)\n", stage, in_run, t, p[0], p[1], p[2], p[3], want_r, want_g, want_b);
++    }
++    EXPECT("pending copy: all 16 tiles match", 16, tile_ok);
++
++    res_remove(rb);
++    mtl_tex_release(&target);
++    for (int i = 0; i < N; i++) { mtl_reg_tex(111 + i, NULL, NULL); mtl_tex_release(&tx[i]); }
++    mtl_alias_drop_pool(&pool);
++    mtl_pool_del(mem);
++    mtl_drain();
++    free(mem);
++}
++// A geometry shader after the domain: the domain's capture and the geometry kernel each read a texture. pending 0: no copy; 1: a copy into the capture's texture, 2: into the kernel's, is
++// pending when the draw binds it
++static void run_domain_geometry_scene(id<MTLLibrary> lib, int pending) {
++    enum { W = 32, H = 32, MEM = 1 << 20 };
++    uint8_t *mem = NULL; if (posix_memalign((void **)&mem, getpagesize(), MEM)) abort();
++    memset(mem, 0, MEM); mtl_pool_add(mem, MEM);
++    pool_t pool = {.magic = MAGIC('P', 'O', 'O', 'L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = MEM};
++    static const uint8_t red[8] = {0x00, 0xf8, 0x00, 0xf8}, want[2][8] = {{0xe0, 0x07, 0xe0, 0x07}, {0x1f, 0x00, 0x1f, 0x00}};   // solid BC1 blocks: green for the capture, blue for the kernel
++    tex_t tx[2];
++    for (int i = 0; i < 2; i++) {
++        tx[i] = mk_tex2d(NVN_FORMAT_RGB_DXT1, 4, 4, mem + 0x30000 + i * 0x10000);
++        tx[i].pool = &pool; tx[i].off = (uint8_t *)tx[i].mem - mem;
++        memcpy(mem + 0x20000 + 64 * i, want[i], 8); memcpy(tx[i].mem, pending == i + 1 ? red : want[i], 8);
++        mtl_tex_init(&tx[i]); mtl_reg_tex(121 + i, &tx[i], NULL);
++    }
++    tex_t target = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
++    target.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .width = W, .height = H, .depth = 1, .levels = 1, .samples = 1, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
++
++    NvShader *vs = mk_shader(lib, @"vs_unused", 0); vs->geo_fn = [lib newFunctionWithName:@"vs_cap"];
++    NvShader *hs = mk_shader(lib, @"hs_main", 3); hs->tess_ok = 1; hs->tess_out_cp = 1; hs->tess_mask = 0xf;
++    NvShader *ds = mk_shader(lib, @"ds_main", 4); ds->tess_ok = 1; ds->tess_mask = 0xf; ds->geo_fn = [lib newFunctionWithName:@"ds_cap"];
++    ds->ae = [ds->geo_fn newArgumentEncoderWithBufferIndex:0]; ds->arg_len = ds->ae.encodedLength;
++    ds->rf.nb = 1; ds->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEX, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT, .reg = 0, .aid = 0};
++    NvShader *gs = mk_shader(lib, @"gs_tri", 2), *reader = mk_shader(lib, @"vs_reader", 0);
++    gs->ae = [gs->fn newArgumentEncoderWithBufferIndex:0]; gs->arg_len = gs->ae.encodedLength; gs->rf.nb = 6;
++    for (int i = 0; i < 5; i++) gs->rf.b[i] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = i, .aid = i};
++    gs->rf.b[5] = ds->rf.b[0]; gs->rf.b[5].aid = 5;
++    gs->geo_vertices = 3; gs->geo_invocations = 1; gs->geo_output = 7; gs->geo_stride = 4; gs->geo_index_stride = 4;
++    reader->ae = [reader->fn newArgumentEncoderWithBufferIndex:0]; reader->arg_len = reader->ae.encodedLength; reader->rf.nb = 1; reader->rf.b[0] = (nvn_rbind){.kind = NVN_RB_GEOMETRY, .reg = 1, .aid = 0};
++    g_shcache = [NSMutableDictionary dictionary];
++    g_shcache[[NSString stringWithFormat:@"%.16s_bg%d", gs->key, nvn_geo_topology(4)]] = gs; g_shcache[[NSString stringWithFormat:@"%.16s_bgv", gs->key]] = reader;
++    NvProg *pr = [NvProg new]; pr->sh[0] = vs; pr->sh[1] = mk_shader(lib, @"fs_white", 1); pr->sh[2] = gs; pr->sh[3] = hs; pr->sh[4] = ds; pr->stages = 0x1f;
++    prog_t pc = {.serial = nvn_new_serial()}; serial_put(pc.serial, pr);
++
++    uint8_t *cmd = mem; size_t used = 0;
++    #define EMIT(OP, VAL) do { size_t z_ = (8 + sizeof(VAL) + 7) & ~(size_t)7; op_hdr h_ = {(OP), (uint32_t)z_}; memcpy(cmd + used, &h_, 8); memcpy(cmd + used + 8, &(VAL), sizeof(VAL)); used += z_; } while (0)
++    p_set_rt rt = {.n = 1, .color = {&target}}; EMIT(OP_SET_RT, rt); p_viewports vp = {.n = 1}; vp.v[0][2] = W; vp.v[0][3] = H; EMIT(OP_VIEWPORTS, vp);
++    p_scissor sc = {0, 0, W, H}; EMIT(OP_SCISSOR, sc); p_clear_color cc = {.index = 0, .mask = 15, .rgba = {0, 0, 0, 1}}; EMIT(OP_CLEAR_COLOR, cc);
++    p_bind_program bp = {.prog = &pc, .stages = 0x1f}; EMIT(OP_BIND_PROGRAM, bp); p_patch_size ps = {.n = 1}; EMIT(OP_PATCH_SIZE, ps);
++    for (int i = 0; i < 2; i++) { p_bind_tex1 bt = {.stage = i ? 2 : 4, .slot = 0, .h = 121 + i}; EMIT(OP_BIND_TEX1, bt); }
++    if (pending) { struct { uint64_t s, d, n; } copy = {(uint64_t)(uintptr_t)(mem + 0x20000 + 64 * (pending - 1)), (uint64_t)(uintptr_t)tx[pending - 1].mem, 8}; EMIT(OP_COPY_B2B, copy); }
++    p_draw d = {.prim = 14, .first = 0, .count = 6, .instances = 1}; EMIT(OP_DRAW, d);
++    op_hdr end = {OP_END, 8}; memcpy(cmd + used, &end, 8);
++    #undef EMIT
++    state_reset(); memset(&R, 0, sizeof R);
++    uint64_t c0 = g_cbgen, d0 = g_tess_draws; mtl_sub_begin(); mtl_exec(cmd);
++    EXPECT("geometry after a domain: drawn", 1, g_tess_draws - d0);
++    EXPECT("geometry after a domain: binding a texture committed the copy into it", pending != 0, g_cbgen > c0);
++    EXPECT("geometry after a domain: no helper encoder is left open", 1, !g_cb_enc || g_cb_enc == (id)g_enc || g_cb_enc == (id)g_blit);
++    id<MTLBuffer> rb = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared]; if (!rb) abort(); res_add(rb);
++    [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, H, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * H * 4];
++    finish();
++    const uint8_t *px = (const uint8_t *)rb.contents; int tile_ok = 0;
++    for (int t = 0; t < 16; t++) { int got = px[((31 - ((t >> 2) * 8 + 4)) * W + (t & 3) * 8 + 5) * 4]; tile_ok += got == (t < 6 ? 255 : 0); if (got != (t < 6 ? 255 : 0)) fprintf(stderr, "geometry after a domain (pending=%d) tile %d: got %d\n", pending, t, got); }
++    EXPECT("geometry after a domain: all 16 tiles match", 16, tile_ok);
++    res_remove(rb); mtl_tex_release(&target); for (int i = 0; i < 2; i++) { mtl_reg_tex(121 + i, NULL, NULL); mtl_tex_release(&tx[i]); }
++    mtl_alias_drop_pool(&pool); mtl_pool_del(mem); mtl_drain(); free(mem);
++}
+ int main(void) { @autoreleasepool {
+     mtl_init();
+     NSError *e = nil;
+@@ -395,6 +570,8 @@ int main(void) { @autoreleasepool {
+     EXPECT("all 16 tiles match exact expected pixels", 16, tile_ok);
+ 
+     run_lazy_alias_scene(lib, on);
++    for (int stage = 0; stage <= 3; stage += 3) for (int in_run = 0; in_run < 2; in_run++) run_pending_copy_scene(lib, in_run, stage);
++    for (int pending = 0; pending < 3; pending++) run_domain_geometry_scene(lib, pending);
+ 
+     printf("t_tess_hoist (hoist=%d): passes=%llu hoisted=%llu runs=%llu: %d checks, %d failed\n",
+            on, (unsigned long long)passes, (unsigned long long)hoisted, (unsigned long long)runs, checks, failed);
+diff --git a/dm/gfx/tests/t_transform_feedback.m b/dm/gfx/tests/t_transform_feedback.m
+--- a/dm/gfx/tests/t_transform_feedback.m
++++ b/dm/gfx/tests/t_transform_feedback.m
+@@ -16,7 +16,7 @@ void svc_thread_dump(void) {}
+     return vs;
+ }
+ static void state(int what,void *control) {p_tf_state s={.what=what,.ctl=(uint64_t)control};state_op(OP_TF_STATE,&s);tf_state_gpu(&s);}
+-static void bind(void *output,size_t size) {p_tf_bind b={.index=0,.addr=(uint64_t)output,.size=size};state_op(OP_TF_BIND,&b);}
++static void bind_tf(void *output,size_t size) {p_tf_bind b={.index=0,.addr=(uint64_t)output,.size=size};state_op(OP_TF_BIND,&b);}
+ static void record(const float *p,unsigned n) {const float want[5]={n,n+10,n+40,n+50,n+60};CHECK(!memcmp(p,want,sizeof want),"interleaved captured values and order");}
+ static uint8_t *commands;static size_t used;
+ static void emit(unsigned op,const void *p,size_t n) {size_t z=(8+n+7)&~7ull;op_hdr h={op,(uint32_t)z};memcpy(commands+used,&h,8);if(n)memcpy(commands+used+8,p,n);used+=z;}
+@@ -27,7 +27,7 @@ int main(int argc,char **argv) { @autoreleasepool {
+     float *output=(float *)memory;uint32_t *ctl=(uint32_t *)((uint8_t *)memory+4096),*ctl2=ctl+16,*ctl3=ctl+32;
+     NvProg *pr=[NvProg new];pr->sh[0]=shader(@(argv[1]));
+     p_draw dw={.prim=0,.first=2,.count=3,.instances=1};S.rast_discard=1;
+-    mtl_sub_begin();bind(output,100);state(0,ctl);tf_draw(pr,&dw,NULL);state(2,ctl);finish();
++    mtl_sub_begin();bind_tf(output,100);state(0,ctl);tf_draw(pr,&dw,NULL);state(2,ctl);finish();
+     CHECK(ctl[0]==60&&ctl[4]==3&&ctl[5]==1,"pause saves byte offsets and draw count");
+     for(unsigned i=0;i<3;i++)record(output+5*i,i+2);
+     mtl_sub_begin();state(3,ctl);dw.first=9;tf_draw(pr,&dw,NULL);state(1,ctl2);finish();
+@@ -44,7 +44,7 @@ int main(int argc,char **argv) { @autoreleasepool {
+     consumer->ae=[consumer->discard_fn newArgumentEncoderWithBufferIndex:0];consumer->rf.nb=1;consumer->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=1,.reg=0,.aid=0};
+     NvProg *drawpr=[NvProg new];drawpr->sh[0]=consumer;static prog_t pg={.serial=910601};serial_put(pg.serial,drawpr);
+     tex_t target={.magic=MAGIC('T','E','X',0),.serial=910602};target.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.format=NVN_FORMAT_RGBA8,.width=8,.height=8,.depth=1,.levels=1,.samples=1};
+-    memset(output,0,256);mtl_sub_begin();bind(output,100);state(0,ctl3);
++    memset(output,0,256);mtl_sub_begin();bind_tf(output,100);state(0,ctl3);
+     void *mb;uint64_t off,gpu;mtl_gpu_addr((uint64_t)args,4,&mb,&off,&gpu);
+     void *sb;uint64_t so,sg;mtl_gpu_addr((uint64_t)source,4,&sb,&so,&sg);
+     enc_b_copy_buffer(blit(),(__bridge id<MTLBuffer>)sb,so,(__bridge id<MTLBuffer>)mb,off,4);
+@@ -66,7 +66,7 @@ int main(int argc,char **argv) { @autoreleasepool {
+     pr->sh[0]=shader([@(argv[1]) stringByAppendingString:@".split"]);
+     pr->sh[0]->tf_stride[0]=12;pr->sh[0]->tf_stride[1]=pr->sh[0]->tf_stride[2]=4;
+     float *second=output+128,*third=output+160;memset(output,0,1024);
+-    mtl_sub_begin();bind(output,36);
++    mtl_sub_begin();bind_tf(output,36);
+     p_tf_bind b1={.index=1,.addr=(uint64_t)second,.size=12},b2={.index=2,.addr=(uint64_t)third,.size=12};state_op(OP_TF_BIND,&b1);state_op(OP_TF_BIND,&b2);
+     state(0,ctl);dw.first=4;dw.count=3;tf_draw(pr,&dw,NULL);state(1,ctl);finish();
+     CHECK(ctl[0]==36&&ctl[1]==12&&ctl[2]==12&&ctl[4]==3,"three streams advance by their own byte strides");
+@@ -91,17 +91,17 @@ int main(int argc,char **argv) { @autoreleasepool {
+     state_reset();memset(&R,0,sizeof R);S.rast_discard=1;memset(output,0,2048);   // the interleaved shader of the replay above (a new one could take a freed shader's address, and its pipeline)
+     float *o1=output+256,*o2=output+288,*o3=output+320,*o4=output+352;uint64_t t0[4],t1[4],t2[4],t3[4];int on=tf_cpu_on();
+     mtl_sub_begin();mtl_tf_stats(t0);dw.count=3;dw.instances=1;
+-    bind(o1,60);state(0,NULL);dw.first=2;tf_draw(pr,&dw,NULL);state(1,NULL);
+-    bind(o2,60);state(0,NULL);dw.first=5;tf_draw(pr,&dw,NULL);state(1,NULL);
+-    bind(o3,60);state(0,NULL);dw.first=8;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o1,60);state(0,NULL);dw.first=2;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o2,60);state(0,NULL);dw.first=5;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o3,60);state(0,NULL);dw.first=8;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t1);
+     CHECK(on?t1[0]-t0[0]==3&&t1[1]==t0[1]&&t1[2]-t0[2]==1&&g_tf_enc!=nil:t1[0]==t0[0]&&t1[1]-t0[1]==3&&t1[2]-t0[2]==3&&!g_tf_enc,"three sessions into separate ranges: no tf_prepare and one pass with the state on the CPU");
+     S.vbuf[0].address=(uint64_t)o1;S.vbuf[0].size=60;   // a vertex stream that is the first capture's output
+-    bind(o4,60);state(0,NULL);dw.first=11;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o4,60);state(0,NULL);dw.first=11;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t2);CHECK(on?t2[2]==t1[2]&&t2[3]-t1[3]==1:t2[2]-t1[2]==1&&t2[3]==t1[3],"a capture that reads what a capture of the open pass wrote waits behind a barrier in the pass");
+     S.vbuf[0].address=0;S.vbuf[0].size=0;
+-    bind(o2,60);state(0,NULL);dw.first=20;tf_draw(pr,&dw,NULL);state(1,NULL);   // written before the barrier: joins
+-    bind(o4,60);state(0,NULL);dw.first=30;tf_draw(pr,&dw,NULL);state(1,NULL);   // written after it: another barrier, so the later capture's bytes stay
++    bind_tf(o2,60);state(0,NULL);dw.first=20;tf_draw(pr,&dw,NULL);state(1,NULL);   // written before the barrier: joins
++    bind_tf(o4,60);state(0,NULL);dw.first=30;tf_draw(pr,&dw,NULL);state(1,NULL);   // written after it: another barrier, so the later capture's bytes stay
+     mtl_tf_stats(t3);CHECK(on?t3[2]==t2[2]&&t3[3]-t2[3]==1:t3[2]-t2[2]==2,"a capture into a range written since the pass's last barrier waits behind another, one into a range written before it joins");
+     finish();
+     for(unsigned i=0;i<3;i++){record(o1+5*i,i+2);record(o2+5*i,i+20);record(o3+5*i,i+8);record(o4+5*i,i+30);}
+@@ -109,31 +109,34 @@ int main(int argc,char **argv) { @autoreleasepool {
+     // Scarlet ends each capture with a control buffer: the saves wait for the pass's end, and a capture that reads one ends the pass
+     uint32_t *c4=ctl+48,*c5=ctl+64,*c6=ctl+80;memset(c4,0,3*64);
+     mtl_sub_begin();mtl_tf_stats(t0);dw.count=3;
+-    bind(o1,60);state(0,NULL);dw.first=40;tf_draw(pr,&dw,NULL);state(1,c4);
+-    bind(o2,60);state(0,NULL);dw.first=50;dw.count=2;tf_draw(pr,&dw,NULL);state(1,c5);dw.count=3;
++    bind_tf(o1,60);state(0,NULL);dw.first=40;tf_draw(pr,&dw,NULL);state(1,c4);
++    bind_tf(o2,60);state(0,NULL);dw.first=50;dw.count=2;tf_draw(pr,&dw,NULL);state(1,c5);dw.count=3;
+     mtl_tf_stats(t1);CHECK(on?t1[2]-t0[2]==1&&g_tf_enc!=nil&&g_tf_nsave==2:t1[2]-t0[2]==2,"ends with control buffers leave the capture pass open, their saves waiting");
+     S.vbuf[0].address=(uint64_t)c5;S.vbuf[0].size=32;   // a vertex stream that is a saved state
+-    bind(o3,60);state(0,NULL);dw.first=60;tf_draw(pr,&dw,NULL);state(2,c6);
++    bind_tf(o3,60);state(0,NULL);dw.first=60;tf_draw(pr,&dw,NULL);state(2,c6);
+     mtl_tf_stats(t2);CHECK(t2[2]-t1[2]==1,"a capture that reads a control buffer saved in the open pass starts another pass, after the saves");
+     S.vbuf[0].address=0;S.vbuf[0].size=0;finish();
+     CHECK(c4[0]==60&&c4[4]==3&&c4[5]==1&&c5[0]==40&&c5[4]==2&&c6[0]==60&&c6[4]==3,"each control buffer holds its own capture's offsets and count");
+     for(unsigned i=0;i<3;i++){record(o1+5*i,i+40);record(o3+5*i,i+60);}record(o2,50);record(o2+5,51);
+-    mtl_sub_begin();bind(o1,100);state(0,NULL);dw.first=2;dw.count=3;tf_draw(pr,&dw,NULL);dw.first=7;dw.count=4;tf_draw(pr,&dw,NULL);state(1,ctl3);finish();
++    mtl_sub_begin();bind_tf(o1,100);state(0,NULL);dw.first=2;dw.count=3;tf_draw(pr,&dw,NULL);dw.first=7;dw.count=4;tf_draw(pr,&dw,NULL);state(1,ctl3);finish();
+     CHECK(ctl3[0]==100&&ctl3[4]==5&&ctl3[5]==1,"an end with a control buffer saves the state the CPU kept: offsets, the count clipped to the buffer");
+     record(o1+15,7);record(o1+20,8);
+     // An inline update made while the capture pass is open is deferred: a capture that reads it or writes over it starts another pass, after the update has landed
+     uint8_t *upd=(uint8_t *)memory+12288,bytes[64];memset(bytes,0x5a,sizeof bytes);memset(upd,0,64);
+     mtl_sub_begin();mtl_tf_stats(t0);dw.count=3;
+-    bind(o1,60);state(0,NULL);dw.first=70;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o1,60);state(0,NULL);dw.first=70;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_sub_update(bytes,(uint64_t)upd,64);
+-    bind(o2,60);state(0,NULL);dw.first=80;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o2,60);state(0,NULL);dw.first=80;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t1);CHECK(on?t1[2]-t0[2]==1&&g_nubd==1:t1[2]-t0[2]==2,"an inline update that no capture reads leaves the capture pass open");
+-    S.vbuf[0].address=(uint64_t)upd;S.vbuf[0].size=64;   // a vertex stream the update wrote
+-    bind(o3,60);state(0,NULL);dw.first=90;tf_draw(pr,&dw,NULL);state(1,NULL);
++    // a vertex stream the update wrote, with an input of the shader that reads it: ubd_conflict looks at no other
++    pr->sh[0]->rf.v[0].nvn=0;pr->sh[0]->rf.nv=1;S.attr[0]=(va_st){.fmt=NVN_FORMAT_R32F};S.nattr=1;S.stream[0].stride=4;g_vattr_gen++;g_vstream_gen++;
++    S.vbuf[0].address=(uint64_t)upd;S.vbuf[0].size=64;
++    bind_tf(o3,60);state(0,NULL);dw.first=90;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t2);CHECK(t2[2]-t1[2]==1&&!g_nubd,"a capture that reads an inline update deferred in the open pass starts another pass, after the update");
+     S.vbuf[0].address=0;S.vbuf[0].size=0;
++    pr->sh[0]->rf.nv=0;S.nattr=0;g_vattr_gen++;
+     mtl_sub_update(bytes,(uint64_t)o4,60);
+-    bind(o4,60);state(0,NULL);dw.first=100;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o4,60);state(0,NULL);dw.first=100;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t3);CHECK(t3[2]-t2[2]==1,"a capture into a range an inline update deferred in the open pass wrote starts another pass");
+     finish();
+     for(unsigned i=0;i<3;i++){record(o1+5*i,i+70);record(o2+5*i,i+80);record(o3+5*i,i+90);record(o4+5*i,i+100);}
+@@ -142,11 +145,11 @@ int main(int argc,char **argv) { @autoreleasepool {
+     float *o5=output+384;
+     mtl_sub_begin();mtl_tf_stats(t0);dw.count=3;
+     S.vbuf[0].address=(uint64_t)o5;S.vbuf[0].size=60;
+-    bind(o1,60);state(0,NULL);dw.first=110;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o1,60);state(0,NULL);dw.first=110;tf_draw(pr,&dw,NULL);state(1,NULL);
+     S.vbuf[0].address=0;S.vbuf[0].size=0;
+-    bind(o2,60);state(0,NULL);dw.first=120;tf_draw(pr,&dw,NULL);state(1,NULL);   // reads nothing of the first, writes elsewhere: joins
++    bind_tf(o2,60);state(0,NULL);dw.first=120;tf_draw(pr,&dw,NULL);state(1,NULL);   // reads nothing of the first, writes elsewhere: joins
+     mtl_tf_stats(t1);CHECK(on?t1[2]-t0[2]==1&&t1[3]==t0[3]:t1[2]-t0[2]==2,"captures into separate ranges with separate reads share the pass with no barrier");
+-    bind(o5,60);state(0,NULL);dw.first=130;tf_draw(pr,&dw,NULL);state(1,NULL);
++    bind_tf(o5,60);state(0,NULL);dw.first=130;tf_draw(pr,&dw,NULL);state(1,NULL);
+     mtl_tf_stats(t2);CHECK(on?t2[2]==t1[2]&&t2[3]-t1[3]==1:t2[2]-t1[2]==1,"a capture into a range an earlier capture of the pass reads waits behind a barrier in the pass");
+     finish();
+     for(unsigned i=0;i<3;i++){record(o1+5*i,i+110);record(o2+5*i,i+120);record(o5+5*i,i+130);}
+@@ -160,8 +163,8 @@ int main(int argc,char **argv) { @autoreleasepool {
+     w->rf.b[0]=(nvn_rbind){.kind=NVN_RB_GMEM};CHECK(tf_vs_wild(w),"a global memory read");
+     w->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFU};CHECK(tf_vs_wild(w),"a storage buffer whose address is in a uniform buffer");
+     if(on){nvn_tf_job jj={0};tf_rng mm[52];int nr0;
+-        mtl_sub_begin();bind(o1,60);state(0,NULL);dw.first=140;tf_draw(pr,&dw,NULL);state(1,NULL);
+-        bind(o2,60);state(0,NULL);int nm0=tf_ranges(&jj,mm,&nr0);
++        mtl_sub_begin();bind_tf(o1,60);state(0,NULL);dw.first=140;tf_draw(pr,&dw,NULL);state(1,NULL);
++        bind_tf(o2,60);state(0,NULL);int nm0=tf_ranges(&jj,mm,&nr0);
+         CHECK(tf_order(pr,&dw,&jj,0,mm,nm0,nr0)==0&&tf_order(pr,&dw,&jj,1,mm,nm0,nr0)==1,"a capture that may touch anything waits for the earlier captures of the pass");
+         g_tf_wild=1;CHECK(tf_order(pr,&dw,&jj,0,mm,nm0,nr0)==1,"and every later capture waits for it");g_tf_wild=0;
+         state(1,NULL);finish();record(o1,140);}
+@@ -176,5 +179,52 @@ int main(int argc,char **argv) { @autoreleasepool {
+     emit(OP_END,NULL,0);mtl_exec(commands);mtl_tf_stats(t1);finish();
+     CHECK(on?t1[2]-t0[2]==1&&t1[3]-t0[3]==1:t1[2]-t0[2]==2,"a capture after a game barrier that orders primitives waits behind a barrier in the pass");
+     for(unsigned i=0;i<3;i++){record(o1+5*i,i+150);record(o2+5*i,i+160);}
++    // A texture a capture's vertex stage is the first to read, with a copy into its storage still pending in the command buffer: binding the arguments ends the capture pass
++    // (b2b_before_texture_upload cuts the command buffer, tex_cpu_wait waits for it), so the capture is bound again in a new pass, never encoded on the ended one
++    {
++        uint8_t *tmem=NULL;if(posix_memalign((void **)&tmem,getpagesize(),256<<10))abort();
++        memset(tmem,0,256<<10);mtl_pool_add(tmem,256<<10);
++        pool_t tpool={.magic=MAGIC('P','O','O','L'),.flags=NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED|NVN_MEMORY_POOL_FLAGS_GPU_CACHED,.mem=tmem,.size=256<<10};
++        static const uint8_t red[8]={0x00,0xf8,0x00,0xf8},green[8]={0xe0,0x07,0xe0,0x07};   // a solid BC1 block each
++        memcpy(tmem+0x8000,green,8);
++        tex_t tx[3];
++        for(int i=0;i<3;i++) {
++            memset(&tx[i],0,sizeof tx[i]);
++            tx[i].magic=MAGIC('T','E','X',0);tx[i].serial=nvn_new_serial();tx[i].pool=&tpool;tx[i].off=(uint64_t)(0x10000+i*0x10000);tx[i].mem=tmem+tx[i].off;
++            tx[i].d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D,.width=4,.height=4,.depth=1,.levels=1,.samples=1,.format=NVN_FORMAT_RGB_DXT1};
++            nvn_tex_layout(&tx[i].d,&tx[i].L);tx[i].has_layout=1;
++            memcpy(tx[i].mem,red,8);mtl_tex_init(&tx[i]);mtl_reg_tex(211+i,&tx[i],NULL);
++        }
++        id<MTLLibrary> tlib=[g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nstruct A{texture2d<float> t[[id(0)]];};\nvertex float4 v0(uint n[[vertex_id]]){return float4(0,0,0,1);}\nvertex void vtf(uint n[[vertex_id]],constant A&a[[buffer(0)]],device float*o[[buffer(8)]]){o[n]=a.t.read(uint2(0,0)).g+1;}\n" options:nil error:&error];
++        CHECK(tlib!=nil,"the capture that reads a texture compiles");
++        NvShader *tvs=[NvShader new];tvs->fn=[tlib newFunctionWithName:@"v0"];tvs->tf_fn=[tlib newFunctionWithName:@"vtf"];
++        tvs->ae=[tvs->tf_fn newArgumentEncoderWithBufferIndex:0];tvs->arg_len=tvs->ae.encodedLength;
++        tvs->rf.abi=0;tvs->rf.nb=1;tvs->rf.b[0]=(nvn_rbind){.kind=NVN_RB_TEX,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT,.reg=0,.aid=0};
++        tvs->tf_stride[0]=4;
++        NvProg *tpr=[NvProg new];tpr->sh[0]=tvs;
++        float *to=(float *)(tmem+0x4000);uint32_t *tc=(uint32_t *)(tmem+0x5000),*ti=(uint32_t *)(tmem+0x6000);ti[8]=1;   // ti: one index (0), and its count at ti + 8
++        state_reset();memset(&R,0,sizeof R);S.rast_discard=1;
++        mtl_sub_begin();mtl_tf_stats(t0);uint64_t g0=g_cbgen;
++        for(int i=1;i<3;i++)sub_copy((uint64_t)(uintptr_t)(tmem+0x8000),(uint64_t)(uintptr_t)tx[i].mem,8,1);
++        p_draw td={.prim=0,.first=0,.count=1,.instances=1};
++        for(int i=0;i<2;i++) {
++            p_bind_tex1 bt={.stage=0,.slot=0,.h=211+i};state_op(OP_BIND_TEX1,&bt);
++            bind_tf(to+64*i,16);state(0,NULL);tf_draw(tpr,&td,NULL);state(1,tc+16*i);
++        }
++        mtl_tf_stats(t1);
++        CHECK(g_cbgen>g0,"binding the second capture's texture committed the command buffer that copies into its storage");
++        CHECK(t1[2]-t0[2]==(uint64_t)(on?2:3),"a capture whose arguments ended the pass is encoded in a new one");
++        p_bind_tex1 bt={.stage=0,.slot=0,.h=213};state_op(OP_BIND_TEX1,&bt);
++        void *tb;uint64_t to_,ig2,cg2;mtl_gpu_addr((uint64_t)ti,4,&tb,&to_,&ig2);mtl_gpu_addr((uint64_t)(ti+8),4,&tb,&to_,&cg2);
++        for(int i=2;i<3;i++)sub_copy((uint64_t)(uintptr_t)(tmem+0x8000),(uint64_t)(uintptr_t)tx[i].mem,8,1);   // pending again after the wait above
++        bind_tf(to+128,16);state(0,NULL);tf_geometry(tvs,ig2,cg2,1,0);state(1,tc+32);
++        finish();
++        CHECK(to[0]==1.0f&&to[64]==2.0f,"both captures read their own texture's texels, the second's as the copy left them");
++        CHECK(to[128]==2.0f,"so does a geometry capture");
++        CHECK(tc[0]==4&&tc[4]==1&&tc[16]==4&&tc[20]==1&&tc[32]==4&&tc[36]==1,"each capture's offset and count are kept");
++        CHECK(!g_tf_enc&&!g_cb_enc,"no encoder is left open");
++        for(int i=0;i<3;i++){mtl_reg_tex(211+i,NULL,NULL);mtl_tex_release(&tx[i]);}
++        mtl_alias_drop_pool(&tpool);mtl_pool_del(tmem);mtl_drain();free(tmem);
++    }
+     printf("feedback: %d checks, %d failed\n",checks,fails);return fails!=0;
+ } }

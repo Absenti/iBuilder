@@ -1,7 +1,8 @@
 //! The two native tools the layer libraries need, called as the Python calls them: `argv` without the program name in, `(rc, stdout, stderr)` out.
 //!
 //! * `spirv_cross`: the SPIRV-Cross command line (`--reflect`, `--msl ...`, `--revision`). In the app: `gameapp_spirv_cross` (`app/c/spvc_cli.c`), which has to know
-//!   the flags these ports pass (`--msl-argument-buffer-tier`, `--flip-vert-y`, `--msl-discrete-descriptor-set`, `--msl-dynamic-buffer`: added to spvc_cli.c with this crate).
+//!   the flags these ports pass (`--msl-argument-buffer-tier`, `--flip-vert-y`, `--msl-discrete-descriptor-set`, `--msl-dynamic-buffer`: added to spvc_cli.c with this crate; `--msl-multi-patch-workgroup`, `--msl-raw-buffer-tese-input`,
+//!   `--msl-vertex-for-tessellation` for the tessellation stages).
 //! * `glslang`: `glslangValidator` (`-E -S <stage> <file>`, `-V -R --aml --amb -q -S <stage> <file> -o <spv>`, `--version`). Only the GL port calls it. In the app:
 //!   `gameapp_glslang` (`app/c/glslang_cli.cpp` over glslang 16.6.0's C++ API, `scripts/build-glslang.sh`), the same subset with the tool's outputs (`tests/gl_oracle.rs`
 //!   passes with it built for the Mac). [`FnLayerTools`] without one answers rc 127, which the GL port reports per shader as the Python reports a glslang failure.

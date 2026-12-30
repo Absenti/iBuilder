@@ -1,0 +1,129 @@
+# iBuilderNX (Claude) 2026-12-25: with the HDR « Lumières », a picture is no longer lit with the light of a later frame, and a present queue of its own (Mac) no longer reads a map written again or given back.
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 791c2e8..a34d399 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -40883,7 +40883,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
+     [q waitForDrawable:dr];
+     id<MTL4CommandBuffer> cb = g_present_cb[alloc_i];
+     [cb beginCommandBufferWithAllocator:g_present_alloc4[alloc_i]];
+-    t_sh_frame = frame + 1; int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present); t_sh_frame = 0;
++    t_sh_frame = frame + 1; t_sh_ticket = q == g_pq4 ? ticket : 0; int kind = present_encode_m4(cb, show, dr.texture, crop, g_present_uv[alloc_i], &g_fx_present); t_sh_frame = t_sh_ticket = 0;
+     id<MTLResidencySet> drs = ((CAMetalLayer *)dr.layer).residencySet;   // the drawable's
+     id<MTL4CommandBuffer> buffers[] = {cb};
+     if (!kind) {
+diff --git a/dm/gfx/nvn/nvn_scenehdr.inc b/dm/gfx/nvn/nvn_scenehdr.inc
+index 37504a9..e087d7d 100644
+--- a/dm/gfx/nvn/nvn_scenehdr.inc
++++ b/dm/gfx/nvn/nvn_scenehdr.inc
+@@ -16,6 +16,7 @@ typedef struct { float rect[8]; float jitter[2], x0, pad; uint32_t grid[2], pad2
+ typedef struct {
+     __strong id<MTLBuffer> tally, in; __strong id<MTLTexture> map, vote, tiles, old[3]; float pw, ph; uint64_t frame, fence; int n, read, has_map; sh_key k[SH_HYP]; float x0[SH_HYP];
+     sh_lut lut; float lx0;
++    uint64_t read_by;   // the newest present on a queue of its own (DM_PRESENT_QUEUE) that reads this slot's map, by its ticket (g_sh_lk)
+ } sh_slot;
+ static int g_sh_watch, g_sh_left;   // the replay thread's: 1 while DM_HDR=3 runs on a screen that can show it, 2 while it is put away (g_sh_left presents: those on their way may still read a map)
+ static sh_surf g_sh_surf[SH_SURF]; static int g_sh_nsurf, g_sh_open = -1; static uint64_t g_sh_open_draws; static NSUInteger g_sh_w = 1280, g_sh_h = 720;   // the window's picture, as last presented
+@@ -29,6 +30,7 @@ static id<MTLComputePipelineState> g_sh_ps[4]; static id<MTL4ArgumentTable> g_sh
+ static struct { uint64_t frames, scene, skipped, none; double cpu, since; int told_none; } g_sh_stat;
+ static _Atomic int g_present_discard;       // defined with the present queue, below
+ static _Thread_local uint64_t t_sh_frame;   // present_now: the frame it shows + 1 (0: a picture drawn for a capture, which takes no scene)
++static _Thread_local uint64_t t_sh_ticket;  // present_now: its ticket when it runs on the present's own queue, else 0 (the game's queue orders it with the map's writes)
+ enum { SH_UNIFORMS_F = 8 + 3 * SH_SB };     // floats of msl/present.metal Scene
+ _Static_assert(SH_UNIFORMS_F <= SH_UNIFORMS, "nvn_mtl.m SH_UNIFORMS");
+ 
+@@ -74,8 +76,16 @@ static void sh_ring_drop(void) {   // the replay thread: memory back once the GP
+     os_unfair_lock_unlock(&g_sh_lk);
+ }
+ static void sh_forget(void) { for (int i = 0; i < SH_SURF; i++) g_sh_surf[i] = (sh_surf){0}; g_sh_nsurf = 0; g_sh_open = -1; }
++// A slot about to be written again or given back: no present takes its map from here on. -> 0 while one on a present queue of its own, of which g_done says nothing, has yet to run
++static int sh_unread(sh_slot *s) {
++    os_unfair_lock_lock(&g_sh_lk); s->has_map = 0; const uint64_t tk = s->read_by; os_unfair_lock_unlock(&g_sh_lk);
++    if (!tk) return 1;
++    // Its command buffer's end (present_completed): g_pq_done says only that it was handed on. That queue runs them in order, and a switch back to the game's queue waits for them first
++    uint64_t run = 0; pthread_mutex_lock(&g_pq_mu); for (int i = 0; i < (int)(sizeof g_present_alloc_done / sizeof *g_present_alloc_done); i++) run = MAX(run, g_present_alloc_done[i]); pthread_mutex_unlock(&g_pq_mu);
++    return run >= tk;
++}
+ static void sh_off(void) {
+-    if (g_sh_watch == 2 && --g_sh_left <= 0) { sh_ring_drop(); g_sh_n = 0; g_sh_watch = 0; }
++    if (g_sh_watch == 2 && --g_sh_left <= 0) { int unread = 1; for (int i = 0; i < SH_RING; i++) unread &= sh_unread(&g_sh_ring[i]); if (unread) { sh_ring_drop(); g_sh_n = 0; g_sh_watch = 0; } }
+     if (g_sh_watch != 1) return;
+     g_sh_watch = 2; g_sh_left = 2 * 8; sh_forget(); g_sh_at = -1; g_sh_serial = 0; g_sh_st = (sh_state){0}; g_sh_lut_ok = 0; memset(g_sh_try, 0, sizeof g_sh_try);
+     os_unfair_lock_lock(&g_sh_lk); for (int i = 0; i < SH_RING; i++) { g_sh_ring[i].has_map = 0; g_sh_ring[i].read = 1; } g_sh_mix = g_sh_amp = 0; os_unfair_lock_unlock(&g_sh_lk);
+@@ -151,7 +161,7 @@ static void sh_frame(const tex_t *t, const int crop[4], unsigned flags) {
+     else if (!g_sh_nsurf) sh_say(sh_step(&g_sh_st, 0, c0), 0);   // nothing was drawn that could be the scene
+     if (g_sh_st.locked && g_sh_st.amp > 0) g_sh_stat.scene++;
+     sh_slot *s = &g_sh_ring[g_sh_n % SH_RING];
+-    if (s->fence > done) { g_sh_stat.skipped++; sh_forget(); return; }
++    if (s->fence > done || !sh_unread(s)) { g_sh_stat.skipped++; sh_forget(); return; }
+     for (int k = 0; k < 3; k++) if (s->old[k]) { defer_obj_release(s->old[k]); s->old[k] = nil; }   // replaced a turn of the ring ago: no present reads it any more
+     // The surfaces to try: the one taken first; while none explains the picture, those most drawn into, each both ways up. Once one does, the others are looked at one frame in thirty
+     sh_key *mine = g_sh_at >= 0 ? &g_sh_try[g_sh_at].k : NULL; int at[SH_CAND], n = 0, me = -1;
+@@ -211,13 +221,15 @@ static void sh_frame(const tex_t *t, const int crop[4], unsigned flags) {
+     os_unfair_lock_lock(&g_sh_lk); g_sh_mix = g_sh_st.mix; g_sh_amp = g_sh_lut_ok ? g_sh_st.amp : 0; os_unfair_lock_unlock(&g_sh_lk);
+     sh_forget(); g_sh_stat.cpu += CACurrentMediaTime() - c0; (void)flags;
+ }
+-// The present pass: 1 when it draws the window by ROUTE_SCENE, with the map and constants of the frame it shows (or the newest one's: a pixel that does not follow is left alone)
++// The present pass: 1 when it draws the window by ROUTE_SCENE, with the map and constants of the frame it shows, or of the newest one before it (a pixel that does not follow is left alone).
++// Never a later frame's: its compute may still be on its way to the queue (DM_NVN_ENC_THREAD), and the present would read a map not written yet
+ static int sh_route(float u[SH_UNIFORMS], id<MTLTexture> *map, id<MTLTexture> *vote, int flipped) {
+     if (!t_sh_frame || hdr_mode() != 3) return 0;
+     const float room = (float)log2(fmax(hdr_itm_lhdr() / MTL_HDR_PAPER_WHITE, 1)); int ok = 0;
+     os_unfair_lock_lock(&g_sh_lk);
+-    const sh_slot *s = NULL; for (int i = 0; i < SH_RING; i++) { const sh_slot *c = &g_sh_ring[i]; if (!c->has_map || !c->map) continue; if (c->frame + 1 == t_sh_frame) { s = c; break; } if (!s || c->frame > s->frame) s = c; }
++    sh_slot *s = NULL; for (int i = 0; i < SH_RING; i++) { sh_slot *c = &g_sh_ring[i]; if (c->has_map && c->map && c->frame < t_sh_frame && (!s || c->frame > s->frame)) s = c; }
+     if (s && g_sh_mix > 0) {
++        if (t_sh_ticket) s->read_by = t_sh_ticket;
+         ok = 1; *map = s->map; *vote = s->vote; memset(u, 0, sizeof(float) * SH_UNIFORMS);
+         u[0] = g_sh_mix; u[1] = g_sh_amp; u[2] = room; u[3] = flipped ? 1 : 0; u[4] = s->lx0; u[5] = s->pw; u[6] = s->ph;
+         memcpy(u + 8, &s->lut, sizeof s->lut);
+diff --git a/dm/gfx/tests/t_scenehdr_mtl.m b/dm/gfx/tests/t_scenehdr_mtl.m
+index 050073e..291da18 100644
+--- a/dm/gfx/tests/t_scenehdr_mtl.m
++++ b/dm/gfx/tests/t_scenehdr_mtl.m
+@@ -72,6 +72,16 @@ static float compare(id<MTLTexture> d, tex_t *win, int ll, float *top, float *hu
+         worst = fmaxf(worst, fabsf(log2f(got) - log2f(yy) - g)); *top = fmaxf(*top, got); if (y >= 20 && y < 40 && x >= 20 && x < 80) *hud = fmaxf(*hud, got); }
+     return worst;
+ }
++// A texture's bytes as they are now, waiting for no present (grab does)
++static NSData *bytes_of(id<MTLTexture> t) {
++    static id<MTLCommandQueue> q; if (!q) q = [g_dev newCommandQueue]; if (!t) return nil;
++    const NSUInteger row = (t.width * 4 + 255) & ~255ul; id<MTLBuffer> b = [g_dev newBufferWithLength:row * t.height options:MTLResourceStorageModeShared];
++    id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> e = [cb blitCommandEncoder]; [e copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(t.width, t.height, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:row * t.height]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++    return [NSData dataWithBytes:b.contents length:row * t.height];
++}
++// A frame replayed and looked at, not presented yet: its number
++static uint64_t looked(tex_t *t, int what) { frame(t, what); const uint64_t f = atomic_load(&g_cur_frame); sh_frame(t, NULL, 0); mtl_finish_gpu(); return f; }
++static id<MTLTexture> routed(uint64_t f) { float u[SH_UNIFORMS]; id<MTLTexture> map = nil, vote = nil; t_sh_frame = f + 1; const int ok = sh_route(u, &map, &vote, 0); t_sh_frame = 0; return ok ? map : nil; }   // the map the present of frame f takes
+ int main(void) { @autoreleasepool {
+     alarm(150); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
+     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1); setenv("DM_PSO_USER", "/dev/null", 1); setenv("DM_PSO_PREBUILD", "0", 1); setenv("DM_PSO_HYBRID", "0", 1);
+@@ -141,6 +151,28 @@ int main(void) { @autoreleasepool {
+     // ---- 10. the game leaves the screen: no GPU work of its own
+     { atomic_store(&g_present_suspended, 1); const uint64_t n = g_sh_n, f = g_fence; frame(&g_win[0], 0); mtl_present(&g_win[0], 1. / 60, NULL, 0, NULL); CHECK("10. off the screen: nothing is sent to the GPU", g_sh_n == n && g_fence == f + 1 && !g_sh_nsurf); atomic_store(&g_present_suspended, 0);
+       d = run(40, 0, 0); CHECK("10. and back", g_sh_amp == 1 && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2); }
++    // ---- 11. a present never takes a map newer than the frame it shows (with the encoding thread its compute may not be on the queue yet)
++    { run(8, 0, 0); const uint64_t a = looked(&g_win[0], 0); id<MTLTexture> of_a = g_sh_ring[(g_sh_n - 1) % SH_RING].map;
++      const uint64_t b = looked(&g_win[1], F_MENU), c = looked(&g_win[0], 0); id<MTLTexture> of_c = g_sh_ring[(g_sh_n - 1) % SH_RING].map;
++      CHECK("11. a present takes the map of its own frame", of_a && of_c && of_a != of_c && routed(a) == of_a && routed(c) == of_c);
++      CHECK("11. a frame without a scene takes the last one before it, not the next one's", routed(b) == of_a);
++      for (int i = 0; i < 4; i++) looked(&g_win[i & 1], 0); CHECK("11. a frame older than every map takes none: the inverse tone map", !routed(a)); }
++    // ---- 12. a present queue of its own (DM_PRESENT_QUEUE): a map its present still reads is neither written again nor given back
++    { g_present_queue_mode = FRONT_MAC_PQ_ON; CHECK("12. a present queue of its own", present_queue_ensure()); [g_pq4 addResidencySet:g_test_layer.residencySet];
++      d = run(12, 0, 0); CHECK("12. the scene's light through it", g_sh_amp == 1 && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2);
++      id<MTLSharedEvent> hold = [g_dev newSharedEvent]; mtl_present_test_hold(hold, 1);
++      frame(&g_win[0], 0); d = show(&g_win[0], 0); mtl_finish_gpu();   // the present is on its queue, behind the event
++      const int at = (int)((g_sh_n - 1) % SH_RING); id<MTLTexture> map = g_sh_ring[at].map; NSData *was = bytes_of(map); const uint64_t first = g_pq_in;
++      frame(&g_win[1], 0); show(&g_win[1], 0); mtl_finish_gpu();   // the next tick takes the next frame: the first is handed on (g_pq_done), the GPU has drawn neither
++      CHECK("12. (both are still on the GPU, the first one handed on)", g_pq_inflight == 2 && g_pq_done >= first);
++      for (int i = 0; i < 6; i++) looked(&g_win[1], F_FLIP);
++      CHECK("12. six frames later the map it reads is as it was", g_sh_ring[at].map == map && [bytes_of(map) isEqualToData:was]);
++      mtl_hdr_set_requested(1); for (int i = 0; i < 24; i++) sh_frame(&g_win[0], NULL, 0);
++      CHECK("12. and it is not given back under that present", g_pq_inflight == 2 && g_sh_ring[at].map == map);
++      mtl_present_test_hold(nil, 0); hold.signaledValue = 1; present_drain_inflight(); sh_frame(&g_win[0], NULL, 0);
++      CHECK("12. once it is shown, all of it is given back", !g_sh_watch && !g_sh_ring[at].map);
++      mtl_hdr_set_requested(3); d = run(90, 0, 0); CHECK("12. and found again", g_sh_st.locked && compare(d, &g_win[1], 0, &top, &hud) < 0.02f && top > 2);
++      g_present_queue_mode = FRONT_MAC_PQ_OFF; }
+     CHECK("no GPU error", !mtl_last_commit_error());
+     printf("t_scenehdr_mtl: %d checks, %d failed\n", checks, failed); return failed != 0;
+ } }

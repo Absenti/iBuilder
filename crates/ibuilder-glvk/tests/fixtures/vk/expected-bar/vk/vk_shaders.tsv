@@ -1,0 +1,5 @@
+# Vulkan shaders (dm/gfx/tools/vk_shaders.py): key = sha256(SPIR-V)[:16], Metal function vk_<key>; stage vert/frag/comp:x,y,z/geomvp:location; resource kinds u/b/t/s/c/p and argument-buffer U/B/T/S/o/q
+# spirv-cross Git commit: 41c2648 Timestamp: 2026-12-04T12:24:42
+0d62c81651481926	frag	c:0.1=0	/shaders_glsl.bar!shaders_glsl/lit.frag.spv
+25d7066d2c1767e5	vert	u:0.0=0	/shaders_glsl.bar!shaders_glsl/pass.vert.SPV
+d3ecd5276b4df6b8	frag		/shaders_glsl.bar!shaders_glsl/split.frag.spv

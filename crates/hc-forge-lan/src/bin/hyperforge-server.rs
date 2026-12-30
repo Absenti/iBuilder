@@ -111,7 +111,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let advert_addr = SocketAddr::new(IpAddr::V4(advertise_ip), addr.port());
     let record = PeerRecord {
-        name: name.clone(),
+        name,
         addr: advert_addr,
         version: env!("CARGO_PKG_VERSION").to_string(),
         caps: hc_forge_lan::CAPS,

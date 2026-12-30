@@ -24,6 +24,7 @@ final class PlayerShaderPack: ObservableObject {
     var ready: Bool { !ExportedGame.shadersAbsent || library == .ready }
     /// This export's pack is asked for: there is no library, or it is an earlier export's.
     var wanted: Bool { !ready || outdated }
+    var playable: Bool { ExportInstallLogic.mayPlay(shadersReady: ready, packBusy: busy) }
     var busy: Bool {
         switch phase {
         case .copying, .installing: return true
@@ -97,8 +98,8 @@ final class PlayerShaderPack: ObservableObject {
                 defer { poll.cancel() }
                 do {
                     try fm.copyItem(at: readURL, to: part)
-                    try? fm.removeItem(at: dest)
-                    try fm.moveItem(at: part, to: dest)
+                    // one step over a tar already there (same folder): removed first, a failed move or a kill in between left none
+                    guard rename(part.path, dest.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
                 } catch {
                     copyErr = error
                 }
@@ -177,7 +178,7 @@ final class PlayerShaderPack: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 500_000_000)
                 if Task.isCancelled { break }
-                let have = Storage.sizeOffMain(url)
+                let have = Storage.size(of: url)
                 let f = total > 0 ? min(0.99, Double(have) / Double(total)) : 0
                 await MainActor.run { report(f) }
             }

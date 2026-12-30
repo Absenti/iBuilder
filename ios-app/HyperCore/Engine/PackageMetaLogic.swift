@@ -49,9 +49,35 @@ enum ContentKind: Equatable {
     }
 }
 
+/// A game opened in place says its title late: its file is read off the main thread, once its card is up.  Pure: in the Swift gate.
+enum LateTitleIdLogic {
+    /// The kinds of file opened in place that say their title: a Switch container in its headers, a Switch 2 package in its head.  A dump folder says it as it is added.
+    static let readable: Set<String> = ["NSP", "NSZ", "XCI", "XCZ", "NUP"]
+
+    /// A Switch 2 package's title is in its own head: the reader of the Switch containers answers nothing for it.
+    static func read(kind: String, nupHead: () -> UInt64?, container: () -> String?) -> String? {
+        guard kind == "NUP" else { return container() }
+        return nupHead().flatMap { $0 == 0 ? nil : PackageMetaLogic.hex($0) }
+    }
+
+    /// The hidden cards (by title id, else by name) once a file says it is `id`: a card hidden before that stays hidden, under `id`.  `cardName`, `oldId`: what its
+    /// card was called and the id it had then (the file name's).  Not for a game that has its folder: the card joins that game's, which was not the one hidden.
+    static func hidden(_ hidden: Set<String>, cardName: String, oldId: String?, id: String, hasFolder: Bool) -> Set<String> {
+        let key = oldId ?? cardName
+        guard !hasFolder, hidden.contains(key) else { return hidden }
+        return hidden.subtracting([key]).union([id])
+    }
+}
+
 /// Reading `ibuilder_content_meta`'s text, choosing the meta a file stands for, and its label on the import row.  Pure: in the Swift gate.
 enum PackageMetaLogic {
     static func hex(_ v: UInt64) -> String { String(format: "%016llX", v) }
+
+    /// Which of a Switch 2 package's programs (their ids, in index order) a build takes when none is chosen: the one the package's head names (the game may start in
+    /// another than the last: Super Mario Party Jamboree beside Jamboree TV), else the last.
+    static func autoProgram(_ programs: [String], head: UInt64?) -> Int? {
+        head.flatMap { h in programs.firstIndex { UInt64($0, radix: 16) == h } } ?? programs.indices.last
+    }
 
     /// Where « Ajouter mise à jour ou DLC… » files a picked file for the base game `base`.
     enum AttachRoute: Equatable {
@@ -145,6 +171,142 @@ enum PackageMetaLogic {
             return m.release > 0 ? "DLC v\(m.release)" : "DLC"
         case .other:
             return nil
+        }
+    }
+}
+
+/// A file chosen with « Ajouter un fichier » that lies in the app's own folder (« Sur mon iPhone › iBuilderNX »).  Pure: in the logic tests.
+enum PickedFileLogic {
+    /// The library shows it already where it is: directly in `games/` (which also unpacks archives), in `imports/` or at the top (games and dump folders only).  Anything else (a `.zip` at the
+    /// top, a game in a folder of the player's own) was taken for that too: the picker closed, and nothing was added or said.
+    static func isAdopted(relativePath: String, isFolder: Bool) -> Bool {
+        let parts = relativePath.split(separator: "/").map(String.init)
+        guard let name = parts.last else { return true }
+        if parts.count == 2, parts[0].caseInsensitiveCompare("games") == .orderedSame { return true }
+        guard parts.count == 1 || (parts.count == 2 && parts[0].caseInsensitiveCompare("imports") == .orderedSame) else { return false }
+        return isFolder || ["nsp", "xci", "nsz", "nup"].contains((name as NSString).pathExtension.lowercased())
+    }
+}
+
+/// The files of the sources that can lend a local game their cover (`RemoteCovers`): those of its file name (any case) and those of its title, in the list's order.
+/// Made once for a list, so that a game without a cover does not read every file of every source again.  Pure: in the Swift gate.
+struct RemoteCoverIndex {
+    private var byName: [String: [Int]] = [:]
+    private var byTitle: [String: [Int]] = [:]
+    private var titleByIndex: [String?] = []
+
+    init(_ files: [(name: String, titleId: String?)]) {
+        titleByIndex.reserveCapacity(files.count)
+        for (i, f) in files.enumerated() {
+            let rawTid = (f.titleId?.isEmpty == false ? f.titleId : GameTitleFormatter.titleId(in: f.name))?.uppercased()
+            let knownTid = (rawTid?.isEmpty == false) ? rawTid : nil
+            titleByIndex.append(knownTid)
+            byName[Self.fold(f.name), default: []].append(i)
+            if let knownTid { byTitle[knownTid, default: []].append(i) }
+        }
+    }
+
+    func matches(name: String, titleId: String?) -> [Int] {
+        let named = byName[Self.fold(name)] ?? []
+        guard let t = titleId?.uppercased(), !t.isEmpty else { return named }
+        // Only exclude homonymous files whose known title ID belongs to a different title;
+        // files without a known title ID continue lending their cover.
+        let compatibleNamed = named.filter { i in
+            guard let known = titleByIndex[i] else { return true }
+            return known == t
+        }
+        let titled = byTitle[t] ?? []
+        if titled.isEmpty { return compatibleNamed }
+        let titledSet = Set(titled)
+        let extra = compatibleNamed.filter { !titledSet.contains($0) }
+        return extra.isEmpty ? titled : titled + extra
+    }
+
+    /// Names that `caseInsensitiveCompare` holds equal fold to one text.
+    private static func fold(_ s: String) -> String { s.folding(options: .caseInsensitive, locale: nil) }
+}
+
+/// A row of the shelf that a running build or download moves (`ShelfItem`).
+protocol ShelfLiveRow {
+    associatedtype Download: Equatable
+    var isBuildingRow: Bool { get }
+    var isDownloadingRow: Bool { get }
+    /// the source file of the row, the key of its download
+    var downloadKey: String? { get }
+    var progress: Double { get set }
+    var progressText: String? { get set }
+    var downloadState: Download? { get set }
+}
+
+/// What moves while a build or a download runs, written on the rows the shelf keeps, so that each step does not make the whole list again: the same rows a new list
+/// would hold.  Which downloads there are is not this (it changes the rows themselves).  Pure: in the Swift gate.
+enum ShelfLiveLogic {
+    static func overlay<Row: ShelfLiveRow>(_ rows: inout [Row], buildFraction: Double, downloads: [String: Row.Download],
+                                           fraction: (Row.Download) -> Double, line: (Row.Download) -> String) {
+        for i in rows.indices {
+            let row = rows[i]
+            if row.isBuildingRow, row.progress != buildFraction { rows[i].progress = buildFraction }
+            // a row holds a state when its file was downloading as the list was made, and the downloads are still those
+            guard row.downloadState != nil, let key = row.downloadKey, let st = downloads[key], row.downloadState != st else { continue }
+            rows[i].downloadState = st
+            if row.isDownloadingRow {
+                rows[i].progress = fraction(st)
+                rows[i].progressText = line(st)
+            }
+        }
+    }
+}
+
+/// Whether a file picked for one of an export's containers is the one the game was built from (pure).
+enum ExportContainerLogic {
+    enum Refusal: Equatable {
+        case unreadable, otherGame, wrongKind
+        /// this game's file for that place, but the game's image does not open with it (another version, or keys too old); `partner`: the other
+        /// file that image reads, which may be the wrong one
+        case notThisBuild(partner: String?)
+    }
+
+    /// `metas`: the file's content metas, nil when it is no readable container, empty when the keys could read none. `needs`: what its places ask
+    /// for (the game for the base image's first file, the update for its second, a DLC for a DLC image's). `opens`: whether every image that reads
+    /// it mounts, nil while one of them lacks another file. A mount settles it (a renamed copy is the same file), else the metas do.
+    static func refusal(metas: [PackageMeta]?, title: UInt64, needs: Set<PackageMeta.Kind>, opens: Bool?, partner: String?) -> Refusal? {
+        if opens == true { return nil }
+        guard let metas else { return .unreadable }
+        if !metas.isEmpty {
+            let mine = metas.filter { $0.application == title || $0.titleId == title }
+            if mine.isEmpty { return .otherGame }
+            if !needs.allSatisfy({ kind in mine.contains { $0.kind == kind } }) { return .wrongKind }
+        }
+        return opens == false ? .notThisBuild(partner: partner) : nil
+    }
+
+    /// A file taken before the keys were there is deleted only when they did read it and it is not the one: keys that cannot read it say nothing
+    /// about the file, and of two files that do not open an image together either may be the wrong one.
+    static func deletesAccepted(_ refusal: Refusal, metas: [PackageMeta]?) -> Bool {
+        guard metas?.isEmpty == false else { return false }
+        if case .notThisBuild(let partner) = refusal { return partner == nil }
+        return true
+    }
+}
+
+/// Migrates a pre-90da61a8 filename-only local cover (`legacyKey.jpg`) to its title-ID-scoped key (`newKey.jpg`)
+/// so existing cached covers (notably `.nup`) stay visible after an update without leaving orphan files (R15-M08).
+enum LocalCoverMigrationLogic {
+    static func migrateLegacyCover(in dir: URL, from legacyKey: String, to newKey: String) -> URL? {
+        guard legacyKey != newKey else { return nil }
+        let fm = FileManager.default
+        let legacyURL = dir.appendingPathComponent(legacyKey + ".jpg")
+        let newURL = dir.appendingPathComponent(newKey + ".jpg")
+        guard fm.fileExists(atPath: legacyURL.path) else { return nil }
+        if fm.fileExists(atPath: newURL.path) {
+            try? fm.removeItem(at: legacyURL)
+            return newURL
+        }
+        do {
+            try fm.moveItem(at: legacyURL, to: newURL)
+            return newURL
+        } catch {
+            return legacyURL
         }
     }
 }

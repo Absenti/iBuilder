@@ -36,6 +36,8 @@ re!(
 );
 re!(RE_PLUS_TAIL, r"\+ \d+;$");
 re!(RE_MUL_TAIL, r"\* 144;$");
+re!(RE_WRAPPED_PLUS_TAIL, r"\+ uint\(\d+\)\);$");
+re!(RE_WRAPPED_MUL_TAIL, r"\* uint\(144\)\);$");
 
 fn value<T>(m: &str) -> Result<T, String> {
     Err(m.to_string())
@@ -80,7 +82,8 @@ fn offset(
 pub fn lean(src: &str, out_stride: i64) -> Result<(String, Vec<i64>), String> {
     let mut lines: Vec<String> = src.split('\n').map(|s| s.to_string()).collect();
     let mut defs: HashMap<String, (usize, String)> = HashMap::new();
-    for (i, ln) in lines.iter().enumerate() {
+    // the record arithmetic is read without the wrap (same lines, same names); the lines rewritten below keep it
+    for (i, ln) in crate::text::plain_signed(src).split('\n').enumerate() {
         if let Some(m) = RE_DEF.captures(ln) {
             defs.entry(m[1].to_string())
                 .or_insert((i, m[2].to_string()));
@@ -245,19 +248,33 @@ pub fn lean(src: &str, out_stride: i64) -> Result<(String, Vec<i64>), String> {
             return value("lean geometry: record base used elsewhere");
         }
     }
+    // a wrapped line keeps its casts and only its constant changes: the plain `_B + K` and `_X * 144` of a line that had none
     for (n, b, k) in &found {
         if n != b {
             let (j, _) = defs[n].clone();
-            lines[j] = RE_PLUS_TAIL
-                .replace(&lines[j], format!("+ {};", slot[k]).as_str())
-                .into_owned();
+            lines[j] = if RE_PLUS_TAIL.is_match(&lines[j]) {
+                RE_PLUS_TAIL
+                    .replace(&lines[j], format!("+ {};", slot[k]).as_str())
+                    .into_owned()
+            } else {
+                RE_WRAPPED_PLUS_TAIL
+                    .replace(&lines[j], format!("+ uint({}));", slot[k]).as_str())
+                    .into_owned()
+            };
         }
     }
     for b in &bases {
         let (j, _) = defs[b].clone();
-        lines[j] = RE_MUL_TAIL
-            .replace(&lines[j], format!("* {};", reads.len().max(1)).as_str())
-            .into_owned();
+        let len = reads.len().max(1);
+        lines[j] = if RE_MUL_TAIL.is_match(&lines[j]) {
+            RE_MUL_TAIL
+                .replace(&lines[j], format!("* {len};").as_str())
+                .into_owned()
+        } else {
+            RE_WRAPPED_MUL_TAIL
+                .replace(&lines[j], format!("* uint({len}));").as_str())
+                .into_owned()
+        };
     }
     Ok((lines.join("\n"), reads))
 }

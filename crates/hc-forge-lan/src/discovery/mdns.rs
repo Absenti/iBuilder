@@ -1,16 +1,12 @@
-//! A minimal, self-contained mDNS / DNS-SD implementation for `_hyperforge._tcp`.
+//! A minimal mDNS / DNS-SD implementation for `_hyperforge._tcp`: the real wire protocol (RFC 6762
+//! / RFC 6763 subset), PTR, SRV, TXT and A records in multicast DNS packets on `224.0.0.251:5353`,
+//! unsolicited announcements, and one-shot queries. A responder advertises
+//! `<name>._hyperforge._tcp.local.` with a TXT record (`name`, `version`, `caps`, `proto`) and an A
+//! record for its LAN address; a browser sends a PTR question with the unicast-response bit and
+//! collects the answers.
 //!
-//! This speaks the real wire protocol (RFC 6762 / RFC 6763 subset): PTR, SRV, TXT and A records in
-//! multicast DNS packets on `224.0.0.251:5353`, unsolicited announcements, and one-shot queries.
-//! A responder advertises `<name>._hyperforge._tcp.local.` with a TXT record (`name`, `version`,
-//! `caps`, `proto`) and an A record for its LAN address; a browser sends a PTR question with the
-//! unicast-response bit and collects the answers.
-//!
-//! It is **not** a full Bonjour stack. It does not implement probing / conflict resolution, IPv6
-//! AAAA records, known-answer suppression, sleep proxy, or reliable goodbye on `SIGKILL`. Those
-//! limits are stated in the crate README; when multicast is unavailable (sandboxed CI, an iOS
-//! build without the multicast entitlement) the rendezvous file is the documented fallback, and it
-//! is **not** Bonjour.
+//! It is **not** a full Bonjour stack: no probing / conflict resolution, IPv6 AAAA records,
+//! known-answer suppression, sleep proxy, or reliable goodbye on `SIGKILL` (see the crate README).
 
 use std::collections::BTreeMap;
 use std::io;

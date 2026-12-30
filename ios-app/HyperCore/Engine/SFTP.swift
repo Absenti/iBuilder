@@ -83,9 +83,8 @@ enum SFTP {
     struct Listing { let root: String; let note: String?; let files: [Entry] }
     struct Entry { let rel: String; let size: Int64; let path: String }
 
-    static let hostKeyChanged: Int32 = -5
     static let cancelled: Int32 = -6   // IBUILDER_E_CANCELLED: every cancellable core call (SFTP, LAN) stopped by its flag
-    static let authRefused: Int32 = -7
+    static let cutShort: Int32 = -4    // IBUILDER_E_IO: the only failure that trying again can end (not a refused/unreadable key, password, right, missing file, nor a full disk)
 
     /// The server's key, read without logging in.
     static func hostKey(host: String, port: Int) -> Result<HostKey, SourceError> {
@@ -164,11 +163,11 @@ enum SFTP {
         DownloadReport(parsing: Engine.text { buf, cap in ibuilder_sftp_download_stats(buf, cap) })
     }
 
-    /// Uploads `local` to `remote` atomically (`<remote>.part`, then rename). Returns the core's code: 0, `cancelled`, or an error.
+    /// Uploads `local` to `remote` atomically (`<remote>.<installation>.part`, then rename). Returns the core's code: 0, `cancelled`, or an error.
     static func upload(_ cfg: SFTPConfig, secret: String, passphrase: String?, local: String, remote: String, cancel: UnsafeMutablePointer<Int32>) -> Int32 {
         call(cfg, secret: secret, passphrase: passphrase) { host, user, kind, sec, pass, pin in
             local.withCString { l in remote.withCString { r in
-                ibuilder_sftp_upload(host, Int32(cfg.port), user, kind, sec, pass, pin, l, r, cancel, nil)
+                ibuilder_sftp_upload(host, Int32(cfg.port), user, kind, sec, pass, pin, l, r, SaveSidecar.installID, cancel, nil)
             } }
         }
     }

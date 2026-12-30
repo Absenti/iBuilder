@@ -1,11 +1,12 @@
 # RE-BASED 2026-12-19 on 9f59267eda5f (seedds/nxnative) + LNPANDY/NX2Apple c2a619b3 (rebased fork d70893f6): applied without conflict
+# RE-BASED 2026-12-27 (iBuilderNX, Claude) on engine-patches-next 0900 to 0949.
 diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 --- a/dm/gfx/nvn/nvn_mtl.m
 +++ b/dm/gfx/nvn/nvn_mtl.m
-@@ -14070,6 +14070,17 @@ static void shmap_read(void) {
-     if (!txt) MDIE("cannot read the shader map %s (DM_NVN_SHMAP can name another)", path.UTF8String);
-     g_shmap = [NSMutableDictionary dictionary];
-     shmap_parse_lines(txt, 0);
+@@ -15554,6 +15554,17 @@ static void shmap_read(void) {
+     g_shmap_tbl_owner = [NSMutableDictionary dictionary];
+     g_shmap = g_shmap_tbl_owner;
+     shmap_parse_bytes(raw.bytes, raw.length, 0);
 +    // iOSBuilder paches/0008: the rows of the shaders translated in earlier sessions (DM_NVN_SHMAP_LEARNED, same columns), for the keys the map lacks
 +    const char *le = getenv("DM_NVN_SHMAP_LEARNED");
 +    NSString *ltxt = le && *le ? [NSString stringWithContentsOfFile:@(le) encoding:NSUTF8StringEncoding error:nil] : nil;
@@ -13,14 +14,14 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
 +        unsigned n = 0;
 +        for (NSString *ln in [ltxt componentsSeparatedByString:@"\n"]) {
 +            NSArray *c = [ln componentsSeparatedByString:@"\t"];
-+            if (ln.length && ![ln hasPrefix:@"#"] && c.count > 3 && !g_shmap[c[3]]) { g_shmap[c[3]] = c[2]; n++; }
++            if (ln.length && ![ln hasPrefix:@"#"] && c.count > 3 && !shmap_stage_only(c[3])) { g_shmap[c[3]] = c[2]; n++; }
 +        }
 +        MLOG("shader map: %u shader(s) translated in earlier sessions (%s)", n, le);
 +    }
      g_shmap_path = path;
      const char *m = getenv("DM_MSL_DIR");
      // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
-@@ -15229,6 +15240,41 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
+@@ -16921,6 +16932,41 @@ static void cs_ro_publish(uint64_t serial, __unsafe_unretained NvProg *pr) {
      mtl_cs_sb_learn(serial, ind_rw ? 0 : (ro & ~wr), wr);
  }
  // The stages of p in mask (bits: the stage index) into o (paches/0007: prog_get's loop, also asked again for the stages left pending)
@@ -62,7 +63,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
  static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
      for (unsigned i = 0; i < p->nstage; i++) {
          if (!(mask >> i & 1)) continue;
-@@ -15236,6 +15282,9 @@ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
+@@ -16928,6 +16974,9 @@ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
          uint8_t md[8]; if (!prog_key(p, i, md)) MDIE("program stage %u has no shader key", i);
          NSString *k = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x", md[0], md[1], md[2], md[3], md[4], md[5], md[6], md[7]];
          NSString *stage = shader_stage(k);
@@ -72,7 +73,7 @@ diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
          if (!stage) {   // Not in the package: look up the compute kernels embedded in the main body (nvn_builtin.h)
              NvShader *b = builtin_get(k.UTF8String);
              if (b) { o->sh[5] = b; o->stages |= (uint8_t)(1u << 5); continue; }
-@@ -15252,7 +15301,7 @@ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
+@@ -16944,7 +16993,7 @@ static void prog_fill(prog_t *p, NvProg *o, unsigned mask, int zero) {
          int st = stage_of(stage);
          if (st >= 6) MDIE("[RED] ray-tracing modules require a ray-tracing program builder");
          o->stages |= prog_stage_bit(stage);
