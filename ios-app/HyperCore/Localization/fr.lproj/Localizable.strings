@@ -5313,6 +5313,18 @@
 "Profil au prochain lancement" = "Profil au prochain lancement";
 
 /* Settings/UpstreamProfilesCard.swift */
+"Format de jeton invalide." = "Format de jeton invalide.";
+
+/* Settings/UpstreamProfilesCard.swift */
+"Impossible de modifier le jeton dans le trousseau." = "Impossible de modifier le jeton dans le trousseau.";
+
+/* Settings/UpstreamProfilesCard.swift */
+"Jeton GitHub (facultatif)" = "Jeton GitHub (facultatif)";
+
+/* Settings/UpstreamProfilesCard.swift */
+"Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte." = "Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte.";
+
+/* Settings/UpstreamProfilesCard.swift */
 "Profil d'un jeu inconnu depuis GitHub" = "Profil d'un jeu inconnu depuis GitHub";
 
 /* Settings/SettingsHome.swift */

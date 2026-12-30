@@ -1009,6 +1009,10 @@
 "Profil Standard appliqué." = "已应用标准配置。";
 "Profil Turbo FPS appliqué." = "已应用 Turbo FPS 配置。";
 "Profil au prochain lancement" = "下次启动的配置";
+"Jeton GitHub (facultatif)" = "GitHub 令牌（可选）";
+"Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte." = "如需提高 API 请求额度，请使用仅可读取公开仓库的令牌。GitHub 将能把游戏 ID 与你的账号关联起来。";
+"Impossible de modifier le jeton dans le trousseau." = "无法更新钥匙串中的令牌。";
+"Format de jeton invalide." = "令牌格式无效。";
 "Profil d'un jeu inconnu depuis GitHub" = "来自 GitHub 的未知游戏配置文件";
 "Profil décalé : le sélecteur copie au lieu d'ouvrir sur place" = "配置文件不匹配：选取器会复制而不是就地打开";
 "Profil rapide" = "快速配置";

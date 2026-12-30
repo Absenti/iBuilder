@@ -1,12 +1,51 @@
 import Foundation
+import Security
+
+/// Never put credentials in the profile cache, settings files or the Rust callback arguments.
+enum UpstreamProfileToken {
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "dev.ibuildernx.upstream-github",
+         kSecAttrAccount as String: "token"]
+    }
+
+    static func read() -> String? {
+        var q = query
+        q[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func set(_ input: String?) -> Bool {
+        guard let input else {
+            let status = SecItemDelete(query as CFDictionary)
+            return status == errSecSuccess || status == errSecItemNotFound
+        }
+        guard let token = UpstreamGitHub.token(input) else { return false }
+        let values: [String: Any] = [kSecValueData as String: Data(token.utf8),
+                                     kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly]
+        // Do not delete a working token if replacing it fails.
+        let status = SecItemUpdate(query as CFDictionary, values as CFDictionary)
+        guard status == errSecItemNotFound else { return status == errSecSuccess }
+        let item = query.merging(values) { _, new in new }
+        return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    }
+}
+
+private final class UpstreamRedirectDelegate: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(UpstreamGitHub.redirect(original: task.originalRequest, proposed: request))
+    }
+}
 
 /// Upstream game profiles (docs/UPSTREAM-PROFILES.md): for a game the app does not bundle a profile for, the
 /// chain's profile stage may ask the engine's repository (github.com/seedds/nxnative, `dm/games/<title ID>/`).
 ///
 /// The decision, the listing, the checks and the cache are the Rust core's (`ibuilder_profile::upstream`); this
-/// file only owns the switch and the one HTTPS GET the core asks for, through `ibuilder_options.fetch`.  The
-/// request carries nothing but the repository path of the title ID's folder: an ephemeral session (no cookie,
-/// no cache, no credential), no header but `Accept`.
+/// file owns the switch and the HTTPS GET the core asks for through `ibuilder_options.fetch`. The session is
+/// ephemeral; only an explicit Keychain token can identify the account to the repository API.
 enum UpstreamProfiles {
     static let defaultsKey = "upstreamProfiles"
 
@@ -41,7 +80,7 @@ enum UpstreamProfiles {
 
     /// The only hosts a request may go to; anything else is refused here too, whatever the core asks.
     static let allowedPrefixes = [
-        "https://api.github.com/repos/seedds/nxnative/",
+        UpstreamGitHub.apiPrefix,
         "https://raw.githubusercontent.com/seedds/nxnative/",
     ]
 
@@ -55,7 +94,7 @@ enum UpstreamProfiles {
         c.timeoutIntervalForRequest = 20
         c.timeoutIntervalForResource = 120
         c.waitsForConnectivity = false
-        return URLSession(configuration: c)
+        return URLSession(configuration: c, delegate: UpstreamRedirectDelegate(), delegateQueue: nil)
     }()
 
     private static let etagCache: UpstreamETagCache = {
@@ -76,7 +115,7 @@ enum UpstreamProfiles {
 
     private static func performGet(url u: URL, urlString: String, accept: String, maxBytes: Int64, outPath: String,
                                    allowConditional: Bool, message: inout String) -> Int32 {
-        UpstreamConditionalGet(session: session, cache: etagCache)
+        UpstreamConditionalGet(session: session, cache: etagCache, githubToken: UpstreamProfileToken.read)
             .get(url: u, urlString: urlString, accept: accept, maxBytes: maxBytes, outPath: outPath,
                  allowConditional: allowConditional, message: &message)
     }

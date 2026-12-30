@@ -79,12 +79,21 @@ GET https://api.github.com/repos/seedds/nxnative/contents/dm/games/<id>?ref=<com
 GET https://raw.githubusercontent.com/seedds/nxnative/<commit>/dm/games/<id>/<file>    Accept: */*
 ```
 
-No token, no cookie, no other header (the app: an ephemeral `URLSession`, no credential store, and it refuses any URL outside
-those two prefixes; the Mac: `/usr/bin/curl -q`, so `~/.curlrc` is not read, `--proto =https`). The unauthenticated API
+Anonymous by default (the app: an ephemeral `URLSession`, no cookies or shared credential store; the Mac: `/usr/bin/curl -q`,
+so `~/.curlrc` is not read, `--proto =https`). The unauthenticated API
 allows 60 requests an hour per address: a 403/429 "rate limit" is one log line and the provisional profile, and the next
 build asks again. A 404 is remembered in `profiles-cache/.unknown/<id>` for 24 h, so an unknown game is not asked again at
 every build. Timeouts: 20 s per request and 120 s per resource in the app, 15 s to connect and 120 s in all on the Mac.
 Sizes: 1 MiB for a listing, 64 MiB per file, 96 MiB per folder (raised from 32 / 64 on 2026-11-30: see "Limits" under the newer tables).
+
+On iOS, **Profils en ligne → Jeton GitHub (facultatif)** lets a player on a shared IP use their account's
+[authenticated API quota](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api).
+Use a fine-grained personal access token with public read-only access and no extra permissions. **GitHub can then link
+requested title IDs to your account.** Saving checks the format locally, not the token's validity or permissions.
+It does not enable online profiles, increase the per-pass budget or change the automatic refresh schedule.
+The token stays in this device's Keychain and is sent only for `seedds/nxnative` commit, tree and game listing GETs
+on `api.github.com`, never for raw file downloads. Authenticated redirects are refused. Use **Effacer** to return
+to anonymous requests (also if the token expires); clearing the profile cache does not remove the token.
 
 ## The cache
 
@@ -103,7 +112,7 @@ heap-checked copy of a registered or upstream table stays, as for a registered g
 
 ## The switch, and its default
 
-Réglages › **Profils en ligne**: "L'ID du titre est envoyé à GitHub pour récupérer son profil ; rien d'autre ne part."
+Réglages › **Profils en ligne** controls the requests described above, with or without a token.
 **Off by default.** The app made no network request at all before this switch: a title ID says which game a player is
 building, and GitHub sees it with the player's address. The usefulness is real (114 games get an engine-tuned profile
 instead of a guess), so the provisional path says it in the Build log when the switch is off ("Réglages › Profils en ligne

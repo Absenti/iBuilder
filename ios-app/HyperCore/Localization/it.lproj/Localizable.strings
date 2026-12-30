@@ -1545,6 +1545,10 @@
 "Profil Standard appliqué." = "Profilo Standard applicato.";
 "Profil Turbo FPS appliqué." = "Profilo Turbo FPS applicato.";
 "Profil au prochain lancement" = "Profilo al prossimo avvio";
+"Jeton GitHub (facultatif)" = "Token GitHub (facoltativo)";
+"Pour augmenter le quota de l'API, utilise un jeton en lecture seule limité aux dépôts publics. GitHub pourra associer les identifiants des jeux à ton compte." = "Per aumentare il limite delle richieste API, usa un token di sola lettura limitato ai repository pubblici. GitHub potrà associare gli ID dei giochi al tuo account.";
+"Impossible de modifier le jeton dans le trousseau." = "Impossibile modificare il token nel portachiavi.";
+"Format de jeton invalide." = "Formato del token non valido.";
 "Profil d'un jeu inconnu depuis GitHub" = "Profilo di un gioco sconosciuto da GitHub";
 "Profil décalé : le sélecteur copie au lieu d'ouvrir sur place" = "Profilo sfalsato: il selettore copia invece di aprire sul posto";
 "Profil en ligne à jour" = "Profilo online aggiornato";
