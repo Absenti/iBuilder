@@ -19,6 +19,16 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "0.2.8",
+          "buildVersion": "202612301618",
+          "date": "2026-12-30T17:51:55Z",
+          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**Rebuild every game once.** The engine and its shaders changed. Your saves are kept. Install over the current app, **without deleting it**: deleting it would also erase your games and saves.\n\n**New**\n- **Far shorter freezes in play**: heavy shaders are no longer compiled in the middle of a game. In Mario Kart World on an iPhone 15 Pro, the worst freeze went from 10.4 s to 1.8 s.\n- **\"Pipeline preparation\" setting** (Settings, Build): None, Base (default, quick start) or All (long the first time, smoother after). It can also run at the end of a build.\n- **More games can be built**: Street Fighter 6, Dragon's Dogma 2, Resident Evil Requiem, Dragon Quest XI S, Kingdom Come: Deliverance, SnowRunner, Darksiders Warmastered Edition, Owlboy and others. Profiles for 73 more games.\n- **Memory options for each game**, automatic by default.\n- **Fewer, clearer settings**, and play settings that apply to every game.\n- **First-launch assistant**, 2x Camera frame generation, a save checkpoint and a guide in the in-game menu.\n- **Game names in your language.** Thanks to @AnonyJcy (#65, #66).\n\n**Fixed**\n- **Hundreds of bugs fixed** in builds, graphics, saves, NAS, controls, export and the engine.\n\n**Games exported as their own app**: rebuild, export and install them again over the old one. Saves and settings stay.\n\n**Known limits**\n- Compatibility varies from game to game. Test builds of this version ran on an iPhone 15 Pro; the final build was tried in the simulator only.\n- New places in a game can still stutter the first time, above all when the device is hot.\n- A control placed under the Dynamic Island does not respond: iOS keeps those touches.\n- This IPA was built on the maintainer's Mac (Xcode 27).\n\n**License**: iBuilderNX is now under GPL-3.0-or-later. The code up to 0.2.7 stays avail…",
+          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.2.8/iBuilder-0.2.8.ipa",
+          "size": 114520261,
+          "sha256": "c37106164e9d9643f01c7f36778489ce313d232cd32fad5f23011da4cebb5f42",
+          "minOSVersion": "17.0"
+        },
+        {
           "version": "0.2.7",
           "buildVersion": "202612231818",
           "date": "2026-12-23T18:20:36Z",
@@ -106,16 +116,6 @@
           "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.4/GameApp-rust-20261122-162610-rust7d81008a.ipa",
           "size": 40938569,
           "sha256": "3138649e53715cdcb228532620a9c06778d778a46974ec1210fd26a3042f37e4",
-          "minOSVersion": "26.0"
-        },
-        {
-          "version": "0.1.3",
-          "buildVersion": "4",
-          "date": "2026-11-22T15:19:40Z",
-          "localizedDescription": "> [!WARNING]\n> No game, firmware or key is included or downloaded. Use iBuilder only with games you own and the `prod.keys` dumped from your own console. Not affiliated with Nintendo or Apple.\n\n**New**\n- **Choose which game's shaders are prepared**: the Build tab lists the games waiting for shader preparation with their progress. Per game: *Prepare this one now* (the current one pauses and keeps what it finished), *Pause / Resume*, *Skip / Queue again*. The order persists; a newly built game now goes to the end of the queue.\n\n**Fixes**\n- **Full IPA export rejected by on-device signers** (FlareStore: \"Can't get BundleID, BundleVersion, or BundleExecute in Info.plist!\"): `Info.plist` is now written first in the IPA (it sat past 4 GB behind the game's RomFS, a ZIP64 offset many unzippers mishandle). Exports above 4 GB warn and offer the light export; the written IPA is reopened and checked.\n\n**Install**: SideStore source `https://raw.githubusercontent.com/Absenti/iBuilder/main/apps.json`, or the `.ipa` below. Bundle id `dev.ibuilder.app`, iOS 26+. Assets: the `.ipa`, its `.sha256`, and `.ipa.verify.tar.gz` (the verifier that checked it: 244 checks passed).",
-          "downloadURL": "https://github.com/Absenti/iBuilder/releases/download/v0.1.3/GameApp-rust-20261122-151758-rust7d81008a.ipa",
-          "size": 40921895,
-          "sha256": "342354c3b34ae15c3a26b04c661e555e7f725cf58d34d37e6f33482a49d5ac41",
           "minOSVersion": "26.0"
         }
       ],
