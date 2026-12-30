@@ -11,7 +11,7 @@ license = "GPL-3.0-or-later"
 rayon = "1.12"
 memmap2 = "0.9"
 sha2 = "0.11"
-lz4_flex = "0.14"
+lz4_flex = "1.0"
 libc = "0.2"
 
 # Tests and local tools. Line tables only: a panic still names its file and line, and target/debug stays several times smaller. The crates of others are optimised (they
